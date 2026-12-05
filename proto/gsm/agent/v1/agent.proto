@@ -1,0 +1,117 @@
+syntax = "proto3";
+
+package gsm.agent.v1;
+option go_package = "github.com/GSManagerXZ/GSM-agent/gen/go/gsm/agent/v1;agentv1";
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/struct.proto";
+
+// R1：空宿主即可提供节点和能力查询，业务动作由当前就绪的插件发布。
+service NodeService {
+  rpc GetNodeInfo(google.protobuf.Empty) returns (NodeInfo);
+  rpc ListCapabilities(google.protobuf.Empty) returns (CapabilityList);
+}
+service PluginService {
+  rpc Invoke(InvokeRequest) returns (InvokeReply);
+}
+
+message NodeInfo {
+  string node_id = 1;
+  string boot_id = 2;
+  string agent_version = 3;
+  uint32 api_major = 4;
+  uint32 api_minor = 5;
+}
+message Action {
+  string name = 1;
+  google.protobuf.Struct input_schema = 2;
+  google.protobuf.Struct output_schema = 3;
+}
+message Capability {
+  string plugin_id = 1;
+  string plugin_version = 2;
+  uint64 generation = 3;
+  repeated Action actions = 4;
+  repeated string streaming_methods = 5;
+}
+message CapabilityList { repeated Capability plugins = 1; }
+message InvokeRequest {
+  string request_id = 1;
+  string plugin_id = 2;
+  string action = 3;
+  google.protobuf.Struct input = 4;
+}
+message InvokeReply {
+  string request_id = 1;
+  string plugin_version = 2;
+  uint64 generation = 3;
+  google.protobuf.Struct output = 4;
+}
+
+// R3 原生、R5 容器复用同一终端契约。这里定义传输，不代表已提供后端。
+service TerminalService {
+  rpc Attach(stream TerminalRequest) returns (stream TerminalEvent);
+}
+service LogService {
+  rpc FollowLogs(LogSubscription) returns (stream LogEvent);
+}
+message RunRef { string instance_id = 1; string run_id = 2; }
+message Subscription { RunRef run = 1; optional uint64 after_seq = 2; }
+message Input { uint64 id = 1; bytes data = 2; }
+message Resize { uint64 id = 1; uint32 cols = 2; uint32 rows = 3; }
+message TerminalRequest {
+  oneof frame { Subscription open = 1; Input input = 2; Resize resize = 3; }
+}
+message Resized { uint64 id = 1; bool applied = 2; uint32 cols = 3; uint32 rows = 4; string error = 5; }
+message Output { uint64 seq = 1; bytes data = 2; }
+message HistoryGap { uint64 first_available_seq = 1; }
+message RunExit { optional int32 exit_code = 1; }
+message TerminalEvent {
+  oneof frame {
+    RunRef attached = 1;
+    Output output = 2;
+    uint64 accepted_input_id = 3;
+    Resized resized = 4;
+    HistoryGap gap = 5;
+    RunExit exited = 6;
+  }
+}
+message LogSubscription { Subscription cursor = 1; string source = 2; }
+message LogEvent { oneof frame { Output entry = 1; HistoryGap gap = 2; RunExit ended = 3; } }
+
+// R4 文件插件：只在这里建任务、查状态；文件正文经浏览器可访问的 HTTPS 地址传输。
+service FileTransferService {
+  rpc CreateTransfer(CreateTransferRequest) returns (TransferAccess);
+  rpc GetTransferStatus(TransferQuery) returns (TransferStatus);
+}
+enum TransferDirection {
+  TRANSFER_DIRECTION_UNSPECIFIED = 0;
+  TRANSFER_DIRECTION_UPLOAD = 1;
+  TRANSFER_DIRECTION_DOWNLOAD = 2;
+}
+message CreateTransferRequest {
+  string request_id = 1;
+  TransferDirection direction = 2;
+  string path = 3;
+}
+message TransferAccess {
+  string transfer_id = 1;
+  string https_url = 2;
+  int64 expires_at_unix_seconds = 3;
+}
+message TransferQuery { string transfer_id = 1; }
+enum TransferState {
+  TRANSFER_STATE_UNSPECIFIED = 0;
+  TRANSFER_STATE_READY = 1;
+  TRANSFER_STATE_IN_PROGRESS = 2;
+  TRANSFER_STATE_COMPLETE = 3;
+  TRANSFER_STATE_FAILED = 4;
+  TRANSFER_STATE_EXPIRED = 5;
+}
+message TransferStatus {
+  string transfer_id = 1;
+  TransferState state = 2;
+  uint64 bytes_transferred = 3;
+  optional uint64 total_size = 4;
+  string error = 5;
+}

@@ -8,7 +8,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
-use gsm_node_api::{Connection, DESCRIPTOR_SET, R1_METHODS};
+use gsm_node_api::{Connection, DESCRIPTOR_SET, PLUGIN_MANAGEMENT_METHODS, R1_METHODS};
 use prost::Message;
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, MethodDescriptor};
 use serde::{Deserialize, Serialize};
@@ -81,7 +81,7 @@ impl Methods {
             .methods
             .get(&frame.method)
             .filter(|m| implemented(m))
-            .ok_or_else(|| Reply::local("该方法不属于当前客户端可发送的 R1 方法"))?;
+            .ok_or_else(|| Reply::local("当前客户端不支持发送该方法"))?;
         let path = frame
             .method
             .parse()
@@ -91,15 +91,13 @@ impl Methods {
             .map_err(|error| Reply::local(format!("Protobuf JSON 无法编码：{error}")))?;
         json.end()
             .map_err(|error| Reply::local(format!("Protobuf JSON 无法编码：{error}")))?;
-        let request_id = if frame.method == INVOKE {
-            message
-                .get_field_by_name("request_id")
-                .as_deref()
-                .and_then(prost_reflect::Value::as_str)
-                .map(str::to_owned)
-        } else {
-            None
-        };
+        let mutates = method.input().get_field_by_name("request_id").is_some();
+        let request_id = message
+            .get_field_by_name("request_id")
+            .as_deref()
+            .and_then(prost_reflect::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         let mut request = Request::new(message);
         let deadline = Duration::from_millis(frame.deadline_ms);
         if !(1..=300_000).contains(&frame.deadline_ms) {
@@ -143,7 +141,7 @@ impl Methods {
             path,
             output: method.output(),
             deadline,
-            invoke: frame.method == INVOKE,
+            mutates,
         })
     }
 
@@ -158,9 +156,10 @@ impl Methods {
 }
 
 fn implemented(method: &MethodDescriptor) -> bool {
+    let key = (method.parent_service().full_name(), method.name());
     !method.is_client_streaming()
         && !method.is_server_streaming()
-        && R1_METHODS.contains(&(method.parent_service().full_name(), method.name()))
+        && (R1_METHODS.contains(&key) || PLUGIN_MANAGEMENT_METHODS.contains(&key))
 }
 
 fn reserved_metadata(key: &str) -> bool {
@@ -204,7 +203,7 @@ pub struct Prepared {
     path: tonic::codegen::http::uri::PathAndQuery,
     output: MessageDescriptor,
     deadline: Duration,
-    invoke: bool,
+    mutates: bool,
 }
 
 impl Prepared {
@@ -215,7 +214,7 @@ impl Prepared {
             path,
             output,
             deadline,
-            invoke,
+            mutates,
         } = self;
         let started = Instant::now();
         let mut grpc = Grpc::new(connection.channel());
@@ -248,12 +247,12 @@ impl Prepared {
                                 "response",
                                 Some("OK"),
                                 "已收到成功状态，但无法解码响应",
-                                invoke,
+                                mutates,
                             ),
                         },
                         Ok(Err(status)) => {
                             let code = status.code();
-                            let uncertain = invoke
+                            let uncertain = mutates
                                 && matches!(
                                     code,
                                     Code::Cancelled
@@ -275,7 +274,7 @@ impl Prepared {
                             "deadline",
                             None,
                             "本地 deadline 已到，未收到 gRPC 回执",
-                            invoke,
+                            mutates,
                         ),
                     }
                 }
@@ -478,7 +477,24 @@ mod tests {
     #[test]
     fn descriptor_and_strict_json() {
         let methods = Methods::new().unwrap();
-        assert_eq!(methods.list().iter().filter(|m| m.implemented).count(), 3);
+        assert_eq!(
+            methods.list().iter().filter(|m| m.implemented).count(),
+            R1_METHODS.len() + PLUGIN_MANAGEMENT_METHODS.len()
+        );
+        let list = methods
+            .read_only("/gsm.agent.v1.PluginManagementService/ListPlugins")
+            .unwrap_or_else(|_| panic!("valid inventory request rejected"));
+        assert!(!list.mutates);
+        let mut enable = frame(
+            r#"{"requestId":"manage-1","pluginId":"example","enabled":false}"#,
+            "{}",
+        );
+        enable.method = "/gsm.agent.v1.PluginManagementService/SetPluginEnabled".into();
+        let enable = methods
+            .prepare(enable)
+            .unwrap_or_else(|_| panic!("valid management request rejected"));
+        assert!(enable.mutates);
+        assert_eq!(enable.request_id.as_deref(), Some("manage-1"));
         assert!(methods.list().iter().any(|m| !m.implemented));
         let valid = methods.prepare(frame(r#"{"requestId":"r-17","pluginId":"unused","action":"echo","input":{"text":"C:\\path with spaces\""}}"#, r#"{"x-test":["alpha","beta"],"x-test-bin":"AQI="}"#));
         assert_eq!(

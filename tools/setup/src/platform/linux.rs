@@ -689,13 +689,10 @@ pub(super) fn logs(service: &Service) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-pub(super) fn agent_command(service: &Service) -> Result<Command> {
-    installed_command(service, &service.agent())
-}
 pub(super) fn client_command(service: &Service) -> Result<Command> {
     installed_command(service, &service.root().join("bin/gsm-dev-client"))
 }
-fn installed_command(service: &Service, executable: &Path) -> Result<Command> {
+pub(super) fn installed_command(service: &Service, executable: &Path) -> Result<Command> {
     require_admin()?;
     let (uid, gid) = verify_program(service, executable)?;
     let mut command = Command::new(executable);

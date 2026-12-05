@@ -6,8 +6,10 @@ use crate::{
     transport::Transport,
 };
 use anyhow::{Context, Result, bail, ensure};
+use gsm_plugin_manifest::Manifest;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    env::consts::{ARCH, OS},
     io::{self, IsTerminal, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -134,7 +136,7 @@ impl Menu {
     }
 
     fn package(&self) -> Result<Option<Package>> {
-        let discovery = archive::discover(&self.source)?;
+        let discovery = archive::discover_all(&self.source)?;
         for (path, reason) in discovery.rejected {
             eprintln!(
                 "未采用 {}：{}",
@@ -151,9 +153,16 @@ impl Menu {
         }
         for (index, package) in discovery.packages.iter().enumerate() {
             print!(
-                "{}. {}：",
+                "{}. {} [{}/{}{}]：",
                 index + 1,
-                visible(&package.path().display().to_string())
+                visible(&package.path().display().to_string()),
+                visible(&package.manifest().os),
+                visible(&package.manifest().arch),
+                if package.check_target(OS, ARCH).is_ok() {
+                    ""
+                } else {
+                    "，非本机目标，仅查看"
+                }
             );
             for component in &package.manifest().components {
                 print!(
@@ -214,14 +223,69 @@ impl Menu {
             .filter(|c| only_plugins.is_none() || c.kind == "plugin")
             .collect();
         listed.sort_by(|a, b| a.id.cmp(&b.id));
+        let bundled_framework = package
+            .manifest()
+            .components
+            .iter()
+            .find(|c| c.id == AGENT && only_plugins.is_none())
+            .map(|c| c.version.as_str());
+        let current_framework = record.as_ref().map(|r| r.agent.version.as_str());
+        let platform_issue = package.check_target(OS, ARCH).err();
         let mut eligible = BTreeSet::new();
+        let mut plugin_manifests = BTreeMap::new();
         for component in &listed {
             let title = visible(&component.id);
             if !matches!(component.kind.as_str(), "agent" | "devClient" | "plugin") {
                 println!("{title}：此组件未提供安装业务。");
                 continue;
             }
-            eligible.insert(component.id.clone());
+            let mut selectable = platform_issue.is_none();
+            if let Some(reason) = &platform_issue {
+                println!("{title}：不可选，{}", visible(&reason.to_string()));
+            }
+            if component.kind == "plugin" {
+                match package.plugin_manifest(&component.id) {
+                    Ok(manifest) => {
+                        println!("{title}：");
+                        print_manifest(&manifest);
+                        if platform_issue.is_some()
+                            && manifest
+                                .supported_targets
+                                .iter()
+                                .any(|t| t.os == OS && t.arch == ARCH)
+                        {
+                            println!("  此插件支持本机，但此包没有 {OS}/{ARCH} 构建。");
+                        }
+                        if platform_issue.is_none() {
+                            let (allowed, reason) = compatibility_choice(
+                                &manifest,
+                                current_framework,
+                                bundled_framework,
+                            );
+                            selectable = allowed;
+                            if let Some(reason) = reason {
+                                println!("  {}", visible(&reason));
+                            }
+                        }
+                        if !plugins.contains_key(&component.id)
+                            && manifest.default_enabled == Some(false)
+                        {
+                            println!("  首次安装后保持禁用，不启动 Worker。");
+                        }
+                        plugin_manifests.insert(component.id.clone(), manifest);
+                    }
+                    Err(reason) => {
+                        println!(
+                            "{title}：插件清单校验失败，不可选：{}",
+                            visible(&format!("{reason:#}"))
+                        );
+                        continue;
+                    }
+                }
+            }
+            if selectable {
+                eligible.insert(component.id.clone());
+            }
             let candidate = install::component_build(component)?;
             let old = install::installed_build(record.as_ref(), &plugins, &component.id);
             let missing = (component.id == AGENT && missing_agent)
@@ -234,6 +298,7 @@ impl Menu {
                 Some(_) => "可选择切换",
                 None => "可选择安装",
             };
+            let suffix = if selectable { suffix } else { "不可选" };
             println!(
                 "{title}：已装 {} → 包内 {}；{suffix}",
                 old.as_ref().map_or("未安装", |b| b.version.as_str()),
@@ -255,6 +320,10 @@ impl Menu {
                 println!("  依赖：{}", deps.join("，"));
             }
         }
+        if eligible.is_empty() {
+            println!("此包没有可选组件；未作修改。");
+            return Ok(());
+        }
         let Some(input) = ask(if first {
             "选择组件 ID（逗号分隔；回车默认全选；- 返回）："
         } else {
@@ -270,6 +339,19 @@ impl Menu {
         }
         let selected: Vec<_> = listed.into_iter().filter(|c| ids.contains(&c.id)).collect();
         install::validate_dependencies(&selected, record.as_ref())?;
+        let target_framework = (if ids.contains(AGENT) {
+            bundled_framework
+        } else {
+            current_framework
+        })
+        .context("未选择 Agent 且没有已装框架")?;
+        for id in &ids {
+            if let Some(manifest) = plugin_manifests.get(id) {
+                manifest
+                    .compatibility(OS, ARCH, target_framework, 1)
+                    .with_context(|| format!("{id} 与选定的 Agent {target_framework} 不兼容"))?;
+            }
+        }
         println!(
             "选中：{}",
             ids.iter().cloned().collect::<Vec<_>>().join("，")
@@ -343,13 +425,18 @@ impl Menu {
                 visible(&plugin.plugin_id),
                 visible(&plugin.plugin_version),
                 plugin.digest,
-                if plugin.ready {
-                    "已就绪"
-                } else {
-                    "未就绪"
-                },
+                plugin_state(plugin),
                 plugin.generation.map_or("—".to_owned(), |x| x.to_string())
             );
+            if let Some(manifest) = &plugin.manifest {
+                print_manifest(manifest);
+            }
+            if let Some(problem) = &plugin.problem {
+                println!("  原因：{}", visible(problem));
+            }
+            if !plugin.stopping_generations.is_empty() {
+                println!("  未确认退出的代次：{:?}", plugin.stopping_generations);
+            }
         }
         Ok(())
     }
@@ -384,14 +471,72 @@ impl Menu {
 
     fn plugin_menu(&mut self) -> Result<()> {
         self.status()?;
-        println!("1. 查看离线包并安装 / 更新插件  2. 热重载一个插件  3. 卸载一个插件  0. 返回");
+        println!(
+            "1. 查看离线包并安装 / 更新插件  2. 热重载一个插件  3. 卸载一个插件\n4. 启用插件  5. 禁用插件  6. 强停指定 Worker  0. 返回"
+        );
         match ask("选择：")?.as_deref() {
             Some("1") => self.update(Some(())),
             Some("2") => self.plugin_operation(true),
             Some("3") => self.plugin_operation(false),
+            Some("4") => self.plugin_activation(Some(true)),
+            Some("5") => self.plugin_activation(Some(false)),
+            Some("6") => self.plugin_activation(None),
             Some("0" | "") | None => Ok(()),
             _ => bail!("无效的插件操作"),
         }
+    }
+
+    fn plugin_activation(&self, enabled: Option<bool>) -> Result<()> {
+        let record = self.installation.need_record()?;
+        let (boot_id, plugins) = self.installation.plugin_status(&record.agent)?;
+        if plugins.is_empty() {
+            println!("没有已装插件。");
+            return Ok(());
+        }
+        for plugin in plugins.values() {
+            println!(
+                "{}：{}，当前代次 {:?}，未退出代次 {:?}",
+                visible(&plugin.plugin_id),
+                plugin_state(plugin),
+                plugin.worker_generation.or(plugin.generation),
+                plugin.stopping_generations
+            );
+        }
+        let Some(id) = ask("输入插件 ID（回车返回）：")?.filter(|id| !id.is_empty())
+        else {
+            return Ok(());
+        };
+        let plugin = plugins.get(&id).context("没有此已装插件")?;
+        if let Some(enabled) = enabled {
+            let action = if enabled { "启用" } else { "禁用" };
+            if !confirmed(&format!("确认{action} {}？[y/N]：", visible(&id)))? {
+                return Ok(());
+            }
+            let actual = self.installation.set_enabled(&id, enabled)?;
+            println!("{}：{}。", visible(&id), plugin_state(&actual));
+        } else {
+            let boot_id = boot_id.context("Agent 没有返回运行中的启动标识；此状态无法强停")?;
+            let Some(input) = ask("输入要终止的确切代次（回车返回）：")?.filter(|s| !s.is_empty())
+            else {
+                return Ok(());
+            };
+            let generation: u64 = input.parse().context("代次必须是整数")?;
+            ensure!(
+                plugin.worker_generation.or(plugin.generation) == Some(generation)
+                    || plugin.stopping_generations.contains(&generation),
+                "该代次不在已查得的实际状态，刷新后再试"
+            );
+            println!("强停只终止指定 Worker，可能跳过清理钩子，未收到回执的在途请求结果未知。");
+            if !confirmed(&format!(
+                "确认强停 {} 的代次 {generation}？[y/N]：",
+                visible(&id)
+            ))? {
+                return Ok(());
+            }
+            self.installation.force_stop(&id, generation, &boot_id)?;
+            println!("已确认 {} 的指定代次 {generation} 退出。", visible(&id));
+        }
+        Ok(())
     }
 
     fn plugin_operation(&self, reload: bool) -> Result<()> {
@@ -706,6 +851,87 @@ fn parse_selection(
     }
 }
 
+fn compatibility_choice(
+    manifest: &Manifest,
+    current: Option<&str>,
+    bundled: Option<&str>,
+) -> (bool, Option<String>) {
+    let check = |version| manifest.compatibility(OS, ARCH, version, 1);
+    if current.is_some_and(|v| check(v).is_ok()) {
+        return (true, None);
+    }
+    if let Some(version) = bundled.filter(|v| check(v).is_ok()) {
+        return (
+            true,
+            Some(format!(
+                "需同时选择包内兼容的 Agent {version}；不会自动补装。"
+            )),
+        );
+    }
+    let mut reasons = Vec::new();
+    for (label, version) in [("已装", current), ("包内", bundled)] {
+        if let Some(version) = version
+            && let Err(reason) = check(version)
+        {
+            reasons.push(format!("{label}框架 {version}：{reason}"));
+        }
+    }
+    if reasons.is_empty() {
+        reasons.push("没有已装或可同时选择的 Agent".into());
+    }
+    (false, Some(format!("不可选：{}", reasons.join("；"))))
+}
+
+fn print_manifest(manifest: &Manifest) {
+    if let Some(name) = &manifest.name {
+        println!("  名称：{}", visible(name));
+    }
+    if let Some(description) = &manifest.description {
+        println!("  说明：{}", visible(description));
+    }
+    let target = format!("{}/{}", visible(&manifest.os), visible(&manifest.arch));
+    let supported = if manifest.supported_targets.is_empty() {
+        target.clone()
+    } else {
+        manifest
+            .supported_targets
+            .iter()
+            .map(|t| format!("{}/{}", visible(&t.os), visible(&t.arch)))
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    println!("  包目标：{target}；支持：{supported}");
+    println!(
+        "  要求 Agent 版本：{}；Worker IPC v{}",
+        manifest
+            .agent_version_requirement
+            .as_deref()
+            .map_or_else(|| "未声明范围".into(), visible),
+        manifest.ipc_major
+    );
+    if !manifest.dependencies.is_empty() {
+        let dependencies = manifest
+            .dependencies
+            .iter()
+            .map(|dep| match &dep.version_requirement {
+                Some(version) => format!("{} {}", visible(&dep.id), visible(version)),
+                None => visible(&dep.id),
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+        println!("  必需插件：{dependencies}");
+    }
+}
+
+fn plugin_state(plugin: &install::Plugin) -> &'static str {
+    match (plugin.uninstall_pending, plugin.enabled, plugin.ready) {
+        (true, _, _) => "待完成卸载",
+        (false, false, _) => "已禁用",
+        (false, true, true) => "已启用、已就绪",
+        (false, true, false) => "已启用、未就绪",
+    }
+}
+
 fn visible(value: &str) -> String {
     value
         .chars()
@@ -731,6 +957,32 @@ mod tests {
         assert_eq!(select_transport("0", Https)?, None);
         assert!(select_transport("http://node.internal", Https).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn candidate_requires_explicitly_selecting_a_compatible_framework() {
+        let manifest = Manifest {
+            plugin_id: "future.plugin".into(),
+            version: "0.1.0".into(),
+            os: OS.into(),
+            arch: ARCH.into(),
+            entry: "worker".into(),
+            ipc_major: 1,
+            agent_version_requirement: Some(">=0.3.0, <0.4.0".into()),
+            ..Manifest::default()
+        };
+        let (allowed, reason) = compatibility_choice(&manifest, Some("0.2.0"), Some("0.4.0"));
+        assert!(!allowed);
+        let reason = reason.unwrap();
+        for expect in ["0.2.0", "0.4.0", ">=0.3.0"] {
+            assert!(reason.contains(expect));
+        }
+        let (allowed, reason) = compatibility_choice(&manifest, Some("0.2.0"), Some("0.3.0"));
+        assert!(allowed && reason.unwrap().contains("同时选择"));
+        assert_eq!(
+            compatibility_choice(&manifest, Some("0.3.0"), Some("0.4.0")),
+            (true, None)
+        );
     }
 
     #[test]

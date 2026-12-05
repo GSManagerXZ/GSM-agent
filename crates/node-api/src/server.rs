@@ -16,6 +16,9 @@ use crate::{
     proto::{
         self,
         node_service_server::{NodeService, NodeServiceServer},
+        plugin_management_service_server::{
+            PluginManagementService, PluginManagementServiceServer,
+        },
         plugin_service_server::{PluginService, PluginServiceServer},
     },
 };
@@ -25,6 +28,31 @@ pub trait Backend: Send + Sync + 'static {
     fn node_info(&self) -> Result<proto::NodeInfo, Status>;
     async fn capabilities(&self) -> Result<proto::CapabilityList, Status>;
     async fn invoke(&self, request: proto::InvokeRequest) -> Result<proto::InvokeReply, Status>;
+
+    fn plugin_management(&self) -> Option<&dyn PluginManagement> {
+        None
+    }
+}
+
+#[tonic::async_trait]
+pub trait PluginManagement: Send + Sync {
+    async fn list_plugins(&self) -> Result<proto::PluginInventory, Status>;
+    async fn install_plugin(
+        &self,
+        request: proto::InstallPluginRequest,
+    ) -> Result<proto::PluginMutationReply, Status>;
+    async fn set_plugin_enabled(
+        &self,
+        request: proto::SetPluginEnabledRequest,
+    ) -> Result<proto::PluginMutationReply, Status>;
+    async fn force_stop_plugin(
+        &self,
+        request: proto::ForceStopPluginRequest,
+    ) -> Result<proto::PluginMutationReply, Status>;
+    async fn uninstall_plugin(
+        &self,
+        request: proto::UninstallPluginRequest,
+    ) -> Result<proto::PluginMutationReply, Status>;
 }
 
 #[derive(Debug, Error)]
@@ -48,7 +76,7 @@ pub async fn serve(
             .map_err(|_| ServeError::Tls)?,
         None => server,
     };
-    let grpc = r1_routes(backend, identity.token_hash());
+    let grpc = management_routes(backend, identity.token_hash());
     drop(identity);
     server
         .add_routes(grpc)
@@ -59,18 +87,26 @@ pub async fn serve(
 
 struct Rpc<B>(Arc<B>);
 
-// HTTPS 文件插件以后与 gRPC Routes 在同一 TLS 监听器的路由装配处合并；R1 不注册文件入口。
-fn r1_routes(backend: impl Backend, token_hash: [u8; 32]) -> Routes {
+// 文件插件可在同一 TLS 监听器装配；插件管理本身不注册文件传输入口。
+fn management_routes(backend: impl Backend, token_hash: [u8; 32]) -> Routes {
     let backend = Arc::new(backend);
     let authenticate = move |request: Request<()>| authenticate(request, &token_hash);
-    Routes::new(NodeServiceServer::with_interceptor(
+    let routes = Routes::new(NodeServiceServer::with_interceptor(
         Rpc(Arc::clone(&backend)),
         authenticate,
     ))
     .add_service(PluginServiceServer::with_interceptor(
-        Rpc(backend),
+        Rpc(Arc::clone(&backend)),
         authenticate,
-    ))
+    ));
+    if backend.plugin_management().is_some() {
+        routes.add_service(PluginManagementServiceServer::with_interceptor(
+            Rpc(backend),
+            authenticate,
+        ))
+    } else {
+        routes
+    }
 }
 
 fn authenticate(request: Request<()>, token_hash: &[u8; 32]) -> Result<Request<()>, Status> {
@@ -112,5 +148,63 @@ impl<B: Backend> PluginService for Rpc<B> {
         request: Request<proto::InvokeRequest>,
     ) -> Result<Response<proto::InvokeReply>, Status> {
         self.0.invoke(request.into_inner()).await.map(Response::new)
+    }
+}
+
+impl<B: Backend> Rpc<B> {
+    fn management(&self) -> Result<&dyn PluginManagement, Status> {
+        self.0
+            .plugin_management()
+            .ok_or_else(|| Status::unimplemented("节点未提供插件管理"))
+    }
+}
+
+#[tonic::async_trait]
+impl<B: Backend> PluginManagementService for Rpc<B> {
+    async fn list_plugins(
+        &self,
+        _: Request<()>,
+    ) -> Result<Response<proto::PluginInventory>, Status> {
+        self.management()?.list_plugins().await.map(Response::new)
+    }
+
+    async fn install_plugin(
+        &self,
+        request: Request<proto::InstallPluginRequest>,
+    ) -> Result<Response<proto::PluginMutationReply>, Status> {
+        self.management()?
+            .install_plugin(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn set_plugin_enabled(
+        &self,
+        request: Request<proto::SetPluginEnabledRequest>,
+    ) -> Result<Response<proto::PluginMutationReply>, Status> {
+        self.management()?
+            .set_plugin_enabled(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn force_stop_plugin(
+        &self,
+        request: Request<proto::ForceStopPluginRequest>,
+    ) -> Result<Response<proto::PluginMutationReply>, Status> {
+        self.management()?
+            .force_stop_plugin(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn uninstall_plugin(
+        &self,
+        request: Request<proto::UninstallPluginRequest>,
+    ) -> Result<Response<proto::PluginMutationReply>, Status> {
+        self.management()?
+            .uninstall_plugin(request.into_inner())
+            .await
+            .map(Response::new)
     }
 }

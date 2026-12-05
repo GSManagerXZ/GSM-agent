@@ -6,15 +6,17 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Manifest {
-    pub plugin_id: String,
-    pub version: String,
-    pub os: String,
-    pub arch: String,
-    pub entry: String,
-    pub ipc_major: u32,
+pub use gsm_plugin_manifest::{Manifest, valid_identifier};
+
+pub fn check_compatibility(
+    manifest: &Manifest,
+) -> std::result::Result<(), gsm_plugin_manifest::CompatibilityError> {
+    manifest.compatibility(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        env!("CARGO_PKG_VERSION"),
+        gsm_plugin_sdk::IPC_MAJOR,
+    )
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -30,6 +32,17 @@ pub struct Package {
 pub struct Installed {
     pub active: Package,
     pub previous: Option<Package>,
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uninstall_pending: bool,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+fn is_enabled(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -70,8 +83,12 @@ impl Store {
 
     pub fn validate(&self, snapshot: &Snapshot, check_payload: bool) -> Result<()> {
         for (id, installed) in &snapshot.plugins {
+            ensure!(
+                !installed.uninstall_pending || !installed.enabled,
+                "pending uninstall cannot be enabled: {id}"
+            );
             for package in std::iter::once(&installed.active).chain(installed.previous.iter()) {
-                validate_manifest(&package.manifest)?;
+                package.manifest.validate_metadata()?;
                 ensure!(
                     *id == package.manifest.plugin_id
                         && is_digest(&package.digest)
@@ -82,7 +99,7 @@ impl Store {
                     package_digest(&package.manifest, &package.binary_sha256)? == package.digest,
                     "plugin snapshot digest mismatch"
                 );
-                if check_payload {
+                if check_payload && !installed.uninstall_pending {
                     self.verify(package)?;
                 }
             }
@@ -90,10 +107,17 @@ impl Store {
         Ok(())
     }
 
-    pub fn stage(&self, source: &Path) -> Result<Package> {
+    pub fn inspect(&self, source: &Path) -> Result<Manifest> {
         check_dir(source)?;
         let manifest: Manifest = read_json(&source.join("plugin.json"))?;
-        validate_manifest(&manifest)?;
+        manifest.validate_metadata()?;
+        check_file(&source.join(&manifest.entry))?;
+        Ok(manifest)
+    }
+
+    pub fn stage(&self, source: &Path) -> Result<Package> {
+        let manifest = self.inspect(source)?;
+        check_compatibility(&manifest)?;
         let source_binary = source.join(&manifest.entry);
         check_file(&source_binary)?;
         let bucket = self.bucket(&manifest.plugin_id);
@@ -144,11 +168,55 @@ impl Store {
         Ok(binary)
     }
 
+    // 由 Agent 所有权锁和生命周期串行锁保护；跨重启禁止代次复用。
+    pub fn next_generation(&self) -> Result<u64> {
+        let path = self.state.join("worker-generation.json");
+        let last: u64 = match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            result => {
+                result?;
+                read_json(&path)?
+            }
+        };
+        let next = last
+            .checked_add(1)
+            .context("Worker generation counter exhausted")?;
+        write_json(&path, &next)?;
+        Ok(next)
+    }
+
+    pub fn guard_worker(&self, id: &str, generation: u64) -> Result<WorkerGuard> {
+        let bucket = self.bucket(id);
+        check_dir(&bucket)?;
+        let path = bucket.join(format!("worker-{generation}.running"));
+        File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path)?
+            .sync_all()?;
+        sync_directory(&bucket)?;
+        Ok(WorkerGuard(path))
+    }
+
     pub fn clear_versions(&self, id: &str) -> Result<()> {
         let dir = self.bucket(id);
         if dir.try_exists()? {
             check_dir(&self.state.join("plugins"))?;
             check_dir(&dir)?;
+            // 宿主异常退出后没有原子进程句柄，不能把一个可能仍活着的 Worker 当成已退出。
+            for item in fs::read_dir(&dir)? {
+                let item = item?;
+                if let Some(number) = item
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("worker-"))
+                    .and_then(|name| name.strip_suffix(".running"))
+                {
+                    bail!(
+                        "cannot clean plugin {id}: exit of Worker generation {number} was not confirmed; verify external process state before administrative recovery"
+                    );
+                }
+            }
             for item in fs::read_dir(&dir)? {
                 let item = item?;
                 if item.file_name().to_str().is_some_and(is_digest) {
@@ -165,8 +233,10 @@ impl Store {
                     fs::remove_dir(item.path())?;
                 }
             }
+            sync_directory(&dir)?;
             if fs::read_dir(&dir)?.next().is_none() {
                 fs::remove_dir(dir)?;
+                sync_directory(&self.state.join("plugins"))?;
             }
         }
         Ok(())
@@ -176,6 +246,17 @@ impl Store {
         self.state
             .join("plugins")
             .join(hex::encode(Sha256::digest(id)))
+    }
+}
+
+// 只有进程所有者确认没有子进程或已回收，才允许删除守卫；Drop 不作猜测。
+pub struct WorkerGuard(PathBuf);
+
+impl WorkerGuard {
+    pub fn confirm_exit(self) -> Result<()> {
+        fs::remove_file(&self.0)?;
+        sync_directory(self.0.parent().expect("worker guard has a parent"))?;
+        Ok(())
     }
 }
 
@@ -194,53 +275,11 @@ fn worker_filename() -> &'static str {
     }
 }
 
-pub fn valid_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 120
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-        && value
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-}
-
 fn is_digest(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn validate_manifest(manifest: &Manifest) -> Result<()> {
-    ensure!(
-        valid_identifier(&manifest.plugin_id),
-        "invalid plugin identifier"
-    );
-    ensure!(
-        !manifest.version.is_empty()
-            && manifest.version.len() <= 100
-            && manifest
-                .version
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b)),
-        "invalid plugin version"
-    );
-    ensure!(
-        manifest.os == std::env::consts::OS && manifest.arch == std::env::consts::ARCH,
-        "plugin package targets a different platform"
-    );
-    ensure!(
-        manifest.ipc_major == gsm_plugin_sdk::IPC_MAJOR,
-        "incompatible plugin IPC major {}",
-        manifest.ipc_major
-    );
-    ensure!(
-        valid_identifier(&manifest.entry) && !manifest.entry.ends_with('.'),
-        "plugin entry must name a single regular file"
-    );
-    Ok(())
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
@@ -339,6 +378,7 @@ mod tests {
             arch: std::env::consts::ARCH.into(),
             entry: "../worker".into(),
             ipc_major: 1,
+            ..Manifest::default()
         };
         let manifest_path = package.path().join("plugin.json");
         write_json(&manifest_path, &manifest)?;

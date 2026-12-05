@@ -946,7 +946,7 @@ pub(super) fn agent_command(service: &Service) -> Result<Command> {
 pub(super) fn client_command(service: &Service) -> Result<Command> {
     installed_command(service, &service.root().join("bin/gsm-dev-client.exe"))
 }
-fn installed_command(service: &Service, executable: &Path) -> Result<Command> {
+pub(super) fn installed_command(service: &Service, executable: &Path) -> Result<Command> {
     require_standard()?;
     ensure!(
         controlled_file(executable)?,

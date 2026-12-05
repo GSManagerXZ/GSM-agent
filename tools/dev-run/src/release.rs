@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, write::GzEncoder};
+use gsm_plugin_manifest::{Dependency as PluginDependency, Manifest, Target};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,28 +20,65 @@ pub struct Probe {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Plugin {
     pub id: String,
     package: String,
     binary: String,
     pub version: String,
     pub probe: Option<Probe>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub default_enabled: Option<bool>,
+    #[serde(default)]
+    pub supported_targets: Vec<Target>,
+    #[serde(default)]
+    pub dependencies: Vec<PluginDependency>,
+    pub agent_version_requirement: Option<String>,
+}
+
+impl Plugin {
+    fn manifest(&self, os: &str, arch: &str) -> Manifest {
+        Manifest {
+            plugin_id: self.id.clone(),
+            version: self.version.clone(),
+            os: os.into(),
+            arch: arch.into(),
+            entry: executable(&self.binary),
+            ipc_major: 1,
+            name: self.name.clone(),
+            description: self.description.clone(),
+            default_enabled: self.default_enabled,
+            supported_targets: self.supported_targets.clone(),
+            dependencies: self.dependencies.clone(),
+            agent_version_requirement: self.agent_version_requirement.clone(),
+        }
+    }
+
+    fn target_issue(&self, os: &str, arch: &str) -> Option<String> {
+        if self.supported_targets.is_empty()
+            || self
+                .supported_targets
+                .iter()
+                .any(|t| t.os == os && t.arch == arch)
+        {
+            return None;
+        }
+        let targets = self
+            .supported_targets
+            .iter()
+            .map(|t| format!("{}/{}", t.os, t.arch))
+            .collect::<Vec<_>>();
+        Some(format!(
+            "目标 {os}/{arch} 不在支持列表中（{}）",
+            targets.join("、")
+        ))
+    }
 }
 
 #[derive(Deserialize)]
 struct BuildManifest {
     plugins: Vec<Plugin>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PluginManifest<'a> {
-    plugin_id: &'a str,
-    version: &'a str,
-    os: &'static str,
-    arch: &'static str,
-    entry: &'a str,
-    ipc_major: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -52,6 +90,8 @@ pub struct Component {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_manifest: Option<Manifest>,
     pub dependencies: Vec<Dependency>,
     pub files: Vec<Payload>,
 }
@@ -184,7 +224,23 @@ pub fn available(root: &Path) -> Result<Vec<Plugin>> {
             plugin.id
         );
     }
-    Ok(manifest.plugins)
+    let configured = manifest.plugins.len();
+    let available: Vec<_> = manifest
+        .plugins
+        .into_iter()
+        .filter(|plugin| {
+            if let Some(reason) = plugin.target_issue(OS, ARCH) {
+                println!("  不编译 {} {}：{reason}", plugin.id, plugin.version);
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    if configured > 0 && available.is_empty() {
+        println!("当前平台 {OS}/{ARCH} 没有可编译插件。");
+    }
+    Ok(available)
 }
 
 pub fn executable(name: &str) -> String {
@@ -397,6 +453,15 @@ fn bundle(stage: &Path, output: &Path, paths: &[&str], os: &str) -> Result<()> {
 }
 
 pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> {
+    for plugin in &selected.plugins {
+        if let Some(reason) = plugin.target_issue(OS, ARCH) {
+            bail!("不能编译 {}：{reason}", plugin.id);
+        }
+        plugin
+            .manifest(OS, ARCH)
+            .validate_metadata()
+            .with_context(|| format!("插件 {} 的构建元数据无效", plugin.id))?;
+    }
     let agent_manifest = root.join("Cargo.toml");
     let client_manifest = root.join("tools/dev-client/Cargo.toml");
     let target = home.join("target");
@@ -447,6 +512,7 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
             version: version(root, &manifest, id)?,
             path: path.clone(),
             package_digest: None,
+            plugin_manifest: None,
             dependencies: vec![],
             files: vec![file],
         });
@@ -463,36 +529,7 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
         }
     }
     for plugin in &selected.plugins {
-        let name = executable(&plugin.binary);
-        let path = format!("plugins/{}", plugin.id);
-        let file = copy(&stage, &host.join(&name), &format!("{path}/{name}"))?;
-        let manifest = format!("{path}/plugin.json");
-        let plugin_manifest = PluginManifest {
-            plugin_id: &plugin.id,
-            version: &plugin.version,
-            os: OS,
-            arch: ARCH,
-            entry: &name,
-            ipc_major: 1,
-        };
-        write_json(&stage.join(&manifest), &plugin_manifest)?;
-        // 使用宿主包标识格式：紧凑清单 JSON，其后是二进制 SHA-256 的十六进制文本。
-        let mut hash = Sha256::new();
-        hash.update(serde_json::to_vec(&plugin_manifest)?);
-        hash.update(file.sha256.as_bytes());
-        let package_digest = Some(format!("{:x}", hash.finalize()));
-        components.push(Component {
-            id: plugin.id.clone(),
-            kind: "plugin".into(),
-            version: plugin.version.clone(),
-            path,
-            package_digest,
-            dependencies: vec![Dependency {
-                id: "gsm-agent".into(),
-                ipc_major: Some(1),
-            }],
-            files: vec![file, payload(&stage, &manifest)?],
-        });
+        components.push(collect_plugin(&stage, &host, plugin)?);
     }
     fs::write(stage.join("README.md"), include_str!("../release-guide.md"))?;
     files.push(payload(&stage, "README.md")?);
@@ -530,9 +567,88 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
     })
 }
 
+fn collect_plugin(stage: &Path, host: &Path, plugin: &Plugin) -> Result<Component> {
+    let manifest = plugin.manifest(OS, ARCH);
+    let path = format!("plugins/{}", plugin.id);
+    let file = copy(
+        stage,
+        &host.join(&manifest.entry),
+        &format!("{path}/{}", manifest.entry),
+    )?;
+    let manifest_path = format!("{path}/plugin.json");
+    write_json(&stage.join(&manifest_path), &manifest)?;
+    let package_digest = Some(gsm_release_package::plugin_digest(&manifest, &file.sha256)?);
+    Ok(Component {
+        id: plugin.id.clone(),
+        kind: "plugin".into(),
+        version: plugin.version.clone(),
+        path,
+        package_digest,
+        dependencies: vec![Dependency {
+            id: "gsm-agent".into(),
+            ipc_major: Some(manifest.ipc_major),
+        }],
+        plugin_manifest: Some(manifest),
+        files: vec![file, payload(stage, &manifest_path)?],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demo_packaging_round_trips_verified_metadata() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let host = temp.path().join("host");
+        let stage = temp.path().join("payload");
+        fs::create_dir(&host)?;
+        fs::create_dir(&stage)?;
+        let config: BuildManifest =
+            serde_json::from_str(include_str!("../../../plugins/build-manifest.json"))?;
+        let mut components = Vec::new();
+        for plugin in config.plugins {
+            for os in ["windows", "linux"] {
+                for arch in ["x86_64", "aarch64"] {
+                    assert!(plugin.target_issue(os, arch).is_none());
+                }
+            }
+            assert!(
+                plugin
+                    .target_issue("macos", "aarch64")
+                    .unwrap()
+                    .contains("macos/aarch64")
+            );
+            fs::write(host.join(executable(&plugin.binary)), b"not a real Worker")?;
+            components.push(collect_plugin(&stage, &host, &plugin)?);
+        }
+        let root_manifest = "release-manifest.json";
+        write_json(
+            &stage.join(root_manifest),
+            &ReleaseManifest {
+                format_version: 1,
+                os: OS,
+                arch: ARCH,
+                components: &components,
+                files: vec![],
+            },
+        )?;
+        let mut names = components
+            .iter()
+            .flat_map(|c| c.files.iter().map(|p| p.path.as_str()))
+            .collect::<Vec<_>>();
+        names.push(root_manifest);
+        let path = temp.path().join("demo.bundle");
+        bundle(&stage, &path, &names, OS)?;
+        let package = gsm_release_package::Package::open(&path)?;
+        for id in ["demo.echo", "demo.identity"] {
+            let manifest = package.plugin_manifest(id)?;
+            assert!(manifest.description.is_some());
+            assert_eq!(manifest.default_enabled, Some(false));
+            assert_eq!(manifest.supported_targets.len(), 4);
+        }
+        Ok(())
+    }
 
     #[test]
     fn checks_path_segments_and_digests() -> Result<()> {

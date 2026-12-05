@@ -64,6 +64,16 @@
       <div class="node-actions"><button id="reconnect" type="button">重新连接</button><button id="refresh" type="button"><span aria-hidden="true">↻</span> 刷新能力</button></div>
       <p class="problem" id="connection-problem" hidden></p>
     </section>
+    <details id="plugin-management" class="plugin-management">
+      <summary>插件管理</summary>
+      <p class="minor">安装候选来自当前节点的本地离线包。禁用会阻止下次加载；卸载还会删除插件安装文件。</p>
+      <button type="button" data-plugin-refresh>刷新插件列表</button>
+      <p class="minor" data-plugin-notice role="status"></p>
+      <fieldset data-plugin-controls disabled aria-label="插件操作">
+        <h2>已装插件</h2><div data-plugin-installed></div>
+        <h2>离线安装候选</h2><div data-plugin-candidates></div>
+      </fieldset>
+    </details>
     <div class="workbench">
       <section class="request" aria-labelledby="request-title">
         <div class="pane-heading"><h2 id="request-title">请求</h2><div class="switch" aria-label="请求模式"><button type="button" id="standard-tab" aria-pressed="true">标准模式</button><button type="button" id="advanced-tab" aria-pressed="false">高级模式</button></div></div>

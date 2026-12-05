@@ -1,6 +1,7 @@
 import { buildFields, element } from './schema.js';
 
 import { startNodes } from './nodes.js';
+import { attachPluginManagement } from './plugin-management.js';
 const pretty = (value) => JSON.stringify(value, null, 2);
 const invoke = '/gsm.agent.v1.PluginService/Invoke';
 const phases = { not_sent:'未发送', rpc:'gRPC', deadline:'等待回执超时', response:'响应解码失败', config:'接入信息错误', identity:'节点身份或协议不匹配', certificate:'证书指纹不匹配', tls:'TLS 失败', transport:'节点不可达', local:'本地界面连接中断' };
@@ -22,10 +23,12 @@ const root = document.getElementById('workbench-template').content.firstElementC
 const ui = Object.fromEntries(['state','node','version','boot','reconnect','refresh','connection-problem','standard-tab','advanced-tab','standard','advanced','action','action-detail','fields','form-problem','run','inspect','method','signature','message','metadata','deadline','send','use-standard','receipt','receipt-meta','result-problem','response','copy','copy-status','history'].map((id) => [id, root.querySelector(`#${id}`)]));
 const model = { snapshot: null, methods, actionKey:'', actionSignature:'', options:[], read:() => ({}), history:[], active: null, prepared: null, drafts: new Map(), sending:false, refreshing:false, revision:0 };
 const call = (path, data) => api(`nodes/${target.id}/${path}`, data);
+const updatePluginManagement = attachPluginManagement(root, call, explain, () => refresh('refresh'));
 root.querySelector('#target-name').textContent = target.name;
 
 function renderSnapshot(snapshot) {
   model.snapshot = snapshot;
+  updatePluginManagement(snapshot);
   const {connected, problem, node, capabilities, capabilityProblem} = snapshot;
   ui.state.dataset.state = connected ? 'connected' : problem ? 'offline' : 'waiting';
   ui.state.textContent = connected ? '节点已连接' : problem ? '节点未连接' : '正在查询节点';
@@ -167,7 +170,7 @@ async function send(frame, source) {
   ui.history.disabled = true;
   let reply;
   try { reply = await call('send', frame); }
-  catch { reply = { phase:'local', reason:'本地连接中断，未取得回执', outcomeUnknown:frame.method === invoke }; }
+  catch { reply = { phase:'local', reason:'本地连接中断，未取得回执', outcomeUnknown:frame.method === invoke || /\/PluginManagementService\/(?!ListPlugins$)/.test(frame.method) }; }
   finally { model.sending = false; renderControls(); }
   const entry = {reply, source, method:frame.method.split('/').at(-1)};
   model.history.unshift(entry); model.history.length = Math.min(model.history.length, 30);
@@ -181,14 +184,15 @@ function renderReply(entry) {
   const {reply, method} = entry;
   const {phase,code,response,reason,requestId,elapsedMs,outcomeUnknown} = reply;
   ui.receipt.textContent = `${method} · ${code || phases[phase] || '无 gRPC 状态'}${outcomeUnknown ? ' · 结果未知' : ''}`;
-  ui.receipt.dataset.ok = String(code === 'OK' && !reason);
-  ui.receipt.dataset.error = String(code !== 'OK' || Boolean(reason));
+  const operationProblem = response?.applied === true ? null : response?.problem?.message;
+  ui.receipt.dataset.ok = String(code === 'OK' && !reason && !operationProblem);
+  ui.receipt.dataset.error = String(code !== 'OK' || Boolean(reason || operationProblem));
   const facts = [['请求号', requestId || '—'], ['耗时', Number.isFinite(elapsedMs) && phase !== 'not_sent' ? `${elapsedMs} ms` : '—']];
   if (response?.pluginVersion !== undefined) facts.push(['实际插件版本', response.pluginVersion]);
   if (response?.generation !== undefined) facts.push(['实际代次', response.generation]);
   ui['receipt-meta'].replaceChildren(...facts.flatMap(([label, value]) => [element('dt', label), element('dd', value)]));
   ui['receipt-meta'].hidden = false;
-  notice(ui['result-problem'], [reason, outcomeUnknown ? '此调用没有确定结果；客户端没有自动重发。' : null].filter(Boolean).join(' '));
+  notice(ui['result-problem'], [reason || operationProblem, outcomeUnknown ? '此调用没有确定结果；客户端没有自动重发。' : null].filter(Boolean).join(' '));
   ui.response.textContent = response === undefined || response === null ? '—' : pretty(response);
   ui.copy.disabled = false;
   ui['copy-status'].textContent = '';

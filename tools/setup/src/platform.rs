@@ -185,7 +185,11 @@ impl Service {
         os::client_command(self)
     }
     pub fn agent_command(&self) -> Result<Command> {
-        let mut command = os::agent_command(self)?;
+        self.agent_command_for(&self.agent())
+    }
+
+    pub fn agent_command_for(&self, executable: &Path) -> Result<Command> {
+        let mut command = os::installed_command(self, executable)?;
         command
             .arg("--state")
             .arg(self.state())

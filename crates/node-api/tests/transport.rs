@@ -8,7 +8,7 @@ use std::{
 
 use gsm_node_api::{
     AccessInfo, Backend, ConfiguredTls, ConnectError, Connection, DESCRIPTOR_SET, Identity,
-    R1_METHODS, proto, serve,
+    PLUGIN_MANAGEMENT_METHODS, R1_METHODS, proto, serve,
 };
 use prost::Message;
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
@@ -57,7 +57,7 @@ fn descriptor_has_r1_and_future_contracts() {
         .iter()
         .find(|f| f.package() == "gsm.agent.v1")
         .unwrap();
-    for (service, method) in R1_METHODS {
+    for (service, method) in R1_METHODS.iter().chain(PLUGIN_MANAGEMENT_METHODS) {
         let service = service.rsplit('.').next().unwrap();
         let desc = gsm.service.iter().find(|s| s.name() == service).unwrap();
         let method = desc.method.iter().find(|m| m.name() == *method).unwrap();

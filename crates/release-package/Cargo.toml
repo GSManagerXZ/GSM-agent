@@ -1,0 +1,16 @@
+[package]
+name = "gsm-release-package"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gsm-plugin-manifest = { path = "../plugin-manifest" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+flate2 = "1"
+tar = "0.4"
+zip = { version = "4.6", default-features = false, features = ["deflate"] }

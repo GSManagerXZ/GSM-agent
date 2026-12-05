@@ -4,6 +4,7 @@ use crate::{
     state::{self, AGENT, Build, CLIENT, Files, Record, Transaction},
 };
 use anyhow::{Context, Result, bail, ensure};
+use gsm_plugin_manifest::Manifest;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -41,7 +42,36 @@ pub struct Plugin {
     pub plugin_version: String,
     pub digest: String,
     pub generation: Option<u64>,
+    #[serde(default)]
+    pub worker_generation: Option<u64>,
     pub ready: bool,
+    #[serde(default = "legacy_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub manifest: Option<Manifest>,
+    #[serde(default)]
+    pub stopping_generations: Vec<u64>,
+    #[serde(default)]
+    pub uninstall_pending: bool,
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+fn legacy_enabled() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginReply {
+    #[serde(default)]
+    boot_id: Option<String>,
+    plugins: Vec<Plugin>,
+}
+
+#[derive(Deserialize)]
+struct Preflight {
+    compatible: bool,
 }
 
 type Plugins = BTreeMap<String, Plugin>;
@@ -136,12 +166,13 @@ impl Installation {
     }
 
     pub fn plugins(&self, build: &Build) -> Result<Plugins> {
+        self.plugin_status(build).map(|(_, plugins)| plugins)
+    }
+
+    pub fn plugin_status(&self, build: &Build) -> Result<(Option<String>, Plugins)> {
         let data = self.agent(build, ["plugin", "status"])?;
-        #[derive(Deserialize)]
-        struct Reply {
-            plugins: Vec<Plugin>,
-        }
-        let reply: Reply = serde_json::from_slice(&data).context("Agent 未返回有效的插件状态")?;
+        let reply: PluginReply =
+            serde_json::from_slice(&data).context("Agent 未返回有效的插件状态")?;
         let mut plugins = BTreeMap::new();
         for plugin in reply.plugins {
             ensure!(
@@ -153,7 +184,7 @@ impl Installation {
                 "Agent 返回重复插件 ID"
             );
         }
-        Ok(plugins)
+        Ok((reply.boot_id, plugins))
     }
 
     pub fn need_record(&self) -> Result<Record> {
@@ -208,6 +239,7 @@ impl Installation {
                     &BTreeMap::new(),
                     true,
                     false,
+                    false,
                 )?;
                 Ok(health)
             });
@@ -238,6 +270,90 @@ impl Installation {
                 Status::Missing | Status::Stopped | Status::Failed(_)
             ),
             "系统未确认 Agent 已停止"
+        );
+        Ok(())
+    }
+
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<Plugin> {
+        let _lock = self.lock()?;
+        self.no_pending()?;
+        let record = self.need_record()?;
+        let was_running = running(&self.service.status()?);
+        let before = was_running
+            .then(|| self.health(&record.agent))
+            .transpose()?;
+        let action = if enabled { "enable" } else { "disable" };
+        self.agent(&record.agent, ["plugin", action, "--id", id])?;
+        let current = self
+            .plugins(&record.agent)?
+            .remove(id)
+            .context("操作后找不到插件记录")?;
+        ensure!(current.enabled == enabled, "实际启用意图与请求不一致");
+        if let Some(before) = before {
+            ensure!(
+                self.health(&record.agent)?.boot_id == before.boot_id,
+                "操作中 Agent 已重启，请刷新状态"
+            );
+        } else {
+            ensure!(
+                !running(&self.service.status()?),
+                "操作后 Agent 意外变为运行状态"
+            );
+        }
+        if enabled && was_running {
+            ensure!(
+                current.ready && current.generation.is_some(),
+                "插件尚未就绪：{}",
+                current.problem.as_deref().unwrap_or("未返回原因")
+            );
+        } else if !enabled {
+            ensure!(
+                !current.ready
+                    && current.generation.is_none()
+                    && current.worker_generation.is_none()
+                    && current.stopping_generations.is_empty(),
+                "禁用意图已保存，但仍未确认 Worker 已停止：{}",
+                current
+                    .problem
+                    .as_deref()
+                    .unwrap_or("请刷新实际代次后重试或明确强停")
+            );
+        }
+        Ok(current)
+    }
+
+    pub fn force_stop(&self, id: &str, generation: u64, boot_id: &str) -> Result<()> {
+        // 不争抢普通操作锁：强停须能中断另一个请求的排空等待。Agent 用启动标识和代次核对所有权。
+        ensure!(
+            crate::platform::discover()?.as_ref() == Some(&self.service),
+            "安装登记已变化；请重新打开入口"
+        );
+        let record = self.need_record()?;
+        let generation_arg = generation.to_string();
+        self.agent(
+            &record.agent,
+            [
+                "plugin",
+                "force-stop",
+                "--id",
+                id,
+                "--generation",
+                &generation_arg,
+                "--boot-id",
+                boot_id,
+            ],
+        )?;
+        let (current_boot, after) = self.plugin_status(&record.agent)?;
+        ensure!(
+            current_boot.as_deref() == Some(boot_id),
+            "操作后 Agent 启动标识变化；请刷新实际状态"
+        );
+        ensure!(
+            after
+                .get(id)
+                .is_none_or(|p| p.worker_generation.or(p.generation) != Some(generation)
+                    && !p.stopping_generations.contains(&generation)),
+            "尚未确认指定 Worker 已退出"
         );
         Ok(())
     }
@@ -310,6 +426,7 @@ impl Installation {
         } else {
             None
         };
+        package.check_target(std::env::consts::OS, std::env::consts::ARCH)?;
         let mut chosen = select(package, ids)?;
         ensure!(!chosen.is_empty(), "没有选择组件");
         validate_dependencies(&chosen, before_record.as_ref())?;
@@ -377,9 +494,19 @@ impl Installation {
             .copied()
             .filter(|c| c.kind == "plugin")
             .collect();
+        let mut manifests = BTreeMap::new();
         let targets = plugins
             .iter()
-            .map(|c| Ok((c.id.clone(), component_build(c)?)))
+            .map(|c| {
+                let manifest: Manifest =
+                    state::read(&raw.path().join(&c.path).join("plugin.json"))?
+                        .context("已核验的暂存包缺少插件清单")?;
+                let enabled = before
+                    .get(&c.id)
+                    .map_or(manifest.default_enabled.unwrap_or(true), |p| p.enabled);
+                manifests.insert(c.id.clone(), manifest);
+                Ok((c.id.clone(), (component_build(c)?, enabled)))
+            })
             .collect::<Result<BTreeMap<_, _>>>()?;
         ensure!(plugins.len() <= 64, "一次最多选择 64 个插件；可分批处理");
         let next = Record {
@@ -396,6 +523,18 @@ impl Installation {
                 .clone()
                 .or_else(|| old.as_ref().and_then(|record| record.client.clone())),
         };
+        if agent.is_some() || !plugins.is_empty() {
+            let candidate = chosen.iter().copied().find(|c| c.id == AGENT);
+            self.preflight(
+                raw.path(),
+                candidate,
+                &next.agent,
+                &plugins,
+                &before,
+                &manifests,
+            )
+            .context("选定方案预检失败；未停止或切换现有 Agent")?;
+        }
         for (id, modified, old_build) in [
             (AGENT, agent.is_some(), old.as_ref().map(|r| &r.agent)),
             (
@@ -511,6 +650,7 @@ impl Installation {
                 &targets,
                 should_run,
                 should_run && !tx.agent_change,
+                true,
             )?;
             self.files.save(&tx.next)?;
             Ok(())
@@ -641,10 +781,71 @@ impl Installation {
         Ok(())
     }
 
+    fn preflight(
+        &self,
+        original: &Path,
+        framework: Option<&Component>,
+        build: &Build,
+        plugins: &[&Component],
+        before: &Plugins,
+        manifests: &BTreeMap<String, Manifest>,
+    ) -> Result<()> {
+        let staged = tempfile::Builder::new()
+            .prefix("preflight-")
+            .tempdir_in(self.service.management())?;
+        self.service.prepare_staging(staged.path())?;
+        Self::copy_plugins(original, staged.path(), plugins)?;
+        let mut command = if let Some(framework) = framework {
+            let candidate = staged.path().join(state::executable(AGENT));
+            state::publish_binary(
+                &original.join(&framework.path),
+                &candidate,
+                &build.digest,
+                false,
+            )?;
+            self.service.agent_command_for(&candidate)?
+        } else {
+            self.files.verify_build(AGENT, build)?;
+            self.service.agent_command()?
+        };
+        command.args(["plugin", "preflight"]);
+        for plugin in plugins {
+            command
+                .arg("--package")
+                .arg(staged.path().join(&plugin.path));
+        }
+        let output = command.output().context("无法运行目标 Agent 的离线预检")?;
+        if output.status.success() {
+            let reply: Preflight = serde_json::from_slice(&output.stdout)
+                .context("目标 Agent 未返回有效的预检回执")?;
+            ensure!(reply.compatible, "目标 Agent 未确认此方案兼容");
+            return Ok(());
+        }
+        let reason = String::from_utf8_lossy(&output.stderr);
+        if output.status.code() == Some(2) && reason.contains("unrecognized subcommand 'preflight'")
+        {
+            ensure!(
+                manifests.values().all(is_legacy_manifest)
+                    && before.values().all(|p| p.enabled
+                        && !p.uninstall_pending
+                        && p.stopping_generations.is_empty()
+                        && p.manifest.as_ref().is_none_or(is_legacy_manifest)),
+                "目标框架缺少插件管理预检功能，不能保证新版清单和启停状态；请先选择支持插件管理的新框架"
+            );
+            return Ok(());
+        }
+        bail!("目标框架拒绝此方案（{}）：{}", output.status, reason.trim());
+    }
+
     fn stage_plugins(&self, original: &Path, plugins: &[&Component]) -> Result<PathBuf> {
         let staged = self.files.staging();
         fs::create_dir(&staged)?;
         self.service.prepare_staging(&staged)?;
+        Self::copy_plugins(original, &staged, plugins)?;
+        Ok(staged)
+    }
+
+    fn copy_plugins(original: &Path, staged: &Path, plugins: &[&Component]) -> Result<()> {
         for plugin in plugins {
             for file in &plugin.files {
                 let target = staged.join(&file.path);
@@ -666,7 +867,7 @@ impl Installation {
                 state::verify_digest(&target, &file.sha256)?;
             }
         }
-        Ok(staged)
+        Ok(())
     }
 
     pub fn recover(&self) -> Result<()> {
@@ -720,7 +921,11 @@ impl Installation {
                 );
                 if tx.plugin_change {
                     ensure!(
-                        self.plugins(&old.agent)?.values().all(|p| p.ready),
+                        self.plugins(&old.agent)?.values().all(|p| if p.enabled {
+                            p.ready || p.problem.is_some()
+                        } else {
+                            !p.ready && p.generation.is_none()
+                        }),
                         "回退后仍有插件未就绪"
                     );
                 }
@@ -792,8 +997,21 @@ impl Installation {
     }
 
     fn remove_all_plugins(&self, build: &Build) -> Result<()> {
-        for id in self.plugins(build)?.keys() {
-            self.agent(build, ["plugin", "uninstall", "--id", id])?;
+        let mut remaining = self.plugins(build)?;
+        while !remaining.is_empty() {
+            let id = remaining
+                .keys()
+                .find(|id| {
+                    !remaining.values().any(|p| {
+                        p.manifest
+                            .as_ref()
+                            .is_some_and(|m| m.dependencies.iter().any(|dep| &dep.id == *id))
+                    })
+                })
+                .context("已装插件存在循环依赖，不能安全计算卸载顺序")?
+                .clone();
+            self.agent(build, ["plugin", "uninstall", "--id", &id])?;
+            remaining.remove(&id);
         }
         ensure!(self.plugins(build)?.is_empty(), "卸载后仍有活动插件");
         Ok(())
@@ -1059,26 +1277,42 @@ pub fn component_build(component: &Component) -> Result<Build> {
     })
 }
 
+fn is_legacy_manifest(m: &Manifest) -> bool {
+    m.name.is_none()
+        && m.description.is_none()
+        && m.default_enabled.is_none()
+        && m.supported_targets.is_empty()
+        && m.dependencies.is_empty()
+        && m.agent_version_requirement.is_none()
+}
+
 fn check_plugins(
     before: &Plugins,
     after: &Plugins,
-    targets: &BTreeMap<String, Build>,
+    targets: &BTreeMap<String, (Build, bool)>,
     running: bool,
     hot: bool,
+    require_updated_ready: bool,
 ) -> Result<()> {
     let expected: BTreeSet<_> = before.keys().chain(targets.keys()).collect();
     ensure!(expected == after.keys().collect(), "插件列表与选择不一致");
     for (id, found) in after {
-        if let Some(build) = targets.get(id) {
+        let old = before.get(id);
+        let updated = targets.get(id);
+        let expected_enabled = if let Some((build, enabled)) = updated {
             ensure!(
                 found.digest == build.digest && found.plugin_version == build.version,
                 "插件 {id} 未切换到候选构建"
             );
-            if hot && let Some(old) = before.get(id) {
+            if hot
+                && *enabled
+                && let Some(old) = old
+            {
                 ensure!(found.generation != old.generation, "插件 {id} 未报告新代次");
             }
+            *enabled
         } else {
-            let old = &before[id];
+            let old = old.context("未选插件缺少操作前记录")?;
             ensure!(
                 old.digest == found.digest && old.plugin_version == found.plugin_version,
                 "未选插件 {id} 被改变"
@@ -1089,9 +1323,26 @@ fn check_plugins(
                     "未选插件 {id} 的运行状态改变"
                 );
             }
-        }
-        if running && (!hot || targets.contains_key(id)) {
-            ensure!(found.ready, "插件 {id} 未就绪");
+            old.enabled
+        };
+        ensure!(
+            found.enabled == expected_enabled,
+            "插件 {id} 的启用意图被意外修改"
+        );
+        if !expected_enabled {
+            ensure!(
+                !found.ready && found.generation.is_none(),
+                "已禁用插件 {id} 不应产生就绪代次"
+            );
+        } else if running
+            && require_updated_ready
+            && (updated.is_some() || old.is_some_and(|p| p.ready))
+        {
+            ensure!(
+                found.ready,
+                "插件 {id} 未就绪：{}",
+                found.problem.as_deref().unwrap_or("未返回原因")
+            );
         }
     }
     Ok(())
@@ -1117,13 +1368,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accepts_new_disabled_plugin_without_worker_but_rejects_an_accidental_launch() -> Result<()> {
+        let build = Build {
+            version: "0.1.0".into(),
+            digest: "a".repeat(64),
+        };
+        let before = BTreeMap::new();
+        let mut after: Plugins = BTreeMap::from([(
+            "demo".into(),
+            serde_json::from_value(serde_json::json!({
+                "pluginId": "demo", "pluginVersion": build.version, "digest": build.digest,
+                "generation": null, "ready": false, "enabled": false
+            }))?,
+        )]);
+        let targets = BTreeMap::from([("demo".into(), (build, false))]);
+        check_plugins(&before, &after, &targets, true, true, true)?;
+        after.get_mut("demo").unwrap().generation = Some(1);
+        assert!(check_plugins(&before, &after, &targets, true, true, true).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn validates_only_selected_plugin_generations_and_untouched_workers() -> Result<()> {
         let plugin = |id: &str, digest: String, generation| Plugin {
             plugin_id: id.into(),
             plugin_version: "1".into(),
             digest,
             generation: Some(generation),
+            worker_generation: Some(generation),
             ready: true,
+            enabled: true,
+            manifest: None,
+            stopping_generations: Vec::new(),
+            uninstall_pending: false,
+            problem: None,
         };
         let original = "a".repeat(64);
         let update = "b".repeat(64);
@@ -1134,18 +1412,25 @@ mod tests {
         ]);
         let targets = BTreeMap::from([(
             "selected".into(),
-            Build {
-                version: "1".into(),
-                digest: update.clone(),
-            },
+            (
+                Build {
+                    version: "1".into(),
+                    digest: update.clone(),
+                },
+                true,
+            ),
         )]);
         let mut after = BTreeMap::from([
             ("selected".into(), plugin("selected", update, 4)),
             ("untouched".into(), untouched),
         ]);
-        check_plugins(&before, &after, &targets, true, true)?;
+        check_plugins(&before, &after, &targets, true, true, true)?;
         after.get_mut("untouched").unwrap().generation = Some(8);
-        assert!(check_plugins(&before, &after, &targets, true, true).is_err());
+        assert!(check_plugins(&before, &after, &targets, true, true, true).is_err());
+        let mut after = before.clone();
+        let installed = after.get_mut("selected").unwrap();
+        installed.enabled = false;
+        assert!(check_plugins(&before, &after, &BTreeMap::new(), true, false, false).is_err());
         Ok(())
     }
 }

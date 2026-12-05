@@ -1,6 +1,14 @@
-use crate::store::{Manifest, Package, Snapshot, Store, valid_identifier};
-use crate::worker::{InvokeError, Worker};
-use anyhow::{Context, Result, ensure};
+mod dependencies;
+mod plan;
+#[cfg(test)]
+mod tests;
+
+pub use dependencies::{DependencyError, DependencyErrorKind};
+pub use plan::preflight;
+
+use crate::store::{Manifest, Package, Snapshot, Store, check_compatibility};
+use crate::worker::{InvokeError, StopOutcome, Worker};
+use anyhow::{Context, Result, bail, ensure};
 use gsm_plugin_sdk::Object;
 use gsm_runtime_log::Log;
 use rutis::host::{CtxHost, FiberView};
@@ -9,11 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex as StdMutex, RwLock,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
-use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex, Notify};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", tag = "operation")]
@@ -23,6 +30,8 @@ pub enum Change {
     Rollback { id: String },
     Uninstall { id: String },
     Restore { snapshot: Snapshot },
+    SetEnabled { id: String, enabled: bool },
+    ForceStop { id: String, generation: u64 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -32,8 +41,15 @@ pub struct PluginStatus {
     pub plugin_version: String,
     pub digest: String,
     pub generation: Option<u64>,
+    #[serde(default)]
+    pub worker_generation: Option<u64>,
     pub ready: bool,
     pub actions: Vec<gsm_plugin_sdk::Action>,
+    pub manifest: Manifest,
+    pub enabled: bool,
+    pub stopping_generations: Vec<u64>,
+    pub uninstall_pending: bool,
+    pub problem: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -42,26 +58,29 @@ pub struct Status {
     pub plugins: Vec<PluginStatus>,
 }
 
+#[derive(Default)]
 struct Visible {
     snapshot: Snapshot,
-    current: BTreeMap<String, Generation>,
+    current: BTreeMap<String, Arc<Generation>>,
+    stopping: BTreeMap<String, BTreeMap<u64, Arc<Generation>>>,
+    problems: BTreeMap<String, String>,
+    shutting_down: bool,
 }
 
 struct Generation {
     number: u64,
     worker: Worker,
     view: FiberView,
+    observing_exit: AtomicBool,
 }
-
-type Retired = BTreeMap<String, Vec<JoinHandle<Result<()>>>>;
 
 pub struct Runtime {
     visible: RwLock<Visible>,
-    retired: Mutex<Retired>,
+    mutation: Mutex<()>,
+    routing_changed: Notify,
     store: Store,
     log: Log,
     root: rutis::Ctx,
-    sequence: AtomicU64,
 }
 
 pub enum RouteError {
@@ -81,70 +100,89 @@ impl Runtime {
         let runtime = Arc::new(Self {
             visible: RwLock::new(Visible {
                 snapshot: snapshot.clone(),
-                current: BTreeMap::new(),
+                ..Visible::default()
             }),
-            retired: Mutex::new(BTreeMap::new()),
+            mutation: Mutex::new(()),
+            routing_changed: Notify::new(),
             store,
             log,
             root,
-            sequence: AtomicU64::new(0),
         });
-        for (id, item) in snapshot.plugins {
-            match runtime.start(&item.active).await {
+        let graph = dependencies::graph(&snapshot);
+        let (order, unresolved) = dependencies::topology(&graph);
+        for id in order {
+            if !graph[id].enabled {
+                continue;
+            }
+            let result = async {
+                dependencies::edges(&graph, graph[id])?;
+                let ready = runtime.visible.read().unwrap().ready_ids();
+                dependencies::require_ready(graph[id], |dep| ready.contains(dep))?;
+                runtime.start(&snapshot.plugins[id].active).await
+            }
+            .await;
+            match result {
                 Ok(generation) => {
                     runtime
                         .visible
                         .write()
                         .unwrap()
                         .current
-                        .insert(id, generation);
+                        .insert(id.to_owned(), generation);
                 }
-                Err(error) => runtime
-                    .log
-                    .error(format!("could not restore plugin={id}: {error:#}")),
+                Err(error) => {
+                    runtime
+                        .log
+                        .error(format!("could not restore plugin={id}: {error:#}"));
+                    runtime.set_problem(id, &error);
+                }
+            }
+        }
+        for id in unresolved {
+            if graph[id].enabled {
+                runtime.set_problem(
+                    id,
+                    &anyhow::anyhow!("plugin blocked by a required dependency cycle"),
+                );
             }
         }
         Ok(runtime)
     }
 
-    async fn start(&self, package: &Package) -> Result<Generation> {
-        let number = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+    async fn start(&self, package: &Package) -> Result<Arc<Generation>> {
+        check_compatibility(&package.manifest)?;
         let binary = self.store.verify(package)?;
-        let ready = Arc::new(StdMutex::new(None));
+        let number = self.store.next_generation()?;
+        let launch = Arc::new(StdMutex::new(None));
         let view = self.root.plugin(WorkerAdapter {
             binary,
             manifest: package.manifest.clone(),
             number,
-            ready: ready.clone(),
+            launch: launch.clone(),
             log: self.log.clone(),
+            store: self.store.clone(),
         });
-        let checked = async {
-            view.running(Duration::from_secs(8))
-                .await
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-            let worker = ready
-                .lock()
-                .unwrap()
-                .take()
-                .context("Rutis adapter ready without a worker")?;
-            ensure!(
-                worker.is_alive(),
-                "candidate worker exited after its handshake"
-            );
-            Ok::<_, anyhow::Error>(worker)
-        }
-        .await;
+        let running = view.running(Duration::from_secs(10)).await;
+        let checked = match launch.lock().unwrap().take() {
+            Some(Ok(worker)) if running.is_ok() && worker.is_alive() => Ok(worker),
+            Some(Ok(_)) => Err(anyhow::anyhow!("candidate worker did not remain ready")),
+            Some(Err(error)) => Err(anyhow::anyhow!("{error}")),
+            None => running
+                .map_err(|error| anyhow::anyhow!("{error}"))
+                .and_then(|_| Err(anyhow::anyhow!("Rutis adapter ready without a worker"))),
+        };
         match checked {
             Ok(worker) => {
                 self.log.info(format!(
                     "plugin={} version={} generation={number} Rutis ready",
                     package.manifest.plugin_id, package.manifest.version
                 ));
-                Ok(Generation {
+                Ok(Arc::new(Generation {
                     number,
                     worker,
                     view,
-                })
+                    observing_exit: AtomicBool::new(false),
+                }))
             }
             Err(error) => {
                 let _ = view.dispose().await;
@@ -154,12 +192,28 @@ impl Runtime {
     }
 
     pub fn status(&self) -> Status {
-        let shown = self.visible.read().unwrap();
-        status(&shown.snapshot, &shown.current)
+        self.visible.read().unwrap().status()
     }
 
     pub fn snapshot(&self) -> Snapshot {
         self.visible.read().unwrap().snapshot.clone()
+    }
+
+    pub fn check_install(&self, manifest: &Manifest) -> Result<()> {
+        let shown = self.visible.read().unwrap();
+        let enabled = plan::check_candidate(&shown.snapshot, manifest)?;
+        if enabled {
+            let ready = shown.ready_ids();
+            dependencies::require_ready(
+                dependencies::Item {
+                    manifest,
+                    enabled,
+                    uninstall_pending: false,
+                },
+                |id| ready.contains(id),
+            )?;
+        }
+        Ok(())
     }
 
     pub async fn invoke(
@@ -170,12 +224,12 @@ impl Runtime {
         input: Object,
     ) -> Result<(String, u64, Object), RouteError> {
         let (version, generation, reply) = {
-            // 在持有路由读锁时入队；换代后不会再分派到旧代次。
+            // 在持有路由读锁时入队；切换提交后不会再分派到旧代次。
             let shown = self.visible.read().unwrap();
             let Some(item) = shown.snapshot.plugins.get(plugin) else {
                 return Err(RouteError::Missing);
             };
-            let Some(active) = shown.current.get(plugin) else {
+            let Some(active) = shown.current.get(plugin).filter(|_| shown.is_ready(plugin)) else {
                 return Err(RouteError::Invoke(InvokeError::Unavailable));
             };
             if !active
@@ -199,111 +253,310 @@ impl Runtime {
         Ok((version, generation, output))
     }
 
-    pub async fn change(&self, change: Change) -> Result<Status> {
-        let mut retired = self.retired.lock().await;
-        for jobs in retired.values_mut() {
-            jobs.retain(|task| !task.is_finished());
+    pub async fn change(self: &Arc<Self>, change: Change) -> Result<Status> {
+        // 已受理的操作属于节点，不能因请求方断连而取消到一半。
+        let runtime = self.clone();
+        tokio::spawn(async move { runtime.execute(change).await })
+            .await
+            .context("plugin lifecycle task terminated; query state before retrying")?
+    }
+
+    async fn execute(self: &Arc<Self>, change: Change) -> Result<Status> {
+        if let Change::ForceStop { id, generation } = change {
+            return self.force_stop(&id, generation).await;
+        }
+        let _serialization = self.mutation.lock().await;
+        {
+            let mut visible = self.visible.write().unwrap();
+            ensure!(!visible.shutting_down, "Agent is stopping");
+            visible.prune_stopping();
         }
         let old = self.snapshot();
-        let (next, forced, clear) = plan(&self.store, &old, change, |id| {
-            self.visible
-                .read()
-                .unwrap()
-                .current
-                .get(id)
-                .is_none_or(|entry| !entry.worker.is_alive())
-        })?;
-        let needed: Vec<_> = next
-            .plugins
-            .iter()
-            .filter(|(id, item)| {
-                forced.contains(*id)
-                    || old
-                        .plugins
-                        .get(*id)
-                        .is_none_or(|old| old.active != item.active)
-            })
-            .map(|(id, info)| (id.clone(), info.active.clone()))
-            .collect();
-        let mut candidates = BTreeMap::<String, Generation>::new();
-        let result = async {
-            for (id, package) in needed {
-                candidates.insert(id, self.start(&package).await?);
+        let plan = plan::plan(&self.store, &old, change)?;
+        let next = plan.next;
+        let graph = dependencies::graph(&next);
+        let (order, _) = dependencies::topology(&graph);
+        let needed: BTreeSet<_> = {
+            let visible = self.visible.read().unwrap();
+            order
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    graph[id].enabled
+                        && (plan.restart.contains(id)
+                            || old.plugins.get(id).is_none_or(|entry| {
+                                !entry.enabled || entry.active != next.plugins[id].active
+                            })
+                            || (plan.recover.contains(id) && !visible.is_ready(id)))
+                })
+                .collect()
+        };
+        let mut candidates = BTreeMap::new();
+        let staged: Result<()> = async {
+            for id in order.iter().copied().filter(|id| needed.contains(id)) {
+                // 尚未完成的交互停机不能通过重新启用绕过。
+                if !old.plugins.get(id).is_some_and(|entry| entry.enabled) {
+                    ensure!(
+                        self.stopping(id).is_empty(),
+                        "complete the old Worker stop before enabling {id}"
+                    );
+                }
+                let ready = self.prospective_ready(&graph, &order, &needed, &candidates);
+                dependencies::require_ready(graph[id], |dep| ready.contains(dep))?;
+                candidates.insert(
+                    id.to_owned(),
+                    self.start(&next.plugins[id].active)
+                        .await
+                        .with_context(|| format!("activate plugin {id}"))?,
+                );
             }
-            ensure!(
-                candidates
-                    .values()
-                    .all(|candidate| candidate.worker.is_alive()),
-                "candidate exited before version switch"
-            );
+            let ready = self.prospective_ready(&graph, &order, &needed, &candidates);
+            for &id in &needed {
+                dependencies::require_ready(graph[id], |dep| ready.contains(dep))?;
+                ensure!(
+                    ready.contains(id),
+                    "candidate {id} exited before version switch"
+                );
+            }
             if next != old {
                 self.store.save(&next)?;
             }
-            Ok::<_, anyhow::Error>(())
+            Ok(())
         }
         .await;
-        if let Err(error) = result {
-            for (_, candidate) in candidates {
-                let _ = candidate.view.dispose().await;
+        if let Err(error) = staged {
+            for id in order.iter().rev() {
+                if let Some(candidate) = candidates.remove(*id) {
+                    self.dispose_bounded(id, &candidate).await;
+                }
             }
-            return Err(error.context("candidate was not activated; previous routes retained"));
+            return Err(error.context("change was not activated; previous routes retained"));
         }
         let replaced = {
             let mut visible = self.visible.write().unwrap();
             let ids: Vec<_> = visible
                 .current
                 .keys()
-                .filter(|id| !next.plugins.contains_key(*id) || candidates.contains_key(*id))
+                .filter(|id| {
+                    !next.plugins.get(*id).is_some_and(|entry| entry.enabled)
+                        || candidates.contains_key(*id)
+                })
                 .cloned()
                 .collect();
             let replaced: Vec<_> = ids
                 .into_iter()
-                .filter_map(|id| visible.current.remove(&id).map(|entry| (id, entry)))
+                .filter_map(|id| visible.retire(&id).map(|generation| (id, generation)))
                 .collect();
+            for id in candidates.keys() {
+                visible.problems.remove(id);
+            }
             visible.current.append(&mut candidates);
+            visible
+                .problems
+                .retain(|id, _| next.plugins.contains_key(id));
             visible.snapshot = next;
             replaced
         };
+        self.routing_changed.notify_waiters();
         for (id, generation) in replaced {
-            let cleanup_log = self.log.clone();
-            let name = id.clone();
-            retired
-                .entry(id)
-                .or_default()
-                .push(tokio::spawn(async move {
-                    let result = generation
-                        .view
-                        .dispose()
-                        .await
-                        .map_err(|error| anyhow::anyhow!("{error}"));
-                    match &result {
-                        Ok(()) => cleanup_log.info(format!(
-                            "plugin={name} generation={} Rutis disposed",
-                            generation.number
-                        )),
-                        Err(error) => cleanup_log.warn(format!(
-                            "plugin={name} generation={} cleanup reported: {error}",
-                            generation.number
-                        )),
-                    }
-                    result
-                }));
-        }
-        if let Some(id) = clear {
-            if let Some(jobs) = retired.remove(&id) {
-                for job in jobs {
-                    let _ = job.await;
-                }
+            if plan.interactive_stop.as_deref() != Some(&id) {
+                let runtime = self.clone();
+                tokio::spawn(async move {
+                    runtime.dispose_bounded(&id, &generation).await;
+                });
             }
-            self.store.clear_versions(&id).with_context(|| {
-                format!("plugin {id} is no longer routed, but payload cleanup failed")
-            })?;
+        }
+        if let Some(id) = plan.interactive_stop {
+            if let Err(error) = self.stop_interactive(&id).await {
+                self.set_problem(&id, &error);
+                return Err(error).with_context(|| {
+                    format!("plugin {id} disabled; Worker stop did not complete normally")
+                });
+            }
+            if plan.uninstall.is_some() {
+                let mut copy = self.snapshot();
+                if let Err(error) = plan::complete_uninstall(&self.store, &mut copy, &id) {
+                    self.set_problem(&id, &error);
+                    return Err(error);
+                }
+                let mut visible = self.visible.write().unwrap();
+                visible.snapshot = copy;
+                visible.problems.remove(&id);
+            } else {
+                self.visible.write().unwrap().problems.remove(&id);
+            }
         }
         Ok(self.status())
     }
 
+    fn prospective_ready<'a>(
+        &self,
+        graph: &dependencies::Graph<'a>,
+        order: &[&'a str],
+        needed: &BTreeSet<&str>,
+        candidates: &BTreeMap<String, Arc<Generation>>,
+    ) -> BTreeSet<&'a str> {
+        let visible = self.visible.read().unwrap();
+        ready_ids(graph, order, |id| {
+            let entry = if needed.contains(id) {
+                candidates.get(id)
+            } else {
+                visible.current.get(id)
+            };
+            entry.is_some_and(|entry| entry.worker.is_alive())
+        })
+    }
+
+    fn stopping(&self, id: &str) -> Vec<Arc<Generation>> {
+        self.visible
+            .read()
+            .unwrap()
+            .stopping
+            .get(id)
+            .into_iter()
+            .flat_map(|entry| entry.values())
+            .filter(|entry| !entry.worker.exited())
+            .cloned()
+            .collect()
+    }
+
+    async fn stop_interactive(self: &Arc<Self>, id: &str) -> Result<()> {
+        let mut error = None;
+        for entry in self.stopping(id) {
+            let stopped = entry.worker.drain().await;
+            if entry.worker.exited() {
+                let _ = entry.view.dispose().await;
+            } else if !entry.observing_exit.swap(true, Ordering::Relaxed) {
+                let runtime = self.clone();
+                let id = id.to_owned();
+                let entry = entry.clone();
+                tokio::spawn(async move {
+                    // 只观察自行退出，不把普通停机失败升级为强停。
+                    if entry.worker.wait_for_exit().await.is_ok() {
+                        runtime.dispose_bounded(&id, &entry).await;
+                    }
+                });
+            }
+            if let Err(failure) = stopped {
+                error = Some(failure.context(format!("generation {}", entry.number)));
+            }
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        ensure!(
+            self.stopping(id).is_empty(),
+            "at least one Worker exit is unconfirmed"
+        );
+        self.visible.write().unwrap().prune_stopping();
+        Ok(())
+    }
+
+    async fn dispose_bounded(&self, id: &str, generation: &Generation) {
+        if let Err(error) = generation.view.dispose().await {
+            self.log.warn(format!(
+                "plugin={id} generation={} cleanup reported: {error}",
+                generation.number
+            ));
+        }
+        self.visible.write().unwrap().prune_stopping();
+    }
+
+    fn set_problem(&self, id: &str, error: &anyhow::Error) {
+        self.visible
+            .write()
+            .unwrap()
+            .problems
+            .insert(id.to_owned(), format!("{error:#}"));
+    }
+
+    async fn force_stop(&self, id: &str, number: u64) -> Result<Status> {
+        let entry = loop {
+            // 先注册通知，再查已撤路由代次；不能卡在普通停机持有的写操作锁之后。
+            let changed = self.routing_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let visible = self.visible.read().unwrap();
+                if let Some(entry) = visible.stopping_generation(id, number) {
+                    break entry;
+                }
+                visible.check_current_generation(id, number)?;
+            }
+            let _serialization = tokio::select! {
+                _ = &mut changed => continue,
+                guard = self.mutation.lock() => guard,
+            };
+            let mut visible = self.visible.write().unwrap();
+            if let Some(entry) = visible.stopping_generation(id, number) {
+                break entry;
+            }
+            visible.check_current_generation(id, number)?;
+            dependencies::reject_reverse(&dependencies::graph(&visible.snapshot), id, false)?;
+            let mut next = visible.snapshot.clone();
+            next.plugins
+                .get_mut(id)
+                .context("plugin is not installed")?
+                .enabled = false;
+            self.store.save(&next)?;
+            visible.snapshot = next;
+            let entry = visible
+                .retire(id)
+                .expect("target generation checked under routing lock");
+            self.routing_changed.notify_waiters();
+            break entry;
+        };
+        // 对已退役代次不阻断依赖方：它们使用的是新代次而非本次强停目标。
+        match entry.worker.force_stop().await {
+            Ok(_) => {
+                let _ = entry.view.dispose().await;
+            }
+            Err(error) => {
+                self.set_problem(id, &error);
+                return Err(error);
+            }
+        }
+        let mut visible = self.visible.write().unwrap();
+        visible.prune_stopping();
+        if visible
+            .snapshot
+            .plugins
+            .get(id)
+            .is_some_and(|item| !item.enabled)
+        {
+            visible.problems.remove(id);
+        }
+        Ok(visible.status())
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
-        let _serialization = self.retired.lock().await;
+        let _serialization = self.mutation.lock().await;
+        let (order, stopping) = {
+            let mut visible = self.visible.write().unwrap();
+            visible.shutting_down = true;
+            let (order, unresolved) =
+                dependencies::topology(&dependencies::graph(&visible.snapshot));
+            let order: Vec<String> = order
+                .into_iter()
+                .chain(unresolved)
+                .rev()
+                .map(str::to_owned)
+                .collect();
+            let ids: Vec<_> = visible.current.keys().cloned().collect();
+            for id in ids {
+                visible.retire(&id);
+            }
+            (order, visible.stopping.clone())
+        };
+        self.routing_changed.notify_waiters();
+        // 优先按逆拓扑停机；Rutis 根随后清理所有剩余资源。
+        for id in order {
+            if let Some(entries) = stopping.get(&id) {
+                for entry in entries.values() {
+                    self.dispose_bounded(&id, entry).await;
+                }
+            }
+        }
         self.root
             .shutdown()
             .await
@@ -311,12 +564,178 @@ impl Runtime {
     }
 }
 
+impl Visible {
+    fn check_current_generation(&self, id: &str, number: u64) -> Result<()> {
+        ensure!(
+            self.current
+                .get(id)
+                .is_some_and(|entry| entry.number == number && !entry.worker.exited()),
+            "plugin {id} does not own live Worker generation {number}"
+        );
+        Ok(())
+    }
+
+    fn stopping_generation(&self, id: &str, number: u64) -> Option<Arc<Generation>> {
+        self.stopping
+            .get(id)?
+            .get(&number)
+            .filter(|entry| !entry.worker.exited())
+            .cloned()
+    }
+
+    fn retire(&mut self, id: &str) -> Option<Arc<Generation>> {
+        let entry = self.current.remove(id)?;
+        self.stopping
+            .entry(id.to_owned())
+            .or_default()
+            .insert(entry.number, entry.clone());
+        Some(entry)
+    }
+
+    fn prune_stopping(&mut self) {
+        self.stopping.retain(|_, by_number| {
+            by_number.retain(|_, entry| !entry.worker.exited());
+            !by_number.is_empty()
+        });
+    }
+
+    fn is_ready(&self, id: &str) -> bool {
+        // 派发热路径只检查目标的依赖闭包；有效快照上的已启动节点均无环。
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![id];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(item) = self.snapshot.plugins.get(id) else {
+                return false;
+            };
+            if !item.enabled
+                || item.uninstall_pending
+                || !self
+                    .current
+                    .get(id)
+                    .is_some_and(|entry| entry.worker.is_alive())
+            {
+                return false;
+            }
+            stack.extend(
+                item.active
+                    .manifest
+                    .dependencies
+                    .iter()
+                    .map(|dependency| dependency.id.as_str()),
+            );
+        }
+        true
+    }
+
+    fn ready_ids(&self) -> BTreeSet<String> {
+        let graph = dependencies::graph(&self.snapshot);
+        let (order, _) = dependencies::topology(&graph);
+        ready_ids(&graph, &order, |id| {
+            self.current
+                .get(id)
+                .is_some_and(|entry| entry.worker.is_alive())
+        })
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    fn status(&self) -> Status {
+        let ready_ids = self.ready_ids();
+        let graph = dependencies::graph(&self.snapshot);
+        Status {
+            plugins: self
+                .snapshot
+                .plugins
+                .iter()
+                .map(|(id, item)| {
+                    let current = self.current.get(id);
+                    let ready = current.filter(|_| ready_ids.contains(id));
+                    let stopping: Vec<_> = self
+                        .stopping
+                        .get(id)
+                        .into_iter()
+                        .flat_map(|entries| entries.values())
+                        .filter(|entry| !entry.worker.exited())
+                        .collect();
+                    let mut stopping_generations: Vec<_> =
+                        stopping.iter().map(|entry| entry.number).collect();
+                    if let Some(entry) =
+                        current.filter(|entry| !entry.worker.is_alive() && !entry.worker.exited())
+                    {
+                        stopping_generations.push(entry.number);
+                        stopping_generations.sort_unstable();
+                    }
+                    let problem = self
+                        .problems
+                        .get(id)
+                        .cloned()
+                        .or_else(|| current.and_then(|entry| entry.worker.problem()))
+                        .or_else(|| stopping.iter().find_map(|entry| entry.worker.problem()))
+                        .or_else(|| {
+                            (item.enabled && ready.is_none())
+                                .then(|| {
+                                    dependencies::require_ready(graph[id.as_str()], |dep| {
+                                        ready_ids.contains(dep)
+                                    })
+                                    .err()
+                                    .map(|err| err.to_string())
+                                })
+                                .flatten()
+                        });
+                    PluginStatus {
+                        plugin_id: id.clone(),
+                        plugin_version: item.active.manifest.version.clone(),
+                        digest: item.active.digest.clone(),
+                        generation: ready.map(|entry| entry.number),
+                        worker_generation: current
+                            .filter(|entry| !entry.worker.exited())
+                            .map(|entry| entry.number),
+                        ready: ready.is_some(),
+                        actions: ready
+                            .map(|entry| entry.worker.actions.as_ref().clone())
+                            .unwrap_or_default(),
+                        manifest: item.active.manifest.clone(),
+                        enabled: item.enabled,
+                        stopping_generations,
+                        uninstall_pending: item.uninstall_pending,
+                        problem,
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+fn ready_ids<'a>(
+    graph: &dependencies::Graph<'a>,
+    order: &[&'a str],
+    live: impl Fn(&str) -> bool,
+) -> BTreeSet<&'a str> {
+    let mut ready = BTreeSet::new();
+    for &id in order {
+        let item = graph[id];
+        if item.enabled
+            && !item.uninstall_pending
+            && live(id)
+            && dependencies::require_ready(item, |dep| ready.contains(dep)).is_ok()
+        {
+            ready.insert(id);
+        }
+    }
+    ready
+}
+
 struct WorkerAdapter {
     binary: PathBuf,
     manifest: Manifest,
     number: u64,
-    ready: Arc<StdMutex<Option<Worker>>>,
+    launch: Arc<StdMutex<Option<std::result::Result<Worker, String>>>>,
     log: Log,
+    store: Store,
 }
 
 impl rutis::Plugin for WorkerAdapter {
@@ -327,131 +746,86 @@ impl rutis::Plugin for WorkerAdapter {
     }
 
     async fn apply(&self, ctx: &rutis::Ctx, (): ()) -> rutis::Result {
-        let worker = Worker::launch(&self.binary, &self.manifest, self.number, self.log.clone())
-            .await
-            .map_err(|error| rutis::Error::msg(format!("{error:#}")))?;
+        let worker = match Worker::launch(
+            &self.binary,
+            &self.manifest,
+            self.number,
+            self.log.clone(),
+            &self.store,
+        )
+        .await
+        {
+            Ok(worker) => worker,
+            Err(error) => {
+                let error = format!("{error:#}");
+                *self.launch.lock().unwrap() = Some(Err(error.clone()));
+                return Err(rutis::Error::msg(error));
+            }
+        };
         let cleanup = worker.clone();
+        let log = self.log.clone();
+        let source = format!(
+            "plugin={} generation={}",
+            self.manifest.plugin_id, self.number
+        );
         ctx.effect(move || async move {
-            cleanup
-                .drain()
-                .await
-                .map_err(|error| rutis::Error::msg(format!("{error:#}")))
+            match cleanup.drain().await {
+                Ok(StopOutcome::Graceful) => log.debug(format!("{source} graceful stop confirmed")),
+                Ok(StopOutcome::Forced) => {
+                    log.warn(format!("{source} explicit force stop confirmed"))
+                }
+                Ok(StopOutcome::Failed(error)) => return Err(rutis::Error::msg(error)),
+                Err(error) => {
+                    if !cleanup.exited() {
+                        log.warn(format!(
+                            "{source} bounded recovery after stop failure: {error:#}"
+                        ));
+                        cleanup.force_stop().await.map_err(|failure| {
+                            rutis::Error::msg(format!(
+                                "graceful stop: {error:#}; bounded recovery: {failure:#}"
+                            ))
+                        })?;
+                    }
+                    return Err(rutis::Error::msg(format!("{error:#}")));
+                }
+            }
+            Ok(())
         })?;
-        *self.ready.lock().unwrap() = Some(worker);
+        *self.launch.lock().unwrap() = Some(Ok(worker));
         Ok(())
     }
 }
 
 pub fn offline_change(store: &Store, change: Change) -> Result<Status> {
-    ensure!(
-        !matches!(change, Change::Reload { .. }),
-        "cannot reload while Agent is stopped"
-    );
+    if matches!(change, Change::Reload { .. }) {
+        bail!("cannot reload while Agent is stopped");
+    }
     let old = store.load()?;
-    let (next, _, clear) = plan(store, &old, change, |_| false)?;
+    let plan = plan::plan(store, &old, change)?;
+    let mut next = plan.next;
     if old != next {
         store.save(&next)?;
     }
-    if let Some(id) = clear {
-        store.clear_versions(&id)?;
+    if let Some(id) = plan.uninstall {
+        plan::complete_uninstall(store, &mut next, &id)?;
     }
     Ok(offline_status(&next))
 }
 
 pub fn offline_status(snapshot: &Snapshot) -> Status {
-    status(snapshot, &BTreeMap::new())
-}
-
-fn status(snapshot: &Snapshot, current: &BTreeMap<String, Generation>) -> Status {
-    Status {
-        plugins: snapshot
-            .plugins
-            .iter()
-            .map(|(id, item)| {
-                let ready = current
-                    .get(id)
-                    .filter(|generation| generation.worker.is_alive());
-                PluginStatus {
-                    plugin_id: id.clone(),
-                    plugin_version: item.active.manifest.version.clone(),
-                    digest: item.active.digest.clone(),
-                    generation: ready.map(|entry| entry.number),
-                    ready: ready.is_some(),
-                    actions: ready
-                        .map(|entry| entry.worker.actions.as_ref().clone())
-                        .unwrap_or_default(),
-                }
-            })
-            .collect(),
-    }
-}
-
-fn plan(
-    store: &Store,
-    old: &Snapshot,
-    change: Change,
-    needs_recovery: impl Fn(&str) -> bool,
-) -> Result<(Snapshot, BTreeSet<String>, Option<String>)> {
-    let mut next = old.clone();
-    let mut forced = BTreeSet::new();
-    let mut clear = None;
-    match change {
-        Change::Apply { packages } => {
-            ensure!(
-                !packages.is_empty() && packages.len() <= 64,
-                "apply requires 1 to 64 package paths"
-            );
-            let mut touched = BTreeSet::new();
-            for path in packages {
-                let active = store
-                    .stage(&path)
-                    .with_context(|| format!("prepare {}", path.display()))?;
-                let id = active.manifest.plugin_id.clone();
-                ensure!(
-                    touched.insert(id.clone()),
-                    "package batch has duplicate plugin: {id}"
-                );
-                let prior = next.plugins.get(&id);
-                if prior.is_some_and(|item| item.active == active) {
-                    // 只恢复本次明确选中且已退出的 Worker，不触碰其他插件。
-                    if needs_recovery(&id) {
-                        forced.insert(id);
-                    }
-                    continue;
-                }
-                let previous = prior.map(|item| item.active.clone());
-                next.plugins
-                    .insert(id, crate::store::Installed { active, previous });
-            }
-        }
-        Change::Reload { id } => {
-            ensure!(
-                old.plugins.contains_key(&id),
-                "plugin is not installed: {id}"
-            );
-            forced.insert(id);
-        }
-        Change::Uninstall { id } => {
-            ensure!(valid_identifier(&id), "invalid plugin identifier");
-            next.plugins.remove(&id);
-            clear = Some(id);
-        }
-        Change::Rollback { id } => {
-            let entry = next
-                .plugins
-                .get_mut(&id)
-                .context("plugin is not installed")?;
-            let previous = entry
-                .previous
-                .take()
-                .context("no previous plugin version")?;
-            store.verify(&previous)?;
-            entry.previous = Some(std::mem::replace(&mut entry.active, previous));
-        }
-        Change::Restore { snapshot } => {
-            store.validate(&snapshot, true)?;
-            next = snapshot;
+    // 离线不是启动失败；仅显式呈现兼容性和未完成卸载。
+    let mut shown = Visible {
+        snapshot: snapshot.clone(),
+        ..Visible::default()
+    };
+    for (id, item) in &snapshot.plugins {
+        if let Err(error) = check_compatibility(&item.active.manifest) {
+            shown.problems.insert(id.clone(), error.to_string());
         }
     }
-    Ok((next, forced, clear))
+    let mut status = shown.status();
+    for entry in &mut status.plugins {
+        entry.problem = shown.problems.get(&entry.plugin_id).cloned();
+    }
+    status
 }

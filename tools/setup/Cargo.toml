@@ -11,10 +11,9 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-flate2 = "1"
+gsm-plugin-manifest = { path = "../../crates/plugin-manifest" }
+gsm-release-package = { path = "../../crates/release-package" }
 http = "1"
-tar = "0.4"
-zip = { version = "4.6", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

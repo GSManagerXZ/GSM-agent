@@ -1,4 +1,5 @@
 use crate::lifecycle::{RouteError, Runtime};
+use crate::plugin_management::PluginAdmin;
 use crate::store::valid_identifier;
 use crate::worker::InvokeError;
 use gsm_node_api::{Backend, proto};
@@ -11,12 +12,17 @@ use tonic::Status;
 pub struct AgentApi {
     pub info: proto::NodeInfo,
     pub runtime: Arc<Runtime>,
+    pub management: PluginAdmin,
 }
 
 #[tonic::async_trait]
 impl Backend for AgentApi {
     fn node_info(&self) -> Result<proto::NodeInfo, Status> {
         Ok(self.info.clone())
+    }
+
+    fn plugin_management(&self) -> Option<&dyn gsm_node_api::PluginManagement> {
+        Some(&self.management)
     }
 
     async fn capabilities(&self) -> Result<proto::CapabilityList, Status> {

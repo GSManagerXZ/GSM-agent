@@ -36,6 +36,24 @@ struct PluginState {
     digest: String,
     generation: Option<u64>,
     ready: bool,
+    #[serde(default = "legacy_enabled")]
+    enabled: bool,
+    #[serde(default)]
+    problem: Option<String>,
+}
+
+fn legacy_enabled() -> bool {
+    true
+}
+
+impl PluginState {
+    fn status_label(&self) -> &'static str {
+        match (self.enabled, self.ready) {
+            (false, _) => "已禁用",
+            (true, true) => "已就绪",
+            (true, false) => "已启用但未就绪",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -345,12 +363,14 @@ impl Workspace {
                 let snapshot = tempfile::tempdir_in(&self.home)?;
                 let path = snapshot.path().join("plugins.json");
                 self.snapshot(agent, &path)?;
+                let before = self.plugins(agent)?;
+                let plan = select_plugins(&selection, &release, &before, false, true);
+                self.package_command(agent, "preflight", &release, plan.targets.keys().copied())?;
                 let result = self
-                    .apply_packages(
-                        agent,
-                        &release,
-                        selection.plugins.iter().map(|p| p.id.as_str()),
-                    )
+                    .apply_packages(agent, &release, plan.targets.keys().copied())
+                    .and_then(|()| {
+                        verify_plugins(&before, &self.plugins(agent)?, &plan.targets, false, false)
+                    })
                     .and_then(|()| self.save(&updated));
                 if let Err(error) = result {
                     return Err(error).context(format!(
@@ -486,15 +506,14 @@ impl Workspace {
                     "  {} {}，{}，代次 {}",
                     plugin.plugin_id,
                     plugin.plugin_version,
-                    if plugin.ready {
-                        "已就绪"
-                    } else {
-                        "未就绪"
-                    },
+                    plugin.status_label(),
                     plugin
                         .generation
                         .map_or_else(|| "—".into(), |g| g.to_string())
                 );
+                if let Some(problem) = &plugin.problem {
+                    println!("    原因：{problem}");
+                }
             }
         }
         Ok(())
@@ -530,18 +549,39 @@ impl Workspace {
         release: &Release,
         ids: impl IntoIterator<Item = &'a str>,
     ) -> Result<()> {
+        self.package_command(agent, "apply", release, ids)
+    }
+
+    fn package_command<'a>(
+        &self,
+        agent: &Binary,
+        operation: &str,
+        release: &Release,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
         let paths: Vec<_> = ids
             .into_iter()
             .map(|id| release.stage.join("plugins").join(id))
             .collect();
-        if paths.is_empty() {
+        if paths.is_empty() && operation == "apply" {
             return Ok(());
         }
-        let mut args = vec![OsStr::new("plugin"), OsStr::new("apply")];
+        let mut args = vec![OsStr::new("plugin"), OsStr::new(operation)];
         for path in &paths {
             args.extend([OsStr::new("--package"), path.as_os_str()]);
         }
-        self.local(agent, args)?;
+        let output = self.local(agent, args)?;
+        if operation == "preflight" {
+            let result: serde_json::Value =
+                serde_json::from_slice(&output).context("目标 Agent 未返回有效的预检回执")?;
+            ensure!(
+                result
+                    .get("compatible")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true),
+                "目标 Agent 未确认此方案兼容"
+            );
+        }
         Ok(())
     }
 
@@ -634,6 +674,10 @@ impl Workspace {
         if !plan.targets.is_empty() {
             self.snapshot(control, &snapshot_path)?;
         }
+        if changed(&old.agent, &next.agent) || !plan.targets.is_empty() {
+            self.package_command(agent, "preflight", release, plan.targets.keys().copied())
+                .context("目标 Agent 的插件预检未通过；未停止或切换旧 Agent")?;
+        }
         let mut progress = Progress::default();
         let apply = (|| -> Result<()> {
             if restarting {
@@ -674,7 +718,14 @@ impl Workspace {
             let after = self.plugins(agent)?;
             verify_plugins(&before, &after, &plan.targets, health.is_some(), restarting)?;
             if health.is_some() {
-                self.probes(agent, selection, plan.targets.keys().copied())?;
+                self.probes(
+                    agent,
+                    selection,
+                    plan.targets
+                        .keys()
+                        .copied()
+                        .filter(|id| after.get(*id).is_some_and(|p| p.enabled && p.ready)),
+                )?;
             }
             if client_changed
                 && running.is_some()
@@ -686,7 +737,7 @@ impl Workspace {
                 progress.new_client = Some(self.launch_client(client, owner.port)?);
             }
             self.save(&next)?;
-            if let Some(health) = health {
+            if let Some(health) = &health {
                 println!(
                     "应用已验证：Agent 版本 {}，运行构建 {}，启动标识 {}",
                     health.agent_version, health.build_id, health.boot_id
@@ -700,10 +751,10 @@ impl Workspace {
                         "  {} {}，{}，代次 {}",
                         p.plugin_id,
                         p.plugin_version,
-                        if p.ready {
-                            "已就绪"
-                        } else {
+                        if p.enabled && health.is_none() {
                             "下次启动生效"
+                        } else {
+                            p.status_label()
                         },
                         p.generation.map_or_else(|| "—".into(), |g| g.to_string())
                     );
@@ -749,7 +800,14 @@ impl Workspace {
                     progress.old_stopped,
                 )?;
                 if running.is_some() {
-                    self.probes(control, selection, plan.targets.keys().copied())?;
+                    self.probes(
+                        control,
+                        selection,
+                        plan.targets
+                            .keys()
+                            .copied()
+                            .filter(|id| restored.get(*id).is_some_and(|p| p.enabled && p.ready)),
+                    )?;
                 }
                 if progress.old_client_stopped {
                     self.launch_client(
@@ -884,8 +942,11 @@ fn select_plugins<'a>(
         let id = candidate.id.as_str();
         if let Some(c) = release.components.iter().find(|c| c.id == id) {
             let label = match before.get(id) {
-                Some(old) if running && !old.ready => "此前未就绪，不启用",
                 Some(old) if same_candidate(old, c) => "载荷未变化",
+                Some(old) if !old.enabled => {
+                    plan.targets.insert(id, c);
+                    "更新文件并保持禁用，不启动 Worker"
+                }
                 Some(_) => {
                     plan.targets.insert(id, c);
                     if running {
@@ -896,14 +957,26 @@ fn select_plugins<'a>(
                 }
                 None if first => {
                     plan.targets.insert(id, c);
-                    "初次配置，将随下次启动启用"
+                    if default_enabled(c) {
+                        "初次配置，将随下次启动启用"
+                    } else {
+                        "初次配置，安装但保持禁用"
+                    }
                 }
-                None => "当前未启用，只保留离线包",
+                None => "当前未安装，只保留离线包",
             };
             plan.summary.push((id, label));
         }
     }
     plan
+}
+
+fn default_enabled(candidate: &release::Component) -> bool {
+    candidate
+        .plugin_manifest
+        .as_ref()
+        .and_then(|m| m.default_enabled)
+        .unwrap_or(true)
 }
 
 fn same_candidate(old: &PluginState, c: &release::Component) -> bool {
@@ -925,10 +998,23 @@ fn verify_plugins(
             same_candidate(state, candidate),
             "插件 {id} 实际版本或包摘要不符"
         );
-        if running {
+        let expected_enabled = before
+            .get(*id)
+            .map_or_else(|| default_enabled(candidate), |old| old.enabled);
+        ensure!(
+            state.enabled == expected_enabled,
+            "插件 {id} 的启用意图与计划不符"
+        );
+        if !expected_enabled {
+            ensure!(
+                !state.ready && state.generation.is_none(),
+                "已禁用插件 {id} 不应产生就绪代次"
+            );
+        } else if running {
             ensure!(
                 state.ready && state.generation.is_some(),
-                "插件 {id} 未就绪"
+                "插件 {id} 未就绪：{}",
+                state.problem.as_deref().unwrap_or("未返回原因")
             );
             if !restarted && let Some(old) = before.get(*id) {
                 ensure!(state.generation != old.generation, "插件 {id} 的代次未变化");
@@ -943,7 +1029,9 @@ fn verify_plugins(
             .get(id)
             .with_context(|| format!("未选中的插件 {id} 消失"))?;
         ensure!(
-            state.digest == old.digest && state.plugin_version == old.plugin_version,
+            state.digest == old.digest
+                && state.plugin_version == old.plugin_version
+                && state.enabled == old.enabled,
             "未选中的插件 {id} 变化"
         );
         if !restarted {
@@ -977,6 +1065,7 @@ fn verify_restored(
         ensure!(
             state.digest == old.digest
                 && state.plugin_version == old.plugin_version
+                && state.enabled == old.enabled
                 && (!running || !old.ready || state.ready),
             "插件 {id} 未恢复原构建或可用状态"
         );
@@ -992,7 +1081,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keeps_unselected_and_inactive_plugins_untouched() -> Result<()> {
+    fn updates_disabled_plugins_without_starting_them_and_keeps_unselected_ones() -> Result<()> {
         let plugins = serde_json::from_str(
             r#"[
             {"id":"changed","package":"changed","binary":"changed","version":"1"},
@@ -1019,6 +1108,7 @@ mod tests {
                     version: "1".into(),
                     path: p.id.clone(),
                     package_digest: Some(if p.id == "identical" { "old" } else { "new" }.into()),
+                    plugin_manifest: None,
                     dependencies: vec![],
                     files: vec![],
                 })
@@ -1033,6 +1123,8 @@ mod tests {
                     digest: "old".into(),
                     generation: ready.then_some(1),
                     ready,
+                    enabled: ready,
+                    problem: None,
                 },
             )
         };
@@ -1045,9 +1137,10 @@ mod tests {
         let plan = select_plugins(&selection, &release, &before, true, false);
         assert_eq!(
             plan.targets.keys().copied().collect::<Vec<_>>(),
-            ["changed"]
+            ["changed", "inactive"]
         );
         let mut after = before.clone();
+        after.get_mut("inactive").unwrap().digest = "new".into();
         let state = after.get_mut("changed").unwrap();
         state.digest = "new".into();
         state.generation = Some(2);
@@ -1084,6 +1177,7 @@ mod tests {
                 version: "1".into(),
                 path: "new".into(),
                 package_digest: None,
+                plugin_manifest: None,
                 dependencies: vec![],
                 files: vec![release::Payload {
                     path: "new".into(),

@@ -1,6 +1,7 @@
 mod admin;
 mod lifecycle;
 mod node;
+mod plugin_management;
 mod privacy;
 mod store;
 mod worker;
@@ -53,6 +54,9 @@ enum Command {
         log_level: Level,
         #[arg(long, default_value_t = DEFAULT_RETENTION)]
         log_retention_days: u32,
+        /// 节点可发现的本地离线包目录，默认是状态目录下的 plugin-packages。
+        #[arg(long)]
+        plugin_package_dir: Option<PathBuf>,
     },
     Health,
     ConnectionInfo,
@@ -85,6 +89,28 @@ enum Plugin {
     Apply {
         #[arg(long = "package", required = true)]
         packages: Vec<PathBuf>,
+    },
+    Preflight {
+        #[arg(long = "package")]
+        packages: Vec<PathBuf>,
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+    },
+    Enable {
+        #[arg(long)]
+        id: String,
+    },
+    Disable {
+        #[arg(long)]
+        id: String,
+    },
+    ForceStop {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        generation: u64,
+        #[arg(long)]
+        boot_id: String,
     },
     Reload {
         #[arg(long)]
@@ -122,7 +148,20 @@ async fn run(cli: Cli) -> Result<()> {
         std::fs::write(output, DESCRIPTOR_SET)?;
         return Ok(());
     }
-    let state = privacy::open(&cli.state.map(Ok).unwrap_or_else(default_state)?)?;
+    let state_path = cli.state.map(Ok).unwrap_or_else(default_state)?;
+    if let Command::Plugin {
+        command: Plugin::Preflight { packages, snapshot },
+    } = cli.command
+    {
+        let store = store::Store::new(&state_path);
+        let snapshot = match snapshot {
+            Some(path) => store::read_json(&path)?,
+            None => store.load()?,
+        };
+        lifecycle::preflight(&store, snapshot, &packages)?;
+        return print_json(json!({"compatible":true}));
+    }
+    let state = privacy::open(&state_path)?;
     match cli.command {
         Command::Serve {
             listen,
@@ -134,6 +173,7 @@ async fn run(cli: Cli) -> Result<()> {
             log_dir,
             log_level,
             log_retention_days,
+            plugin_package_dir,
         } => {
             let security = if plaintext {
                 ListenSecurity::Plaintext
@@ -152,9 +192,12 @@ async fn run(cli: Cli) -> Result<()> {
                 listen,
                 advertise,
                 security,
-                &log_dir,
-                log_level,
-                log_retention_days,
+                LogOptions {
+                    directory: log_dir,
+                    level: log_level,
+                    retention: log_retention_days,
+                },
+                plugin_package_dir,
             )
             .await
         }
@@ -197,18 +240,40 @@ enum ListenSecurity {
     Tls(Option<ConfiguredTls>),
 }
 
+struct LogOptions {
+    directory: PathBuf,
+    level: Level,
+    retention: u32,
+}
+
 async fn serve(
     state: &Path,
     listen: SocketAddr,
     advertise: Option<String>,
     security: ListenSecurity,
-    log_dir: &Path,
-    log_level: Level,
-    retention: u32,
+    logging: LogOptions,
+    plugin_package_dir: Option<PathBuf>,
 ) -> Result<()> {
     let _lease = admin::take_lease(state)?.context("this state directory is already in use")?;
     admin::forget_active(state)?;
-    let log = Log::open(log_dir, "agent", log_level, retention)?;
+    let log = Log::open(
+        &logging.directory,
+        "agent",
+        logging.level,
+        logging.retention,
+    )?;
+    let catalog = match plugin_package_dir {
+        Some(path) => std::path::absolute(path)?,
+        None => {
+            let path = state.join("plugin-packages");
+            match std::fs::create_dir(&path) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(error) => log.warn(format!("无法创建默认插件包目录：{error}")),
+            }
+            path
+        }
+    };
     let boot_id = Uuid::new_v4().to_string();
     log.info(format!(
         "starting Agent version={VERSION} boot_id={boot_id}"
@@ -241,7 +306,7 @@ async fn serve(
         boot_id: boot_id.clone(),
         agent_version: VERSION.into(),
         api_major: 1,
-        api_minor: 0,
+        api_minor: 1,
     };
     let build = store::sha256_file(&std::env::current_exe()?)?;
     let runtime = lifecycle::Runtime::open(state, log.clone()).await?;
@@ -254,6 +319,11 @@ async fn serve(
         node::AgentApi {
             info,
             runtime: runtime.clone(),
+            management: plugin_management::PluginAdmin::new(
+                runtime.clone(),
+                catalog,
+                boot_id.clone(),
+            ),
         },
         async {
             let _ = stop.await;
@@ -390,12 +460,16 @@ async fn plugin(state: &Path, command: Plugin) -> Result<()> {
     let owner = admin::node_busy(state)?;
     let change = match command {
         Plugin::Status => {
-            return print_json(match owner {
-                admin::Owner::Online(active) => {
-                    admin::send::<Status>(state, &active, admin::Request::Status).await?
+            let (status, boot_id) = match owner {
+                admin::Owner::Online(active) => (
+                    admin::send::<Status>(state, &active, admin::Request::Status).await?,
+                    Some(active.boot_id),
+                ),
+                admin::Owner::Offline { _lease } => {
+                    (lifecycle::offline_status(&store.load()?), None)
                 }
-                admin::Owner::Offline { _lease } => lifecycle::offline_status(&store.load()?),
-            });
+            };
+            return print_json(json!({"plugins":status.plugins,"bootId":boot_id}));
         }
         Plugin::Snapshot { path } => {
             let snapshot: Snapshot = match owner {
@@ -412,6 +486,23 @@ async fn plugin(state: &Path, command: Plugin) -> Result<()> {
                 .map(std::path::absolute)
                 .collect::<std::io::Result<_>>()?,
         },
+        Plugin::Preflight { .. } => unreachable!(),
+        Plugin::Enable { id } => Change::SetEnabled { id, enabled: true },
+        Plugin::Disable { id } => Change::SetEnabled { id, enabled: false },
+        Plugin::ForceStop {
+            id,
+            generation,
+            boot_id,
+        } => {
+            let admin::Owner::Online(active) = &owner else {
+                anyhow::bail!("Agent 未运行，没有可强制停止的 Worker");
+            };
+            ensure!(
+                boot_id == active.boot_id,
+                "Agent 已重启，请刷新插件状态；未强停任何 Worker"
+            );
+            Change::ForceStop { id, generation }
+        }
         Plugin::Reload { id } => Change::Reload { id },
         Plugin::Rollback { id } => Change::Rollback { id },
         Plugin::Uninstall { id } => Change::Uninstall { id },

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::MultiGzDecoder;
-use serde::{Deserialize, Serialize};
+use gsm_plugin_manifest::Manifest;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,7 +20,6 @@ const MAX_JSON: u64 = 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 const MAX_PATH: usize = 512;
 const MAX_DEPTH: usize = 32;
-const IPC_MAJOR: u32 = 1;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -39,6 +39,9 @@ pub struct Component {
     pub version: String,
     pub path: String,
     pub package_digest: Option<String>,
+    // 调用者只通过 Package::plugin_manifest 读取核验后的插件元数据。
+    #[serde(default)]
+    plugin_manifest: Option<Manifest>,
     pub dependencies: Vec<Dependency>,
     pub files: Vec<Payload>,
 }
@@ -55,18 +58,6 @@ pub struct Dependency {
 pub struct Payload {
     pub path: String,
     pub sha256: String,
-}
-
-// 声明顺序参与宿主序列化后的包摘要；不要按原始 JSON 字节或通用 Value 计算。
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PluginManifest {
-    plugin_id: String,
-    version: String,
-    os: String,
-    arch: String,
-    entry: String,
-    ipc_major: u32,
 }
 
 pub struct Discovery {
@@ -121,6 +112,14 @@ impl Format {
 }
 
 pub fn discover(directory: &Path) -> Result<Discovery> {
+    discover_with(directory, Some((OS, ARCH)))
+}
+
+pub fn discover_all(directory: &Path) -> Result<Discovery> {
+    discover_with(directory, None)
+}
+
+fn discover_with(directory: &Path, target: Option<(&str, &str)>) -> Result<Discovery> {
     let directory = std::path::absolute(directory)?;
     let mut discovery = Discovery {
         packages: Vec::new(),
@@ -138,7 +137,7 @@ pub fn discover(directory: &Path) -> Result<Discovery> {
             let Some((snapshot, fingerprint, format)) = snapshot(&path)? else {
                 return Ok(None);
             };
-            Package::inspect(&path, snapshot, fingerprint, format, OS, ARCH).map(Some)
+            Package::inspect(&path, snapshot, fingerprint, format, target).map(Some)
         })();
         match opened {
             Ok(Some(package)) => discovery.packages.push(package),
@@ -152,11 +151,18 @@ pub fn discover(directory: &Path) -> Result<Discovery> {
 }
 
 impl Package {
-    #[cfg(test)]
-    fn open_for(path: &Path, os: &str, arch: &str) -> Result<Self> {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, None)
+    }
+
+    pub fn open_for(path: &Path, os: &str, arch: &str) -> Result<Self> {
+        Self::open_with(path, Some((os, arch)))
+    }
+
+    fn open_with(path: &Path, target: Option<(&str, &str)>) -> Result<Self> {
         let path = std::path::absolute(path)?;
         let (file, fingerprint, format) = snapshot(&path)?.context("不是 ZIP 或 TAR.GZ 离线包")?;
-        Self::inspect(&path, file, fingerprint, format, os, arch)
+        Self::inspect(&path, file, fingerprint, format, target)
             .with_context(|| format!("无法识别离线包 {}", path.display()))
     }
 
@@ -165,8 +171,7 @@ impl Package {
         file: File,
         fingerprint: String,
         format: Format,
-        os: &str,
-        arch: &str,
+        target: Option<(&str, &str)>,
     ) -> Result<Self> {
         let mut files = Vec::new();
         let catalog = walk(file, format, |name, size, data| {
@@ -189,12 +194,10 @@ impl Package {
             manifest.format_version
         );
         ensure!(manifest.os == format.os(), "归档格式与清单目标系统不符");
-        ensure!(
-            manifest.os == os && manifest.arch == arch,
-            "发行包面向 {}/{}，本机需要 {os}/{arch}",
-            manifest.os,
-            manifest.arch
-        );
+        ensure!(valid_id(&manifest.arch), "发行包的架构字段无效");
+        if let Some((os, arch)) = target {
+            match_target(&manifest, os, arch)?;
+        }
         validate_inventory(&manifest, &catalog)?;
         Ok(Self {
             path: path.to_owned(),
@@ -216,6 +219,56 @@ impl Package {
         &self.manifest
     }
 
+    /// 读取受载荷 SHA-256 和 packageDigest 核验的清单；不会解出或执行 Worker。
+    /// Worker 的实际载荷摘要在暂存时核验。
+    pub fn plugin_manifest(&self, id: &str) -> Result<Manifest> {
+        let component = self.plugin_component(id)?;
+        let payload_path = format!("{}/plugin.json", component.path);
+        let payload = component
+            .files
+            .iter()
+            .find(|p| p.path == payload_path)
+            .context("缺少插件清单载荷")?;
+        let file = self.verified_snapshot()?;
+        let mut bytes = Vec::new();
+        walk(file, self.format, |name, size, input| {
+            if name == payload_path {
+                copy_verified(input, &mut bytes, size, MAX_JSON, &payload.sha256)
+                    .with_context(|| format!("插件 {id} 清单载荷校验失败"))?;
+            }
+            Ok(())
+        })?;
+        validate_plugin(&bytes, component, &self.manifest)
+    }
+
+    pub fn stage_plugin_for(&self, id: &str, os: &str, arch: &str) -> Result<Staged> {
+        match_target(&self.manifest, os, arch)?;
+        self.plugin_component(id)?;
+        self.stage(&[id])
+    }
+
+    pub fn check_target(&self, os: &str, arch: &str) -> Result<()> {
+        match_target(&self.manifest, os, arch)
+    }
+
+    fn plugin_component(&self, id: &str) -> Result<&Component> {
+        self.manifest
+            .components
+            .iter()
+            .find(|c| c.id == id && c.kind == "plugin")
+            .with_context(|| format!("发行包中没有插件 {id}"))
+    }
+
+    fn verified_snapshot(&self) -> Result<File> {
+        let (file, fingerprint, format) =
+            snapshot(&self.path)?.context("扫描后发行包已改变；请重新选择")?;
+        ensure!(
+            fingerprint == self.fingerprint && format == self.format,
+            "扫描后发行包已改变；请重新选择"
+        );
+        Ok(file)
+    }
+
     pub fn stage(&self, selected: &[&str]) -> Result<Staged> {
         ensure!(!selected.is_empty(), "没有选择待暂存的组件");
         let mut ids = BTreeSet::new();
@@ -234,19 +287,14 @@ impl Package {
             }
             components.push(component);
         }
-        let (file, fingerprint, format) =
-            snapshot(&self.path)?.context("扫描后发行包已改变；请重新选择")?;
-        ensure!(
-            fingerprint == self.fingerprint && format == self.format,
-            "扫描后发行包已改变；请重新选择"
-        );
+        let file = self.verified_snapshot()?;
         // 仅写新建的临时目录，暂存失败即释放。这里不接触任何已安装文件。
         let dir = tempfile::Builder::new()
             .prefix("gsm-stage-")
             .tempdir()
             .context("无法创建私有暂存目录")?;
         let mut staged_bytes = 0;
-        walk(file, format, |name, size, data| {
+        walk(file, self.format, |name, size, data| {
             if let Some(expected) = wanted.remove(name) {
                 let path = dir.path().join(name);
                 fs::create_dir_all(path.parent().context("缺少暂存父目录")?)?;
@@ -271,7 +319,10 @@ impl Package {
         );
         for component in components {
             let path = if component.kind == "plugin" {
-                validate_plugin(dir.path(), component, &self.manifest)?
+                let plugin_dir = dir.path().join(&component.path);
+                let bytes = fs::read(plugin_dir.join("plugin.json"))?;
+                let manifest = validate_plugin(&bytes, component, &self.manifest)?;
+                plugin_dir.join(manifest.entry)
             } else {
                 dir.path().join(&component.path)
             };
@@ -330,7 +381,7 @@ fn snapshot(path: &Path) -> Result<Option<(File, String, Format)>> {
 
 fn copy_verified(
     input: &mut dyn Read,
-    output: &mut File,
+    output: &mut dyn Write,
     size: u64,
     limit: u64,
     expected: &str,
@@ -397,6 +448,16 @@ fn valid_version(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
+}
+
+fn match_target(manifest: &ReleaseManifest, os: &str, arch: &str) -> Result<()> {
+    ensure!(
+        manifest.os == os && manifest.arch == arch,
+        "发行包面向 {}/{}，本机需要 {os}/{arch}",
+        manifest.os,
+        manifest.arch
+    );
+    Ok(())
 }
 
 fn valid_digest(value: &str) -> bool {
@@ -496,6 +557,7 @@ fn validate_inventory(manifest: &ReleaseManifest, catalog: &Catalog) -> Result<(
                     id == expected_id
                         && component.path == format!("bin/{expected_id}{suffix}")
                         && component.package_digest.is_none()
+                        && component.plugin_manifest.is_none()
                         && component.dependencies.is_empty()
                         && component.files.len() == 1
                         && component.files[0].path == component.path,
@@ -516,8 +578,10 @@ fn validate_inventory(manifest: &ReleaseManifest, catalog: &Catalog) -> Result<(
                 ensure!(
                     component.dependencies.len() == 1
                         && component.dependencies[0].id == "gsm-agent"
-                        && component.dependencies[0].ipc_major == Some(IPC_MAJOR),
-                    "插件 {id} 必须声明 Agent IPC v{IPC_MAJOR} 依赖"
+                        && component.dependencies[0]
+                            .ipc_major
+                            .is_some_and(|major| major > 0),
+                    "插件 {id} 必须声明有效的 Agent IPC 依赖"
                 );
                 let prefix = format!("{}/", component.path);
                 ensure!(
@@ -567,20 +631,21 @@ fn validate_inventory(manifest: &ReleaseManifest, catalog: &Catalog) -> Result<(
 }
 
 fn validate_plugin(
-    root: &Path,
+    bytes: &[u8],
     component: &Component,
     release: &ReleaseManifest,
-) -> Result<PathBuf> {
-    let dir = root.join(&component.path);
-    let manifest: PluginManifest =
-        serde_json::from_reader(BufReader::new(File::open(dir.join("plugin.json"))?))
-            .with_context(|| format!("插件 {} 的清单无效", component.id))?;
+) -> Result<Manifest> {
+    let manifest: Manifest = serde_json::from_slice(bytes)
+        .with_context(|| format!("插件 {} 的清单无效", component.id))?;
+    manifest
+        .validate_metadata()
+        .with_context(|| format!("插件 {} 的清单元数据无效", component.id))?;
     ensure!(
         manifest.plugin_id == component.id
             && manifest.version == component.version
             && manifest.os == release.os
             && manifest.arch == release.arch
-            && manifest.ipc_major == IPC_MAJOR
+            && component.dependencies[0].ipc_major == Some(manifest.ipc_major)
             && valid_id(&manifest.entry)
             && !manifest.entry.eq_ignore_ascii_case("plugin.json"),
         "插件 {} 的内层清单与发行声明不符",
@@ -592,15 +657,27 @@ fn validate_plugin(
         .iter()
         .find(|p| p.path == rel)
         .context("插件清单入口未在组件载荷中声明")?;
-    let mut hash = Sha256::new();
-    hash.update(serde_json::to_vec(&manifest)?);
-    hash.update(entry.sha256.as_bytes());
     ensure!(
-        component.package_digest.as_deref() == Some(&format!("{:x}", hash.finalize())),
+        component.package_digest.as_deref() == Some(&plugin_digest(&manifest, &entry.sha256)?),
         "插件 {} 的 packageDigest 与宿主算法不符",
         component.id
     );
-    Ok(dir.join(manifest.entry))
+    if let Some(mirror) = &component.plugin_manifest {
+        ensure!(
+            mirror == &manifest,
+            "插件 {} 的外层清单镜像与内层不一致",
+            component.id
+        );
+    }
+    Ok(manifest)
+}
+
+/// 使用宿主格式：按字段声明顺序序列化的紧凑 JSON，后接入口 SHA-256 十六进制文本。
+pub fn plugin_digest(manifest: &Manifest, entry_sha256: &str) -> Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(manifest)?);
+    hash.update(entry_sha256.as_bytes());
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn set_executable(_path: &Path) -> Result<()> {
@@ -854,5 +931,4 @@ fn walk_tar(file: File, visit: &mut Visitor<'_>) -> Result<Catalog> {
 }
 
 #[cfg(test)]
-#[path = "archive_tests.rs"]
 mod tests;

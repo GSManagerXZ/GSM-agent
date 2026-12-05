@@ -1,4 +1,4 @@
-use crate::store::{Manifest, valid_identifier};
+use crate::store::{Manifest, Store, valid_identifier};
 use anyhow::{Context, Result, bail, ensure};
 use gsm_plugin_sdk::{
     Action, CallCode, EncodedFrame, HostFrame, IPC_MAJOR, MAX_ACTIVE_CALLS, Object, WorkerFrame,
@@ -26,7 +26,23 @@ pub struct Worker {
     pub actions: Arc<Vec<Action>>,
     sender: mpsc::Sender<CommandToWorker>,
     alive: Arc<AtomicBool>,
-    stopped: watch::Receiver<Option<std::result::Result<(), String>>>,
+    force: watch::Sender<u64>,
+    drain: watch::Sender<Option<Instant>>,
+    stopped: watch::Receiver<StopProgress>,
+}
+
+#[derive(Clone, Debug)]
+enum StopProgress {
+    Running,
+    Failed(String),
+    Exited(StopOutcome),
+}
+
+#[derive(Clone, Debug)]
+pub enum StopOutcome {
+    Graceful,
+    Forced,
+    Failed(String),
 }
 
 pub enum InvokeError {
@@ -42,14 +58,11 @@ struct Pending {
     reply: oneshot::Sender<Reply>,
 }
 
-enum CommandToWorker {
-    Call {
-        request_id: String,
-        action: String,
-        input: Object,
-        reply: oneshot::Sender<Reply>,
-    },
-    Drain,
+struct CommandToWorker {
+    request_id: String,
+    action: String,
+    input: Object,
+    reply: oneshot::Sender<Reply>,
 }
 
 impl Worker {
@@ -58,6 +71,7 @@ impl Worker {
         manifest: &Manifest,
         generation: u64,
         log: Log,
+        store: &Store,
     ) -> Result<Self> {
         let source = format!("plugin={} generation={generation}", manifest.plugin_id);
         let dir = binary.parent().context("worker directory missing")?;
@@ -90,6 +104,7 @@ impl Worker {
             }
             command
         };
+        let guard = store.guard_worker(&manifest.plugin_id, generation)?;
         let started = create().current_dir(dir).spawn();
         #[cfg(windows)]
         let started = match started {
@@ -99,7 +114,17 @@ impl Worker {
             }
             result => result,
         };
-        let mut child = started.with_context(|| format!("start {source}"))?;
+        let mut child = match started {
+            Ok(child) => child,
+            Err(error) => {
+                if let Err(cleanup) = guard.confirm_exit() {
+                    log.warn(format!(
+                        "{source} could not clear launch guard: {cleanup:#}"
+                    ));
+                }
+                return Err(error).with_context(|| format!("start {source}"));
+            }
+        };
         let mut writer = child.stdin.take().context("missing worker stdin")?;
         let mut reader = child.stdout.take().context("missing worker stdout")?;
         let stderr = child.stderr.take().context("missing worker stderr")?;
@@ -136,6 +161,9 @@ impl Worker {
                     );
                     Ok(actions)
                 }
+                Some(WorkerFrame::StartupFailed { message }) => {
+                    bail!("worker on_start failed: {message}")
+                }
                 _ => bail!("worker did not send ready"),
             }
         })
@@ -145,19 +173,35 @@ impl Worker {
         let actions = match handshake {
             Ok(actions) => actions,
             Err(error) => {
-                let _ = child.kill().await;
+                let killed = timeout(EXIT_LIMIT, child.kill()).await;
                 stderr_task.abort();
+                if killed.is_ok_and(|result| result.is_ok()) {
+                    log.warn(format!("{source} failed candidate reclaimed; graceful hook completion not confirmed"));
+                    if let Err(cleanup) = guard.confirm_exit() {
+                        log.warn(format!(
+                            "{source} could not clear launch guard: {cleanup:#}"
+                        ));
+                    }
+                } else {
+                    return Err(error).with_context(|| {
+                        format!("handshake {source}; candidate exit not confirmed")
+                    });
+                }
                 return Err(error).with_context(|| format!("handshake {source}"));
             }
         };
         let (sender, commands) = mpsc::channel(MAX_ACTIVE_CALLS);
-        let (completion, stopped) = watch::channel(None);
+        let (completion, stopped) = watch::channel(StopProgress::Running);
+        let (force, forcing) = watch::channel(0);
+        let (drain, draining) = watch::channel(None);
         let alive = Arc::new(AtomicBool::new(true));
         let actor_alive = alive.clone();
+        let log_cleanup = log.clone();
+        let source_cleanup = source.clone();
         tokio::spawn(async move {
             let (tx, frames) = mpsc::channel(MAX_ACTIVE_CALLS);
             let read_task = tokio::spawn(read_replies(reader, tx));
-            let result = Actor {
+            let outcome = Actor {
                 child,
                 writer,
                 commands,
@@ -166,17 +210,25 @@ impl Worker {
                 source,
                 pending: BTreeMap::new(),
             }
-            .run()
+            .run(forcing, draining, &completion, &actor_alive)
             .await;
-            actor_alive.store(false, Ordering::Release);
             read_task.abort();
             stderr_task.abort();
-            let _ = completion.send(Some(result.map_err(|error| error.to_string())));
+            if let Some(outcome) = outcome {
+                if let Err(cleanup) = guard.confirm_exit() {
+                    log_cleanup.warn(format!(
+                        "{source_cleanup} could not clear launch guard: {cleanup:#}"
+                    ));
+                }
+                let _ = completion.send(StopProgress::Exited(outcome));
+            }
         });
         Ok(Self {
             actions: Arc::new(actions),
             sender,
             alive,
+            force,
+            drain,
             stopped,
         })
     }
@@ -196,7 +248,7 @@ impl Worker {
         }
         let (reply, receiver) = oneshot::channel();
         self.sender
-            .try_send(CommandToWorker::Call {
+            .try_send(CommandToWorker {
                 request_id,
                 action,
                 input,
@@ -209,18 +261,60 @@ impl Worker {
         Ok(receiver)
     }
 
-    pub async fn drain(&self) -> Result<()> {
+    pub fn exited(&self) -> bool {
+        matches!(*self.stopped.borrow(), StopProgress::Exited(_))
+    }
+
+    pub fn problem(&self) -> Option<String> {
+        match &*self.stopped.borrow() {
+            StopProgress::Failed(error) | StopProgress::Exited(StopOutcome::Failed(error)) => {
+                Some(error.clone())
+            }
+            _ => None,
+        }
+    }
+
+    pub async fn drain(&self) -> Result<StopOutcome> {
         let mut stopped = self.stopped.clone();
-        let _ = self.sender.send(CommandToWorker::Drain).await;
-        stopped
-            .wait_for(|result| result.is_some())
+        // 撤路由后启动排空时钟；不让已满调用队列推迟该时钟。
+        self.drain.send_if_modified(|deadline| {
+            if deadline.is_some() {
+                return false;
+            }
+            *deadline = Some(Instant::now() + DRAIN_LIMIT);
+            true
+        });
+        let progress = stopped
+            .wait_for(|status| !matches!(status, StopProgress::Running))
             .await
-            .context("worker supervisor vanished")?
-            .as_ref()
-            .expect("completed worker")
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        Ok(())
+            .context("worker supervisor vanished without confirming exit")?;
+        match &*progress {
+            StopProgress::Exited(StopOutcome::Failed(error)) | StopProgress::Failed(error) => {
+                bail!("{error}")
+            }
+            StopProgress::Exited(outcome) => Ok(outcome.clone()),
+            StopProgress::Running => unreachable!(),
+        }
+    }
+
+    pub async fn wait_for_exit(&self) -> Result<StopOutcome> {
+        let mut stopped = self.stopped.clone();
+        let progress = stopped
+            .wait_for(|status| matches!(status, StopProgress::Exited(_)))
+            .await
+            .context("worker supervisor vanished without confirming exit")?;
+        match &*progress {
+            StopProgress::Exited(outcome) => Ok(outcome.clone()),
+            _ => unreachable!(),
+        }
+    }
+
+    pub async fn force_stop(&self) -> Result<StopOutcome> {
+        self.force
+            .send_modify(|request| *request = request.wrapping_add(1));
+        timeout(EXIT_LIMIT, self.wait_for_exit())
+            .await
+            .context("forced stop has not confirmed worker exit")?
     }
 }
 
@@ -251,45 +345,129 @@ struct Actor {
 }
 
 impl Actor {
-    async fn run(mut self) -> Result<()> {
-        let result = self.dispatch().await;
-        if let Err(error) = &result {
-            self.log
-                .warn(format!("{} worker stopped: {error:#}", self.source));
-            if let Err(error) = self.child.kill().await {
-                self.log.error(format!(
-                    "{} cleanup could not confirm exit: {error}",
-                    self.source
-                ));
-            }
-        }
+    async fn run(
+        mut self,
+        mut force: watch::Receiver<u64>,
+        draining: watch::Receiver<Option<Instant>>,
+        progress: &watch::Sender<StopProgress>,
+        alive: &AtomicBool,
+    ) -> Option<StopOutcome> {
+        // 独立信号可抢占排空、写入及钩子等待；只操作本 Actor 所拥有的子进程。
+        let result = tokio::select! {
+            biased;
+            _ = force.changed() => None,
+            result = self.dispatch(draining) => Some(result),
+        };
+        alive.store(false, Ordering::Release);
         for (_, pending) in std::mem::take(&mut self.pending) {
             let _ = pending.reply.send(Err(InvokeError::Unknown));
         }
         // 队列里未写给 Worker 的调用确定没有执行。
         self.commands.close();
-        while let Ok(command) = self.commands.try_recv() {
-            if let CommandToWorker::Call { reply, .. } = command {
-                let _ = reply.send(Err(InvokeError::Unavailable));
+        while let Ok(CommandToWorker { reply, .. }) = self.commands.try_recv() {
+            let _ = reply.send(Err(InvokeError::Unavailable));
+        }
+        let mut wants_force = result.is_none();
+        let mut error = match result {
+            Some(Ok(())) => return Some(StopOutcome::Graceful),
+            Some(Err(error)) => format!("{error:#}"),
+            None => "forced stop was requested".into(),
+        };
+        loop {
+            if wants_force {
+                match self.child.start_kill() {
+                    Ok(()) => match timeout(EXIT_LIMIT, self.child.wait()).await {
+                        Ok(Ok(_)) => {
+                            self.log
+                                .warn(format!("{} forced stop confirmed", self.source));
+                            return Some(StopOutcome::Forced);
+                        }
+                        Ok(Err(failure)) => {
+                            error = format!("forced stop could not confirm exit: {failure}")
+                        }
+                        Err(_) => error = "forced stop timed out waiting for exit".into(),
+                    },
+                    Err(failure) => error = format!("could not terminate worker: {failure}"),
+                }
+            }
+            if self.child.try_wait().is_ok_and(|status| status.is_some()) {
+                return Some(StopOutcome::Failed(error));
+            }
+            self.log
+                .warn(format!("{} stopping not confirmed: {error}", self.source));
+            let _ = progress.send(StopProgress::Failed(error.clone()));
+            match tokio::select! {
+                request = force.changed() => Some(request),
+                status = self.child.wait() => {
+                    if status.is_ok() { return Some(StopOutcome::Failed(error)); }
+                    // 保留所有权，等待后续强停；不把 IO 错误当成进程已退出。
+                    Some(force.changed().await)
+                }
+            } {
+                Some(Ok(())) => wants_force = true,
+                _ => {
+                    // 所有控制句柄均已销毁时只做有界兜底回收。
+                    return if timeout(EXIT_LIMIT, self.child.kill())
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                    {
+                        Some(StopOutcome::Forced)
+                    } else {
+                        // Child 仍保留 kill_on_drop，但未观察到退出，不能清除持久守卫。
+                        None
+                    };
+                }
             }
         }
-        result
     }
 
-    async fn dispatch(&mut self) -> Result<()> {
+    async fn wait_for_shutdown(&mut self) -> Result<()> {
+        let mut failure = None;
+        // 即使 wait 先返回也读取尾帧，避免短生命周期被误报为钩子成功。
+        let (status, ()) = tokio::try_join!(
+            async { Ok::<_, anyhow::Error>(self.child.wait().await?) },
+            async {
+                while let Some(frame) = self.frames.recv().await {
+                    if let WorkerFrame::ShutdownFailed { message } = frame? {
+                        failure = Some(message);
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+        )?;
+        if let Some(message) = failure {
+            bail!("worker on_stop failed: {message}");
+        }
+        ensure!(status.success(), "worker shutdown exited with {status}");
+        Ok(())
+    }
+
+    async fn dispatch(&mut self, mut draining: watch::Receiver<Option<Instant>>) -> Result<()> {
         let mut sequence: u64 = 0;
         let mut drain_until = None;
+        let mut queue_empty = false;
         loop {
-            if drain_until.is_some() && self.pending.is_empty() {
+            if drain_until.is_none() {
+                drain_until = *draining.borrow_and_update();
+            }
+            if let Some(deadline) = drain_until {
+                self.commands.close();
+                ensure!(
+                    Instant::now() < deadline,
+                    "in-flight worker calls exceeded drain limit; result unknown"
+                );
+            }
+            if drain_until.is_some() && queue_empty && self.pending.is_empty() {
                 timeout(
                     WRITE_LIMIT,
                     write_frame(&mut self.writer, &HostFrame::Shutdown),
                 )
-                .await??;
-                let status = timeout(EXIT_LIMIT, self.child.wait())
+                .await
+                .context("sending worker shutdown timed out")?
+                .context("send worker shutdown")?;
+                timeout(EXIT_LIMIT, self.wait_for_shutdown())
                     .await
-                    .context("worker shutdown timed out")??;
-                ensure!(status.success(), "worker shutdown exited with {status}");
+                    .context("worker shutdown/on_stop timed out")??;
                 self.log.debug(format!("{} worker drained", self.source));
                 return Ok(());
             }
@@ -301,8 +479,9 @@ impl Actor {
                         self.log.warn(format!("{} discarded mismatched or duplicate worker reply", self.source));
                     }
                 }
-                command = self.commands.recv(), if drain_until.is_none() => match command {
-                    Some(CommandToWorker::Call { request_id, action, input, reply }) => {
+                _ = draining.changed(), if drain_until.is_none() => (),
+                command = self.commands.recv(), if !queue_empty => match command {
+                    Some(CommandToWorker { request_id, action, input, reply }) => {
                         if reply.is_closed() { continue; }
                         if self.pending.len() >= MAX_ACTIVE_CALLS {
                             let _ = reply.send(Err(InvokeError::Busy));
@@ -318,7 +497,10 @@ impl Actor {
                         self.pending.insert(sequence, Pending {request_id, reply});
                         timeout(WRITE_LIMIT, frame.write(&mut self.writer)).await.context("worker IPC write timed out")??;
                     }
-                    Some(CommandToWorker::Drain) | None => drain_until = Some(Instant::now() + DRAIN_LIMIT),
+                    None => {
+                        queue_empty = true;
+                        drain_until.get_or_insert_with(|| Instant::now() + DRAIN_LIMIT);
+                    },
                 },
                 () = wait_until(drain_until), if drain_until.is_some() => bail!("in-flight worker calls exceeded drain limit; result unknown"),
             }
@@ -349,7 +531,9 @@ fn resolve(pending: &mut BTreeMap<u64, Pending>, frame: WorkerFrame) -> bool {
             request_id,
             Err(InvokeError::Worker(code, message)),
         ),
-        WorkerFrame::Ready { .. } => return false,
+        WorkerFrame::Ready { .. }
+        | WorkerFrame::StartupFailed { .. }
+        | WorkerFrame::ShutdownFailed { .. } => return false,
     };
     if pending
         .get(&sequence)

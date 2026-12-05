@@ -1,4 +1,4 @@
-mod archive;
+use gsm_release_package as archive;
 mod install;
 mod platform;
 mod state;

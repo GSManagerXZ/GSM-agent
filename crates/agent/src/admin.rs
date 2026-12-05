@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
@@ -173,14 +174,23 @@ pub async fn serve(
     log: gsm_runtime_log::Log,
 ) -> Result<StopAcknowledgement> {
     let mut next_warning = Instant::now();
+    let mut changes = JoinSet::new();
     loop {
         let mut warning = None;
+        while let Some(result) = changes.try_join_next() {
+            if let Err(error) = result
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+            {
+                warning = Some(format!("{error:#}"));
+            }
+        }
         match fs::read_dir(&dir) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(error.into()),
             Err(error) => warning = Some(error.to_string()),
             Ok(entries) => {
                 for entry in entries {
-                    match handle_entry(&dir, &runtime, entry).await {
+                    match handle_entry(&dir, &runtime, entry, &mut changes) {
                         Ok(Some(stop)) => return Ok(stop),
                         Ok(None) => (),
                         Err(error) => warning = Some(format!("{error:#}")),
@@ -200,10 +210,11 @@ pub async fn serve(
     }
 }
 
-async fn handle_entry(
+fn handle_entry(
     dir: &Path,
-    runtime: &Runtime,
+    runtime: &Arc<Runtime>,
     entry: std::io::Result<fs::DirEntry>,
+    changes: &mut JoinSet<Result<()>>,
 ) -> Result<Option<StopAcknowledgement>> {
     let item = entry?;
     let name = item.file_name();
@@ -226,22 +237,45 @@ async fn handle_entry(
     let result = match request {
         Ok(Request::Status) => serde_json::to_value(runtime.status()).map_err(Into::into),
         Ok(Request::Snapshot) => serde_json::to_value(runtime.snapshot()).map_err(Into::into),
-        Ok(Request::Change { change }) => match runtime.change(change).await {
-            Ok(status) => serde_json::to_value(status).map_err(Into::into),
-            Err(error) => Err(error),
-        },
+        Ok(Request::Change { change }) => {
+            // 给独立强停请求保留入口，即使普通修改正在等待 Worker 清理。
+            let limit = if matches!(change, Change::ForceStop { .. }) {
+                80
+            } else {
+                64
+            };
+            if changes.len() >= limit {
+                Err(anyhow::anyhow!(
+                    "local plugin management queue is full; operation not executed"
+                ))
+            } else {
+                let runtime = runtime.clone();
+                changes.spawn(async move {
+                    let result = runtime
+                        .change(change)
+                        .await
+                        .and_then(|status| Ok(serde_json::to_value(status)?));
+                    write_result(&reply_file, result)
+                });
+                return Ok(None);
+            }
+        }
         Ok(Request::Stop) => {
             write_json(&reply_file, &Reply::Success(Value::Null))?;
             return Ok(Some(StopAcknowledgement(reply_file)));
         }
         Err(error) => Err(error),
     };
+    write_result(&reply_file, result)?;
+    Ok(None)
+}
+
+fn write_result(path: &Path, result: Result<Value>) -> Result<()> {
     let reply = match result {
         Ok(value) => Reply::Success(value),
         Err(error) => Reply::Failed(format!("{error:#}")),
     };
-    write_json(&reply_file, &reply)?;
-    Ok(None)
+    write_json(path, &reply)
 }
 
 pub struct StopAcknowledgement(PathBuf);

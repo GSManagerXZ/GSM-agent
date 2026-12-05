@@ -152,6 +152,21 @@ fn discovers_by_contents_and_reports_invalid_candidates() -> Result<()> {
     assert_eq!(result.packages[0].path(), path);
     assert_eq!(result.rejected.len(), 1);
     assert!(result.rejected[0].0.ends_with("foreign"));
+    let all = discover_all(temp.path())?;
+    assert_eq!(all.packages.len(), 2);
+    assert!(all.rejected.is_empty());
+    let foreign = all
+        .packages
+        .iter()
+        .find(|p| p.path().ends_with("foreign"))
+        .unwrap();
+    assert_eq!(foreign.plugin_manifest("demo.sample")?.os, opposite.os());
+    assert!(foreign.stage_plugin_for("demo.sample", OS, ARCH).is_err());
+    assert!(
+        foreign
+            .stage_plugin_for("demo.sample", opposite.os(), ARCH)
+            .is_ok()
+    );
     Ok(())
 }
 
@@ -197,6 +212,53 @@ fn verifies_selected_sha_and_plugin_package_digest() -> Result<()> {
 }
 
 #[test]
+fn metadata_requires_a_valid_inner_digest_and_matching_optional_mirror() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("bundle");
+    for format in [Format::Zip, Format::TarGz] {
+        let mut data = fixture(format);
+        let mut manifest: Manifest = serde_json::from_slice(&data.payload[2].1)?;
+        manifest.description = Some("sample description".into());
+        manifest.default_enabled = Some(false);
+        data.payload[2].1 = serde_json::to_vec_pretty(&manifest)?;
+        let component = &mut data.manifest["components"][1];
+        component["pluginManifest"] = serde_json::to_value(&manifest)?;
+        component["files"][1]["sha256"] = json!(sha(&data.payload[2].1));
+        component["packageDigest"] = json!(plugin_digest(&manifest, &sha(WORKER))?);
+        bundle(&path, format, &data)?;
+        let package = Package::open(&path)?;
+        let metadata = package.plugin_manifest("demo.sample")?;
+        assert_eq!(metadata.description.as_deref(), Some("sample description"));
+        assert_eq!(metadata.default_enabled, Some(false));
+        assert!(package.plugin_manifest("gsm-agent").is_err());
+        assert!(
+            package
+                .stage_plugin_for("demo.sample", format.os(), ARCH)
+                .is_ok()
+        );
+        data.manifest["components"][1]["pluginManifest"]["description"] = json!("tampered");
+        bundle(&path, format, &data)?;
+        assert!(package.plugin_manifest("demo.sample").is_err());
+        let replacement = Package::open(&path)?;
+        assert!(
+            format!(
+                "{:#}",
+                replacement.plugin_manifest("demo.sample").unwrap_err()
+            )
+            .contains("镜像")
+        );
+        assert!(replacement.stage(&["demo.sample"]).is_err());
+        data.manifest["components"][1]["files"][1]["sha256"] = json!(sha(b"wrong inner"));
+        bundle(&path, format, &data)?;
+        let error = Package::open(&path)?
+            .plugin_manifest("demo.sample")
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("SHA-256"));
+    }
+    Ok(())
+}
+
+#[test]
 fn validates_inventory_and_component_roles_before_any_staging() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("bundle");
@@ -214,6 +276,11 @@ fn validates_inventory_and_component_roles_before_any_staging() -> Result<()> {
     assert!(Package::open_for(&path, "windows", ARCH).is_err());
     let mut data = fixture(Format::Zip);
     data.manifest["components"][1]["dependencies"][0]["ipcMajor"] = json!(2);
+    bundle(&path, Format::Zip, &data)?;
+    let package = Package::open_for(&path, "windows", ARCH)?;
+    assert!(package.plugin_manifest("demo.sample").is_err());
+    assert!(package.stage(&["demo.sample"]).is_err());
+    data.manifest["components"][1]["dependencies"][0]["ipcMajor"] = json!(0);
     bundle(&path, Format::Zip, &data)?;
     assert!(Package::open_for(&path, "windows", ARCH).is_err());
     Ok(())
@@ -312,10 +379,7 @@ fn tar_allows_regular_entries_but_rejects_link_types() -> Result<()> {
 
 #[test]
 fn open_existing_r1_archives_when_available() -> Result<()> {
-    let dist = Path::new(file!())
-        .parent()
-        .unwrap()
-        .join("../../../dist/r1");
+    let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/r1");
     for format in [Format::Zip, Format::TarGz] {
         let os = format.os();
         let ext = if format == Format::Zip {

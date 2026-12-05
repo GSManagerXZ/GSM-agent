@@ -22,6 +22,7 @@ const CSS: &str = include_str!("../web/style.css");
 const JS: &str = include_str!("../web/app.js");
 const NODES_JS: &str = include_str!("../web/nodes.js");
 const SCHEMA: &str = include_str!("../web/schema.js");
+const PLUGIN_MANAGEMENT_JS: &str = include_str!("../web/plugin-management.js");
 
 pub fn router(nodes: Nodes, host: String) -> Router {
     Router::new()
@@ -54,6 +55,15 @@ pub fn router(nodes: Nodes, host: String) -> Router {
                 (
                     [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
                     SCHEMA,
+                )
+            }),
+        )
+        .route(
+            "/plugin-management.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    PLUGIN_MANAGEMENT_JS,
                 )
             }),
         )

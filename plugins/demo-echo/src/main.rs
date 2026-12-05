@@ -1,12 +1,11 @@
 mod action;
 
-use gsm_plugin_sdk::{CallError, serve};
+use gsm_plugin_sdk::{CallError, Hooks, serve_with_hooks};
 use std::time::Duration;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    eprintln!("INFO echo worker starting");
-    serve(
+    serve_with_hooks(
         "demo.echo",
         env!("CARGO_PKG_VERSION"),
         vec![action::schema()],
@@ -20,6 +19,15 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(output)
         },
+        Hooks::default()
+            .on_start(|| async {
+                eprintln!("INFO echo worker on_start completed");
+                Ok(())
+            })
+            .on_stop(|| async {
+                eprintln!("INFO echo worker on_stop completed");
+                Ok(())
+            }),
     )
     .await
 }

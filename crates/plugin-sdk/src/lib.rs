@@ -62,6 +62,13 @@ pub enum WorkerFrame {
         code: CallCode,
         message: String,
     },
+    // 只在钩子失败时发送；旧宿主仍会观测到启动或退出失败。
+    StartupFailed {
+        message: String,
+    },
+    ShutdownFailed {
+        message: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -163,6 +170,52 @@ where
     F: Fn(Call) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = std::result::Result<Object, CallError>> + Send + 'static,
 {
+    serve_with_hooks(plugin_id, version, actions, handler, Hooks::default()).await
+}
+
+type HookFuture = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+type Hook = Box<dyn FnOnce() -> HookFuture + Send>;
+
+/// 同一 Worker 代次的可选异步生命周期钩子。普通动作处理器可以通过 `Arc` 与钩子共享代次资源。
+#[derive(Default)]
+pub struct Hooks {
+    start: Option<Hook>,
+    stop: Option<Hook>,
+}
+
+impl Hooks {
+    /// 有效 Hello 后、Ready 前运行一次。返回错误时不会发布能力；部分初始化由插件自行回滚。
+    pub fn on_start<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.start = Some(Box::new(move || Box::pin(hook())));
+        self
+    }
+
+    /// 收到正常 Shutdown 后运行一次。IPC 突然断开或宿主强停时不保证运行。
+    pub fn on_stop<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.stop = Some(Box::new(move || Box::pin(hook())));
+        self
+    }
+}
+
+pub async fn serve_with_hooks<F, Fut>(
+    plugin_id: &str,
+    version: &str,
+    actions: Vec<Action>,
+    handler: F,
+    hooks: Hooks,
+) -> Result<()>
+where
+    F: Fn(Call) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = std::result::Result<Object, CallError>> + Send + 'static,
+{
     // 专用线程不依赖 Tokio 的 stdin 阻塞任务结束；宿主断开时控制通道自然关闭。
     let (incoming, receiver) = tokio::sync::mpsc::channel(MAX_ACTIVE_CALLS);
     std::thread::spawn(move || read_stdin(incoming));
@@ -173,6 +226,7 @@ where
         version,
         actions,
         handler,
+        hooks,
     )
     .await
 }
@@ -216,6 +270,7 @@ async fn serve_frames<W, F, Fut>(
     version: &str,
     actions: Vec<Action>,
     handler: F,
+    hooks: Hooks,
 ) -> Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -227,6 +282,18 @@ where
             ipc_major: IPC_MAJOR,
         }) => (),
         _ => bail!("missing or incompatible host hello"),
+    }
+    if let Some(start) = hooks.start
+        && let Err(error) = start().await
+    {
+        let _ = write_frame(
+            &mut writer,
+            &WorkerFrame::StartupFailed {
+                message: hook_error(&error),
+            },
+        )
+        .await;
+        return Err(error.context("plugin on_start failed"));
     }
     write_frame(
         &mut writer,
@@ -240,7 +307,7 @@ where
     .await?;
     let handler = Arc::new(handler);
     let mut tasks = JoinSet::new();
-    loop {
+    let shutdown = loop {
         tokio::select! {
             incoming = reader.recv() => match incoming.transpose()? {
                 Some(HostFrame::Call {sequence, request_id, action, input}) => {
@@ -256,7 +323,8 @@ where
                         });
                     }
                 }
-                Some(HostFrame::Shutdown) | None => break,
+                Some(HostFrame::Shutdown) => break true,
+                None => break false,
                 Some(HostFrame::Hello { .. }) => bail!("unexpected hello after ready"),
             },
             done = tasks.join_next(), if !tasks.is_empty() => {
@@ -264,16 +332,35 @@ where
                 encode_reply(frame)?.write(&mut writer).await?;
             }
         }
-    }
+    };
     tasks.shutdown().await;
+    if shutdown
+        && let Some(stop) = hooks.stop
+        && let Err(error) = stop().await
+    {
+        let _ = write_frame(
+            &mut writer,
+            &WorkerFrame::ShutdownFailed {
+                message: hook_error(&error),
+            },
+        )
+        .await;
+        return Err(error.context("plugin on_stop failed"));
+    }
     Ok(())
+}
+
+fn hook_error(error: &anyhow::Error) -> String {
+    format!("{error:#}").chars().take(2048).collect()
 }
 
 fn encode_reply(frame: WorkerFrame) -> Result<EncodedFrame> {
     match EncodedFrame::new(&frame) {
         Ok(encoded) => Ok(encoded),
         Err(error) => match frame {
-            WorkerFrame::Ready { .. } => Err(error),
+            WorkerFrame::Ready { .. }
+            | WorkerFrame::StartupFailed { .. }
+            | WorkerFrame::ShutdownFailed { .. } => Err(error),
             WorkerFrame::Result {
                 sequence,
                 request_id,
@@ -296,6 +383,136 @@ fn encode_reply(frame: WorkerFrame) -> Result<EncodedFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hooks_run_once_after_valid_hello_and_before_ready_and_stop() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let state = Arc::new(AtomicUsize::new(0));
+        let (start, stop, handler) = (state.clone(), state.clone(), state.clone());
+        let hooks = Hooks::default()
+            .on_start(move || async move {
+                assert_eq!(start.fetch_add(1, SeqCst), 0);
+                Ok(())
+            })
+            .on_stop(move || async move {
+                assert_eq!(stop.fetch_add(1, SeqCst), 2);
+                Ok(())
+            });
+        let (host, reader) = tokio::sync::mpsc::channel(4);
+        let (writer, mut replies) = tokio::io::duplex(1024);
+        let serving = tokio::spawn(serve_frames(
+            reader,
+            writer,
+            "demo",
+            "1.0.0",
+            vec![],
+            move |_| {
+                let handler = handler.clone();
+                async move {
+                    assert_eq!(handler.fetch_add(1, SeqCst), 1);
+                    Ok(Object::new())
+                }
+            },
+            hooks,
+        ));
+        host.send(Ok(HostFrame::Hello {
+            ipc_major: IPC_MAJOR,
+        }))
+        .await?;
+        assert!(matches!(
+            read_frame(&mut replies).await?,
+            Some(WorkerFrame::Ready { .. })
+        ));
+        assert_eq!(state.load(SeqCst), 1);
+        host.send(Ok(HostFrame::Call {
+            sequence: 1,
+            request_id: "before-stop".into(),
+            action: "x".into(),
+            input: Object::new(),
+        }))
+        .await?;
+        assert!(matches!(
+            read_frame(&mut replies).await?,
+            Some(WorkerFrame::Result { sequence: 1, .. })
+        ));
+        host.send(Ok(HostFrame::Shutdown)).await?;
+        serving.await??;
+        assert_eq!(state.load(SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hook_errors_do_not_publish_ready_or_claim_normal_shutdown() -> Result<()> {
+        for start_failure in [true, false] {
+            let hooks = Hooks::default()
+                .on_start(move || async move {
+                    if start_failure {
+                        bail!("start fixture failure");
+                    }
+                    Ok(())
+                })
+                .on_stop(move || async move { bail!("stop fixture failure") });
+            let (host, reader) = tokio::sync::mpsc::channel(4);
+            let (writer, mut replies) = tokio::io::duplex(1024);
+            let serving = tokio::spawn(serve_frames(
+                reader,
+                writer,
+                "demo",
+                "1.0.0",
+                vec![],
+                |_| async { Ok(Object::new()) },
+                hooks,
+            ));
+            host.send(Ok(HostFrame::Hello {
+                ipc_major: IPC_MAJOR,
+            }))
+            .await?;
+            if start_failure {
+                assert!(
+                    matches!(read_frame(&mut replies).await?, Some(WorkerFrame::StartupFailed { message }) if message == "start fixture failure")
+                );
+            } else {
+                assert!(matches!(
+                    read_frame(&mut replies).await?,
+                    Some(WorkerFrame::Ready { .. })
+                ));
+                host.send(Ok(HostFrame::Shutdown)).await?;
+                assert!(
+                    matches!(read_frame(&mut replies).await?, Some(WorkerFrame::ShutdownFailed { message }) if message == "stop fixture failure")
+                );
+            }
+            assert!(serving.await?.is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_hello_does_not_run_start_hook() -> Result<()> {
+        let (host, reader) = tokio::sync::mpsc::channel(1);
+        let (writer, mut replies) = tokio::io::duplex(1024);
+        host.send(Ok(HostFrame::Hello {
+            ipc_major: IPC_MAJOR + 1,
+        }))
+        .await?;
+        let hooks = Hooks::default().on_start(|| async {
+            panic!("startup should not run");
+        });
+        assert!(
+            serve_frames(
+                reader,
+                writer,
+                "demo",
+                "1.0.0",
+                vec![],
+                |_| async { Ok(Object::new()) },
+                hooks
+            )
+            .await
+            .is_err()
+        );
+        assert!(read_frame::<_, WorkerFrame>(&mut replies).await?.is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn rejects_encoded_oversize_and_preserves_response_identity() -> Result<()> {

@@ -719,14 +719,16 @@ dependencies = [
 
 [[package]]
 name = "gsm-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
  "fs2",
  "gsm-node-api",
+ "gsm-plugin-manifest",
  "gsm-plugin-sdk",
+ "gsm-release-package",
  "gsm-runtime-log",
  "hex",
  "libc",
@@ -794,6 +796,8 @@ dependencies = [
  "ctrlc",
  "flate2",
  "fs2",
+ "gsm-plugin-manifest",
+ "gsm-release-package",
  "gsm-runtime-log",
  "libc",
  "serde",
@@ -839,6 +843,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gsm-plugin-manifest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "semver",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "gsm-plugin-sdk"
 version = "0.1.0"
 dependencies = [
@@ -846,6 +861,21 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "gsm-release-package"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "gsm-plugin-manifest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]
@@ -863,17 +893,16 @@ name = "gsm-setup"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "flate2",
  "fs2",
+ "gsm-plugin-manifest",
+ "gsm-release-package",
  "http",
  "libc",
  "serde",
  "serde_json",
  "sha2",
- "tar",
  "tempfile",
  "windows-sys 0.61.2",
- "zip",
 ]
 
 [[package]]

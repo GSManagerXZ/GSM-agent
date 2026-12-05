@@ -94,7 +94,7 @@ fn build_menu(workspace: &session::Workspace) -> Result<()> {
         Some("2") => {
             let plugins = release::available(&workspace.root)?;
             if plugins.is_empty() {
-                println!("构建清单没有插件。");
+                println!("当前平台没有可选插件。");
                 return Ok(());
             }
             for (i, plugin) in plugins.iter().enumerate() {

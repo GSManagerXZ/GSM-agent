@@ -5,6 +5,7 @@
 | 阶段和用途 | 调用方向 | 协议与行为 |
 | --- | --- | --- |
 | R1 节点和插件 | 面板后端或临时客户端 → Agent | 原生 gRPC + Protobuf。`NodeService/GetNodeInfo`、`NodeService/ListCapabilities`、`PluginService/Invoke`，三个方法都是单次请求、单次响应 |
+| 插件生命周期（API 1.1） | 面板后端或临时客户端 → Agent | `PluginManagementService` 的一元 gRPC 方法；仅交换节点本地离线包的元数据、摘要、管理请求和回执 |
 | R3 原生、R5 容器终端 | 面板后端或临时客户端 ↔ Agent | `TerminalService/Attach` 双向 gRPC 流：向节点发送输入字节和窗口尺寸，节点返回输出、实际 resize 结果和退出事件。`LogService/FollowLogs` 用服务端流，只订阅输出 |
 | R4 文件管理与传输控制 | 面板后端或临时客户端 → Agent 文件插件 | 列目录、建目录、改名等作为插件动作；`FileTransferService/CreateTransfer`、`GetTransferStatus` 只交换传输任务、地址和状态 |
 | R4 文件内容 | 浏览器或其他下载/上传客户端 ↔ 节点文件插件 | 标准 HTTPS：下载 `GET`，上传 `PUT`。默认直达节点，不经面板转发字节，也不提供另一套 gRPC 文件上传/下载流 |
@@ -19,6 +20,22 @@
 
 对外包名为 `gsm.agent.v1`。客户端与宿主使用同一份 `.proto` 生成绑定；调试工具可随包携带描述符，不要求用户启用服务端反射。v1 不复用已删字段号、不改变现有方法的流方向，删除字段时保留其编号和名称；破坏性变更另起主版本。Agent ↔ 本机插件 Worker 的版本化 IPC 独立于节点网络协议，Rutis 不暴露为第二个网络 API。
 
+<a id="plugin-management"></a>
+
+## 插件管理（API 1.1）
+
+与原方法共用监听器、HTTP/2 传输和 Bearer 验证；空节点也提供管理方法。旧客户端还可用原有方法，旧节点对新方法返回 `UNIMPLEMENTED`。
+
+| 方法 | 请求与结果 |
+| --- | --- |
+| `ListPlugins` | 返回节点 `boot_id`、Agent 版本、目标平台、已安装状态、离线候选及不可选原因。`ListCapabilities` 仍只返回可调用的插件能力 |
+| `InstallPlugin` | 按 `plugin_id` 与列表返回的 `archive_sha256`、`package_digest` 选中一个插件。安装时重新核对摘要及兼容性，不会下载、接收路径或附带安装其余组件 |
+| `SetPluginEnabled` | `enabled` 必须明确指定。禁用后不再接收请求且下次不启动；启用需通过兼容性、依赖及就绪检查 |
+| `ForceStopPlugin` | 明确指定 `plugin_id`、`generation`、列表返回的 `boot_id`，不允许旧节点启动标识或旧代次误停新 Worker |
+| `UninstallPlugin` | 依赖检查成功后先禁用，确认进程退出后移除载荷。停止或删除失败时，可以查到禁用状态和卸载进度 |
+
+管理写请求均携带 `request_id`。RPC 报文无效、未认证和强停请求的 `boot_id` 已过期分别返回对应的 gRPC 错误；已处理的管理请求返回 `PluginMutationReply`，必须检查 `applied`，不能只看 gRPC `OK`。`problem` 提供失败原因代码、说明和适用时的依赖 ID、要求与实际版本。部分完成的操作也如实返回当前 `installed`，完全卸载后该项不再存在。只读列表可重试；写请求断线后不自动重发，先刷新真实状态，`request_id` 不提供去重保证。
+
 ## 现在定边界，以后做业务
 
 **终端和日志。** 网页终端 → 面板后端（或调试工具的本地连接层）用 WebSocket；该后端 → Agent 用原生 gRPC，浏览器不持有节点管理令牌。节点的流绑定实例 ID 和运行代次，日志/终端输出可按序号从上次位置订阅，历史已轮转要报告缺口。关闭标签页或取消流只取消订阅，不停止 Runner、容器或游戏。未确认的终端输入不自动补发。启停等控制调用与长流可使用同一监听端口上的独立 HTTP/2 连接；无需用户再开放一个端口。
@@ -29,4 +46,4 @@
 
 **验收归属。** R1 用真实 Windows/Linux Agent 和临时客户端验证三个 RPC、鉴权错误、空能力表、插件热更后的调用与断线结果，当前实施与验收以[唯一开发文档](../development.md)为准。R3 验证终端输入、resize、断线接回原运行代次；R4 从真实浏览器上传和下载，比对文件内容并确认面板没有转发正文，同时测浏览器不可达时的提示。协议文件能编译不代表以上运行测试已通过。
 
-**本次契约校验（2026-12-05）。** Windows 本机与 Linux 测试机 `192.168.10.66` 使用 `protoc 36.2` 编译同一份定义（`--fatal_warnings --include_imports --descriptor_set_out`），描述符 SHA-256 均为 `da98c53ae63d50c5a8190efb9cdd6e9d940df0ba3b29e42d3abdd017ab1eec77`。核对了三个 R1 一元方法和四个后续方法的签名，确认没有用 gRPC 上传或下载文件字节的方法。测试临时文件已清理；未启动 Agent，未进行网络、终端或文件传输验收。
+**R1 历史契约校验（2026-12-05，不含后增的插件管理接口）。** Windows 本机与 Linux 测试机 `192.168.10.66` 使用 `protoc 36.2` 编译同一份定义（`--fatal_warnings --include_imports --descriptor_set_out`），描述符 SHA-256 均为 `da98c53ae63d50c5a8190efb9cdd6e9d940df0ba3b29e42d3abdd017ab1eec77`。核对了三个 R1 一元方法和四个后续方法的签名，确认没有用 gRPC 上传或下载文件字节的方法。测试临时文件已清理；未启动 Agent，未进行网络、终端或文件传输验收。

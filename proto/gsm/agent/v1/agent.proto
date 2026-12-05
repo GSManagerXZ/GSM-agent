@@ -48,6 +48,98 @@ message InvokeReply {
   google.protobuf.Struct output = 4;
 }
 
+// 管理接口在空节点上也可用；候选由节点本地发现，不接受上传或路径。
+service PluginManagementService {
+  rpc ListPlugins(google.protobuf.Empty) returns (PluginInventory);
+  rpc InstallPlugin(InstallPluginRequest) returns (PluginMutationReply);
+  rpc SetPluginEnabled(SetPluginEnabledRequest) returns (PluginMutationReply);
+  rpc ForceStopPlugin(ForceStopPluginRequest) returns (PluginMutationReply);
+  rpc UninstallPlugin(UninstallPluginRequest) returns (PluginMutationReply);
+}
+
+message PluginTarget { string os = 1; string arch = 2; }
+message PluginDependency { string plugin_id = 1; optional string version_requirement = 2; }
+message PluginMetadata {
+  string plugin_id = 1;
+  string version = 2;
+  string name = 3;
+  string description = 4;
+  PluginTarget package_target = 5;
+  repeated PluginTarget supported_targets = 6;
+  repeated PluginDependency dependencies = 7;
+  optional string agent_version_requirement = 8;
+  uint32 ipc_major = 9;
+  bool default_enabled = 10;
+}
+enum PluginProblemCode {
+  PLUGIN_PROBLEM_CODE_UNSPECIFIED = 0;
+  PLUGIN_PROBLEM_CODE_PLATFORM_MISMATCH = 1;
+  PLUGIN_PROBLEM_CODE_MISSING_PLATFORM_BUILD = 2;
+  PLUGIN_PROBLEM_CODE_AGENT_VERSION_MISMATCH = 3;
+  PLUGIN_PROBLEM_CODE_IPC_MISMATCH = 4;
+  PLUGIN_PROBLEM_CODE_INVALID_PACKAGE = 5;
+  PLUGIN_PROBLEM_CODE_DEPENDENCY = 6;
+  PLUGIN_PROBLEM_CODE_CANDIDATE_CHANGED = 7;
+  PLUGIN_PROBLEM_CODE_LIFECYCLE_FAILURE = 8;
+  PLUGIN_PROBLEM_CODE_CATALOG_UNAVAILABLE = 9;
+}
+message PluginProblem {
+  PluginProblemCode code = 1;
+  string message = 2;
+  repeated string related_plugin_ids = 3;
+  optional string required = 4;
+  optional string actual = 5;
+}
+message InstalledPlugin {
+  PluginMetadata metadata = 1;
+  string package_digest = 2;
+  bool enabled = 3;
+  optional uint64 generation = 4;
+  repeated uint64 stopping_generations = 5;
+  bool uninstall_pending = 6;
+  PluginProblem problem = 7;
+  optional uint64 worker_generation = 8;
+}
+message PluginCandidate {
+  PluginMetadata metadata = 1;
+  string archive_sha256 = 2;
+  string package_digest = 3;
+  bool selectable = 4;
+  PluginProblem problem = 5;
+}
+message PluginInventory {
+  string boot_id = 1;
+  string agent_version = 2;
+  PluginTarget node_target = 3;
+  repeated InstalledPlugin installed = 4;
+  repeated PluginCandidate candidates = 5;
+  repeated PluginProblem catalog_problems = 6;
+}
+message InstallPluginRequest {
+  string request_id = 1;
+  string plugin_id = 2;
+  string archive_sha256 = 3;
+  string package_digest = 4;
+}
+message SetPluginEnabledRequest {
+  string request_id = 1;
+  string plugin_id = 2;
+  optional bool enabled = 3;
+}
+message ForceStopPluginRequest {
+  string request_id = 1;
+  string plugin_id = 2;
+  uint64 generation = 3;
+  string boot_id = 4;
+}
+message UninstallPluginRequest { string request_id = 1; string plugin_id = 2; }
+message PluginMutationReply {
+  string request_id = 1;
+  bool applied = 2;
+  InstalledPlugin installed = 3;
+  PluginProblem problem = 4;
+}
+
 // R3 原生、R5 容器复用同一终端契约。这里定义传输，不代表已提供后端。
 service TerminalService {
   rpc Attach(stream TerminalRequest) returns (stream TerminalEvent);

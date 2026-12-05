@@ -49,6 +49,7 @@ impl Backend for BackendProbe {
                         }
                     }))),
                     output_schema: None,
+                    asynchronous: false,
                 }],
                 streaming_methods: vec![],
             }],
@@ -74,6 +75,7 @@ impl Backend for BackendProbe {
             plugin_version: "1.2.3".into(),
             generation: 19,
             output: request.input,
+            task: None,
         })
     }
 }

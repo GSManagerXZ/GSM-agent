@@ -20,6 +20,7 @@ use crate::{
             PluginManagementService, PluginManagementServiceServer,
         },
         plugin_service_server::{PluginService, PluginServiceServer},
+        task_service_server::{TaskService, TaskServiceServer},
     },
 };
 
@@ -32,6 +33,19 @@ pub trait Backend: Send + Sync + 'static {
     fn plugin_management(&self) -> Option<&dyn PluginManagement> {
         None
     }
+
+    fn task_management(&self) -> Option<&dyn TaskManagement> {
+        None
+    }
+}
+
+#[tonic::async_trait]
+pub trait TaskManagement: Send + Sync {
+    async fn get_task(&self, request: proto::GetTaskRequest) -> Result<proto::TaskStatus, Status>;
+    async fn cancel_task(
+        &self,
+        request: proto::CancelTaskRequest,
+    ) -> Result<proto::TaskStatus, Status>;
 }
 
 #[tonic::async_trait]
@@ -99,8 +113,16 @@ fn management_routes(backend: impl Backend, token_hash: [u8; 32]) -> Routes {
         Rpc(Arc::clone(&backend)),
         authenticate,
     ));
-    if backend.plugin_management().is_some() {
+    let routes = if backend.plugin_management().is_some() {
         routes.add_service(PluginManagementServiceServer::with_interceptor(
+            Rpc(Arc::clone(&backend)),
+            authenticate,
+        ))
+    } else {
+        routes
+    };
+    if backend.task_management().is_some() {
+        routes.add_service(TaskServiceServer::with_interceptor(
             Rpc(backend),
             authenticate,
         ))
@@ -151,7 +173,36 @@ impl<B: Backend> PluginService for Rpc<B> {
     }
 }
 
+#[tonic::async_trait]
+impl<B: Backend> TaskService for Rpc<B> {
+    async fn get_task(
+        &self,
+        request: Request<proto::GetTaskRequest>,
+    ) -> Result<Response<proto::TaskStatus>, Status> {
+        self.tasks()?
+            .get_task(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: Request<proto::CancelTaskRequest>,
+    ) -> Result<Response<proto::TaskStatus>, Status> {
+        self.tasks()?
+            .cancel_task(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+}
+
 impl<B: Backend> Rpc<B> {
+    fn tasks(&self) -> Result<&dyn TaskManagement, Status> {
+        self.0
+            .task_management()
+            .ok_or_else(|| Status::unimplemented("节点未提供任务管理"))
+    }
+
     fn management(&self) -> Result<&dyn PluginManagement, Status> {
         self.0
             .plugin_management()

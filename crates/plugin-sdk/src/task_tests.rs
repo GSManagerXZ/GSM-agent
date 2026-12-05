@@ -1,0 +1,129 @@
+use super::*;
+use serde_json::json;
+use tokio::time::{Duration, timeout};
+
+#[test]
+fn legacy_frames_default_and_omit_task_fields() -> Result<()> {
+    let hello = json!({"type":"hello", "ipcMajor": IPC_MAJOR});
+    let call = json!({"type":"call", "sequence":1, "requestId":"r", "action":"old", "input":{}});
+    let ready = json!({"type":"ready", "ipcMajor":IPC_MAJOR, "pluginId":"demo", "version":"1.0.0", "actions":[]});
+    for value in [hello, call] {
+        let frame: HostFrame = serde_json::from_value(value.clone())?;
+        assert_eq!(serde_json::to_value(frame)?, value);
+    }
+    let frame: WorkerFrame = serde_json::from_value(ready.clone())?;
+    assert_eq!(serde_json::to_value(frame)?, ready);
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_entry_rejects_unsupported_host_before_start_hook() -> Result<()> {
+    for task_protocol in [0, TASK_PROTOCOL + 1] {
+        let (host, reader) = tokio::sync::mpsc::channel(1);
+        let (writer, mut replies) = tokio::io::duplex(1024);
+        host.send(Ok(HostFrame::Hello {
+            ipc_major: IPC_MAJOR,
+            task_protocol,
+        }))
+        .await?;
+        let result = serve_frames(
+            reader,
+            writer,
+            "demo",
+            "1.0.0",
+            vec![],
+            Some(vec![]),
+            |_, _| async { Ok(Object::new()) },
+            Hooks::default().on_start(|| async { panic!("startup should not run") }),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(
+            matches!(read_frame(&mut replies).await?, Some(WorkerFrame::StartupFailed { message }) if message.contains("任务协议不兼容"))
+        );
+        assert!(read_frame::<_, WorkerFrame>(&mut replies).await?.is_none());
+    }
+    Ok(())
+}
+
+fn action(name: &str) -> Action {
+    Action {
+        name: name.into(),
+        input_schema: Object::new(),
+        output_schema: Object::new(),
+    }
+}
+
+fn snapshot() -> TaskSnapshot {
+    TaskSnapshot {
+        task_id: "t-1".into(),
+        plugin_id: "demo".into(),
+        action: "work".into(),
+        request_id: "r-1".into(),
+        state: TaskState::Queued,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        plugin_version: "1.0.0".into(),
+        generation: None,
+        output: None,
+        error: None,
+    }
+}
+
+#[tokio::test]
+async fn tasks_roundtrip_from_sync_handler_and_dispatch_with_task_id() -> Result<()> {
+    timeout(Duration::from_secs(5), async {
+        let (host, reader) = tokio::sync::mpsc::channel(8);
+        let (writer, mut replies) = tokio::io::duplex(1024);
+        let serving = tokio::spawn(serve_frames(
+            reader, writer, "demo", "1.0.0", vec![action("manage"), action("work")], Some(vec!["work".into()]),
+            |call, ctx| async move {
+                if call.action == "work" {
+                    assert_eq!(ctx.task_id.as_deref(), Some("t-1"));
+                } else {
+                    assert!(ctx.task_id.is_none());
+                    let submitted = ctx.tasks.submit("work", "r-1", call.input).await.unwrap();
+                    let (got, cancelled) = tokio::join!(ctx.tasks.get(&submitted.task_id), ctx.tasks.cancel(&submitted.task_id));
+                    assert_eq!(got.unwrap(), snapshot());
+                    assert_eq!(cancelled.unwrap_err().code, TaskErrorCode::FailedPrecondition);
+                }
+                Ok(Object::new())
+            },
+            Hooks::default(),
+        ));
+        host.send(Ok(HostFrame::Hello { ipc_major: IPC_MAJOR, task_protocol: TASK_PROTOCOL })).await?;
+        assert!(matches!(read_frame(&mut replies).await?, Some(WorkerFrame::Ready { async_actions, .. }) if async_actions == ["work"]));
+        let call = |sequence, action: &str, task_id: Option<String>| HostFrame::Call {
+            sequence, request_id: "outer".into(), action: action.into(), input: Object::new(), task_id,
+        };
+        host.send(Ok(call(7, "manage", None))).await?;
+        assert!(matches!(read_frame(&mut replies).await?, Some(WorkerFrame::TaskRequest { sequence: 1, request: TaskRequest::Submit { action, request_id, .. } }) if action == "work" && request_id == "r-1"));
+        host.send(Ok(HostFrame::TaskReply { sequence: 1, result: Ok(snapshot()) })).await?;
+        let mut by_request = Vec::new();
+        for expected_sequence in [2, 3] {
+            let Some(WorkerFrame::TaskRequest {sequence, request}) = read_frame(&mut replies).await? else { panic!("expected task request") };
+            assert_eq!(sequence, expected_sequence);
+            by_request.push((sequence, request));
+        }
+        // 先回送重复序号，再反序回送当前两个请求；错误不得完成 Get。
+        let bad = TaskError { code: TaskErrorCode::FailedPrecondition, message: "fixture".into() };
+        host.send(Ok(HostFrame::TaskReply { sequence: 1, result: Err(bad.clone()) })).await?;
+        for (sequence, request) in by_request.into_iter().rev() {
+            let result = match request {
+                TaskRequest::Get { task_id } => { assert_eq!(task_id, "t-1"); Ok(snapshot()) }
+                TaskRequest::Cancel { task_id } => { assert_eq!(task_id, "t-1"); Err(bad.clone()) }
+                _ => panic!("unexpected task request"),
+            };
+            host.send(Ok(HostFrame::TaskReply { sequence, result })).await?;
+        }
+        assert!(matches!(read_frame(&mut replies).await?, Some(WorkerFrame::Result { sequence: 7, .. })));
+        host.send(Ok(call(8, "work", None))).await?;
+        assert!(matches!(read_frame(&mut replies).await?, Some(WorkerFrame::Error { sequence: 8, code: CallCode::InvalidArgument, .. })));
+        host.send(Ok(call(9, "work", Some("t-1".into())))).await?;
+        assert!(matches!(read_frame(&mut replies).await?, Some(WorkerFrame::Result { sequence: 9, .. })));
+        host.send(Ok(HostFrame::Shutdown)).await?;
+        serving.await??;
+        Ok::<(), anyhow::Error>(())
+    }).await??;
+    Ok(())
+}

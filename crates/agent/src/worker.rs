@@ -1,8 +1,9 @@
 use crate::store::{Manifest, Store, valid_identifier};
+use crate::tasks::WorkerTasks;
 use anyhow::{Context, Result, bail, ensure};
 use gsm_plugin_sdk::{
-    Action, CallCode, EncodedFrame, HostFrame, IPC_MAJOR, MAX_ACTIVE_CALLS, Object, WorkerFrame,
-    read_frame, write_frame,
+    Action, CallCode, EncodedFrame, HostFrame, IPC_MAJOR, MAX_ACTIVE_CALLS, Object, TASK_PROTOCOL,
+    TaskError, TaskSnapshot, WorkerFrame, read_frame, write_frame,
 };
 use gsm_runtime_log::{Level, Log};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,16 +15,19 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
 const WRITE_LIMIT: Duration = Duration::from_secs(2);
 const DRAIN_LIMIT: Duration = Duration::from_secs(12);
 const EXIT_LIMIT: Duration = Duration::from_secs(3);
+const MAX_TASK_REQUESTS: usize = 16;
 
 #[derive(Clone)]
 pub struct Worker {
     pub actions: Arc<Vec<Action>>,
+    pub async_actions: Arc<BTreeSet<String>>,
     sender: mpsc::Sender<CommandToWorker>,
     alive: Arc<AtomicBool>,
     force: watch::Sender<u64>,
@@ -62,6 +66,7 @@ struct CommandToWorker {
     request_id: String,
     action: String,
     input: Object,
+    task_id: Option<String>,
     reply: oneshot::Sender<Reply>,
 }
 
@@ -72,6 +77,7 @@ impl Worker {
         generation: u64,
         log: Log,
         store: &Store,
+        tasks: WorkerTasks,
     ) -> Result<Self> {
         let source = format!("plugin={} generation={generation}", manifest.plugin_id);
         let dir = binary.parent().context("worker directory missing")?;
@@ -134,6 +140,7 @@ impl Worker {
                 &mut writer,
                 &HostFrame::Hello {
                     ipc_major: IPC_MAJOR,
+                    task_protocol: TASK_PROTOCOL,
                 },
             )
             .await?;
@@ -143,6 +150,7 @@ impl Worker {
                     plugin_id,
                     version,
                     actions,
+                    async_actions,
                 }) => {
                     ensure!(
                         ipc_major == IPC_MAJOR
@@ -159,7 +167,13 @@ impl Worker {
                             && names.iter().all(|name| valid_identifier(name)),
                         "invalid worker action catalog"
                     );
-                    Ok(actions)
+                    let async_names: BTreeSet<_> = async_actions.iter().cloned().collect();
+                    ensure!(
+                        async_names.len() == async_actions.len()
+                            && async_names.iter().all(|name| names.contains(name.as_str())),
+                        "插件异步动作必须是动作目录中不重复的子集"
+                    );
+                    Ok((actions, async_names))
                 }
                 Some(WorkerFrame::StartupFailed { message }) => {
                     bail!("worker on_start failed: {message}")
@@ -170,7 +184,7 @@ impl Worker {
         .await
         .context("worker handshake timed out")
         .and_then(|result| result);
-        let actions = match handshake {
+        let (actions, async_actions) = match handshake {
             Ok(actions) => actions,
             Err(error) => {
                 let killed = timeout(EXIT_LIMIT, child.kill()).await;
@@ -209,6 +223,7 @@ impl Worker {
                 log,
                 source,
                 pending: BTreeMap::new(),
+                tasks,
             }
             .run(forcing, draining, &completion, &actor_alive)
             .await;
@@ -225,6 +240,7 @@ impl Worker {
         });
         Ok(Self {
             actions: Arc::new(actions),
+            async_actions: Arc::new(async_actions),
             sender,
             alive,
             force,
@@ -243,6 +259,26 @@ impl Worker {
         action: String,
         input: Object,
     ) -> std::result::Result<oneshot::Receiver<Reply>, InvokeError> {
+        self.enqueue_call(request_id, action, input, None)
+    }
+
+    pub fn enqueue_task(
+        &self,
+        request_id: String,
+        action: String,
+        input: Object,
+        task_id: String,
+    ) -> std::result::Result<oneshot::Receiver<Reply>, InvokeError> {
+        self.enqueue_call(request_id, action, input, Some(task_id))
+    }
+
+    fn enqueue_call(
+        &self,
+        request_id: String,
+        action: String,
+        input: Object,
+        task_id: Option<String>,
+    ) -> std::result::Result<oneshot::Receiver<Reply>, InvokeError> {
         if !self.is_alive() {
             return Err(InvokeError::Unavailable);
         }
@@ -252,6 +288,7 @@ impl Worker {
                 request_id,
                 action,
                 input,
+                task_id,
                 reply,
             })
             .map_err(|error| match error {
@@ -342,6 +379,7 @@ struct Actor {
     log: Log,
     source: String,
     pending: BTreeMap<u64, Pending>,
+    tasks: WorkerTasks,
 }
 
 impl Actor {
@@ -442,8 +480,25 @@ impl Actor {
         Ok(())
     }
 
+    async fn send_task_reply(
+        &mut self,
+        sequence: u64,
+        result: std::result::Result<TaskSnapshot, TaskError>,
+    ) -> Result<()> {
+        timeout(
+            WRITE_LIMIT,
+            write_frame(&mut self.writer, &HostFrame::TaskReply { sequence, result }),
+        )
+        .await
+        .context("发送任务 IPC 回执超时")??;
+        Ok(())
+    }
+
     async fn dispatch(&mut self, mut draining: watch::Receiver<Option<Instant>>) -> Result<()> {
         let mut sequence: u64 = 0;
+        let mut last_task_request = 0;
+        let mut task_replies: JoinSet<(u64, std::result::Result<TaskSnapshot, TaskError>)> =
+            JoinSet::new();
         let mut drain_until = None;
         let mut queue_empty = false;
         loop {
@@ -457,7 +512,11 @@ impl Actor {
                     "in-flight worker calls exceeded drain limit; result unknown"
                 );
             }
-            if drain_until.is_some() && queue_empty && self.pending.is_empty() {
+            if drain_until.is_some()
+                && queue_empty
+                && self.pending.is_empty()
+                && task_replies.is_empty()
+            {
                 timeout(
                     WRITE_LIMIT,
                     write_frame(&mut self.writer, &HostFrame::Shutdown),
@@ -475,20 +534,38 @@ impl Actor {
                 status = self.child.wait() => bail!("worker exited before shutdown ({})", status?),
                 frame = self.frames.recv() => {
                     let result = frame.context("worker response stream closed")??;
-                    if !resolve(&mut self.pending, result) {
-                        self.log.warn(format!("{} discarded mismatched or duplicate worker reply", self.source));
+                    match result {
+                        WorkerFrame::TaskRequest { sequence, request } => {
+                            ensure!(sequence > last_task_request, "插件任务 IPC 请求序号重复或回退");
+                            last_task_request = sequence;
+                            if task_replies.len() >= MAX_TASK_REQUESTS {
+                                self.send_task_reply(sequence, Err(crate::tasks::error(
+                                    gsm_plugin_sdk::TaskErrorCode::ResourceExhausted, "并发任务状态请求已达上限"
+                                ))).await?;
+                            } else {
+                                let tasks = self.tasks.clone();
+                                task_replies.spawn(async move { (sequence, tasks.handle(request).await) });
+                            }
+                        }
+                        other => if !resolve(&mut self.pending, other) {
+                            self.log.warn(format!("{} discarded mismatched or duplicate worker reply", self.source));
+                        },
                     }
+                }
+                finished = task_replies.join_next(), if !task_replies.is_empty() => {
+                    let (sequence, result) = finished.context("missing task IPC result")??;
+                    self.send_task_reply(sequence, result).await?;
                 }
                 _ = draining.changed(), if drain_until.is_none() => (),
                 command = self.commands.recv(), if !queue_empty => match command {
-                    Some(CommandToWorker { request_id, action, input, reply }) => {
+                    Some(CommandToWorker { request_id, action, input, task_id, reply }) => {
                         if reply.is_closed() { continue; }
                         if self.pending.len() >= MAX_ACTIVE_CALLS {
                             let _ = reply.send(Err(InvokeError::Busy));
                             continue;
                         }
                         sequence = sequence.checked_add(1).context("worker sequence exhausted")?;
-                        let frame = HostFrame::Call {sequence, request_id: request_id.clone(), action, input};
+                        let frame = HostFrame::Call {sequence, request_id: request_id.clone(), action, input, task_id};
                         let Ok(frame) = EncodedFrame::new(&frame) else {
                             let _ = reply.send(Err(InvokeError::Worker(CallCode::ResourceExhausted, "input exceeds IPC frame limit; call not dispatched".into())));
                             continue;
@@ -533,7 +610,8 @@ fn resolve(pending: &mut BTreeMap<u64, Pending>, frame: WorkerFrame) -> bool {
         ),
         WorkerFrame::Ready { .. }
         | WorkerFrame::StartupFailed { .. }
-        | WorkerFrame::ShutdownFailed { .. } => return false,
+        | WorkerFrame::ShutdownFailed { .. }
+        | WorkerFrame::TaskRequest { .. } => return false,
     };
     if pending
         .get(&sequence)

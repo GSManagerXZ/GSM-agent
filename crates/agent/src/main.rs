@@ -4,6 +4,7 @@ mod node;
 mod plugin_management;
 mod privacy;
 mod store;
+mod tasks;
 mod worker;
 
 use anyhow::{Context, Result, ensure};
@@ -306,12 +307,13 @@ async fn serve(
         boot_id: boot_id.clone(),
         agent_version: VERSION.into(),
         api_major: 1,
-        api_minor: 1,
+        api_minor: 2,
     };
     let build = store::sha256_file(&std::env::current_exe()?)?;
     let runtime = lifecycle::Runtime::open(state, log.clone()).await?;
     identity.publish_access(state, &endpoint)?;
     let control_dir = admin::publish(state, boot_id.clone(), build, local_endpoint)?;
+    let dispatcher = tasks::Dispatcher::start(runtime.clone());
     let (shutdown, stop) = oneshot::channel();
     let api = gsm_node_api::serve(
         listener,
@@ -356,6 +358,7 @@ async fn serve(
     };
     log.info(format!("stopping Agent boot_id={boot_id}"));
     maintenance.abort();
+    dispatcher.stop_claiming();
     let _ = shutdown.send(());
     let worker_stop = runtime.shutdown();
     let api_stop = async {
@@ -366,12 +369,20 @@ async fn serve(
         }
         Ok::<_, anyhow::Error>(())
     };
-    let (workers, grpc) = tokio::join!(worker_stop, api_stop);
+    let (workers, grpc, dispatch) = tokio::join!(worker_stop, api_stop, dispatcher.join());
+    let db = runtime
+        .task_store()
+        .clone()
+        .close()
+        .await
+        .map_err(|error| anyhow::anyhow!("关闭任务数据库失败：{}", error.message));
     drop(control_dir);
     let forget = admin::forget_active(state);
     initial_result
         .and(workers)
         .and(grpc)
+        .and(dispatch)
+        .and(db)
         .and(forget.map_err(Into::into))?;
     log.info(format!("Agent stopped boot_id={boot_id}"));
     Ok(())

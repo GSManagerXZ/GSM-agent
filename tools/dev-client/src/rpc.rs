@@ -8,7 +8,9 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
-use gsm_node_api::{Connection, DESCRIPTOR_SET, PLUGIN_MANAGEMENT_METHODS, R1_METHODS};
+use gsm_node_api::{
+    Connection, DESCRIPTOR_SET, PLUGIN_MANAGEMENT_METHODS, R1_METHODS, TASK_METHODS,
+};
 use prost::Message;
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, MethodDescriptor};
 use serde::{Deserialize, Serialize};
@@ -91,7 +93,9 @@ impl Methods {
             .map_err(|error| Reply::local(format!("Protobuf JSON 无法编码：{error}")))?;
         json.end()
             .map_err(|error| Reply::local(format!("Protobuf JSON 无法编码：{error}")))?;
-        let mutates = method.input().get_field_by_name("request_id").is_some();
+        let mutates = method.input().get_field_by_name("request_id").is_some()
+            || (method.parent_service().full_name() == "gsm.agent.v1.TaskService"
+                && method.name() == "CancelTask");
         let request_id = message
             .get_field_by_name("request_id")
             .as_deref()
@@ -159,7 +163,9 @@ fn implemented(method: &MethodDescriptor) -> bool {
     let key = (method.parent_service().full_name(), method.name());
     !method.is_client_streaming()
         && !method.is_server_streaming()
-        && (R1_METHODS.contains(&key) || PLUGIN_MANAGEMENT_METHODS.contains(&key))
+        && (R1_METHODS.contains(&key)
+            || PLUGIN_MANAGEMENT_METHODS.contains(&key)
+            || TASK_METHODS.contains(&key))
 }
 
 fn reserved_metadata(key: &str) -> bool {
@@ -479,7 +485,7 @@ mod tests {
         let methods = Methods::new().unwrap();
         assert_eq!(
             methods.list().iter().filter(|m| m.implemented).count(),
-            R1_METHODS.len() + PLUGIN_MANAGEMENT_METHODS.len()
+            R1_METHODS.len() + PLUGIN_MANAGEMENT_METHODS.len() + TASK_METHODS.len()
         );
         let list = methods
             .read_only("/gsm.agent.v1.PluginManagementService/ListPlugins")
@@ -530,6 +536,30 @@ mod tests {
                 .prepare(frame("{}", r#"{"x-test-bin":"invalid%"}"#))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn task_methods_accept_lookup_and_distinguish_cancel() {
+        let methods = Methods::new().unwrap();
+        for message in [
+            r#"{"taskId":"task-1"}"#,
+            r#"{"submissionKey":{"pluginId":"probe.echo","action":"echo","requestId":"request-1"}}"#,
+        ] {
+            let mut get = frame(message, "{}");
+            get.method = "/gsm.agent.v1.TaskService/GetTask".into();
+            let get = methods
+                .prepare(get)
+                .unwrap_or_else(|_| panic!("valid task query rejected"));
+            assert!(!get.mutates);
+            assert_eq!(get.output.full_name(), "gsm.agent.v1.TaskStatus");
+        }
+        let mut cancel = frame(r#"{"taskId":"task-1"}"#, "{}");
+        cancel.method = "/gsm.agent.v1.TaskService/CancelTask".into();
+        let cancel = methods
+            .prepare(cancel)
+            .unwrap_or_else(|_| panic!("valid task cancellation rejected"));
+        assert!(cancel.mutates);
+        assert_eq!(cancel.output.full_name(), "gsm.agent.v1.TaskStatus");
     }
 
     #[test]

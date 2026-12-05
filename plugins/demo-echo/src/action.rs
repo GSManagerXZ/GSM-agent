@@ -3,9 +3,12 @@ use serde_json::{Value, json};
 
 const MAX_DELAY_MS: u64 = 10_000;
 
-pub fn schema() -> Action {
-    Action {
-        name: "echo".into(),
+pub const DELAYED: &str = "echo.delayed";
+pub const SUBMIT: &str = "echo.submit";
+
+pub fn schema(name: &str) -> Action {
+    let mut action = Action {
+        name: name.into(),
         input_schema: json!({
             "type":"object", "title":"\u{56de}\u{663e}",
             "required":["text"],
@@ -15,7 +18,16 @@ pub fn schema() -> Action {
             }
         }).as_object().unwrap().clone(),
         output_schema: json!({"type":"object","properties":{"text":{"type":"string"}}}).as_object().unwrap().clone(),
+    };
+    if let Some(Value::Object(properties)) = action.input_schema.get_mut("properties") {
+        if name == "echo" {
+            properties.remove("delayMs");
+        }
+        if name == SUBMIT {
+            action.output_schema = json!({"type":"object","properties":{"taskId":{"type":"string"},"state":{"type":"string"}}}).as_object().unwrap().clone();
+        }
     }
+    action
 }
 
 pub fn echo(mut input: Object) -> Result<(Object, u64), CallError> {

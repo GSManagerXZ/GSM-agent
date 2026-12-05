@@ -1,5 +1,6 @@
 mod dependencies;
 mod plan;
+mod task_routing;
 #[cfg(test)]
 mod tests;
 
@@ -7,6 +8,7 @@ pub use dependencies::{DependencyError, DependencyErrorKind};
 pub use plan::preflight;
 
 use crate::store::{Manifest, Package, Snapshot, Store, check_compatibility};
+use crate::tasks::{TaskStore, WorkerTasks};
 use crate::worker::{InvokeError, StopOutcome, Worker};
 use anyhow::{Context, Result, bail, ensure};
 use gsm_plugin_sdk::Object;
@@ -45,6 +47,8 @@ pub struct PluginStatus {
     pub worker_generation: Option<u64>,
     pub ready: bool,
     pub actions: Vec<gsm_plugin_sdk::Action>,
+    #[serde(default)]
+    pub async_actions: Vec<String>,
     pub manifest: Manifest,
     pub enabled: bool,
     pub stopping_generations: Vec<u64>,
@@ -78,6 +82,9 @@ pub struct Runtime {
     visible: RwLock<Visible>,
     mutation: Mutex<()>,
     routing_changed: Notify,
+    task_store: TaskStore,
+    task_wake: Notify,
+    task_submit: Mutex<()>,
     store: Store,
     log: Log,
     root: rutis::Ctx,
@@ -92,6 +99,9 @@ impl Runtime {
     pub async fn open(state: &Path, log: Log) -> Result<Arc<Self>> {
         let store = Store::new(state);
         let snapshot = store.load()?;
+        let task_store = TaskStore::open(state.join("tasks.sqlite3"))
+            .await
+            .map_err(|error| anyhow::anyhow!("打开任务数据库失败：{}", error.message))?;
         let sink_log = log.clone();
         let root = rutis::Ctx::root_with_sink(
             tokio::runtime::Handle::current(),
@@ -104,6 +114,9 @@ impl Runtime {
             }),
             mutation: Mutex::new(()),
             routing_changed: Notify::new(),
+            task_store,
+            task_wake: Notify::new(),
+            task_submit: Mutex::new(()),
             store,
             log,
             root,
@@ -149,7 +162,7 @@ impl Runtime {
         Ok(runtime)
     }
 
-    async fn start(&self, package: &Package) -> Result<Arc<Generation>> {
+    async fn start(self: &Arc<Self>, package: &Package) -> Result<Arc<Generation>> {
         check_compatibility(&package.manifest)?;
         let binary = self.store.verify(package)?;
         let number = self.store.next_generation()?;
@@ -161,6 +174,7 @@ impl Runtime {
             launch: launch.clone(),
             log: self.log.clone(),
             store: self.store.clone(),
+            tasks: WorkerTasks::new(self, package.manifest.plugin_id.clone(), number),
         });
         let running = view.running(Duration::from_secs(10)).await;
         let checked = match launch.lock().unwrap().take() {
@@ -239,6 +253,9 @@ impl Runtime {
                 .any(|entry| entry.name == action)
             {
                 return Err(RouteError::Missing);
+            }
+            if active.worker.async_actions.contains(&action) {
+                return Err(RouteError::Invoke(InvokeError::Unavailable));
             }
             let reply = active
                 .worker
@@ -698,6 +715,9 @@ impl Visible {
                         actions: ready
                             .map(|entry| entry.worker.actions.as_ref().clone())
                             .unwrap_or_default(),
+                        async_actions: ready
+                            .map(|entry| entry.worker.async_actions.iter().cloned().collect())
+                            .unwrap_or_default(),
                         manifest: item.active.manifest.clone(),
                         enabled: item.enabled,
                         stopping_generations,
@@ -736,6 +756,7 @@ struct WorkerAdapter {
     launch: Arc<StdMutex<Option<std::result::Result<Worker, String>>>>,
     log: Log,
     store: Store,
+    tasks: WorkerTasks,
 }
 
 impl rutis::Plugin for WorkerAdapter {
@@ -752,6 +773,7 @@ impl rutis::Plugin for WorkerAdapter {
             self.number,
             self.log.clone(),
             &self.store,
+            self.tasks.clone(),
         )
         .await
         {

@@ -12,7 +12,10 @@ fn get_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
 fn main() -> io::Result<()> {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
-    assert_eq!(get_frame(&mut stdin)?, br#"{"type":"hello","ipcMajor":1}"#);
+    assert_eq!(
+        get_frame(&mut stdin)?,
+        br#"{"type":"hello","ipcMajor":1,"taskProtocol":1}"#
+    );
     let id = if cfg!(hang_stop) {
         "target"
     } else {

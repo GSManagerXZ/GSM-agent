@@ -2,8 +2,8 @@ use crate::lifecycle::{RouteError, Runtime};
 use crate::plugin_management::PluginAdmin;
 use crate::store::valid_identifier;
 use crate::worker::InvokeError;
-use gsm_node_api::{Backend, proto};
-use gsm_plugin_sdk::{CallCode, Object};
+use gsm_node_api::{Backend, TaskManagement, proto};
+use gsm_plugin_sdk::{CallCode, Object, TaskError, TaskErrorCode, TaskSnapshot, TaskState};
 use prost_types::{ListValue, Struct, Value as ProtoValue, value::Kind};
 use serde_json::{Number, Value};
 use std::sync::Arc;
@@ -25,6 +25,10 @@ impl Backend for AgentApi {
         Some(&self.management)
     }
 
+    fn task_management(&self) -> Option<&dyn TaskManagement> {
+        Some(self)
+    }
+
     async fn capabilities(&self) -> Result<proto::CapabilityList, Status> {
         Ok(proto::CapabilityList {
             plugins: self
@@ -41,6 +45,7 @@ impl Backend for AgentApi {
                             .actions
                             .into_iter()
                             .map(|action| proto::Action {
+                                asynchronous: item.async_actions.contains(&action.name),
                                 name: action.name,
                                 input_schema: Some(to_struct(action.input_schema)),
                                 output_schema: Some(to_struct(action.output_schema)),
@@ -65,6 +70,20 @@ impl Backend for AgentApi {
         let input = from_struct(request.input.unwrap_or_default()).ok_or_else(|| {
             Status::invalid_argument("input must contain finite Protobuf Struct values")
         })?;
+        // 先识别已持久化的提交；路由退役或变为同步也不应触发重放。
+        if let Some(task) = self
+            .runtime
+            .submit_if_async(
+                &request.plugin_id,
+                &request.action,
+                &request.request_id,
+                &input,
+            )
+            .await
+            .map_err(task_error_status)?
+        {
+            return Ok(task_invoke_reply(task));
+        }
         let (plugin_version, generation, output) = self
             .runtime
             .invoke(
@@ -80,7 +99,98 @@ impl Backend for AgentApi {
             plugin_version,
             generation,
             output: Some(to_struct(output)),
+            task: None,
         })
+    }
+}
+
+#[tonic::async_trait]
+impl TaskManagement for AgentApi {
+    async fn get_task(&self, request: proto::GetTaskRequest) -> Result<proto::TaskStatus, Status> {
+        use proto::get_task_request::Lookup;
+
+        let store = self.runtime.task_store();
+        let snapshot = match request.lookup {
+            Some(Lookup::TaskId(task_id)) => store.get(task_id, None).await,
+            Some(Lookup::SubmissionKey(key)) => {
+                store
+                    .get_by_key(key.plugin_id, key.action, key.request_id)
+                    .await
+            }
+            None => return Err(Status::invalid_argument("请指定任务 ID 或提交键")),
+        };
+        snapshot.map(task_status).map_err(task_error_status)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: proto::CancelTaskRequest,
+    ) -> Result<proto::TaskStatus, Status> {
+        self.runtime
+            .task_store()
+            .cancel(request.task_id, None)
+            .await
+            .map(task_status)
+            .map_err(task_error_status)
+    }
+}
+
+fn task_invoke_reply(snapshot: TaskSnapshot) -> proto::InvokeReply {
+    let state = match snapshot.state {
+        TaskState::Queued => "queued",
+        TaskState::Running => "running",
+        TaskState::Succeeded => "succeeded",
+        TaskState::Failed => "failed",
+        TaskState::OutcomeUnknown => "outcomeUnknown",
+        TaskState::Cancelled => "cancelled",
+    };
+    let task = task_status(snapshot);
+    let output = Object::from_iter([
+        ("taskId".to_owned(), Value::String(task.task_id.clone())),
+        ("state".to_owned(), Value::String(state.to_owned())),
+    ]);
+    proto::InvokeReply {
+        request_id: task.request_id.clone(),
+        plugin_version: task.plugin_version.clone(),
+        generation: task.generation.unwrap_or_default(),
+        output: Some(to_struct(output)),
+        task: Some(task),
+    }
+}
+
+fn task_status(snapshot: TaskSnapshot) -> proto::TaskStatus {
+    let state = match snapshot.state {
+        TaskState::Queued => proto::TaskState::Queued,
+        TaskState::Running => proto::TaskState::Running,
+        TaskState::Succeeded => proto::TaskState::Succeeded,
+        TaskState::Failed => proto::TaskState::Failed,
+        TaskState::OutcomeUnknown => proto::TaskState::OutcomeUnknown,
+        TaskState::Cancelled => proto::TaskState::Cancelled,
+    };
+    proto::TaskStatus {
+        task_id: snapshot.task_id,
+        plugin_id: snapshot.plugin_id,
+        action: snapshot.action,
+        request_id: snapshot.request_id,
+        state: state as i32,
+        created_at_ms: snapshot.created_at_ms,
+        updated_at_ms: snapshot.updated_at_ms,
+        plugin_version: snapshot.plugin_version,
+        generation: snapshot.generation,
+        output: snapshot.output.map(to_struct),
+        error: snapshot.error,
+    }
+}
+
+fn task_error_status(error: TaskError) -> Status {
+    match error.code {
+        TaskErrorCode::InvalidArgument => Status::invalid_argument(error.message),
+        TaskErrorCode::NotFound => Status::not_found(error.message),
+        TaskErrorCode::Conflict => Status::already_exists(error.message),
+        TaskErrorCode::FailedPrecondition => Status::failed_precondition(error.message),
+        TaskErrorCode::ResourceExhausted => Status::resource_exhausted(error.message),
+        TaskErrorCode::Unavailable => Status::unavailable(error.message),
+        TaskErrorCode::Internal => Status::internal(error.message),
     }
 }
 

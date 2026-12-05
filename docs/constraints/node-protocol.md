@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | R1 节点和插件 | 面板后端或临时客户端 → Agent | 原生 gRPC + Protobuf。`NodeService/GetNodeInfo`、`NodeService/ListCapabilities`、`PluginService/Invoke`，三个方法都是单次请求、单次响应 |
 | 插件生命周期（API 1.1） | 面板后端或临时客户端 → Agent | `PluginManagementService` 的一元 gRPC 方法；仅交换节点本地离线包的元数据、摘要、管理请求和回执 |
+| 插件异步任务（API 1.2） | 面板后端或临时客户端 → Agent | `Invoke` 按动作声明入队；`TaskService/GetTask` 与 `CancelTask` 共用管理监听与认证 |
 | R3 原生、R5 容器终端 | 面板后端或临时客户端 ↔ Agent | `TerminalService/Attach` 双向 gRPC 流：向节点发送输入字节和窗口尺寸，节点返回输出、实际 resize 结果和退出事件。`LogService/FollowLogs` 用服务端流，只订阅输出 |
 | R4 文件管理与传输控制 | 面板后端或临时客户端 → Agent 文件插件 | 列目录、建目录、改名等作为插件动作；`FileTransferService/CreateTransfer`、`GetTransferStatus` 只交换传输任务、地址和状态 |
 | R4 文件内容 | 浏览器或其他下载/上传客户端 ↔ 节点文件插件 | 标准 HTTPS：下载 `GET`，上传 `PUT`。默认直达节点，不经面板转发字节，也不提供另一套 gRPC 文件上传/下载流 |
@@ -35,6 +36,14 @@
 | `UninstallPlugin` | 依赖检查成功后先禁用，确认进程退出后移除载荷。停止或删除失败时，可以查到禁用状态和卸载进度 |
 
 管理写请求均携带 `request_id`。RPC 报文无效、未认证和强停请求的 `boot_id` 已过期分别返回对应的 gRPC 错误；已处理的管理请求返回 `PluginMutationReply`，必须检查 `applied`，不能只看 gRPC `OK`。`problem` 提供失败原因代码、说明和适用时的依赖 ID、要求与实际版本。部分完成的操作也如实返回当前 `installed`，完全卸载后该项不再存在。只读列表可重试；写请求断线后不自动重发，先刷新真实状态，`request_id` 不提供去重保证。
+
+## 插件异步任务（API 1.2）
+
+`ListCapabilities` 的 `Action.asynchronous` 声明动作是否持久入队。异步 `Invoke` 的 `task` 是已受理的任务快照，`output` 同时保留 `{taskId,state}` 以供旧工具显示；普通同步动作仍按原契约返回，不包含 `task`。排队时没有执行代次；执行代次从首次领取后的 `TaskStatus.generation` 读取。
+
+- `TaskService/GetTask` 可按任务 ID 或 `submission_key = (plugin_id, action, request_id)` 获取持久快照。提交回执丢失时优先按原键查。相同异步键、相同输入返回原任务；不同输入为 `ALREADY_EXISTS`。普通同步 `Invoke` 不享有此幂等语义。
+- `TaskService/CancelTask` 只取消排队任务，取消与领取在宿主 SQLite 中原子互斥。已取消的任务可重复查询、取消；已进入执行或其他终态时返回 `FAILED_PRECONDITION`。请求断线不停止已受理工作；不能确认实际业务结果时返回 `OUTCOME_UNKNOWN`，不自动重跑。
+- 两个新增方法和旧 RPC 共用监听器与 Bearer 鉴权。插件进程不通过网络调用任务库；SDK 经本机任务 IPC 请求本插件的结构化操作。使用和升级说明见[插件异步任务](../user/async-tasks.md)。
 
 ## 现在定边界，以后做业务
 

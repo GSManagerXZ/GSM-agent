@@ -8,7 +8,7 @@ use std::{
 
 use gsm_node_api::{
     AccessInfo, Backend, ConfiguredTls, ConnectError, Connection, DESCRIPTOR_SET, Identity,
-    PLUGIN_MANAGEMENT_METHODS, R1_METHODS, proto, serve,
+    PLUGIN_MANAGEMENT_METHODS, R1_METHODS, TASK_METHODS, TaskManagement, proto, serve,
 };
 use prost::Message;
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
@@ -37,6 +37,45 @@ impl Backend for TestBackend {
             ..Default::default()
         })
     }
+
+    fn task_management(&self) -> Option<&dyn TaskManagement> {
+        Some(self)
+    }
+}
+
+#[tonic::async_trait]
+impl TaskManagement for TestBackend {
+    async fn get_task(&self, req: proto::GetTaskRequest) -> Result<proto::TaskStatus, Status> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        use proto::get_task_request::Lookup;
+        match req.lookup {
+            Some(Lookup::TaskId(task_id)) => Ok(proto::TaskStatus {
+                task_id,
+                state: proto::TaskState::Queued as i32,
+                ..Default::default()
+            }),
+            Some(Lookup::SubmissionKey(key)) => Ok(proto::TaskStatus {
+                plugin_id: key.plugin_id,
+                action: key.action,
+                request_id: key.request_id,
+                state: proto::TaskState::Queued as i32,
+                ..Default::default()
+            }),
+            None => Err(Status::invalid_argument("缺少任务查询条件")),
+        }
+    }
+
+    async fn cancel_task(
+        &self,
+        req: proto::CancelTaskRequest,
+    ) -> Result<proto::TaskStatus, Status> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(proto::TaskStatus {
+            task_id: req.task_id,
+            state: proto::TaskState::Cancelled as i32,
+            ..Default::default()
+        })
+    }
 }
 
 fn state_dir() -> tempfile::TempDir {
@@ -57,7 +96,11 @@ fn descriptor_has_r1_and_future_contracts() {
         .iter()
         .find(|f| f.package() == "gsm.agent.v1")
         .unwrap();
-    for (service, method) in R1_METHODS.iter().chain(PLUGIN_MANAGEMENT_METHODS) {
+    for (service, method) in R1_METHODS
+        .iter()
+        .chain(PLUGIN_MANAGEMENT_METHODS)
+        .chain(TASK_METHODS)
+    {
         let service = service.rsplit('.').next().unwrap();
         let desc = gsm.service.iter().find(|s| s.name() == service).unwrap();
         let method = desc.method.iter().find(|m| m.name() == *method).unwrap();
@@ -283,6 +326,21 @@ async fn tls_and_r1_rpc_distinguish_failures_and_preserve_payload() {
         plugin.invoke(req).await.unwrap_err().code(),
         Code::Unauthenticated
     );
+    let mut tasks = proto::task_service_client::TaskServiceClient::new(bad.channel());
+    let mut req = Request::new(proto::GetTaskRequest::default());
+    bad.authorize(&mut req);
+    assert_eq!(
+        tasks.get_task(req).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    assert_eq!(
+        tasks
+            .cancel_task(proto::CancelTaskRequest::default())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unauthenticated
+    );
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 
     let good = Connection::connect(&access).await.unwrap();
@@ -334,6 +392,39 @@ async fn tls_and_r1_rpc_distinguish_failures_and_preserve_payload() {
     let reply = plugin.invoke(req).await.unwrap().into_inner();
     assert_eq!(reply.request_id, "req-1");
     assert_eq!(reply.output, Some(input));
+    assert!(reply.task.is_none());
+
+    use proto::get_task_request::Lookup;
+    let mut tasks_good = proto::task_service_client::TaskServiceClient::new(good.channel());
+    let mut req = Request::new(proto::GetTaskRequest {
+        lookup: Some(Lookup::TaskId("task-1".into())),
+    });
+    good.authorize(&mut req);
+    let task = tasks_good.get_task(req).await.unwrap().into_inner();
+    assert_eq!(task.task_id, "task-1");
+    assert_eq!(task.state, proto::TaskState::Queued as i32);
+
+    let mut req = Request::new(proto::GetTaskRequest {
+        lookup: Some(Lookup::SubmissionKey(proto::TaskSubmissionKey {
+            plugin_id: "demo.task".into(),
+            action: "run".into(),
+            request_id: "req-1".into(),
+        })),
+    });
+    good.authorize(&mut req);
+    let task = tasks_good.get_task(req).await.unwrap().into_inner();
+    assert_eq!(task.plugin_id, "demo.task");
+    assert_eq!(task.action, "run");
+    assert_eq!(task.request_id, "req-1");
+
+    let mut req = Request::new(proto::CancelTaskRequest {
+        task_id: "task-1".into(),
+    });
+    good.authorize(&mut req);
+    let task = tasks_good.cancel_task(req).await.unwrap().into_inner();
+    assert_eq!(task.task_id, "task-1");
+    assert_eq!(task.state, proto::TaskState::Cancelled as i32);
+
     let mut files =
         proto::file_transfer_service_client::FileTransferServiceClient::new(good.channel());
     let mut req = Request::new(proto::TransferQuery::default());
@@ -342,8 +433,8 @@ async fn tls_and_r1_rpc_distinguish_failures_and_preserve_payload() {
         files.get_transfer_status(req).await.unwrap_err().code(),
         Code::Unimplemented
     );
-    assert_eq!(calls.load(Ordering::Relaxed), 3);
-    drop((node, plugin, files, good, bad));
+    assert_eq!(calls.load(Ordering::Relaxed), 6);
+    drop((node, plugin, tasks, tasks_good, files, good, bad));
     stop.send(()).unwrap();
     timeout(Duration::from_secs(5), server)
         .await

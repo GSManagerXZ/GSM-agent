@@ -6,6 +6,12 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinSet;
 
+mod task;
+pub use task::{
+    TASK_PROTOCOL, TaskClient, TaskContext, TaskError, TaskErrorCode, TaskRequest, TaskSnapshot,
+    TaskState,
+};
+
 pub const IPC_MAJOR: u32 = 1;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const MAX_ACTIVE_CALLS: usize = 64;
@@ -28,14 +34,26 @@ pub struct Action {
 pub enum HostFrame {
     Hello {
         ipc_major: u32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        task_protocol: u32,
     },
     Call {
         sequence: u64,
         request_id: String,
         action: String,
         input: Object,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+    },
+    TaskReply {
+        sequence: u64,
+        result: std::result::Result<TaskSnapshot, TaskError>,
     },
     Shutdown,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -50,6 +68,12 @@ pub enum WorkerFrame {
         plugin_id: String,
         version: String,
         actions: Vec<Action>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        async_actions: Vec<String>,
+    },
+    TaskRequest {
+        sequence: u64,
+        request: TaskRequest,
     },
     Result {
         sequence: u64,
@@ -216,6 +240,55 @@ where
     F: Fn(Call) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = std::result::Result<Object, CallError>> + Send + 'static,
 {
+    serve_stdio(
+        plugin_id,
+        version,
+        actions,
+        None,
+        move |call, _| handler(call),
+        hooks,
+    )
+    .await
+}
+
+/// 注册全部动作及其中必须通过宿主任务执行的动作名。
+/// 两类动作共享处理器；`TaskContext::task_id` 区分任务派发与普通调用。
+/// 此入口即使不声明异步动作也需要宿主任务协议，因为同步动作也可以使用任务客户端。
+pub async fn serve_with_tasks<F, Fut>(
+    plugin_id: &str,
+    version: &str,
+    actions: Vec<Action>,
+    async_actions: Vec<String>,
+    handler: F,
+    hooks: Hooks,
+) -> Result<()>
+where
+    F: Fn(Call, TaskContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = std::result::Result<Object, CallError>> + Send + 'static,
+{
+    serve_stdio(
+        plugin_id,
+        version,
+        actions,
+        Some(async_actions),
+        handler,
+        hooks,
+    )
+    .await
+}
+
+async fn serve_stdio<F, Fut>(
+    plugin_id: &str,
+    version: &str,
+    actions: Vec<Action>,
+    task_actions: Option<Vec<String>>,
+    handler: F,
+    hooks: Hooks,
+) -> Result<()>
+where
+    F: Fn(Call, TaskContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = std::result::Result<Object, CallError>> + Send + 'static,
+{
     // 专用线程不依赖 Tokio 的 stdin 阻塞任务结束；宿主断开时控制通道自然关闭。
     let (incoming, receiver) = tokio::sync::mpsc::channel(MAX_ACTIVE_CALLS);
     std::thread::spawn(move || read_stdin(incoming));
@@ -225,6 +298,7 @@ where
         plugin_id,
         version,
         actions,
+        task_actions,
         handler,
         hooks,
     )
@@ -269,19 +343,50 @@ async fn serve_frames<W, F, Fut>(
     plugin_id: &str,
     version: &str,
     actions: Vec<Action>,
+    task_actions: Option<Vec<String>>,
     handler: F,
     hooks: Hooks,
 ) -> Result<()>
 where
     W: AsyncWrite + Unpin,
-    F: Fn(Call) -> Fut + Send + Sync + 'static,
+    F: Fn(Call, TaskContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = std::result::Result<Object, CallError>> + Send + 'static,
 {
-    match reader.recv().await.transpose()? {
+    let task_protocol = match reader.recv().await.transpose()? {
         Some(HostFrame::Hello {
             ipc_major: IPC_MAJOR,
-        }) => (),
+            task_protocol,
+        }) => task_protocol,
         _ => bail!("missing or incompatible host hello"),
+    };
+    let tasks_enabled = task_actions.is_some();
+    let async_actions = task_actions.unwrap_or_default();
+    let incompatibility = if tasks_enabled && task_protocol != TASK_PROTOCOL {
+        Some(format!(
+            "宿主任务协议不兼容：需要版本 {TASK_PROTOCOL}，实际版本 {task_protocol}（0 表示未声明）"
+        ))
+    } else {
+        let mut seen = std::collections::HashSet::new();
+        async_actions.iter().find_map(|name| {
+            if !actions.iter().any(|action| action.name == *name) {
+                Some(format!("异步动作未注册：{name}"))
+            } else if !seen.insert(name) {
+                Some(format!("重复声明异步动作：{name}"))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(message) = incompatibility {
+        let error = anyhow::Error::msg(message);
+        let _ = write_frame(
+            &mut writer,
+            &WorkerFrame::StartupFailed {
+                message: hook_error(&error),
+            },
+        )
+        .await;
+        return Err(error);
     }
     if let Some(start) = hooks.start
         && let Err(error) = start().await
@@ -302,30 +407,45 @@ where
             plugin_id: plugin_id.into(),
             version: version.into(),
             actions,
+            async_actions: async_actions.clone(),
         },
     )
     .await?;
     let handler = Arc::new(handler);
+    let (client, mut task_requests) = TaskClient::channel();
+    let mut pending = task::Pending::default();
     let mut tasks = JoinSet::new();
     let shutdown = loop {
         tokio::select! {
             incoming = reader.recv() => match incoming.transpose()? {
-                Some(HostFrame::Call {sequence, request_id, action, input}) => {
-                    if tasks.len() >= MAX_ACTIVE_CALLS {
+                Some(HostFrame::Call { sequence, request_id, action, input, task_id }) => {
+                    if async_actions.contains(&action) != task_id.is_some() {
+                        write_frame(&mut writer, &WorkerFrame::Error {
+                            sequence, request_id, code: CallCode::InvalidArgument,
+                            message: "动作声明与宿主任务派发不匹配".into(),
+                        }).await?;
+                    } else if tasks.len() >= MAX_ACTIVE_CALLS {
                         write_frame(&mut writer, &WorkerFrame::Error {sequence, request_id, code: CallCode::ResourceExhausted, message: "worker call limit reached".into()}).await?;
                     } else {
                         let handle = handler.clone();
+                        let context = TaskContext { tasks: client.clone(), task_id };
                         tasks.spawn(async move {
-                            match handle(Call {request_id: request_id.clone(), action, input}).await {
+                            match handle(Call {request_id: request_id.clone(), action, input}, context).await {
                                 Ok(output) => WorkerFrame::Result {sequence, request_id, output},
                                 Err(CallError {code, message}) => WorkerFrame::Error {sequence, request_id, code, message},
                             }
                         });
                     }
                 }
+                Some(HostFrame::TaskReply { sequence, result }) => pending.resolve(sequence, result),
                 Some(HostFrame::Shutdown) => break true,
                 None => break false,
                 Some(HostFrame::Hello { .. }) => bail!("unexpected hello after ready"),
+            },
+            command = task_requests.recv(), if tasks_enabled => {
+                if let Some(frame) = command.and_then(|command| pending.prepare(command)) {
+                    frame.write(&mut writer).await?;
+                }
             },
             done = tasks.join_next(), if !tasks.is_empty() => {
                 let frame = done.expect("nonempty task set").context("plugin action terminated unexpectedly")?;
@@ -333,6 +453,8 @@ where
             }
         }
     };
+    drop(task_requests);
+    drop(pending);
     tasks.shutdown().await;
     if shutdown
         && let Some(stop) = hooks.stop
@@ -360,7 +482,8 @@ fn encode_reply(frame: WorkerFrame) -> Result<EncodedFrame> {
         Err(error) => match frame {
             WorkerFrame::Ready { .. }
             | WorkerFrame::StartupFailed { .. }
-            | WorkerFrame::ShutdownFailed { .. } => Err(error),
+            | WorkerFrame::ShutdownFailed { .. }
+            | WorkerFrame::TaskRequest { .. } => Err(error),
             WorkerFrame::Result {
                 sequence,
                 request_id,
@@ -379,6 +502,9 @@ fn encode_reply(frame: WorkerFrame) -> Result<EncodedFrame> {
         },
     }
 }
+
+#[cfg(test)]
+mod task_tests;
 
 #[cfg(test)]
 mod tests {
@@ -406,7 +532,8 @@ mod tests {
             "demo",
             "1.0.0",
             vec![],
-            move |_| {
+            None,
+            move |_, _| {
                 let handler = handler.clone();
                 async move {
                     assert_eq!(handler.fetch_add(1, SeqCst), 1);
@@ -417,6 +544,7 @@ mod tests {
         ));
         host.send(Ok(HostFrame::Hello {
             ipc_major: IPC_MAJOR,
+            task_protocol: 0,
         }))
         .await?;
         assert!(matches!(
@@ -429,6 +557,7 @@ mod tests {
             request_id: "before-stop".into(),
             action: "x".into(),
             input: Object::new(),
+            task_id: None,
         }))
         .await?;
         assert!(matches!(
@@ -460,11 +589,13 @@ mod tests {
                 "demo",
                 "1.0.0",
                 vec![],
-                |_| async { Ok(Object::new()) },
+                None,
+                |_, _| async { Ok(Object::new()) },
                 hooks,
             ));
             host.send(Ok(HostFrame::Hello {
                 ipc_major: IPC_MAJOR,
+                task_protocol: 0,
             }))
             .await?;
             if start_failure {
@@ -492,6 +623,7 @@ mod tests {
         let (writer, mut replies) = tokio::io::duplex(1024);
         host.send(Ok(HostFrame::Hello {
             ipc_major: IPC_MAJOR + 1,
+            task_protocol: 0,
         }))
         .await?;
         let hooks = Hooks::default().on_start(|| async {
@@ -504,7 +636,8 @@ mod tests {
                 "demo",
                 "1.0.0",
                 vec![],
-                |_| async { Ok(Object::new()) },
+                None,
+                |_, _| async { Ok(Object::new()) },
                 hooks
             )
             .await
@@ -523,7 +656,8 @@ mod tests {
                 sequence: 9,
                 request_id: "test-9".into(),
                 action: "echo".into(),
-                input: output.clone()
+                input: output.clone(),
+                task_id: None,
             })
             .is_err()
         );
@@ -547,6 +681,7 @@ mod tests {
             &mut input,
             &HostFrame::Hello {
                 ipc_major: IPC_MAJOR,
+                task_protocol: 0,
             },
         )
         .await?;
@@ -557,7 +692,8 @@ mod tests {
         assert!(matches!(
             read_frame(&mut output).await?,
             Some(HostFrame::Hello {
-                ipc_major: IPC_MAJOR
+                ipc_major: IPC_MAJOR,
+                task_protocol: 0,
             })
         ));
         assert!(matches!(

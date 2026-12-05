@@ -10,7 +10,7 @@ mod tls;
 pub use access::{AccessInfo, CONNECTION_INFO_FILE};
 pub use connection::{ConnectError, Connection};
 pub use identity::{ConfiguredTls, Identity};
-pub use server::{Backend, PluginManagement, ServeError, serve};
+pub use server::{Backend, PluginManagement, ServeError, TaskManagement, serve};
 pub use state::StateError;
 
 pub mod proto {
@@ -23,6 +23,11 @@ pub const R1_METHODS: &[(&str, &str)] = &[
     ("gsm.agent.v1.NodeService", "GetNodeInfo"),
     ("gsm.agent.v1.NodeService", "ListCapabilities"),
     ("gsm.agent.v1.PluginService", "Invoke"),
+];
+
+pub const TASK_METHODS: &[(&str, &str)] = &[
+    ("gsm.agent.v1.TaskService", "GetTask"),
+    ("gsm.agent.v1.TaskService", "CancelTask"),
 ];
 
 pub const PLUGIN_MANAGEMENT_METHODS: &[(&str, &str)] = &[

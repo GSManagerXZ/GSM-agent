@@ -26,6 +26,7 @@ message Action {
   string name = 1;
   google.protobuf.Struct input_schema = 2;
   google.protobuf.Struct output_schema = 3;
+  bool asynchronous = 4;
 }
 message Capability {
   string plugin_id = 1;
@@ -46,6 +47,49 @@ message InvokeReply {
   string plugin_version = 2;
   uint64 generation = 3;
   google.protobuf.Struct output = 4;
+  // 仅异步动作返回；output 同时提供 taskId 和 state，供旧客户端查看。
+  TaskStatus task = 5;
+}
+
+// 与其他节点管理接口共用监听与鉴权；提交仍由 PluginService.Invoke 负责。
+service TaskService {
+  rpc GetTask(GetTaskRequest) returns (TaskStatus);
+  rpc CancelTask(CancelTaskRequest) returns (TaskStatus);
+}
+message GetTaskRequest {
+  oneof lookup {
+    string task_id = 1;
+    TaskSubmissionKey submission_key = 2;
+  }
+}
+message TaskSubmissionKey {
+  string plugin_id = 1;
+  string action = 2;
+  string request_id = 3;
+}
+// 只有尚未领取的任务可取消；断开 RPC 不取消任务。
+message CancelTaskRequest { string task_id = 1; }
+enum TaskState {
+  TASK_STATE_UNSPECIFIED = 0;
+  TASK_STATE_QUEUED = 1;
+  TASK_STATE_RUNNING = 2;
+  TASK_STATE_SUCCEEDED = 3;
+  TASK_STATE_FAILED = 4;
+  TASK_STATE_OUTCOME_UNKNOWN = 5;
+  TASK_STATE_CANCELLED = 6;
+}
+message TaskStatus {
+  string task_id = 1;
+  string plugin_id = 2;
+  string action = 3;
+  string request_id = 4;
+  TaskState state = 5;
+  int64 created_at_ms = 6;
+  int64 updated_at_ms = 7;
+  string plugin_version = 8;
+  optional uint64 generation = 9;
+  google.protobuf.Struct output = 10;
+  optional string error = 11;
 }
 
 // 管理接口在空节点上也可用；候选由节点本地发现，不接受上传或路径。

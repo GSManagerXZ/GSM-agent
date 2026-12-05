@@ -39,9 +39,22 @@ fn identity(pid: u32) -> Result<Option<(u64, PathBuf)>> {
     let Some(start) = started(&path)? else {
         return Ok(None);
     };
-    let exe = match path.join("exe").canonicalize() {
+    let link = path.join("exe");
+    let exe = match link.canonicalize() {
         Ok(exe) => exe,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            use std::os::unix::ffi::OsStrExt;
+            let target = match link.read_link() {
+                Ok(target) => target,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            // Linux 上删除正在运行的程序不会结束进程；继续按原路径和启动时间核验。
+            let Some(original) = target.as_os_str().as_bytes().strip_suffix(b" (deleted)") else {
+                return Ok(None);
+            };
+            PathBuf::from(std::ffi::OsStr::from_bytes(original))
+        }
         Err(error) => return Err(error.into()),
     };
     Ok((started(&path)? == Some(start)).then_some((start, exe)))

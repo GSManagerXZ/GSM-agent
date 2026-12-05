@@ -210,6 +210,25 @@ impl Workspace {
         }
     }
 
+    fn ensure_agent_stopped_for_repair(&self) -> Result<()> {
+        let stopped = "已选 Agent 文件缺失，但开发节点仍在运行或正在启动；请先停止该节点再重试";
+        ensure!(self.owner("agent")?.is_none(), "{stopped}");
+        // 旧 CLI 已不可用；用 Agent 自身持有的租约检查，包括尚未就绪或未登记的进程。
+        let path = self.state.join("agent.lock");
+        let lease = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(lease) => lease,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("无法打开开发节点租约"),
+        };
+        match fs2::FileExt::try_lock_exclusive(&lease) {
+            Ok(()) => Ok(()),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                anyhow::bail!("{stopped}")
+            }
+            Err(error) => Err(error).context("无法核对开发节点租约"),
+        }
+    }
+
     fn register(&self, name: &str, owner: &Owner) -> Result<()> {
         release::write_json(&self.owner_path(name), owner)
     }
@@ -281,10 +300,25 @@ impl Workspace {
         let _lock = self.lock()?;
         let mut config = self.config()?;
         let was_new = config.agent.is_none();
-        let running = self.running(&config)?;
-        // 缺客户端时下方沿用首次构建流程；已有客户端不能仅凭选择记录跳过源码检查。
+        let repair_agent = selected_missing(&config.agent)?;
+        let running = if repair_agent {
+            self.ensure_agent_stopped_for_repair()?;
+            println!("已选 Agent 文件缺失，正在从当前源码重新构建……");
+            config.agent = Some(
+                release::rebuild_agent(&self.root, &self.home)
+                    .context("恢复 Agent 构建失败；未改变已选构建")?,
+            );
+            None
+        } else {
+            self.running(&config)?
+        };
+        // 缺客户端记录时沿用首次构建流程；有记录时始终按源码检查。
         let latest_client = if let Some(selected) = &config.client {
-            println!("正在按当前工作区源码检查调试客户端（含前端页面）……");
+            if selected.missing()? {
+                println!("已选调试客户端文件缺失，正在从当前源码重新构建……");
+            } else {
+                println!("正在按当前工作区源码检查调试客户端（含前端页面）……");
+            }
             Some(
                 release::current_client(&self.root, &self.home, selected)
                     .context("调试客户端构建检查失败；未切换正在运行的客户端")?,
@@ -292,6 +326,7 @@ impl Workspace {
         } else {
             None
         };
+        let mut save_config = repair_agent;
         if config.agent.is_none() || config.client.is_none() {
             println!("缺少启动所需的产物，开始构建……");
             let selection = Selection {
@@ -304,7 +339,7 @@ impl Workspace {
                 },
             };
             let release = release::build(&self.root, &self.home, &selection)?;
-            let updated = candidate_config(&config, &release);
+            let updated = candidate_config(&config, &release)?;
             if was_new && !selection.plugins.is_empty() {
                 let agent = updated.agent.as_ref().context("初次安装缺少 Agent")?;
                 let snapshot = tempfile::tempdir_in(&self.home)?;
@@ -324,9 +359,15 @@ impl Workspace {
                     ));
                 }
             } else {
-                self.save(&updated)?;
+                save_config = true;
             }
             config = updated;
+        }
+        if save_config {
+            if repair_agent {
+                self.ensure_agent_stopped_for_repair()?;
+            }
+            self.save(&config)?;
         }
         let agent = config.agent.as_ref().context("缺少 Agent 构建")?;
         let new_agent = running.is_none();
@@ -512,16 +553,34 @@ impl Workspace {
     ) -> Result<()> {
         let _lock = self.lock()?;
         let old = self.config()?;
-        let next = candidate_config(&old, release);
-        let running = self.running(&old)?;
-        let old_client = self.owner("client")?;
-        let Some(agent) = next.agent.as_ref() else {
-            println!("当前开发环境尚未安装框架，不能应用仅插件的包。");
-            ensure!(!confirm()?, "插件压缩包已保留；请先构建并应用框架");
-            println!("未应用更新；压缩包已保留。");
-            return Ok(());
+        let repair_agent = selected_missing(&old.agent)?;
+        let next = candidate_config(&old, release)?;
+        let agent = match next.agent.as_ref() {
+            Some(agent) if !repair_agent || !agent.missing()? => agent,
+            _ => {
+                let reason = if repair_agent {
+                    "已选 Agent 文件缺失；请先选菜单 1 恢复，或构建并应用框架"
+                } else {
+                    "当前开发环境尚未安装框架；请先构建并应用框架"
+                };
+                println!("{reason}。本次仅有插件，不能应用。");
+                ensure!(!confirm()?, "插件压缩包已保留；{reason}");
+                println!("未应用更新；压缩包已保留。");
+                return Ok(());
+            }
         };
-        let control = old.agent.as_ref().unwrap_or(agent);
+        let running = if repair_agent {
+            self.ensure_agent_stopped_for_repair()?;
+            None
+        } else {
+            self.running(&old)?
+        };
+        let old_client = self.owner("client")?;
+        let control = if repair_agent {
+            agent
+        } else {
+            old.agent.as_ref().unwrap_or(agent)
+        };
         let before = self.plugins(control)?;
         let restarting = running.is_some() && changed(&old.agent, &next.agent);
         let client_changed = changed(&old.client, &next.client);
@@ -535,7 +594,9 @@ impl Workspace {
         println!("\n开发更新摘要：");
         println!(
             "  框架：{}",
-            if restarting {
+            if repair_agent {
+                "旧文件缺失，改用新构建供下次启动，不启动 Agent"
+            } else if restarting {
                 "版本变化，重新启动当前开发 Agent 一次"
             } else if running.is_some() {
                 "不重启 Agent"
@@ -559,6 +620,9 @@ impl Workspace {
         if !confirm()? {
             println!("未应用更新；压缩包已保留。");
             return Ok(());
+        }
+        if repair_agent {
+            self.ensure_agent_stopped_for_repair()?;
         }
         if !changed(&old.agent, &next.agent) && !client_changed && plan.targets.is_empty() {
             println!("无变化；无需应用更新。");
@@ -696,6 +760,9 @@ impl Workspace {
                 Ok(())
             })();
             return match recovered {
+                Ok(()) if repair_agent => {
+                    Err(error).context("应用更新失败；已复核原插件选择，旧框架文件仍缺失")
+                }
                 Ok(()) => {
                     Err(error).context("应用更新失败；已复核恢复到更新前的可用构建和插件选择")
                 }
@@ -759,7 +826,11 @@ struct Progress {
     plugins_touched: bool,
 }
 
-fn candidate_config(old: &Config, release: &Release) -> Config {
+fn selected_missing(selected: &Option<Binary>) -> Result<bool> {
+    selected.as_ref().map_or(Ok(false), Binary::missing)
+}
+
+fn candidate_config(old: &Config, release: &Release) -> Result<Config> {
     let mut next = old.clone();
     for c in &release.components {
         let target = match c.id.as_str() {
@@ -770,7 +841,10 @@ fn candidate_config(old: &Config, release: &Release) -> Config {
         let Some(file) = c.files.first() else {
             continue;
         };
-        if target.as_ref().is_some_and(|old| old.sha256 == file.sha256) {
+        if let Some(old) = target.as_ref()
+            && old.sha256 == file.sha256
+            && !old.missing()?
+        {
             continue;
         }
         *target = Some(Binary {
@@ -779,11 +853,14 @@ fn candidate_config(old: &Config, release: &Release) -> Config {
             sha256: file.sha256.clone(),
         });
     }
-    next
+    Ok(next)
 }
 
 fn changed(old: &Option<Binary>, new: &Option<Binary>) -> bool {
-    old.as_ref().map(|b| &b.sha256) != new.as_ref().map(|b| &b.sha256)
+    fn identity(binary: &Binary) -> (&Path, &str) {
+        (&binary.path, &binary.sha256)
+    }
+    old.as_ref().map(identity) != new.as_ref().map(identity)
 }
 
 type Targets<'a> = BTreeMap<&'a str, &'a release::Component>;
@@ -978,6 +1055,66 @@ mod tests {
         assert!(verify_restored(&before, &after, &plan.targets, true, false).is_err());
         after.get_mut("other").unwrap().generation = Some(3);
         assert!(verify_plugins(&before, &after, &plan.targets, true, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn identical_candidate_replaces_only_a_missing_selection() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let old_path = tmp.path().join("old");
+        fs::write(&old_path, b"binary")?;
+        let sha256 = release::digest(&old_path)?;
+        let old = Config {
+            agent: Some(Binary {
+                path: old_path.clone(),
+                version: "1".into(),
+                sha256: sha256.clone(),
+            }),
+            client: None,
+        };
+        let candidate = tmp.path().join("new");
+        fs::write(&candidate, b"binary")?;
+        let release = Release {
+            setup_entry: PathBuf::new(),
+            archive: PathBuf::new(),
+            stage: tmp.path().into(),
+            components: vec![release::Component {
+                id: "gsm-agent".into(),
+                kind: "agent".into(),
+                version: "1".into(),
+                path: "new".into(),
+                package_digest: None,
+                dependencies: vec![],
+                files: vec![release::Payload {
+                    path: "new".into(),
+                    sha256,
+                }],
+            }],
+        };
+        assert!(!changed(
+            &old.agent,
+            &candidate_config(&old, &release)?.agent
+        ));
+        fs::remove_file(&old_path)?;
+        let next = candidate_config(&old, &release)?;
+        assert!(changed(&old.agent, &next.agent));
+        assert_eq!(next.agent.unwrap().path, candidate);
+        fs::create_dir(&old_path)?;
+        assert!(candidate_config(&old, &release).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn agent_repair_refuses_an_active_node_lease() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let workspace = Workspace::open(tmp.path())?;
+        assert!(workspace.ensure_agent_stopped_for_repair().is_ok());
+        fs::create_dir(&workspace.state)?;
+        let file = File::create(workspace.state.join("agent.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&file)?;
+        assert!(workspace.ensure_agent_stopped_for_repair().is_err());
+        drop(file);
+        assert!(workspace.ensure_agent_stopped_for_repair().is_ok());
         Ok(())
     }
 

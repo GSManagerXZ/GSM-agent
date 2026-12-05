@@ -258,30 +258,80 @@ pub struct Binary {
     pub sha256: String,
 }
 
-// 菜单 1 单独构建嵌入网页的客户端；不编译安装器、宿主或 Worker，不产生发行包。
+impl Binary {
+    pub fn missing(&self) -> Result<bool> {
+        match fs::metadata(&self.path) {
+            Ok(metadata) => {
+                ensure!(metadata.is_file(), "载荷不是文件：{}", self.path.display());
+                Ok(false)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => {
+                Err(error).with_context(|| format!("无法检查载荷 {}", self.path.display()))
+            }
+        }
+    }
+}
+
+// 菜单 1 仅构建需要的开发程序，不构建安装器，不产生发行包。
 pub fn current_client(root: &Path, home: &Path, selected: &Binary) -> Result<Binary> {
-    const ID: &str = "gsm-dev-client";
-    let _lock = crate::session::exclusive(&home.join("build.lock"))?;
-    let client_manifest = root.join("tools/dev-client/Cargo.toml");
-    // Cargo 的工作目录已是工作区根。Windows 上混用普通路径与扩展路径会导致
-    // PathToSourceChanged，重新链接出虚假的新版 EXE；使用同一工作区相对清单。
     let manifest = if cfg!(windows) {
         Path::new("Cargo.toml")
     } else {
-        client_manifest.as_path()
+        Path::new("tools/dev-client/Cargo.toml")
     };
+    current_binary(
+        root,
+        home,
+        manifest,
+        "gsm-dev-client",
+        "clients",
+        Some(selected),
+    )
+}
+
+pub fn rebuild_agent(root: &Path, home: &Path) -> Result<Binary> {
+    current_binary(
+        root,
+        home,
+        Path::new("Cargo.toml"),
+        "gsm-agent",
+        "agents",
+        None,
+    )
+}
+
+fn current_binary(
+    root: &Path,
+    home: &Path,
+    manifest: &Path,
+    id: &str,
+    cache: &str,
+    selected: Option<&Binary>,
+) -> Result<Binary> {
+    let _lock = crate::session::exclusive(&home.join("build.lock"))?;
     let target = home.join("target");
-    cargo_build(root, manifest, &target, &[ID])?;
+    // 工作目录已是工作区根。Windows 混用普通路径和扩展路径会使 Cargo 误判源码变化。
+    cargo_build(root, manifest, &target, &[id])?;
+    let name = executable(id);
     let source = target
         .join(env!("GSM_DEV_TARGET"))
         .join("release")
-        .join(executable(ID));
+        .join(&name);
     let sha256 = digest(&source)?;
-    if selected.sha256 == sha256 && digest(&selected.path).is_ok_and(|actual| actual == sha256) {
+    if let Some(selected) = selected
+        && selected.sha256 == sha256
+        && !selected.missing()?
+    {
+        ensure!(
+            digest(&selected.path)? == sha256,
+            "调试客户端载荷摘要不符：{}",
+            selected.path.display()
+        );
         return Ok(selected.clone());
     }
-    let version = version(root, manifest, ID)?;
-    let path = snapshot_client(&home.join("clients"), &source, &sha256)?;
+    let version = version(root, manifest, id)?;
+    let path = snapshot_binary(&home.join(cache), &source, &name, &sha256)?;
     Ok(Binary {
         path,
         version,
@@ -289,24 +339,21 @@ pub fn current_client(root: &Path, home: &Path, selected: &Binary) -> Result<Bin
     })
 }
 
-fn snapshot_client(cache: &Path, source: &Path, sha256: &str) -> Result<PathBuf> {
-    fs::create_dir_all(cache)?;
+fn snapshot_binary(cache: &Path, source: &Path, name: &str, sha256: &str) -> Result<PathBuf> {
     let dir = cache.join(sha256);
-    let name = executable("gsm-dev-client");
-    let dest = dir.join(&name);
-    if !dir.try_exists()? {
-        // 先完整复制再发布；绝不直接运行 Cargo 随后要重新链接的那份 EXE。
-        let tmp = tempfile::tempdir_in(cache)?;
-        fs::copy(source, tmp.path().join(&name))?;
-        ensure!(
-            digest(&tmp.path().join(&name))? == sha256,
-            "暂存调试客户端时载荷发生变化"
-        );
-        fs::rename(tmp.path(), &dir).context("无法发布调试客户端副本")?;
+    fs::create_dir_all(&dir)?;
+    let dest = dir.join(name);
+    if !dest.try_exists()? {
+        // 即使摘要目录还在也能补回缺失的文件；先校验副本，再原子发布，且不覆盖现有文件。
+        let tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        fs::copy(source, tmp.path())?;
+        ensure!(digest(tmp.path())? == sha256, "暂存 {name} 时载荷发生变化");
+        tmp.persist_noclobber(&dest)
+            .context("无法发布开发程序副本")?;
     }
     ensure!(
         digest(&dest)? == sha256,
-        "调试客户端缓存摘要不符：{}",
+        "开发程序缓存摘要不符：{}",
         dest.display()
     );
     Ok(dest)
@@ -511,16 +558,22 @@ mod tests {
         let cache = root.path().join("clients");
         let source = root.path().join("build");
         fs::write(&source, b"old page")?;
-        let old = snapshot_client(&cache, &source, &digest(&source)?)?;
+        let name = executable("gsm-dev-client");
+        let old = snapshot_binary(&cache, &source, &name, &digest(&source)?)?;
         fs::write(&source, b"new page, same version")?;
         let hash = digest(&source)?;
-        let latest = snapshot_client(&cache, &source, &hash)?;
+        let latest = snapshot_binary(&cache, &source, &name, &hash)?;
         assert_ne!(latest, old);
         assert_eq!(fs::read(old)?, b"old page");
-        assert_eq!(snapshot_client(&cache, &source, &hash)?, latest);
+        assert_eq!(snapshot_binary(&cache, &source, &name, &hash)?, latest);
         assert_eq!(fs::read_dir(&cache)?.count(), 2);
+        fs::remove_file(&latest)?;
+        assert!(latest.parent().unwrap().is_dir());
+        assert_eq!(snapshot_binary(&cache, &source, &name, &hash)?, latest);
+        assert_eq!(digest(&latest)?, hash);
         fs::write(&latest, b"damaged snapshot")?;
-        assert!(snapshot_client(&cache, &source, &hash).is_err());
+        assert!(snapshot_binary(&cache, &source, &name, &hash).is_err());
+        assert_eq!(fs::read(&latest)?, b"damaged snapshot");
         Ok(())
     }
 

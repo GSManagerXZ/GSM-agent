@@ -531,7 +531,10 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
     for plugin in &selected.plugins {
         components.push(collect_plugin(&stage, &host, plugin)?);
     }
-    fs::write(stage.join("README.md"), include_str!("../release-guide.md"))?;
+    fs::write(
+        stage.join("README.md"),
+        include_str!("../../../docs/usage.md"),
+    )?;
     files.push(payload(&stage, "README.md")?);
     write_json(
         &stage.join("release-manifest.json"),

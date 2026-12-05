@@ -7,7 +7,7 @@
 | R1 节点和插件 | 面板后端或临时客户端 → Agent | 原生 gRPC + Protobuf。`NodeService/GetNodeInfo`、`NodeService/ListCapabilities`、`PluginService/Invoke`，三个方法都是单次请求、单次响应 |
 | 插件生命周期（API 1.1） | 面板后端或临时客户端 → Agent | `PluginManagementService` 的一元 gRPC 方法；仅交换节点本地离线包的元数据、摘要、管理请求和回执 |
 | 插件异步任务（API 1.2） | 面板后端或临时客户端 → Agent | `Invoke` 按动作声明入队；`TaskService/GetTask` 与 `CancelTask` 共用管理监听与认证 |
-| R3 原生、R5 容器终端 | 面板后端或临时客户端 ↔ Agent | `TerminalService/Attach` 双向 gRPC 流：向节点发送输入字节和窗口尺寸，节点返回输出、实际 resize 结果和退出事件。`LogService/FollowLogs` 用服务端流，只订阅输出 |
+| R3a PTY（后续原生进程、容器可复用） | 面板后端或临时客户端 ↔ Agent | `TerminalService/Attach` 双向 gRPC 流：向指定运行代次发送输入字节和窗口尺寸，节点返回带序号输出、实际 resize 结果和退出事件。独立的 `LogService/FollowLogs` 是以后只订阅读日志的服务端流，不属于 PTY 轮 |
 | R4 文件管理与传输控制 | 面板后端或临时客户端 → Agent 文件插件 | 列目录、建目录、改名等作为插件动作；`FileTransferService/CreateTransfer`、`GetTransferStatus` 只交换传输任务、地址和状态 |
 | R4 文件内容 | 浏览器或其他下载/上传客户端 ↔ 节点文件插件 | 标准 HTTPS：下载 `GET`，上传 `PUT`。默认直达节点，不经面板转发字节，也不提供另一套 gRPC 文件上传/下载流 |
 
@@ -43,16 +43,16 @@
 
 - `TaskService/GetTask` 可按任务 ID 或 `submission_key = (plugin_id, action, request_id)` 获取持久快照。提交回执丢失时优先按原键查。相同异步键、相同输入返回原任务；不同输入为 `ALREADY_EXISTS`。普通同步 `Invoke` 不享有此幂等语义。
 - `TaskService/CancelTask` 只取消排队任务，取消与领取在宿主 SQLite 中原子互斥。已取消的任务可重复查询、取消；已进入执行或其他终态时返回 `FAILED_PRECONDITION`。请求断线不停止已受理工作；不能确认实际业务结果时返回 `OUTCOME_UNKNOWN`，不自动重跑。
-- 两个新增方法和旧 RPC 共用监听器与 Bearer 鉴权。插件进程不通过网络调用任务库；SDK 经本机任务 IPC 请求本插件的结构化操作。使用和升级说明见[插件异步任务](../user/async-tasks.md)。
+- 两个新增方法和旧 RPC 共用监听器与 Bearer 鉴权。插件进程不通过网络调用任务库；SDK 经本机任务 IPC 请求本插件的结构化操作。使用和升级说明见[统一使用文档：异步任务](../usage.md#async-tasks)。
 
 ## 现在定边界，以后做业务
 
-**终端和日志。** 网页终端 → 面板后端（或调试工具的本地连接层）用 WebSocket；该后端 → Agent 用原生 gRPC，浏览器不持有节点管理令牌。节点的流绑定实例 ID 和运行代次，日志/终端输出可按序号从上次位置订阅，历史已轮转要报告缺口。关闭标签页或取消流只取消订阅，不停止 Runner、容器或游戏。未确认的终端输入不自动补发。启停等控制调用与长流可使用同一监听端口上的独立 HTTP/2 连接；无需用户再开放一个端口。
+**终端和日志的边界。** 网页终端 ↔ 调试工具本地连接层（以后是面板后端）用 WebSocket；连接层 ↔ Agent 走同一管理监听器上已鉴权的原生 gRPC。`Attach` 不隐式创建或停止会话；首帧 `open` 绑定节点内唯一的 `(instance_id, run_id)`，而不是 Worker 代次或 Agent 启动标识。`output.seq` 和 `after_seq` 对同一运行代次有效，超过有界缓存返回 `gap`；输入被接收不等于程序执行成功，resize 须对应实际后端操作。关闭标签页、断流、重载只撤订阅，可按原运行和游标再连，不重发未确认输入。浏览器不持有节点管理令牌，不增加节点端口。不论原生 PTY 还是后续 Engine TTY 都用这个约定；独立的日志服务不因实现 `Attach` 自动开启。
 
 **文件直传。** 以下载存档为例：面板通过已认证的 `CreateTransfer` 指定方向和实际路径；节点返回 `transfer_id` 和带本次传输短期凭据的 `https_url`。浏览器向该 URL 发 `GET`；上传同理，向上传 URL 发 `PUT`。这些 URL 不携带节点管理令牌，也不要求预登记目录。任务状态从 `GetTransferStatus` 查询；上传成功指节点已提交目标文件，下载完成指节点已完成发送，不声称浏览器已经写盘。下载续传可使用 HTTP Range；分块上传不能用 Range 下载语义冒充。实现传输业务时分别验收。
 
 **部署与扩展点。** 框架为 gRPC 与文件插件的普通 HTTPS 路由预留同一 TLS 监听端口，按协议和路由分派；未安装文件插件时不挂传输路由，R1 不做文件服务器或空传输接口。管理地址能被面板访问，不等于直传地址能被浏览器访问。文件插件应能公布浏览器可达、证书受浏览器信任的 HTTPS 地址；面板的证书指纹设置不能替浏览器授信。跨域上传需由文件入口支持浏览器的预检。不具备直连条件时明确提示；只有显式选择且具备中转路径才走中转并提示面板带宽开销，不悄悄回退。Agent 主动出站是另一个可选接入方式，不是 R1 的依赖，也不自动提供浏览器文件通道。
 
-**验收归属。** R1 用真实 Windows/Linux Agent 和临时客户端验证三个 RPC、鉴权错误、空能力表、插件热更后的调用与断线结果，当前实施与验收以[唯一开发文档](../development.md)为准。R3 验证终端输入、resize、断线接回原运行代次；R4 从真实浏览器上传和下载，比对文件内容并确认面板没有转发正文，同时测浏览器不可达时的提示。协议文件能编译不代表以上运行测试已通过。
+**验收归属。** R1 用真实 Windows/Linux Agent 和临时客户端验证三个 RPC、鉴权错误、空能力表、插件热更后的调用与断线结果，当前实施与验收以[唯一开发文档](../development.md)为准。R3a 验证真实终端输入、resize、断线及 Agent/Worker 重载后接回原运行代次；R4 从真实浏览器上传和下载，比对文件内容并确认面板没有转发正文，同时测浏览器不可达时的提示。协议文件能编译不代表以上运行测试已通过。
 
 **R1 历史契约校验（2026-12-05，不含后增的插件管理接口）。** Windows 本机与 Linux 测试机 `192.168.10.66` 使用 `protoc 36.2` 编译同一份定义（`--fatal_warnings --include_imports --descriptor_set_out`），描述符 SHA-256 均为 `da98c53ae63d50c5a8190efb9cdd6e9d940df0ba3b29e42d3abdd017ab1eec77`。核对了三个 R1 一元方法和四个后续方法的签名，确认没有用 gRPC 上传或下载文件字节的方法。测试临时文件已清理；未启动 Agent，未进行网络、终端或文件传输验收。

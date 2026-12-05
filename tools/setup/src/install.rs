@@ -9,7 +9,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs,
-    net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
     thread,
@@ -880,7 +879,11 @@ impl Installation {
         Ok(())
     }
 
-    pub fn reconfigure(&self, listen: SocketAddr, advertise: Option<&str>) -> Result<Self> {
+    pub fn reconfigure(&self, next: Service) -> Result<Self> {
+        ensure!(
+            self.service.root() == next.root(),
+            "不能通过网络设置更改安装位置"
+        );
         let _lock = self.lock()?;
         self.no_pending()?;
         let record = self.need_record()?;
@@ -889,13 +892,8 @@ impl Installation {
             !matches!(status, Status::Starting | Status::Stopping),
             "Agent 正在切换状态，请稍后重试"
         );
-        require_reachable_address(listen, advertise)?;
-        if self.service.listen() == listen && self.service.advertise() == advertise {
-            return Ok(Self::new(Service::new(
-                &self.files.root,
-                listen,
-                advertise,
-            )?));
+        if self.service == next {
+            return Ok(Self::new(next));
         }
         let before = if running(&status) {
             Some(self.health(&record.agent)?)
@@ -906,7 +904,8 @@ impl Installation {
             self.stop_checked()?;
         }
         let change = (|| -> Result<Self> {
-            let installation = Self::new(self.service.reconfigure(listen, advertise)?);
+            self.service.reconfigure(&next)?;
+            let installation = Self::new(next);
             if let Some(old) = &before {
                 installation.service.start()?;
                 let new = installation.wait_ready(&record.agent)?;
@@ -924,13 +923,9 @@ impl Installation {
                     let service =
                         crate::platform::discover()?.context("没有找到登记，无法验证设置回退")?;
                     let current = Self::new(service);
-                    if current.service.listen() != self.service.listen()
-                        || current.service.advertise() != self.service.advertise()
-                    {
+                    if current.service != self.service {
                         current.stop_checked()?;
-                        current
-                            .service
-                            .reconfigure(self.service.listen(), self.service.advertise())?;
+                        current.service.reconfigure(&self.service)?;
                     }
                     if let Some(old) = &before {
                         if !running(&self.service.status()?) {
@@ -1117,60 +1112,9 @@ pub fn status_text(status: &Status) -> String {
     }
 }
 
-pub fn parse_advertise(text: &str) -> Result<Option<String>> {
-    if text.is_empty() {
-        return Ok(None);
-    }
-    let uri: http::Uri = text.parse().context("接入地址应为 https://主机名:端口")?;
-    let authority = uri.authority().context("接入地址缺少主机名或 IP")?;
-    ensure!(
-        uri.scheme_str() == Some("https")
-            && !authority.host().is_empty()
-            && !authority.as_str().contains('@')
-            && !authority.as_str().ends_with(':')
-            && (authority.port().is_none() || authority.port_u16().is_some_and(|port| port != 0))
-            && uri.query().is_none()
-            && uri.path() == "/"
-            && !text.contains('#'),
-        "接入地址应为 https://主机名:端口，不含用户名、路径、查询或片段"
-    );
-    Ok(Some(text.to_owned()))
-}
-
-pub fn require_reachable_address(listen: SocketAddr, advertise: Option<&str>) -> Result<()> {
-    ensure!(listen.port() != 0, "请选择一个固定的非零端口");
-    ensure!(
-        !listen.ip().is_unspecified() || advertise.is_some(),
-        "监听所有网卡时需要填写客户端实际可访问的 HTTPS 地址"
-    );
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn accepts_normal_access_addresses_and_rejects_ambiguous_uris() -> Result<()> {
-        for address in [
-            "https://node.internal:4941",
-            "https://[::1]:4941",
-            "https://192.0.2.4",
-        ] {
-            assert_eq!(parse_advertise(address)?.as_deref(), Some(address));
-        }
-        for address in [
-            "http://node.internal",
-            "https://u@node.internal",
-            "https://node.internal:0",
-            "https://node.internal/path",
-            "https://node.internal?token=x",
-        ] {
-            assert!(parse_advertise(address).is_err(), "{address}");
-        }
-        assert!(require_reachable_address("0.0.0.0:4941".parse()?, None).is_err());
-        require_reachable_address("0.0.0.0:4941".parse()?, Some("https://node.internal:4941"))
-    }
 
     #[test]
     fn validates_only_selected_plugin_generations_and_untouched_workers() -> Result<()> {

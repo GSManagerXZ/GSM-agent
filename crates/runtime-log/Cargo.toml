@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anstream = "1"
 chrono.workspace = true
 fs2.workspace = true
 

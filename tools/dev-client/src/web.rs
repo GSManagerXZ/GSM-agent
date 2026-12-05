@@ -252,7 +252,7 @@ async fn manual(
         }
         // Serde 的错误可能夹带用户输入，不向网页或日志转发。
         Err(_) => Err(Reply::local(
-            "手填请求应仅含名称、HTTPS 地址、证书指纹（可为 null）和令牌，且不得超过 16 KiB",
+            "手填请求应仅含名称、节点地址、证书指纹（可为 null）和令牌，且不得超过 16 KiB",
         )),
     };
     Json(result.into())

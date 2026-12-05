@@ -20,8 +20,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConnectError {
-    #[error("节点接入地址必须是带主机名的 HTTPS 地址，不得含用户信息、路径或查询")]
+    #[error("节点接入地址必须使用 https:// 或 http://，不得含用户信息、路径或查询")]
     InvalidEndpoint,
+    #[error("http:// 是明文连接，不可配置 TLS 证书指纹；请使用对应的接入地址")]
+    FingerprintForPlaintext,
     #[error("证书指纹必须是 64 位 SHA-256 十六进制字符串")]
     InvalidFingerprint,
     #[error("节点令牌不是有效的 Bearer 凭据")]
@@ -43,6 +45,35 @@ pub struct Connection {
 impl Connection {
     pub async fn connect(info: &AccessInfo) -> Result<Self, ConnectError> {
         let origin = access::endpoint_uri(&info.endpoint).ok_or(ConnectError::InvalidEndpoint)?;
+        let plaintext = origin.scheme_str() == Some("http");
+        if plaintext && info.fingerprint.is_some() {
+            return Err(ConnectError::FingerprintForPlaintext);
+        }
+        let pin = info.fingerprint.as_deref().map(parse_pin).transpose()?;
+        if !access::valid_token(&info.token) {
+            return Err(ConnectError::InvalidToken);
+        }
+        let bearer = Zeroizing::new(format!("Bearer {}", info.token));
+        let mut authorization: MetadataValue<Ascii> =
+            bearer.parse().map_err(|_| ConnectError::InvalidToken)?;
+        authorization.set_sensitive(true);
+        // 仅显式 http 地址使用 HTTP/2 明文；两个分支不会互相回退。
+        let channel = if plaintext {
+            Endpoint::from(origin)
+                .connect_timeout(CONNECT_TIMEOUT)
+                .connect()
+                .await
+                .map_err(|_| ConnectError::Transport)?
+        } else {
+            Self::connect_tls(origin, pin).await?
+        };
+        Ok(Self {
+            channel,
+            authorization,
+        })
+    }
+
+    async fn connect_tls(origin: Uri, pin: Option<[u8; 32]>) -> Result<Channel, ConnectError> {
         let authority = origin.authority().ok_or(ConnectError::InvalidEndpoint)?;
         let host = authority.host();
         let host = host
@@ -52,14 +83,6 @@ impl Connection {
         let server_name =
             ServerName::try_from(host.to_owned()).map_err(|_| ConnectError::InvalidEndpoint)?;
         let port = authority.port_u16().unwrap_or(443);
-        let pin = info.fingerprint.as_deref().map(parse_pin).transpose()?;
-        if !access::valid_token(&info.token) {
-            return Err(ConnectError::InvalidToken);
-        }
-        let bearer = Zeroizing::new(format!("Bearer {}", info.token));
-        let mut authorization: MetadataValue<Ascii> =
-            bearer.parse().map_err(|_| ConnectError::InvalidToken)?;
-        authorization.set_sensitive(true);
         let tls = TlsConnector::from(Arc::new(
             tls::client_config(pin).map_err(|_| ConnectError::Tls)?,
         ));
@@ -88,7 +111,7 @@ impl Connection {
         let endpoint = Endpoint::from_shared(format!("http://{authority}"))
             .map_err(|_| ConnectError::InvalidEndpoint)?
             .origin(origin);
-        let channel = endpoint
+        endpoint
             .connect_with_connector(connector)
             .await
             .map_err(|err| {
@@ -106,11 +129,7 @@ impl Connection {
                         None => break ConnectError::Transport,
                     }
                 }
-            })?;
-        Ok(Self {
-            channel,
-            authorization,
-        })
+            })
     }
 
     pub fn channel(&self) -> Channel {

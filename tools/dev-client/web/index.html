@@ -23,12 +23,13 @@
         <form id="manual-form" method="post" autocomplete="off">
           <label for="manual-name">显示名称</label>
           <input id="manual-name" type="text" maxlength="80" required placeholder="例如：Linux 游戏服">
-          <label for="manual-endpoint">节点 HTTPS 地址</label>
-          <input id="manual-endpoint" type="url" required placeholder="https://192.0.2.20:4941" spellcheck="false" autocapitalize="none" aria-describedby="endpoint-hint">
-          <p id="endpoint-hint" class="minor">填写运行客户端的电脑能访问的地址；连接另一台机器时不要填 127.0.0.1。</p>
+          <label for="manual-endpoint">节点接入地址</label>
+          <input id="manual-endpoint" type="url" required placeholder="https://192.0.2.20:4941" spellcheck="false" autocapitalize="none" aria-describedby="endpoint-hint plaintext-warning">
+          <p id="endpoint-hint" class="minor">填写客户端电脑可访问的地址。默认使用 HTTPS；仅当节点已显式启用明文时填写 http:// 地址。</p>
+          <p id="plaintext-warning" class="problem" role="status" hidden>明文连接不加密令牌或数据，也无法验证节点身份。仅建议用于可信内网或加密隧道。</p>
           <label for="manual-fingerprint">证书指纹（SHA-256）</label>
           <input id="manual-fingerprint" type="text" spellcheck="false" autocapitalize="none" aria-describedby="fingerprint-hint">
-          <p id="fingerprint-hint" class="minor">默认自签证书请填写节点显示的指纹；使用系统信任的证书可留空。</p>
+          <p id="fingerprint-hint" class="minor">HTTPS 自签证书需要填写节点显示的指纹；使用系统信任的证书或明确选择明文时留空。</p>
           <label for="manual-token">节点令牌</label>
           <input id="manual-token" type="password" required autocomplete="off" spellcheck="false" autocapitalize="none" aria-describedby="token-hint">
           <p id="token-hint" class="minor">令牌仅提交给本机调试客户端。验证成功后由客户端私下保存，输入框在提交后清空。</p>

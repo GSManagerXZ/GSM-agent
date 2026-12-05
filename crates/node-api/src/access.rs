@@ -39,11 +39,11 @@ impl fmt::Debug for AccessInfo {
 pub(crate) fn endpoint_uri(endpoint: &str) -> Option<Uri> {
     let uri: Uri = endpoint.parse().ok()?;
     let authority = uri.authority()?;
-    if uri.scheme_str() != Some("https")
+    if !matches!(uri.scheme_str(), Some("https" | "http"))
         || authority.host().is_empty()
         || authority.as_str().contains('@')
-        || authority.as_str().ends_with(':')
-        || (authority.port().is_some() && authority.port_u16().is_none())
+        // 溢出或空端口的 port() 也可能是 None，不能当作未写端口。
+        || (authority.as_str() != authority.host() && !matches!(authority.port_u16(), Some(1..)))
         || uri.query().is_some()
         || uri.path() != "/"
         || endpoint.contains('#')
@@ -64,5 +64,34 @@ pub(crate) fn valid_token(token: &str) -> bool {
 impl Drop for AccessInfo {
     fn drop(&mut self) {
         self.token.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_valid_authorities_for_both_transports() {
+        for scheme in ["http", "https"] {
+            for address in ["localhost", "localhost:4941", "[::1]", "[::1]:4941"] {
+                assert!(endpoint_uri(&format!("{scheme}://{address}")).is_some());
+            }
+            for address in [
+                "localhost:",
+                "localhost:0",
+                "localhost:65536",
+                "[::1]:bad",
+                "user@localhost",
+                "localhost/path",
+                "localhost?token=x",
+                "localhost#fragment",
+            ] {
+                assert!(
+                    endpoint_uri(&format!("{scheme}://{address}")).is_none(),
+                    "{address}"
+                );
+            }
+        }
     }
 }

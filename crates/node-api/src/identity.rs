@@ -21,7 +21,7 @@ pub struct ConfiguredTls {
 pub struct Identity {
     node_id: String,
     token: Zeroizing<String>,
-    tls: TlsMaterial,
+    tls: Option<TlsMaterial>,
     fingerprint: Option<String>,
 }
 
@@ -30,8 +30,10 @@ pub struct Identity {
 struct StoredIdentity {
     node_id: String,
     token: String,
-    certificate_pem: String,
-    private_key_pem: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    certificate_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_key_pem: Option<String>,
 }
 
 impl Drop for StoredIdentity {
@@ -53,6 +55,18 @@ impl Identity {
         state_dir: &Path,
         configured_tls: Option<ConfiguredTls>,
     ) -> Result<Self, StateError> {
+        Self::load(state_dir, configured_tls, true)
+    }
+
+    pub fn load_or_create_plaintext(state_dir: &Path) -> Result<Self, StateError> {
+        Self::load(state_dir, None, false)
+    }
+
+    fn load(
+        state_dir: &Path,
+        configured_tls: Option<ConfiguredTls>,
+        use_tls: bool,
+    ) -> Result<Self, StateError> {
         state::private_dir(state_dir)?;
         let configured = match configured_tls {
             Some(config) => {
@@ -72,7 +86,7 @@ impl Identity {
         let mut stored = match read_identity(&path) {
             Ok(stored) => stored,
             Err(StateError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
-                let created = StoredIdentity::generate()?;
+                let created = StoredIdentity::generate(use_tls)?;
                 match state::write_json(state_dir, &path, &created, false) {
                     Ok(()) => created,
                     Err(StateError::Io(err)) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -84,18 +98,25 @@ impl Identity {
             Err(err) => return Err(err),
         };
         let (tls, fingerprint) = match configured {
-            Some(value) => value,
+            Some((material, pin)) => (Some(material), pin),
+            None if !use_tls => (None, None),
             None => {
+                if stored.certificate_pem.is_none() && stored.private_key_pem.is_none() {
+                    // 明文首装切回 TLS：保留节点 ID 和令牌，只补生成证书。
+                    stored.generate_certificate()?;
+                    state::write_json(state_dir, &path, &stored, true)?;
+                }
+                let (Some(cert), Some(key)) =
+                    (stored.certificate_pem.take(), stored.private_key_pem.take())
+                else {
+                    return Err(StateError::InvalidIdentity);
+                };
                 let material = TlsMaterial {
-                    certificate: Zeroizing::new(
-                        std::mem::take(&mut stored.certificate_pem).into_bytes(),
-                    ),
-                    private_key: Zeroizing::new(
-                        std::mem::take(&mut stored.private_key_pem).into_bytes(),
-                    ),
+                    certificate: Zeroizing::new(cert.into_bytes()),
+                    private_key: Zeroizing::new(key.into_bytes()),
                 };
                 let digest = material.validate()?;
-                (material, Some(hex::encode(digest)))
+                (Some(material), Some(hex::encode(digest)))
             }
         };
         Ok(Self {
@@ -109,10 +130,12 @@ impl Identity {
     /// 安装在宿主的日志边界，防止请求号或 Worker 消息意外带回节点凭据。
     pub fn log_redactor(&self) -> impl Fn(&str) -> String + Send + Sync + 'static {
         let token = self.token.clone();
-        let key = self.tls.private_key.clone();
+        let key = self.tls.as_ref().map(|tls| tls.private_key.clone());
         move |line| {
             let mut filtered = line.replace(token.as_str(), "[REDACTED]");
-            if let Ok(pem) = std::str::from_utf8(&key) {
+            if let Some(key) = &key
+                && let Ok(pem) = std::str::from_utf8(key)
+            {
                 for fragment in pem.lines().map(str::trim).filter(|s| !s.is_empty()) {
                     filtered = filtered.replace(fragment, "[REDACTED]");
                 }
@@ -127,7 +150,10 @@ impl Identity {
 
     /// 宿主绑定监听后，按客户端真正可达的地址发布接入信息。
     pub fn publish_access(&self, state_dir: &Path, endpoint: &str) -> Result<(), StateError> {
-        access::endpoint_uri(endpoint).ok_or(StateError::InvalidEndpoint)?;
+        let scheme = if self.tls.is_some() { "https" } else { "http" };
+        access::endpoint_uri(endpoint)
+            .filter(|uri| uri.scheme_str() == Some(scheme))
+            .ok_or(StateError::InvalidEndpoint)?;
         state::private_dir(state_dir)?;
         let path = state_dir.join(CONNECTION_INFO_FILE);
         match state::private_file(&path) {
@@ -151,8 +177,10 @@ impl Identity {
         Sha256::digest(self.token.as_bytes()).into()
     }
 
-    pub(crate) fn tonic_identity(&self) -> tonic::transport::Identity {
-        tonic::transport::Identity::from_pem(&*self.tls.certificate, &*self.tls.private_key)
+    pub(crate) fn tonic_identity(&self) -> Option<tonic::transport::Identity> {
+        self.tls
+            .as_ref()
+            .map(|tls| tonic::transport::Identity::from_pem(&*tls.certificate, &*tls.private_key))
     }
 }
 
@@ -163,23 +191,33 @@ impl TlsMaterial {
 }
 
 impl StoredIdentity {
-    fn generate() -> Result<Self, StateError> {
+    fn generate(use_tls: bool) -> Result<Self, StateError> {
         let mut node_id = [0u8; 16];
         let mut token = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut node_id).map_err(|_| StateError::Random)?;
         getrandom::fill(&mut *token).map_err(|_| StateError::Random)?;
+        let mut stored = Self {
+            node_id: hex::encode(node_id),
+            token: URL_SAFE_NO_PAD.encode(token.as_slice()),
+            certificate_pem: None,
+            private_key_pem: None,
+        };
+        if use_tls {
+            stored.generate_certificate()?;
+        }
+        Ok(stored)
+    }
+
+    fn generate_certificate(&mut self) -> Result<(), StateError> {
         let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec![
             "localhost".into(),
             "127.0.0.1".into(),
             "::1".into(),
         ])
         .map_err(|_| StateError::GenerateCertificate)?;
-        Ok(Self {
-            node_id: hex::encode(node_id),
-            token: URL_SAFE_NO_PAD.encode(token.as_slice()),
-            certificate_pem: cert.pem(),
-            private_key_pem: signing_key.serialize_pem(),
-        })
+        self.certificate_pem = Some(cert.pem());
+        self.private_key_pem = Some(signing_key.serialize_pem());
+        Ok(())
     }
 }
 

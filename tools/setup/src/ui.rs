@@ -3,6 +3,7 @@ use crate::{
     install::{self, Installation},
     platform::{self, Service},
     state::{self, AGENT, CLIENT},
+    transport::Transport,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -13,6 +14,7 @@ use std::{
 };
 
 const DEFAULT_PORT: u16 = 4941;
+const PLAINTEXT_WARNING: &str = "明文不加密节点令牌、请求或响应，也无法验证节点身份。仅建议在可信内网或加密隧道内使用；不建议用于公网或不可信网络。";
 
 struct Menu {
     source: PathBuf,
@@ -31,6 +33,7 @@ pub fn run(source: &Path) -> Result<()> {
             &platform::default_root()?,
             (Ipv4Addr::LOCALHOST, DEFAULT_PORT).into(),
             None,
+            Transport::default(),
         )?,
     };
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -273,10 +276,14 @@ impl Menu {
         );
         if first {
             println!(
-                "将安装到 {}，监听 {}，安装成功后启动并验证节点。",
+                "将安装到 {}，管理 gRPC 使用 {}，监听 {}，安装成功后启动并验证节点。",
                 visible(&self.installation.service.root().display().to_string()),
+                self.installation.service.transport().label(),
                 self.installation.service.listen()
             );
+            if self.installation.service.transport() == Transport::Plaintext {
+                println!("{PLAINTEXT_WARNING}");
+            }
         } else {
             println!(
                 "仅应用所选变化；运行中的插件单独热换，框架变化才重启一次，原来停止则保持停止。关闭正在使用待更新程序的调试客户端。"
@@ -462,16 +469,20 @@ impl Menu {
 
     fn advanced(&mut self, first: bool) -> Result<()> {
         println!(
-            "安装位置：{}\n监听：{}\n接入地址：{}",
+            "安装位置：{}\n管理 gRPC：{}\n监听：{}\n接入地址：{}",
             visible(&self.installation.service.root().display().to_string()),
+            self.installation.service.transport().label(),
             self.installation.service.listen(),
             self.installation
                 .service
                 .advertise()
                 .unwrap_or("从监听地址生成")
         );
+        if self.installation.service.transport() == Transport::Plaintext {
+            println!("{PLAINTEXT_WARNING}");
+        }
         println!(
-            "1. 安装位置（仅首装前）  2. 绑定 IP、端口和对外接入地址\n3. 查看节点接入信息      4. 调试客户端启动方式\n5. 前台启动调试客户端    6. 查看 Agent 日志\n0. 返回"
+            "1. 安装位置（仅首装前）  2. 网络（管理传输、绑定 IP、端口及接入地址）\n3. 查看节点接入信息      4. 调试客户端启动方式\n5. 前台启动调试客户端    6. 查看 Agent 日志\n0. 返回"
         );
         match ask("选择：")?.as_deref() {
             Some("1") => {
@@ -492,6 +503,7 @@ impl Menu {
                     &path,
                     self.installation.service.listen(),
                     self.installation.service.advertise(),
+                    self.installation.service.transport(),
                 )?);
                 Ok(())
             }
@@ -528,7 +540,21 @@ impl Menu {
     }
 
     fn network(&mut self, first: bool) -> Result<()> {
-        let current = self.installation.service.listen();
+        let service = &self.installation.service;
+        let current = service.listen();
+        let Some(transport) = ask(&format!(
+            "管理 gRPC：1. HTTPS（默认）  2. HTTP（明文）  0. 返回 [回车保持 {}]：",
+            service.transport().label()
+        ))?
+        else {
+            return Ok(());
+        };
+        let Some(transport) = select_transport(&transport, service.transport())? else {
+            return Ok(());
+        };
+        if transport == Transport::Plaintext {
+            println!("{PLAINTEXT_WARNING}");
+        }
         let Some(ip) = ask(&format!("绑定 IP [{}]：", current.ip()))? else {
             return Ok(());
         };
@@ -545,44 +571,49 @@ impl Menu {
         } else {
             port.parse().context("端口必须在 1 到 65535 之间")?
         };
-        let Some(address) = ask("显式 HTTPS 接入地址（回车保持，- 清空）：")?
+        let scheme = transport.scheme();
+        let Some(address) = ask(&format!(
+            "显式接入地址（要求 {scheme}://；回车保持原地址，- 清空并按监听地址生成）："
+        ))?
         else {
             return Ok(());
         };
         let advertise = match address.as_str() {
-            "" => self.installation.service.advertise().map(str::to_owned),
+            "" => service.advertise(),
             "-" => None,
-            input => install::parse_advertise(input)?,
+            input => Some(input),
         };
         let listen = SocketAddr::new(ip, port);
-        install::require_reachable_address(listen, advertise.as_deref())?;
+        let next = service.with_network(listen, advertise, transport)?;
+        if &next == service {
+            println!("设置未变化，不会重启 Agent。");
+            return Ok(());
+        }
         if !ip.is_loopback() {
             println!(
-                "非本机绑定将让网络中可达的客户端尝试连接；节点仍使用 TLS 和令牌。请按需要设置防火墙，并妥善保管令牌。"
+                "非本机绑定将让网络中可达的客户端尝试连接；节点仍要求令牌。请按需要设置防火墙，并妥善保管令牌。"
             );
-        }
-        if first {
-            ensure!(!self.discovered, "先清理未完成安装，再修改高级设置");
-            self.installation = Installation::new(Service::new(
-                self.installation.service.root(),
-                listen,
-                advertise.as_deref(),
-            )?);
-        } else {
-            println!(
-                "绑定和接入地址不能热重载。应用后，运行中的 Agent 将重启一次；停止状态保持停止。"
-            );
-            if !confirmed("确认更改设置？[y/N]：")? {
-                return Ok(());
-            }
-            self.installation = self
-                .installation
-                .reconfigure(listen, advertise.as_deref())?;
         }
         println!(
-            "设置已选定：监听 {listen}，接入地址 {}。",
-            advertise.as_deref().unwrap_or("自动")
+            "拟使用 {}，监听 {listen}，接入地址 {}。",
+            transport.label(),
+            advertise.unwrap_or("按监听地址生成")
         );
+        if first {
+            ensure!(!self.discovered, "先清理未完成安装，再修改高级设置");
+            self.installation = Installation::new(next);
+            println!("设置已选定，将在确认安装后生效。");
+        } else {
+            println!(
+                "网络设置不能热重载。应用后，运行中的 Agent 将重启一次并断开旧连接；停止状态保持停止。"
+            );
+            if !confirmed("确认更改设置？[y/N]：")? {
+                println!("已取消，未修改设置。");
+                return Ok(());
+            }
+            self.installation = self.installation.reconfigure(next)?;
+            println!("网络设置已保存。请用新的接入地址连接。");
+        }
         Ok(())
     }
 
@@ -644,6 +675,16 @@ fn confirmed(prompt: &str) -> Result<bool> {
     Ok(ask(prompt)?.is_some_and(|text| text.eq_ignore_ascii_case("y")))
 }
 
+fn select_transport(input: &str, current: Transport) -> Result<Option<Transport>> {
+    match input {
+        "" => Ok(Some(current)),
+        "0" => Ok(None),
+        "1" => Ok(Some(Transport::Https)),
+        "2" => Ok(Some(Transport::Plaintext)),
+        _ => bail!("无效的管理传输选择"),
+    }
+}
+
 fn parse_selection(
     input: &str,
     allowed: &BTreeSet<String>,
@@ -679,6 +720,18 @@ fn visible_multiline(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_menu_never_selects_plaintext_by_default_but_keeps_a_saved_choice() -> Result<()> {
+        use Transport::{Https, Plaintext};
+        assert_eq!(select_transport("", Transport::default())?, Some(Https));
+        assert_eq!(select_transport("2", Https)?, Some(Plaintext));
+        assert_eq!(select_transport("", Plaintext)?, Some(Plaintext));
+        assert_eq!(select_transport("1", Plaintext)?, Some(Https));
+        assert_eq!(select_transport("0", Https)?, None);
+        assert!(select_transport("http://node.internal", Https).is_err());
+        Ok(())
+    }
 
     #[test]
     fn install_default_selects_all_but_update_default_changes_nothing() -> Result<()> {

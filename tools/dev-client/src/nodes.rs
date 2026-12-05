@@ -238,7 +238,7 @@ impl Nodes {
         }
         if !valid_manual_size(&access) {
             return Err(Reply::local(
-                "HTTPS 地址不得超过 2048 字节，证书指纹须为 64 位十六进制，令牌不得超过 4096 字节",
+                "节点地址不得超过 2048 字节，证书指纹须为 64 位十六进制，令牌不得超过 4096 字节",
             ));
         }
         if contains_credential(&name, &access) {

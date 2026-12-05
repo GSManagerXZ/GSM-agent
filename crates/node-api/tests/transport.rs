@@ -116,6 +116,60 @@ fn identity_is_stable_and_contact_is_replaced() {
 }
 
 #[test]
+fn plaintext_identity_can_switch_to_tls_without_changing_credentials() {
+    let dir = state_dir();
+    let plain = Identity::load_or_create_plaintext(dir.path()).unwrap();
+    let node_id = plain.node_id().to_owned();
+    let stored = std::fs::read_to_string(dir.path().join("node-identity.json")).unwrap();
+    assert!(!stored.contains("certificatePem"));
+    assert!(!stored.contains("privateKeyPem"));
+    assert!(
+        plain
+            .publish_access(dir.path(), "https://localhost:4941")
+            .is_err()
+    );
+    plain
+        .publish_access(dir.path(), "http://localhost:4941")
+        .unwrap();
+    let access = AccessInfo::from_state(dir.path()).unwrap();
+    assert!(access.fingerprint.is_none());
+    assert_eq!(plain.log_redactor()(&access.token), "[REDACTED]");
+    drop(plain);
+
+    let tls = Identity::load_or_create(dir.path(), None).unwrap();
+    assert_eq!(tls.node_id(), node_id);
+    assert!(
+        tls.publish_access(dir.path(), "http://localhost:4941")
+            .is_err()
+    );
+    tls.publish_access(dir.path(), "https://localhost:4941")
+        .unwrap();
+    let secure = AccessInfo::from_state(dir.path()).unwrap();
+    assert!(secure.token == access.token);
+    assert!(secure.fingerprint.is_some());
+    drop(tls);
+
+    Identity::load_or_create_plaintext(dir.path())
+        .unwrap()
+        .publish_access(dir.path(), "http://localhost:4941")
+        .unwrap();
+    assert!(
+        AccessInfo::from_state(dir.path())
+            .unwrap()
+            .fingerprint
+            .is_none()
+    );
+    Identity::load_or_create(dir.path(), None)
+        .unwrap()
+        .publish_access(dir.path(), "https://localhost:4941")
+        .unwrap();
+    assert_eq!(
+        AccessInfo::from_state(dir.path()).unwrap().fingerprint,
+        secure.fingerprint
+    );
+}
+
+#[test]
 fn configured_certificate_selects_trust_mode_and_checks_key() {
     let dir = state_dir();
     let issued = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -171,6 +225,29 @@ async fn tls_and_r1_rpc_distinguish_failures_and_preserve_payload() {
             let _ = stopped.await;
         },
     ));
+    let mut mismatch = access.clone();
+    mismatch.endpoint = format!("http://{addr}");
+    assert!(matches!(
+        Connection::connect(&mismatch).await,
+        Err(ConnectError::FingerprintForPlaintext)
+    ));
+    mismatch.fingerprint = None;
+    // 明文客户端无法在 TLS 监听器上完成真实 RPC，不能切换协议重试。
+    let probe = async {
+        let connection = Connection::connect(&mismatch).await.ok()?;
+        let mut node = proto::node_service_client::NodeServiceClient::new(connection.channel());
+        let mut request = Request::new(());
+        connection.authorize(&mut request);
+        node.get_node_info(request).await.ok()
+    };
+    assert!(
+        timeout(Duration::from_secs(5), probe)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
     let mut wrong_pin = access.clone();
     wrong_pin.fingerprint = Some("0".repeat(64));
     assert!(matches!(
@@ -277,4 +354,81 @@ async fn tls_and_r1_rpc_distinguish_failures_and_preserve_payload() {
         Connection::connect(&access).await,
         Err(ConnectError::Transport)
     ));
+}
+
+#[tokio::test]
+async fn plaintext_rpc_requires_the_same_token_and_rejects_tls() {
+    let dir = state_dir();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let identity = Identity::load_or_create_plaintext(dir.path()).unwrap();
+    identity
+        .publish_access(dir.path(), &format!("http://{addr}"))
+        .unwrap();
+    let access = AccessInfo::from_state(dir.path()).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(serve(
+        listener,
+        identity,
+        TestBackend(calls.clone()),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+
+    let mut mismatch = access.clone();
+    mismatch.endpoint = format!("https://{addr}");
+    assert!(matches!(
+        Connection::connect(&mismatch).await,
+        Err(ConnectError::Tls)
+    ));
+    let mut bad_token = access.clone();
+    bad_token.token = "wrong-token".into();
+    let connection = Connection::connect(&bad_token).await.unwrap();
+    let mut node = proto::node_service_client::NodeServiceClient::new(connection.channel());
+    let mut request = Request::new(());
+    connection.authorize(&mut request);
+    assert_eq!(
+        node.get_node_info(request).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    drop((node, connection));
+
+    let connection = Connection::connect(&access).await.unwrap();
+    let mut node = proto::node_service_client::NodeServiceClient::new(connection.channel());
+    let mut request = Request::new(());
+    connection.authorize(&mut request);
+    assert_eq!(
+        node.get_node_info(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .node_id,
+        "demo-node"
+    );
+    let mut plugin = proto::plugin_service_client::PluginServiceClient::new(connection.channel());
+    let mut request = Request::new(proto::InvokeRequest {
+        request_id: "plaintext-call".into(),
+        ..Default::default()
+    });
+    connection.authorize(&mut request);
+    assert_eq!(
+        plugin
+            .invoke(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .request_id,
+        "plaintext-call"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    drop((node, plugin, connection));
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

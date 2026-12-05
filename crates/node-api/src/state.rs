@@ -25,7 +25,9 @@ pub enum StateError {
     GenerateCertificate,
     #[error("TLS 证书链或私钥无效，或两者不匹配")]
     InvalidIdentity,
-    #[error("节点接入地址必须是带主机名的 HTTPS 地址，不得含用户信息、路径或查询")]
+    #[error(
+        "节点接入地址必须为与监听模式一致的 http:// 或 https:// 地址，不得含用户信息、路径或查询"
+    )]
     InvalidEndpoint,
 }
 

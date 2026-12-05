@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+pub mod terminal;
+
 pub const DEFAULT_RETENTION: u32 = 30;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -150,12 +152,12 @@ impl Log {
 
     pub fn event(&self, level: Level, message: impl AsRef<str>) {
         if let Err(error) = self.write_at(Local::now(), level, message.as_ref()) {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "{} WARN {} logging failed: {error}",
+            let line = format!(
+                "{} WARN {} logging failed: {error}\n",
                 Local::now().to_rfc3339(),
                 self.0.source
             );
+            let _ = terminal::write_stderr(line.as_bytes());
         }
     }
 
@@ -181,7 +183,7 @@ impl Log {
             })
             .collect();
         let line = format!("{} {level} {} {clean}\n", now.to_rfc3339(), self.0.source);
-        let _ = io::stderr().lock().write_all(line.as_bytes());
+        let _ = terminal::write_stderr(line.as_bytes());
         self.with_day(day, || {
             let path = self
                 .0
@@ -313,6 +315,24 @@ mod tests {
         assert!(dir.path().join("agent-2026-11-05.backup.log").exists());
         Log::new_at(dir.path(), "agent", Level::Info, 1, after.date_naive())?;
         assert!(!dir.path().join("agent-2026-12-05.log").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_retains_plain_level_and_redacts_before_escaping_controls() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let now = FixedOffset::east_opt(0)
+            .unwrap()
+            .with_ymd_and_hms(2026, 12, 5, 20, 0, 0)
+            .unwrap();
+        let log = Log::new_at(dir.path(), "agent", Level::Trace, 30, now.date_naive())?;
+        log.set_redactor(|msg| msg.replace("mock-secret", "[redacted]"))?;
+        log.write_at(now, Level::Error, "mock-secret\n\x1b[33mWARN")?;
+        let archive = fs::read(dir.path().join("agent-2026-12-05.log"))?;
+        assert_eq!(
+            archive,
+            b"2026-12-05T20:00:00+00:00 ERROR agent [redacted]\\n\\u{1b}[33mWARN\n"
+        );
         Ok(())
     }
 

@@ -793,6 +793,7 @@ dependencies = [
  "base64 0.22.1",
  "ctrlc",
  "flate2",
+ "gsm-runtime-log",
  "libc",
  "serde",
  "serde_json",
@@ -850,6 +851,7 @@ dependencies = [
 name = "gsm-runtime-log"
 version = "0.1.0"
 dependencies = [
+ "anstream",
  "chrono",
  "fs2",
  "tempfile",

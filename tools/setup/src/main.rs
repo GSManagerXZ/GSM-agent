@@ -2,6 +2,7 @@ mod archive;
 mod install;
 mod platform;
 mod state;
+mod transport;
 mod ui;
 
 use anyhow::{Context, Result, ensure};

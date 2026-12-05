@@ -1,3 +1,4 @@
+use crate::transport::Transport;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,10 +35,18 @@ pub struct Service {
     root: PathBuf,
     listen: SocketAddr,
     advertise: Option<String>,
+    // 省略默认值，使旧 systemd 单元的登记注释和逐字节校验保持不变。
+    #[serde(default, skip_serializing_if = "Transport::is_https")]
+    transport: Transport,
 }
 
 impl Service {
-    pub fn new(root: &Path, listen: SocketAddr, advertise: Option<&str>) -> Result<Self> {
+    pub fn new(
+        root: &Path,
+        listen: SocketAddr,
+        advertise: Option<&str>,
+        transport: Transport,
+    ) -> Result<Self> {
         let path = root.to_str().context("安装位置须为有效 Unicode 路径")?;
         ensure!(
             root.is_absolute()
@@ -50,18 +59,30 @@ impl Service {
         );
         ensure!(listen.port() != 0, "后台服务监听端口不得为 0");
         if let Some(address) = advertise {
+            let scheme = transport.scheme();
+            let prefix = format!("{scheme}://");
             ensure!(
-                address.starts_with("https://")
-                    && address.len() > 8
+                address.starts_with(&prefix)
+                    && address.len() > prefix.len()
                     && !address.chars().any(|c| c.is_whitespace() || c.is_control()),
-                "节点接入地址必须是有效 HTTPS 地址"
+                "节点接入地址与管理传输不匹配：需要有效的 {scheme}:// 地址"
             );
         }
         Ok(Self {
             root: root.into(),
             listen,
             advertise: advertise.map(str::to_owned),
+            transport,
         })
+    }
+
+    fn validated(&self) -> Result<Self> {
+        Self::new(
+            self.root(),
+            self.listen(),
+            self.advertise(),
+            self.transport(),
+        )
     }
 
     pub fn root(&self) -> &Path {
@@ -72,6 +93,9 @@ impl Service {
     }
     pub fn advertise(&self) -> Option<&str> {
         self.advertise.as_deref()
+    }
+    pub fn transport(&self) -> Transport {
+        self.transport
     }
     pub(super) fn state(&self) -> PathBuf {
         self.root.join("state")
@@ -92,6 +116,9 @@ impl Service {
             "--listen".into(),
             self.listen.to_string().into(),
         ];
+        if self.transport() == Transport::Plaintext {
+            args.push("--plaintext".into());
+        }
         if let Some(address) = self.advertise() {
             args.extend(["--advertise".into(), address.into()]);
         }
@@ -124,12 +151,21 @@ impl Service {
     pub fn unregister(&self) -> Result<()> {
         os::unregister(self)
     }
-    pub fn reconfigure(&self, listen: SocketAddr, advertise: Option<&str>) -> Result<Self> {
-        let next = Self::new(self.root(), listen, advertise)?;
-        if self != &next {
-            os::reconfigure(self, &next)?;
+    pub fn with_network(
+        &self,
+        listen: SocketAddr,
+        advertise: Option<&str>,
+        transport: Transport,
+    ) -> Result<Self> {
+        transport.validate_network(listen, advertise)?;
+        Self::new(self.root(), listen, advertise, transport)
+    }
+    pub fn reconfigure(&self, next: &Self) -> Result<()> {
+        ensure!(self.root() == next.root(), "不能通过网络设置更改安装位置");
+        if self != next {
+            os::reconfigure(self, next)?;
         }
-        Ok(next)
+        Ok(())
     }
     pub fn forget_registration(&self) -> Result<()> {
         ensure!(
@@ -179,11 +215,7 @@ fn read_anchor(path: &Path) -> Result<Option<Service>> {
         Err(error) => return Err(error).context("无法读取系统安装锚点"),
     };
     let record: Service = serde_json::from_slice(&data).context("系统安装锚点损坏")?;
-    Ok(Some(Service::new(
-        record.root(),
-        record.listen(),
-        record.advertise(),
-    )?))
+    Ok(Some(record.validated()?))
 }
 
 fn write_anchor(path: &Path, service: &Service) -> Result<()> {
@@ -194,4 +226,51 @@ fn write_anchor(path: &Path, service: &Service) -> Result<()> {
     file.persist_noclobber(path)
         .context("无法建立系统安装锚点（可能已存在）")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_anchor_discovery_and_transport_round_trip() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let anchor = tmp.path().join("registration.json");
+        let root = tmp.path().join("GSManager");
+        let legacy = serde_json::json!({
+            "root": root,
+            "listen": "127.0.0.1:4941",
+            "advertise": null,
+        });
+        fs::write(&anchor, serde_json::to_vec(&legacy)?)?;
+        let https = read_anchor(&anchor)?.context("旧登记未读回")?;
+        assert_eq!(https.transport(), Transport::Https);
+        assert_eq!(serde_json::to_value(&https)?, legacy);
+        assert!(
+            !https
+                .serve_arguments()
+                .iter()
+                .any(|arg| arg == "--plaintext")
+        );
+
+        let plain = https.with_network(https.listen(), None, Transport::Plaintext)?;
+        assert_ne!(https, plain, "仅修改传输也必须识别为实际变更");
+        assert_eq!(plain.serve_arguments().last().unwrap(), "--plaintext");
+        let plain = plain.with_network(
+            plain.listen(),
+            Some("http://node.internal:4941"),
+            Transport::Plaintext,
+        )?;
+        let next_anchor = tmp.path().join("candidate.json");
+        write_anchor(&next_anchor, &plain)?;
+        assert_eq!(read_anchor(&next_anchor)?, Some(plain));
+        let mut invalid = legacy;
+        invalid["advertise"] = serde_json::json!("http://node.internal:4941");
+        fs::write(&anchor, serde_json::to_vec(&invalid)?)?;
+        assert!(read_anchor(&anchor).is_err(), "不从地址推断或降级传输");
+        invalid["transport"] = serde_json::json!("automatic");
+        fs::write(&anchor, serde_json::to_vec(&invalid)?)?;
+        assert!(read_anchor(&anchor).is_err(), "不接受未知传输作为默认模式");
+        Ok(())
+    }
 }

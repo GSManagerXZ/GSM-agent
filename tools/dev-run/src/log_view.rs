@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use gsm_runtime_log::terminal;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -31,7 +32,9 @@ pub fn follow(directory: &Path) -> Result<()> {
     let mut offsets = BTreeMap::new();
     let mut initial = true;
     while !INTERRUPTED.swap(false, Ordering::Relaxed) {
-        poll(directory, &mut offsets, initial, &mut io::stdout().lock())?;
+        terminal::with_stdout(|output, color| {
+            poll(directory, &mut offsets, initial, output, color)
+        })?;
         initial = false;
         thread::sleep(Duration::from_millis(200));
     }
@@ -42,7 +45,8 @@ fn poll(
     directory: &Path,
     offsets: &mut BTreeMap<PathBuf, u64>,
     initial: bool,
-    output: &mut impl Write,
+    output: &mut dyn Write,
+    color: bool,
 ) -> Result<()> {
     let items = match fs::read_dir(directory) {
         Ok(items) => items,
@@ -91,7 +95,7 @@ fn poll(
                 0
             };
             if skip <= last {
-                output.write_all(&bytes[skip..=last])?;
+                terminal::write_lines(output, &bytes[skip..=last], color)?;
             }
             *start += (last + 1) as u64;
         } else if bytes.len() >= 128 * 1024 {
@@ -114,7 +118,7 @@ mod tests {
         fs::write(temp.path().join("credentials.json"), b"not-a-log\n")?;
         let mut offsets = BTreeMap::new();
         let mut out = Vec::new();
-        poll(temp.path(), &mut offsets, true, &mut out)?;
+        poll(temp.path(), &mut offsets, true, &mut out, false)?;
         assert_eq!(&out, b"first\n");
         fs::OpenOptions::new()
             .append(true)
@@ -122,8 +126,34 @@ mod tests {
             .write_all(b"ial\n")?;
         fs::write(temp.path().join("worker-2026-12-05.log"), b"new\n")?;
         out.clear();
-        poll(temp.path(), &mut offsets, false, &mut out)?;
+        poll(temp.path(), &mut offsets, false, &mut out, false)?;
         assert_eq!(&out, b"partial\nnew\n");
+        Ok(())
+    }
+
+    #[test]
+    fn colors_followed_log_without_changing_archive_or_offsets() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let archive = temp.path().join("agent-2026-12-05.log");
+        let first = b"2026-12-05T20:00:00+08:00 WARN agent message ERROR\n";
+        let second = b"2026-12-05T20:00:01+08:00 INFO agent next\n";
+        fs::write(&archive, first)?;
+        let mut offsets = BTreeMap::new();
+        let mut out = Vec::new();
+        poll(temp.path(), &mut offsets, true, &mut out, true)?;
+        assert_eq!(
+            out,
+            b"2026-12-05T20:00:00+08:00 \x1b[33mWARN\x1b[0m agent message ERROR\n"
+        );
+        assert_eq!(fs::read(&archive)?, first);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&archive)?
+            .write_all(second)?;
+        out.clear();
+        poll(temp.path(), &mut offsets, false, &mut out, false)?;
+        assert_eq!(out, second);
+        assert_eq!(offsets[&archive], (first.len() + second.len()) as u64);
         Ok(())
     }
 }

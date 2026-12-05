@@ -44,6 +44,9 @@ enum Command {
         tls_key: Option<PathBuf>,
         #[arg(long, requires = "tls_cert")]
         tls_pin: bool,
+        /// 启用管理 gRPC 明文（仅可信内网或加密隧道；默认 HTTPS）。
+        #[arg(long, conflicts_with_all = ["tls_cert", "tls_key", "tls_pin"])]
+        plaintext: bool,
         #[arg(long)]
         log_dir: Option<PathBuf>,
         #[arg(long, default_value = "info")]
@@ -127,23 +130,28 @@ async fn run(cli: Cli) -> Result<()> {
             tls_cert,
             tls_key,
             tls_pin,
+            plaintext,
             log_dir,
             log_level,
             log_retention_days,
         } => {
-            let tls = tls_cert
-                .zip(tls_key)
-                .map(|(cert_path, key_path)| ConfiguredTls {
-                    cert_path,
-                    key_path,
-                    publish_fingerprint: tls_pin,
-                });
+            let security = if plaintext {
+                ListenSecurity::Plaintext
+            } else {
+                ListenSecurity::Tls(tls_cert.zip(tls_key).map(|(cert_path, key_path)| {
+                    ConfiguredTls {
+                        cert_path,
+                        key_path,
+                        publish_fingerprint: tls_pin,
+                    }
+                }))
+            };
             let log_dir = log_dir.unwrap_or_else(|| state.join("logs"));
             serve(
                 &state,
                 listen,
                 advertise,
-                tls,
+                security,
                 &log_dir,
                 log_level,
                 log_retention_days,
@@ -184,11 +192,16 @@ fn default_state() -> Result<PathBuf> {
         .join("GSM-agent"))
 }
 
+enum ListenSecurity {
+    Plaintext,
+    Tls(Option<ConfiguredTls>),
+}
+
 async fn serve(
     state: &Path,
     listen: SocketAddr,
     advertise: Option<String>,
-    tls: Option<ConfiguredTls>,
+    security: ListenSecurity,
     log_dir: &Path,
     log_level: Level,
     retention: u32,
@@ -204,20 +217,24 @@ async fn serve(
         .await
         .with_context(|| format!("bind Agent at {listen}"))?;
     let addr = listener.local_addr()?;
-    let bound = format!("https://{addr}");
+    let plaintext = matches!(security, ListenSecurity::Plaintext);
+    let scheme = if plaintext { "http" } else { "https" };
+    let bound = format!("{scheme}://{addr}");
     let local = if addr.ip().is_unspecified() {
-        format!("https://127.0.0.1:{}", addr.port())
+        let host = if addr.is_ipv6() { "[::1]" } else { "127.0.0.1" };
+        format!("{scheme}://{host}:{}", addr.port())
     } else {
         bound.clone()
     };
     let endpoint = advertise.unwrap_or_else(|| local.clone());
-    let can_pin = tls.as_ref().is_none_or(|value| value.publish_fingerprint);
-    let local_endpoint = if can_pin && endpoint != local {
-        Some(local)
-    } else {
-        None
+    let (identity, can_probe_direct) = match security {
+        ListenSecurity::Plaintext => (Identity::load_or_create_plaintext(state)?, true),
+        ListenSecurity::Tls(tls) => {
+            let can_pin = tls.as_ref().is_none_or(|value| value.publish_fingerprint);
+            (Identity::load_or_create(state, tls)?, can_pin)
+        }
     };
-    let identity = Identity::load_or_create(state, tls)?;
+    let local_endpoint = (can_probe_direct && endpoint != local).then_some(local);
     log.set_redactor(identity.log_redactor())?;
     let info = proto::NodeInfo {
         node_id: identity.node_id().into(),
@@ -255,6 +272,9 @@ async fn serve(
             }
         }
     });
+    if plaintext {
+        log.warn("管理 gRPC 已启用明文：令牌和数据未加密，无法验证节点身份。仅建议用于可信内网或加密隧道。");
+    }
     log.info(format!("gRPC listening at {bound} boot_id={boot_id}"));
     let (api_done, initial_result) = tokio::select! {
         result = &mut api => (true, result.map_err(anyhow::Error::from)),

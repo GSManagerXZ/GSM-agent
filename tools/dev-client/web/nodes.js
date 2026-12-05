@@ -6,6 +6,8 @@ export function startNodes({ api, explain, createWorkbench }) {
   const empty = get('no-target');
   const directory = get('import-directory');
   const manualForm = get('manual-form');
+  const endpointInput = get('manual-endpoint');
+  const plaintextWarning = get('plaintext-warning');
   const tokenInput = get('manual-token');
   const manualNotice = get('manual-notice');
   const importForm = get('import-form');
@@ -168,16 +170,22 @@ export function startNodes({ api, explain, createWorkbench }) {
   });
   listFiles.addEventListener('click', () => void loadImportFiles());
   filePicker.addEventListener('change', updateImportControls);
+  function showPlaintextWarning() {
+    plaintextWarning.hidden = !/^http:\/\//i.test(endpointInput.value.trim());
+  }
+  endpointInput.addEventListener('input', showPlaintextWarning);
+  showPlaintextWarning();
   async function register(form, notice, send) {
     if (importing) return;
     importing = true;
     updateImportControls();
-    notice.textContent = '正在校验证书和节点身份…';
+    notice.textContent = '正在连接节点并验证令牌…';
     try {
       const { problem } = await send();
       notice.textContent = problem ? explain(problem) : '已添加并保存；请在节点列表中选择它。当前请求目标未改变。';
       if (!problem) {
         form.reset();
+        showPlaintextWarning();
         void loadView();
       }
     } catch {
@@ -195,7 +203,7 @@ export function startNodes({ api, explain, createWorkbench }) {
       // 令牌只用于这一次同源请求，不写入草稿、浏览器存储或回执。
       try {
         return api('nodes/manual', {
-          name:get('manual-name').value.trim(), endpoint:get('manual-endpoint').value.trim(),
+          name:get('manual-name').value.trim(), endpoint:endpointInput.value.trim(),
           fingerprint:get('manual-fingerprint').value.trim() || null, token:tokenInput.value,
         });
       } finally { tokenInput.value = ''; }

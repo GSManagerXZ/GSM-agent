@@ -362,18 +362,22 @@ fn unit_registration(old: Option<&Service>) -> Result<Option<Service>> {
     }
     let old = old.context("同名 systemd 服务已存在，但没有本安装器的登记；拒绝接管")?;
     let bytes = fs::read_to_string(path)?;
+    Ok(Some(parse_unit_registration(&bytes, old)?))
+}
+
+fn parse_unit_registration(bytes: &str, old: &Service) -> Result<Service> {
     let line = bytes
         .lines()
         .next()
         .and_then(|line| line.strip_prefix(MARKER))
         .context("同名 systemd 服务不是本安装器管理的服务")?;
     let record: Service = serde_json::from_str(line).context("systemd 服务登记损坏")?;
-    let record = Service::new(record.root(), record.listen(), record.advertise())?;
+    let record = record.validated()?;
     ensure!(
         old.root() == record.root() && bytes == unit(&record)?,
         "systemd 服务命令、账户或登记与安装器记录不符；拒绝接管"
     );
-    Ok(Some(record))
+    Ok(record)
 }
 
 pub(super) fn discover() -> Result<Option<Service>> {
@@ -738,7 +742,8 @@ mod tests {
         let service = Service::new(
             &root,
             "127.0.0.1:36650".parse()?,
-            Some("https://node.example/a%25?x=$HOME"),
+            Some("http://node.example:36650"),
+            Transport::Plaintext,
         )?;
         fs::create_dir_all(root.join("bin"))?;
         fs::copy(tool("true")?, service.agent())?;
@@ -756,11 +761,43 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn discovers_legacy_unit_byte_for_byte_and_persists_plaintext_in_exec_start() -> Result<()> {
+        let legacy = concat!(
+            "# GSM setup registration: {\"root\":\"/opt/GSManager\",\"listen\":\"127.0.0.1:4941\",\"advertise\":null}\n",
+            "[Unit]\nDescription=GSManager Agent\nAfter=network.target\n\n",
+            "[Service]\nType=exec\nUser=_gsm_agent\nGroup=_gsm_agent\nUMask=0077\n",
+            "NoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\n",
+            "ExecStart=\":/opt/GSManager/bin/gsm-agent\" \"--state\" \"/opt/GSManager/state\" \"serve\" \"--listen\" \"127.0.0.1:4941\"\n",
+            "KillMode=mixed\nTimeoutStartSec=30s\nTimeoutStopSec=30s\n\n",
+            "[Install]\nWantedBy=multi-user.target\n",
+        );
+        let https = Service::new(
+            Path::new("/opt/GSManager"),
+            "127.0.0.1:4941".parse()?,
+            None,
+            Transport::Https,
+        )?;
+        assert_eq!(parse_unit_registration(legacy, &https)?, https);
+        let plain = https.with_network(https.listen(), None, Transport::Plaintext)?;
+        let unit_text = unit(&plain)?;
+        assert_eq!(parse_unit_registration(&unit_text, &https)?, plain);
+        assert!(unit_text.contains("\"transport\":\"plaintext\""));
+        assert!(unit_text.contains("\"127.0.0.1:4941\" \"--plaintext\"\n"));
+        assert!(
+            parse_unit_registration(&unit_text.replace(" \"--plaintext\"", ""), &https).is_err()
+        );
+        let restored = plain.with_network(plain.listen(), None, Transport::Https)?;
+        assert_eq!(unit(&restored)?, legacy);
+        Ok(())
+    }
+
+    #[test]
     fn escapes_service_argument_as_data() {
         let service = Service::new(
             Path::new("/opt/my Agent %n $HOME ; 'quote\" \\ 中文"),
             "127.0.0.1:3000".parse().unwrap(),
             Some("https://node.example/%n?y=$HOME"),
+            Transport::Https,
         )
         .unwrap();
         let text = unit(&service).unwrap();
@@ -771,7 +808,8 @@ mod tests {
             Service::new(
                 Path::new("/opt/evil\nExecStart=/bin/sh"),
                 "127.0.0.1:3000".parse().unwrap(),
-                None
+                None,
+                Transport::Https,
             )
             .is_err()
         );

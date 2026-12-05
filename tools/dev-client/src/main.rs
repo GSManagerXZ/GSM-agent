@@ -151,11 +151,16 @@ fn read_line(prompt: &str) -> Result<String, String> {
 }
 
 fn prompt_access() -> Result<AccessInfo, String> {
-    let endpoint = read_line("节点 HTTPS 地址：")?;
-    let fingerprint = match read_line("自签证书 SHA-256 指纹（使用系统信任证书留空）：")?
+    let endpoint = read_line("节点接入地址（默认 https://）：")?;
+    let fingerprint = if endpoint
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
     {
-        text if text.is_empty() => None,
-        text => Some(text),
+        eprintln!("明文连接不会加密令牌或数据，也无法验证节点身份。仅建议用于可信内网或加密隧道。");
+        None
+    } else {
+        let text = read_line("自签证书 SHA-256 指纹（使用系统信任证书留空）：")?;
+        (!text.is_empty()).then_some(text)
     };
     let token = rpassword::prompt_password("节点令牌（隐藏输入）：")
         .map_err(|_| "无法安全读取节点令牌；可改用 --connection-info")?;

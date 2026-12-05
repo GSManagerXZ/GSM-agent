@@ -41,13 +41,16 @@ pub async fn serve(
     backend: impl Backend,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServeError> {
-    let tls = ServerTlsConfig::new().identity(identity.tonic_identity());
-    let token_hash = identity.token_hash();
+    let server = Server::builder();
+    let mut server = match identity.tonic_identity() {
+        Some(tls) => server
+            .tls_config(ServerTlsConfig::new().identity(tls))
+            .map_err(|_| ServeError::Tls)?,
+        None => server,
+    };
+    let grpc = r1_routes(backend, identity.token_hash());
     drop(identity);
-    let grpc = r1_routes(backend, token_hash);
-    Server::builder()
-        .tls_config(tls)
-        .map_err(|_| ServeError::Tls)?
+    server
         .add_routes(grpc)
         .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
         .await

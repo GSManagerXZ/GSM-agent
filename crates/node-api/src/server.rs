@@ -1,0 +1,113 @@
+use std::{future::Future, sync::Arc};
+
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::{
+    Request, Response, Status,
+    service::Routes,
+    transport::{Server, ServerTlsConfig},
+};
+
+use crate::{
+    Identity,
+    proto::{
+        self,
+        node_service_server::{NodeService, NodeServiceServer},
+        plugin_service_server::{PluginService, PluginServiceServer},
+    },
+};
+
+#[tonic::async_trait]
+pub trait Backend: Send + Sync + 'static {
+    fn node_info(&self) -> Result<proto::NodeInfo, Status>;
+    async fn capabilities(&self) -> Result<proto::CapabilityList, Status>;
+    async fn invoke(&self, request: proto::InvokeRequest) -> Result<proto::InvokeReply, Status>;
+}
+
+#[derive(Debug, Error)]
+pub enum ServeError {
+    #[error("无法配置节点服务端 TLS")]
+    Tls,
+    #[error("节点 gRPC 监听退出：{0}")]
+    Transport(#[source] tonic::transport::Error),
+}
+
+pub async fn serve(
+    listener: TcpListener,
+    identity: Identity,
+    backend: impl Backend,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), ServeError> {
+    let tls = ServerTlsConfig::new().identity(identity.tonic_identity());
+    let token_hash = identity.token_hash();
+    drop(identity);
+    let grpc = r1_routes(backend, token_hash);
+    Server::builder()
+        .tls_config(tls)
+        .map_err(|_| ServeError::Tls)?
+        .add_routes(grpc)
+        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
+        .await
+        .map_err(ServeError::Transport)
+}
+
+struct Rpc<B>(Arc<B>);
+
+// HTTPS 文件插件以后与 gRPC Routes 在同一 TLS 监听器的路由装配处合并；R1 不注册文件入口。
+fn r1_routes(backend: impl Backend, token_hash: [u8; 32]) -> Routes {
+    let backend = Arc::new(backend);
+    let authenticate = move |request: Request<()>| authenticate(request, &token_hash);
+    Routes::new(NodeServiceServer::with_interceptor(
+        Rpc(Arc::clone(&backend)),
+        authenticate,
+    ))
+    .add_service(PluginServiceServer::with_interceptor(
+        Rpc(backend),
+        authenticate,
+    ))
+}
+
+fn authenticate(request: Request<()>, token_hash: &[u8; 32]) -> Result<Request<()>, Status> {
+    let all = request.metadata().get_all("authorization");
+    let mut values = all.iter();
+    let token = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token);
+    if let Some(token) = token {
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        if values.next().is_none() && bool::from(digest.ct_eq(token_hash)) {
+            return Ok(request);
+        }
+    }
+    Err(Status::unauthenticated("缺少有效的节点令牌"))
+}
+
+#[tonic::async_trait]
+impl<B: Backend> NodeService for Rpc<B> {
+    async fn get_node_info(&self, _: Request<()>) -> Result<Response<proto::NodeInfo>, Status> {
+        self.0.node_info().map(Response::new)
+    }
+
+    async fn list_capabilities(
+        &self,
+        _: Request<()>,
+    ) -> Result<Response<proto::CapabilityList>, Status> {
+        self.0.capabilities().await.map(Response::new)
+    }
+}
+
+#[tonic::async_trait]
+impl<B: Backend> PluginService for Rpc<B> {
+    async fn invoke(
+        &self,
+        request: Request<proto::InvokeRequest>,
+    ) -> Result<Response<proto::InvokeReply>, Status> {
+        self.0.invoke(request.into_inner()).await.map(Response::new)
+    }
+}

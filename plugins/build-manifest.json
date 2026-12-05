@@ -1,0 +1,6 @@
+{
+  "plugins": [
+    {"id":"demo.echo","package":"gsm-demo-echo","binary":"gsm-demo-echo","version":"0.1.0","probe":{"action":"echo","input":{"text":"health"}}},
+    {"id":"demo.identity","package":"gsm-demo-identity","binary":"gsm-demo-identity","version":"0.1.0","probe":{"action":"identity","input":{}}}
+  ]
+}

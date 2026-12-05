@@ -1,0 +1,12 @@
+[package]
+name = "gsm-runtime-log"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono.workspace = true
+fs2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

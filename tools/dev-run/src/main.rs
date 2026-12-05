@@ -1,0 +1,180 @@
+mod log_view;
+mod process;
+mod release;
+mod session;
+mod setup_entry;
+
+use anyhow::{Result, bail, ensure};
+use release::{Plugin, Selection};
+use std::{
+    collections::BTreeSet,
+    io::{self, Write},
+    path::Path,
+};
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("开发工具失败：{error:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    ensure!(
+        args.len() == 2 && args[0] == "--workspace",
+        "用法：gsm-dev-run --workspace <Agent 源码目录>"
+    );
+    let workspace = session::Workspace::open(Path::new(&args[1]))?;
+    log_view::install_handler()?;
+    loop {
+        println!(
+            "\nGSManager Agent 开发菜单\n1. 启动 Agent 与调试客户端，实时查看日志\n2. 编译打包，可选择应用更新\n3. 高级设置与会话管理\n0. 退出（保留开发会话）"
+        );
+        let Some(answer) = read("选择：")? else {
+            return Ok(());
+        };
+        let result = match answer.as_str() {
+            "1" => workspace.start().and_then(|port| {
+                process::open_browser(port);
+                log_view::follow(&workspace.logs())
+            }),
+            "2" => build_menu(&workspace),
+            "3" => advanced(&workspace),
+            "0" | "" => return Ok(()),
+            _ => {
+                println!("请输入菜单中的编号。");
+                Ok(())
+            }
+        };
+        if let Err(error) = result {
+            eprintln!("操作未完成：{error:#}");
+        }
+    }
+}
+
+fn read(prompt: &str) -> Result<Option<String>> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(line.trim().to_owned()))
+}
+
+fn confirm(prompt: &str) -> Result<bool> {
+    Ok(read(prompt)?.is_some_and(|text| text.eq_ignore_ascii_case("y")))
+}
+
+fn advanced(workspace: &session::Workspace) -> Result<()> {
+    println!(
+        "\n开发会话\n1. 查看实际状态、构建和插件代次\n2. 仅附着实时日志\n3. 停止本工作区开发会话\n0. 返回"
+    );
+    match read("选择：")?.as_deref() {
+        Some("1") => workspace.status(),
+        Some("2") => log_view::follow(&workspace.logs()),
+        Some("3") if confirm("停止本开发会话（不影响其他节点）？[y/N] ")? => {
+            workspace.stop()
+        }
+        Some("3" | "0" | "") | None => Ok(()),
+        _ => bail!("请输入菜单中的编号"),
+    }
+}
+
+fn build_menu(workspace: &session::Workspace) -> Result<()> {
+    println!(
+        "\n构建范围\n1. 全部（框架、调试客户端和全部插件）\n2. 指定插件（可多选）\n3. 仅框架\n0. 返回"
+    );
+    let selection = match read("选择：")?.as_deref() {
+        Some("1") => Selection::all(release::available(&workspace.root)?),
+        Some("2") => {
+            let plugins = release::available(&workspace.root)?;
+            if plugins.is_empty() {
+                println!("构建清单没有插件。");
+                return Ok(());
+            }
+            for (i, plugin) in plugins.iter().enumerate() {
+                println!("  {}. {} {}", i + 1, plugin.id, plugin.version);
+            }
+            let Some(ids) = read("输入编号，用逗号或空格分隔；直接回车返回：")?
+            else {
+                return Ok(());
+            };
+            if ids.is_empty() || ids == "0" {
+                return Ok(());
+            }
+            Selection {
+                agent: false,
+                client: false,
+                plugins: choose_plugins(&plugins, &ids)?,
+            }
+        }
+        Some("3") => Selection {
+            agent: true,
+            client: false,
+            plugins: vec![],
+        },
+        Some("0" | "") | None => return Ok(()),
+        _ => bail!("请输入菜单中的编号"),
+    };
+    let release = release::build(&workspace.root, &workspace.home, &selection)?;
+    println!(
+        "\n离线压缩包：{}\n同目录安装入口：{}",
+        release.archive.display(),
+        release.setup_entry.display()
+    );
+    for c in &release.components {
+        let id = c
+            .package_digest
+            .as_deref()
+            .or_else(|| c.files.first().map(|f| f.sha256.as_str()))
+            .unwrap_or("-");
+        println!("  {} {}  构建摘要 {}", c.id, c.version, id);
+    }
+    workspace.update(&selection, &release, || {
+        confirm("是否应用到当前开发环境？[y/N] ")
+    })
+}
+
+fn choose_plugins(plugins: &[Plugin], input: &str) -> Result<Vec<Plugin>> {
+    let mut indexes = BTreeSet::new();
+    for token in input
+        .split(|c: char| c == ',' || c == '，' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+    {
+        let index: usize = token
+            .parse()
+            .map_err(|_| anyhow::anyhow!("无效插件编号：{token}"))?;
+        ensure!(
+            (1..=plugins.len()).contains(&index),
+            "插件编号超出范围：{index}"
+        );
+        indexes.insert(index - 1);
+    }
+    ensure!(!indexes.is_empty(), "没有选择插件");
+    Ok(indexes.into_iter().map(|i| plugins[i].clone()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiselect_deduplicates_and_rejects_invalid_index() -> Result<()> {
+        let plugins: Vec<Plugin> = serde_json::from_str(
+            r#"[{"id":"x","package":"x","version":"1","binary":"x"},{"id":"y","package":"y","version":"1","binary":"y"}]"#,
+        )?;
+        let selected = choose_plugins(&plugins, "2, 1，2")?;
+        assert_eq!(
+            selected.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["x", "y"]
+        );
+        assert!(choose_plugins(&plugins, "1, 3").is_err());
+        assert!(choose_plugins(&plugins, "1, 0").is_err());
+        Ok(())
+    }
+}

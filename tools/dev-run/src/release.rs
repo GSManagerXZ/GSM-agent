@@ -1,0 +1,551 @@
+use anyhow::{Context, Result, bail, ensure};
+use flate2::{Compression, write::GzEncoder};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    env::consts::{ARCH, EXE_SUFFIX, OS},
+    fs::{self, File},
+    io::{self, BufReader},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Probe {
+    pub action: String,
+    pub input: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Plugin {
+    pub id: String,
+    package: String,
+    binary: String,
+    pub version: String,
+    pub probe: Option<Probe>,
+}
+
+#[derive(Deserialize)]
+struct BuildManifest {
+    plugins: Vec<Plugin>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginManifest<'a> {
+    plugin_id: &'a str,
+    version: &'a str,
+    os: &'static str,
+    arch: &'static str,
+    entry: &'a str,
+    ipc_major: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Component {
+    pub id: String,
+    pub kind: String,
+    pub version: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_digest: Option<String>,
+    pub dependencies: Vec<Dependency>,
+    pub files: Vec<Payload>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Dependency {
+    id: String,
+    ipc_major: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Payload {
+    pub path: String,
+    pub sha256: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReleaseManifest<'a> {
+    format_version: u32,
+    os: &'static str,
+    arch: &'static str,
+    components: &'a [Component],
+    files: Vec<Payload>,
+}
+
+pub struct Selection {
+    pub agent: bool,
+    pub client: bool,
+    pub plugins: Vec<Plugin>,
+}
+
+impl Selection {
+    pub fn all(plugins: Vec<Plugin>) -> Self {
+        Self {
+            agent: true,
+            client: true,
+            plugins,
+        }
+    }
+}
+
+pub struct Release {
+    pub stage: PathBuf,
+    pub archive: PathBuf,
+    pub setup_entry: PathBuf,
+    pub components: Vec<Component>,
+}
+
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let file = File::open(path).with_context(|| format!("无法打开 {}", path.display()))?;
+    serde_json::from_reader(BufReader::new(file))
+        .with_context(|| format!("无效 JSON：{}", path.display()))
+}
+
+pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("JSON 目标缺少目录")?)?;
+    serde_json::to_writer_pretty(&mut file, value)?;
+    file.write_all(b"\n")?;
+    file.as_file().sync_all()?;
+    file.persist(path)
+        .with_context(|| format!("无法保存 {}", path.display()))?;
+    Ok(())
+}
+
+pub fn digest(path: &Path) -> Result<String> {
+    let mut input = BufReader::new(
+        File::open(path).with_context(|| format!("无法读取载荷 {}", path.display()))?,
+    );
+    let mut sha = Sha256::new();
+    io::copy(&mut input, &mut sha)?;
+    Ok(format!("{:x}", sha.finalize()))
+}
+
+fn segment(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.ends_with('.')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && !matches!(
+            value
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase()
+                .as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
+}
+
+pub fn available(root: &Path) -> Result<Vec<Plugin>> {
+    let manifest: BuildManifest = read_json(&root.join("plugins/build-manifest.json"))?;
+    let mut ids = BTreeSet::new();
+    for plugin in &manifest.plugins {
+        ensure!(
+            segment(&plugin.id) && segment(&plugin.package) && segment(&plugin.binary),
+            "构建清单有无效插件 ID、包名或目标文件名：{}",
+            plugin.id
+        );
+        let id = plugin.id.to_ascii_lowercase();
+        ensure!(
+            id != "gsm-agent" && id != "gsm-dev-client" && ids.insert(id),
+            "构建清单有重复或冲突的组件 ID：{}",
+            plugin.id
+        );
+    }
+    Ok(manifest.plugins)
+}
+
+pub fn executable(name: &str) -> String {
+    format!("{name}{EXE_SUFFIX}")
+}
+
+fn cargo(root: &Path) -> Command {
+    let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    command.current_dir(root);
+    command
+}
+
+fn cargo_build(root: &Path, manifest: &Path, target: &Path, packages: &[&str]) -> Result<()> {
+    let mut command = cargo(root);
+    command
+        .args(["build", "--locked", "--release", "--manifest-path"])
+        .arg(manifest)
+        .arg("--target-dir")
+        .arg(target)
+        .arg("--target")
+        .arg(env!("GSM_DEV_TARGET"));
+    for package in packages {
+        command.arg("--package").arg(package);
+    }
+    let status = command.status().context("无法执行 Cargo 构建")?;
+    ensure!(status.success(), "Cargo 构建失败（{status}）；未应用更新");
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<PackageVersion>,
+}
+#[derive(Deserialize)]
+struct PackageVersion {
+    name: String,
+    version: String,
+}
+
+fn version(root: &Path, manifest: &Path, name: &str) -> Result<String> {
+    let output = cargo(root)
+        .args([
+            "metadata",
+            "--locked",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .output()
+        .context("无法读取 Cargo 组件版本")?;
+    ensure!(
+        output.status.success(),
+        "读取 Cargo 组件版本失败：{}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let metadata: Metadata = serde_json::from_slice(&output.stdout)?;
+    metadata
+        .packages
+        .into_iter()
+        .find(|p| p.name == name)
+        .map(|p| p.version)
+        .with_context(|| format!("Cargo 清单缺少组件 {name}"))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Binary {
+    pub path: PathBuf,
+    pub version: String,
+    pub sha256: String,
+}
+
+// 菜单 1 单独构建嵌入网页的客户端；不编译安装器、宿主或 Worker，不产生发行包。
+pub fn current_client(root: &Path, home: &Path, selected: &Binary) -> Result<Binary> {
+    const ID: &str = "gsm-dev-client";
+    let _lock = crate::session::exclusive(&home.join("build.lock"))?;
+    let client_manifest = root.join("tools/dev-client/Cargo.toml");
+    // Cargo 的工作目录已是工作区根。Windows 上混用普通路径与扩展路径会导致
+    // PathToSourceChanged，重新链接出虚假的新版 EXE；使用同一工作区相对清单。
+    let manifest = if cfg!(windows) {
+        Path::new("Cargo.toml")
+    } else {
+        client_manifest.as_path()
+    };
+    let target = home.join("target");
+    cargo_build(root, manifest, &target, &[ID])?;
+    let source = target
+        .join(env!("GSM_DEV_TARGET"))
+        .join("release")
+        .join(executable(ID));
+    let sha256 = digest(&source)?;
+    if selected.sha256 == sha256 && digest(&selected.path).is_ok_and(|actual| actual == sha256) {
+        return Ok(selected.clone());
+    }
+    let version = version(root, manifest, ID)?;
+    let path = snapshot_client(&home.join("clients"), &source, &sha256)?;
+    Ok(Binary {
+        path,
+        version,
+        sha256,
+    })
+}
+
+fn snapshot_client(cache: &Path, source: &Path, sha256: &str) -> Result<PathBuf> {
+    fs::create_dir_all(cache)?;
+    let dir = cache.join(sha256);
+    let name = executable("gsm-dev-client");
+    let dest = dir.join(&name);
+    if !dir.try_exists()? {
+        // 先完整复制再发布；绝不直接运行 Cargo 随后要重新链接的那份 EXE。
+        let tmp = tempfile::tempdir_in(cache)?;
+        fs::copy(source, tmp.path().join(&name))?;
+        ensure!(
+            digest(&tmp.path().join(&name))? == sha256,
+            "暂存调试客户端时载荷发生变化"
+        );
+        fs::rename(tmp.path(), &dir).context("无法发布调试客户端副本")?;
+    }
+    ensure!(
+        digest(&dest)? == sha256,
+        "调试客户端缓存摘要不符：{}",
+        dest.display()
+    );
+    Ok(dest)
+}
+
+fn copy(stage: &Path, source: &Path, rel: &str) -> Result<Payload> {
+    let dest = stage.join(rel);
+    fs::create_dir_all(dest.parent().context("组件缺少目录")?)?;
+    fs::copy(source, &dest).with_context(|| format!("无法收集构建产物 {}", source.display()))?;
+    payload(stage, rel)
+}
+
+fn payload(stage: &Path, rel: &str) -> Result<Payload> {
+    Ok(Payload {
+        path: rel.to_owned(),
+        sha256: digest(&stage.join(rel))?,
+    })
+}
+
+fn bundle(stage: &Path, output: &Path, paths: &[&str], os: &str) -> Result<()> {
+    let file = File::create(output)?;
+    if os == "windows" {
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for path in paths {
+            zip.start_file(*path, options)?;
+            io::copy(&mut File::open(stage.join(path))?, &mut zip)?;
+        }
+        zip.finish()?.sync_all()?;
+    } else if os == "linux" {
+        let mut tar = tar::Builder::new(GzEncoder::new(file, Compression::fast()));
+        for path in paths {
+            tar.append_path_with_name(stage.join(path), path)?;
+        }
+        tar.into_inner()?.finish()?.sync_all()?;
+    } else {
+        bail!("不支持目标系统：{os}");
+    }
+    Ok(())
+}
+
+pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> {
+    let agent_manifest = root.join("Cargo.toml");
+    let client_manifest = root.join("tools/dev-client/Cargo.toml");
+    let target = home.join("target");
+    let _lock = crate::session::exclusive(&home.join("build.lock"))?;
+    let mut packages: Vec<&str> = selected
+        .plugins
+        .iter()
+        .map(|p| p.package.as_str())
+        .collect();
+    if selected.agent {
+        packages.push("gsm-agent");
+    }
+    ensure!(!packages.is_empty() || selected.client, "没有选择构建组件");
+    // 安装入口在压缩包外；插件单包与仅框架包也必须能直接交付给用户。
+    packages.push("gsm-setup");
+    cargo_build(root, &agent_manifest, &target, &packages)?;
+    if selected.client {
+        cargo_build(root, &client_manifest, &target, &["gsm-dev-client"])?;
+    }
+    let host = target.join(env!("GSM_DEV_TARGET")).join("release");
+    let releases = home.join("releases");
+    fs::create_dir_all(&releases)?;
+    let candidate = tempfile::Builder::new()
+        .prefix("r1-")
+        .tempdir_in(releases)?;
+    let stage = candidate.path().join("payload");
+    fs::create_dir(&stage)?;
+    let mut components = Vec::new();
+    let mut files = Vec::new();
+    for (enabled, id, kind, manifest) in [
+        (selected.agent, "gsm-agent", "agent", agent_manifest),
+        (
+            selected.client,
+            "gsm-dev-client",
+            "devClient",
+            client_manifest,
+        ),
+    ] {
+        if !enabled {
+            continue;
+        }
+        let name = executable(id);
+        let path = format!("bin/{name}");
+        let file = copy(&stage, &host.join(name), &path)?;
+        components.push(Component {
+            id: id.to_owned(),
+            kind: kind.to_owned(),
+            version: version(root, &manifest, id)?,
+            path: path.clone(),
+            package_digest: None,
+            dependencies: vec![],
+            files: vec![file],
+        });
+        if id == "gsm-agent" {
+            let descriptor = "docs/agent-descriptor.bin";
+            fs::create_dir_all(stage.join("docs"))?;
+            let status = Command::new(stage.join(&path))
+                .arg("descriptor")
+                .arg(stage.join(descriptor))
+                .status()
+                .context("无法导出 Agent 的协议描述符")?;
+            ensure!(status.success(), "导出协议描述符失败（{status}）");
+            files.push(payload(&stage, descriptor)?);
+        }
+    }
+    for plugin in &selected.plugins {
+        let name = executable(&plugin.binary);
+        let path = format!("plugins/{}", plugin.id);
+        let file = copy(&stage, &host.join(&name), &format!("{path}/{name}"))?;
+        let manifest = format!("{path}/plugin.json");
+        let plugin_manifest = PluginManifest {
+            plugin_id: &plugin.id,
+            version: &plugin.version,
+            os: OS,
+            arch: ARCH,
+            entry: &name,
+            ipc_major: 1,
+        };
+        write_json(&stage.join(&manifest), &plugin_manifest)?;
+        // 使用宿主包标识格式：紧凑清单 JSON，其后是二进制 SHA-256 的十六进制文本。
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(&plugin_manifest)?);
+        hash.update(file.sha256.as_bytes());
+        let package_digest = Some(format!("{:x}", hash.finalize()));
+        components.push(Component {
+            id: plugin.id.clone(),
+            kind: "plugin".into(),
+            version: plugin.version.clone(),
+            path,
+            package_digest,
+            dependencies: vec![Dependency {
+                id: "gsm-agent".into(),
+                ipc_major: Some(1),
+            }],
+            files: vec![file, payload(&stage, &manifest)?],
+        });
+    }
+    fs::write(stage.join("README.md"), include_str!("../release-guide.md"))?;
+    files.push(payload(&stage, "README.md")?);
+    write_json(
+        &stage.join("release-manifest.json"),
+        &ReleaseManifest {
+            format_version: 1,
+            os: OS,
+            arch: ARCH,
+            components: &components,
+            files: files.clone(),
+        },
+    )?;
+    let mut paths: Vec<_> = files
+        .iter()
+        .chain(components.iter().flat_map(|c| &c.files))
+        .map(|f| f.path.as_str())
+        .collect();
+    paths.push("release-manifest.json");
+    paths.sort_unstable();
+    let archive_name = format!(
+        "gsm-agent-{OS}-{ARCH}.{}",
+        if OS == "windows" { "zip" } else { "tar.gz" }
+    );
+    bundle(&stage, &candidate.path().join(&archive_name), &paths, OS)
+        .context("离线压缩包生成失败；未应用更新")?;
+    let entry = crate::setup_entry::publish(&host.join(executable("gsm-setup")), candidate.path())?;
+    let entry_name = entry.file_name().context("安装入口缺少名称")?.to_owned();
+    let path = candidate.keep();
+    Ok(Release {
+        stage: path.join("payload"),
+        archive: path.join(archive_name),
+        setup_entry: path.join(entry_name),
+        components,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_path_segments_and_digests() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for value in ["../x", "a/b", "a\\b", "c:x", ".", "..", "x.", "CON.exe"] {
+            assert!(!segment(value), "{value}");
+        }
+        for value in ["demo.echo", "gsm-plugin-1", "example_1"] {
+            assert!(segment(value));
+        }
+        let file = temp.path().join("x");
+        fs::write(&file, b"abc")?;
+        assert_eq!(
+            digest(&file)?,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn client_snapshots_reuse_identical_web_builds_and_preserve_old_ones() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cache = root.path().join("clients");
+        let source = root.path().join("build");
+        fs::write(&source, b"old page")?;
+        let old = snapshot_client(&cache, &source, &digest(&source)?)?;
+        fs::write(&source, b"new page, same version")?;
+        let hash = digest(&source)?;
+        let latest = snapshot_client(&cache, &source, &hash)?;
+        assert_ne!(latest, old);
+        assert_eq!(fs::read(old)?, b"old page");
+        assert_eq!(snapshot_client(&cache, &source, &hash)?, latest);
+        assert_eq!(fs::read_dir(&cache)?.count(), 2);
+        fs::write(&latest, b"damaged snapshot")?;
+        assert!(snapshot_client(&cache, &source, &hash).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn both_archive_formats_use_relative_entries() -> Result<()> {
+        use std::io::Read;
+        let temp = tempfile::tempdir()?;
+        fs::create_dir(temp.path().join("bin"))?;
+        fs::write(temp.path().join("bin/x"), b"data")?;
+        let zip = temp.path().join("x.zip");
+        bundle(temp.path(), &zip, &["bin/x"], "windows")?;
+        let mut archive = zip::ZipArchive::new(File::open(zip)?)?;
+        let mut data = Vec::new();
+        archive.by_name("bin/x")?.read_to_end(&mut data)?;
+        assert_eq!(data, b"data");
+        let tar = temp.path().join("x.tar.gz");
+        bundle(temp.path(), &tar, &["bin/x"], "linux")?;
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(File::open(tar)?));
+        let mut entries = archive.entries()?;
+        let mut entry = entries.next().context("缺少 TAR 条目")??;
+        assert_eq!(entry.path()?.as_ref(), Path::new("bin/x"));
+        data.clear();
+        entry.read_to_end(&mut data)?;
+        assert_eq!(data, b"data");
+        assert!(entries.next().is_none());
+        Ok(())
+    }
+}

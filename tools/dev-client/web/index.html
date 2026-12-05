@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GSM 节点调试客户端</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar"><div class="brand"><b>GSM</b><h1>节点调试客户端</h1></div></header>
+  <main>
+    <section class="node-manager" aria-label="节点列表">
+      <div class="node-toolbar">
+        <label for="node-select">当前请求目标</label>
+        <select id="node-select" disabled><option value="">正在读取节点列表</option></select>
+        <button id="remove-node" type="button" disabled>移除所选节点</button>
+      </div>
+      <p class="minor" id="node-notice" role="status"></p>
+      <details id="add-node">
+        <summary>添加节点</summary>
+        <p class="minor">在目标节点的安装菜单中选择「7 高级设置 → 3 节点接入信息」。按下列各项填写，不需要复制 JSON 文件。</p>
+        <form id="manual-form" method="post" autocomplete="off">
+          <label for="manual-name">显示名称</label>
+          <input id="manual-name" type="text" maxlength="80" required placeholder="例如：Linux 游戏服">
+          <label for="manual-endpoint">节点 HTTPS 地址</label>
+          <input id="manual-endpoint" type="url" required placeholder="https://192.0.2.20:4941" spellcheck="false" autocapitalize="none" aria-describedby="endpoint-hint">
+          <p id="endpoint-hint" class="minor">填写运行客户端的电脑能访问的地址；连接另一台机器时不要填 127.0.0.1。</p>
+          <label for="manual-fingerprint">证书指纹（SHA-256）</label>
+          <input id="manual-fingerprint" type="text" spellcheck="false" autocapitalize="none" aria-describedby="fingerprint-hint">
+          <p id="fingerprint-hint" class="minor">默认自签证书请填写节点显示的指纹；使用系统信任的证书可留空。</p>
+          <label for="manual-token">节点令牌</label>
+          <input id="manual-token" type="password" required autocomplete="off" spellcheck="false" autocapitalize="none" aria-describedby="token-hint">
+          <p id="token-hint" class="minor">令牌仅提交给本机调试客户端。验证成功后由客户端私下保存，输入框在提交后清空。</p>
+          <div class="node-actions"><button id="submit-manual" type="submit" class="primary">验证并添加</button></div>
+        </form>
+        <p class="minor" id="manual-notice" role="status"></p>
+        <details id="file-import"><summary>从 JSON 文件导入</summary>
+          <p class="minor">已有接入文件？将副本放到运行调试客户端的电脑上的专用目录 <code id="import-directory">—</code>（仅当前账户可读写），无需把文件内容粘贴到网页。</p>
+          <form id="import-form">
+            <label for="import-name">显示名称</label>
+            <input id="import-name" type="text" maxlength="80" required autocomplete="off" placeholder="例如：西区节点">
+            <label for="import-file">接入信息文件</label>
+            <select id="import-file" required><option value="">请选择导出文件</option></select>
+            <div class="node-actions"><button id="load-files" type="button">刷新可用文件</button><button type="submit" class="primary" id="submit-import" disabled>验证并导入</button></div>
+          </form>
+          <p class="minor" id="import-notice" role="status"></p>
+        </details>
+      </details>
+    </section>
+    <p class="minor" id="no-target">正在读取节点列表。</p>
+    <div id="node-workbench" hidden></div>
+  </main>
+  <template id="workbench-template">
+  <div>
+    <section class="connection" aria-label="节点连接">
+      <div class="target-heading"><strong id="target-name"></strong><div class="state" id="state" role="status" data-state="waiting">正在查询节点</div></div>
+      <div class="facts">
+        <div><span>节点标识</span><output id="node">—</output></div>
+        <div><span>Agent / 协议</span><output id="version">—</output></div>
+        <div><span>启动标识</span><output id="boot">—</output></div>
+      </div>
+      <div class="node-actions"><button id="reconnect" type="button">重新连接</button><button id="refresh" type="button"><span aria-hidden="true">↻</span> 刷新能力</button></div>
+      <p class="problem" id="connection-problem" hidden></p>
+    </section>
+    <div class="workbench">
+      <section class="request" aria-labelledby="request-title">
+        <div class="pane-heading"><h2 id="request-title">请求</h2><div class="switch" aria-label="请求模式"><button type="button" id="standard-tab" aria-pressed="true">标准模式</button><button type="button" id="advanced-tab" aria-pressed="false">高级模式</button></div></div>
+        <form id="standard" class="pane-content">
+          <label for="action">插件 / 动作</label>
+          <select id="action" disabled><option value="">正在读取就绪能力</option></select>
+          <p class="minor" id="action-detail"></p>
+          <div class="fields" id="fields"></div>
+          <p class="problem" id="form-problem" hidden></p>
+          <div class="actions"><button type="submit" id="run" class="primary" disabled>运行</button><button type="button" id="inspect" disabled>查看原始请求</button></div>
+        </form>
+        <form id="advanced" class="pane-content" hidden>
+          <label for="method">服务 / 方法</label><select id="method"></select>
+          <p class="minor" id="signature"></p>
+          <label for="message">Protobuf JSON</label><textarea id="message" rows="9" spellcheck="false">{}</textarea>
+          <label for="metadata">Metadata · JSON</label><textarea id="metadata" rows="3" spellcheck="false">{}</textarea>
+          <label for="deadline">Deadline · 毫秒</label><input type="number" id="deadline" value="10000" min="1" max="300000" step="1" required>
+          <div class="actions"><button type="submit" id="send" class="primary" disabled>发送请求</button><button type="button" id="use-standard" hidden>载入标准请求</button></div>
+        </form>
+      </section>
+      <section class="response" aria-labelledby="response-title">
+        <div class="pane-heading"><h2 id="response-title">响应</h2><button type="button" id="copy" disabled>复制响应</button></div>
+        <div class="pane-content">
+          <div class="receipt" id="receipt" role="status">尚未发送请求</div>
+          <dl class="receipt-meta" id="receipt-meta" hidden></dl>
+          <p class="problem" id="result-problem" hidden></p>
+          <pre id="response" tabindex="0">—</pre>
+          <p id="copy-status" class="minor" role="status"></p>
+          <label for="history">本标签页 · 此节点请求历史</label><select id="history" disabled><option value="">尚无记录</option></select>
+        </div>
+      </section>
+    </div>
+  </div>
+  </template>
+</body>
+</html>

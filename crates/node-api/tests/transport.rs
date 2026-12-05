@@ -1,0 +1,280 @@
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use gsm_node_api::{
+    AccessInfo, Backend, ConfiguredTls, ConnectError, Connection, DESCRIPTOR_SET, Identity,
+    R1_METHODS, proto, serve,
+};
+use prost::Message;
+use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+use tonic::{Code, Request, Status, metadata::MetadataValue};
+
+struct TestBackend(Arc<AtomicUsize>);
+
+#[tonic::async_trait]
+impl Backend for TestBackend {
+    fn node_info(&self) -> Result<proto::NodeInfo, Status> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(proto::NodeInfo {
+            node_id: "demo-node".into(),
+            ..Default::default()
+        })
+    }
+    async fn capabilities(&self) -> Result<proto::CapabilityList, Status> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(proto::CapabilityList::default())
+    }
+    async fn invoke(&self, req: proto::InvokeRequest) -> Result<proto::InvokeReply, Status> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(proto::InvokeReply {
+            request_id: req.request_id,
+            output: req.input,
+            ..Default::default()
+        })
+    }
+}
+
+fn state_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn descriptor_has_r1_and_future_contracts() {
+    let set = prost_types::FileDescriptorSet::decode(DESCRIPTOR_SET).unwrap();
+    let gsm = set
+        .file
+        .iter()
+        .find(|f| f.package() == "gsm.agent.v1")
+        .unwrap();
+    for (service, method) in R1_METHODS {
+        let service = service.rsplit('.').next().unwrap();
+        let desc = gsm.service.iter().find(|s| s.name() == service).unwrap();
+        let method = desc.method.iter().find(|m| m.name() == *method).unwrap();
+        assert!(!method.server_streaming() && !method.client_streaming());
+    }
+    assert!(
+        gsm.service
+            .iter()
+            .any(|s| s.name() == "FileTransferService")
+    );
+    assert!(
+        set.file
+            .iter()
+            .any(|f| f.name() == "google/protobuf/struct.proto")
+    );
+}
+
+#[test]
+fn identity_is_stable_and_contact_is_replaced() {
+    let dir = state_dir();
+    let identity = Identity::load_or_create(dir.path(), None).unwrap();
+    let node = identity.node_id().to_owned();
+    identity
+        .publish_access(dir.path(), "https://127.0.0.1:2000")
+        .unwrap();
+    let first = AccessInfo::from_state(dir.path()).unwrap();
+    drop(identity);
+    let identity = Identity::load_or_create(dir.path(), None).unwrap();
+    assert_eq!(node, identity.node_id());
+    identity
+        .publish_access(dir.path(), "https://127.0.0.1:2001")
+        .unwrap();
+    let second = AccessInfo::from_state(dir.path()).unwrap();
+    assert!(first.token == second.token);
+    assert_eq!(first.fingerprint, second.fingerprint);
+    assert_eq!(second.endpoint, "https://127.0.0.1:2001");
+    assert!(!format!("{second:?}").contains(&second.token));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path().join(gsm_node_api::CONNECTION_INFO_FILE);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            AccessInfo::from_state(dir.path()),
+            Err(gsm_node_api::StateError::NotPrivate)
+        ));
+        assert!(matches!(
+            identity.publish_access(dir.path(), "https://127.0.0.1:2001"),
+            Err(gsm_node_api::StateError::NotPrivate)
+        ));
+    }
+}
+
+#[test]
+fn configured_certificate_selects_trust_mode_and_checks_key() {
+    let dir = state_dir();
+    let issued = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let other_key = rcgen::KeyPair::generate().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    std::fs::write(&cert, issued.cert.pem()).unwrap();
+    std::fs::write(&key, other_key.serialize_pem()).unwrap();
+    let config = |publish_fingerprint| {
+        Some(ConfiguredTls {
+            cert_path: cert.clone(),
+            key_path: key.clone(),
+            publish_fingerprint,
+        })
+    };
+    assert!(matches!(
+        Identity::load_or_create(dir.path(), config(true)),
+        Err(gsm_node_api::StateError::InvalidIdentity)
+    ));
+    std::fs::write(&key, issued.signing_key.serialize_pem()).unwrap();
+    for pin in [true, false] {
+        Identity::load_or_create(dir.path(), config(pin))
+            .unwrap()
+            .publish_access(dir.path(), "https://localhost:443")
+            .unwrap();
+        assert_eq!(
+            AccessInfo::from_state(dir.path())
+                .unwrap()
+                .fingerprint
+                .is_some(),
+            pin
+        );
+    }
+}
+
+#[tokio::test]
+async fn tls_and_r1_rpc_distinguish_failures_and_preserve_payload() {
+    let dir = state_dir();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let identity = Identity::load_or_create(dir.path(), None).unwrap();
+    identity
+        .publish_access(dir.path(), &format!("https://{addr}"))
+        .unwrap();
+    let access = AccessInfo::from_state(dir.path()).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(serve(
+        listener,
+        identity,
+        TestBackend(calls.clone()),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let mut wrong_pin = access.clone();
+    wrong_pin.fingerprint = Some("0".repeat(64));
+    assert!(matches!(
+        Connection::connect(&wrong_pin).await,
+        Err(ConnectError::CertificateMismatch)
+    ));
+    let mut untrusted = access.clone();
+    untrusted.fingerprint = None;
+    assert!(matches!(
+        Connection::connect(&untrusted).await,
+        Err(ConnectError::Tls)
+    ));
+
+    let mut bad_token = access.clone();
+    bad_token.token = "wrong-token".into();
+    let bad = Connection::connect(&bad_token).await.unwrap();
+    let mut node = proto::node_service_client::NodeServiceClient::new(bad.channel());
+    let mut req = Request::new(());
+    bad.authorize(&mut req);
+    assert!(req.metadata().get("authorization").unwrap().is_sensitive());
+    assert_eq!(
+        node.get_node_info(req).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    assert_eq!(
+        node.list_capabilities(()).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    let mut plugin = proto::plugin_service_client::PluginServiceClient::new(bad.channel());
+    let mut req = Request::new(proto::InvokeRequest::default());
+    bad.authorize(&mut req);
+    assert_eq!(
+        plugin.invoke(req).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let good = Connection::connect(&access).await.unwrap();
+    let mut node = proto::node_service_client::NodeServiceClient::new(good.channel());
+    let mut req = Request::new(());
+    good.authorize(&mut req);
+    req.metadata_mut().append(
+        "authorization",
+        MetadataValue::from_static("Bearer duplicated"),
+    );
+    assert_eq!(
+        node.get_node_info(req).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    let mut req = Request::new(());
+    good.authorize(&mut req);
+    assert_eq!(
+        node.get_node_info(req).await.unwrap().into_inner().node_id,
+        "demo-node"
+    );
+    let mut req = Request::new(());
+    good.authorize(&mut req);
+    assert!(
+        node.list_capabilities(req)
+            .await
+            .unwrap()
+            .into_inner()
+            .plugins
+            .is_empty()
+    );
+    let mut plugin = proto::plugin_service_client::PluginServiceClient::new(good.channel());
+    let input = prost_types::Struct {
+        fields: [(
+            "text".into(),
+            prost_types::Value {
+                kind: Some(prost_types::value::Kind::StringValue(
+                    "C:\\Folder with spaces\\\"text\"".into(),
+                )),
+            },
+        )]
+        .into(),
+    };
+    let mut req = Request::new(proto::InvokeRequest {
+        request_id: "req-1".into(),
+        input: Some(input.clone()),
+        ..Default::default()
+    });
+    good.authorize(&mut req);
+    let reply = plugin.invoke(req).await.unwrap().into_inner();
+    assert_eq!(reply.request_id, "req-1");
+    assert_eq!(reply.output, Some(input));
+    let mut files =
+        proto::file_transfer_service_client::FileTransferServiceClient::new(good.channel());
+    let mut req = Request::new(proto::TransferQuery::default());
+    good.authorize(&mut req);
+    assert_eq!(
+        files.get_transfer_status(req).await.unwrap_err().code(),
+        Code::Unimplemented
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    drop((node, plugin, files, good, bad));
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        Connection::connect(&access).await,
+        Err(ConnectError::Transport)
+    ));
+}

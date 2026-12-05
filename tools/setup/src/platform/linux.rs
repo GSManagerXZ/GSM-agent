@@ -1,0 +1,779 @@
+use super::*;
+use anyhow::bail;
+use std::{
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
+    process::Output,
+};
+
+const NAME: &str = "gsm-agent.service";
+const USER: &str = "_gsm_agent";
+const HOME: &str = "/nonexistent/gsm-agent";
+const NOLOGIN: &str = "/usr/sbin/nologin";
+const ANCHOR: &str = "/etc/gsm-agent-setup/registration.json";
+const UNIT: &str = "/etc/systemd/system/gsm-agent.service";
+const WANTS: &str = "/etc/systemd/system/multi-user.target.wants/gsm-agent.service";
+const WANT_TARGET: &str = "../gsm-agent.service";
+const MARKER: &str = "# GSM setup registration: ";
+
+pub(super) fn default_root() -> Result<PathBuf> {
+    Ok(PathBuf::from("/opt/GSManager"))
+}
+pub(super) fn is_admin() -> Result<bool> {
+    Ok(unsafe { libc::geteuid() } == 0)
+}
+fn require_admin() -> Result<()> {
+    ensure!(is_admin()?, "管理 systemd 后台服务需要 root 权限");
+    Ok(())
+}
+pub type InstallationLock = fs::File;
+pub(super) fn installation_lock() -> Result<InstallationLock> {
+    require_admin()?;
+    let directory = Path::new(ANCHOR).parent().unwrap();
+    create_dir(directory, 0o755)?;
+    // 锁住固定的保护目录，卸载只清理记录。不能用安装根里会被删除重建的锁文件。
+    let lock = fs::File::open(directory)?;
+    lock.lock().context("无法锁定本机安装事务")?;
+    Ok(lock)
+}
+
+fn tool(name: &str) -> Result<PathBuf> {
+    ["/usr/bin", "/usr/sbin", "/bin", "/sbin"]
+        .iter()
+        .map(|base| Path::new(base).join(name))
+        .find(|path| path.is_file())
+        .with_context(|| format!("缺少系统命令 {name}，无法完成后台服务操作"))
+}
+
+fn invoke(name: &str, args: &[&str]) -> Result<Output> {
+    Command::new(tool(name)?)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("无法执行 {name}"))
+}
+fn checked(name: &str, args: &[&str]) -> Result<Output> {
+    let out = invoke(name, args)?;
+    ensure!(
+        out.status.success(),
+        "{name} {} 执行失败（{}）：{}",
+        args.join(" "),
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(out)
+}
+
+fn manager() -> Result<()> {
+    ensure!(
+        Path::new("/run/systemd/system").is_dir(),
+        "没有可用的系统级 systemd，不能安装后台服务"
+    );
+    Ok(())
+}
+fn systemctl(args: &[&str]) -> Result<Output> {
+    manager()?;
+    checked("systemctl", args)
+}
+
+fn verify_dir(path: &Path) -> Result<()> {
+    for item in path.ancestors() {
+        let meta = fs::symlink_metadata(item)
+            .with_context(|| format!("无法核对安装目录 {}", item.display()))?;
+        ensure!(
+            meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o022 == 0,
+            "{} 不是受 root 保护的常规目录：拒绝链接、非 root 所有或其他账户可写的安装位置",
+            item.display()
+        );
+    }
+    Ok(())
+}
+
+fn create_dir(path: &Path, mode: u32) -> Result<()> {
+    verify_dir(path.parent().context("目录没有父级")?)?;
+    match fs::DirBuilder::new().mode(mode).create(path) {
+        Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(mode))?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(error) => {
+            return Err(error).with_context(|| format!("无法创建目录 {}", path.display()));
+        }
+    }
+    verify_dir(path)
+}
+
+fn controlled_file(path: &Path) -> Result<bool> {
+    verify_dir(path.parent().context("文件没有父级")?)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0 && meta.nlink() == 1,
+                "{} 必须是受 root 保护且无其他链接的常规文件",
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn account(create: bool) -> Result<(u32, u32)> {
+    fn local() -> Result<Option<(u32, u32)>> {
+        for line in fs::read_to_string("/etc/passwd")?.lines() {
+            let fields: Vec<_> = line.split(':').collect();
+            if fields.first() != Some(&USER) {
+                continue;
+            }
+            ensure!(
+                fields.len() == 7 && fields[5] == HOME && fields[6] == NOLOGIN,
+                "同名系统账号 {USER} 不是安装器的专用账号；拒绝接管"
+            );
+            let uid = fields[2].parse::<u32>()?;
+            let gid = fields[3].parse::<u32>()?;
+            ensure!(uid != 0 && gid != 0, "服务账号不能使用 root UID/GID");
+            let groups = fs::read_to_string("/etc/group")?;
+            ensure!(
+                groups.lines().any(|line| {
+                    let parts: Vec<_> = line.split(':').collect();
+                    parts.len() == 4
+                        && parts[0] == USER
+                        && parts[2].parse() == Ok(gid)
+                        && parts[3].is_empty()
+                }) && !groups.lines().any(|line| line
+                    .split(':')
+                    .nth(3)
+                    .is_some_and(|members| members.split(',').any(|name| name == USER))),
+                "服务账号须使用独立主组且没有额外本地组"
+            );
+            ensure!(
+                fs::read_to_string("/etc/shadow")?.lines().any(|line| {
+                    let mut parts = line.split(':');
+                    parts.next() == Some(USER)
+                        && parts
+                            .next()
+                            .is_some_and(|password| password.starts_with(['!', '*']))
+                }),
+                "服务系统账号未锁定密码"
+            );
+            return Ok(Some((uid, gid)));
+        }
+        Ok(None)
+    }
+    if let Some(ids) = local()? {
+        return Ok(ids);
+    }
+    ensure!(create, "专用系统账号 {USER} 不存在，请修复安装");
+    ensure!(
+        Path::new(NOLOGIN).is_file(),
+        "缺少 {NOLOGIN}，不能安全配置专用服务账号"
+    );
+    checked(
+        "useradd",
+        &[
+            "--system",
+            "--user-group",
+            "--no-create-home",
+            "--home-dir",
+            HOME,
+            "--shell",
+            NOLOGIN,
+            USER,
+        ],
+    )?;
+    local()?.context("创建后仍无法验证专用系统账号")
+}
+
+pub(super) fn prepare_root(service: &Service) -> Result<()> {
+    require_admin()?;
+    manager()?;
+    let previous = anchor()?;
+    ensure!(
+        previous
+            .as_ref()
+            .is_none_or(|old| old.root() == service.root()),
+        "另一个安装位置已有系统登记"
+    );
+    ensure!(
+        unit_registration(previous.as_ref())?.is_some()
+            || properties()?
+                .get("LoadState")
+                .is_some_and(|value| value == "not-found"),
+        "同名 systemd 服务由其他来源登记，拒绝接管"
+    );
+    if previous.is_none() {
+        ensure!(
+            !wants_link()?,
+            "存在先前并非本安装器登记的同名开机启动链接，拒绝接管"
+        );
+    }
+    create_dir(service.root(), 0o755)?;
+    create_dir(&service.root().join("bin"), 0o755)?;
+    create_dir(&service.management(), 0o711)?;
+    let state = service.state();
+    let provision = match fs::symlink_metadata(&state) {
+        Ok(_) => false,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error).context("无法核对既有状态目录"),
+    };
+    let (uid, gid) = account(provision)
+        .context("若旧状态仍存在，须先恢复其原专用服务账号；安装器不会改写既有状态所有者")?;
+    match fs::DirBuilder::new().mode(0o700).create(&state) {
+        Ok(()) => {
+            std::os::unix::fs::chown(&state, Some(uid), Some(gid))?;
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error).context("无法建立服务专用状态目录"),
+    }
+    verify_state(service, uid, gid)?;
+    account_access(uid, gid, "-x", service.root())?;
+    account_access(uid, gid, "-x", &service.management())?;
+    Ok(())
+}
+fn account_access(uid: u32, gid: u32, flag: &str, path: &Path) -> Result<()> {
+    let passed = Command::new(tool("test")?)
+        .uid(uid)
+        .gid(gid)
+        .env_clear()
+        .arg(flag)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    ensure!(
+        passed.success(),
+        "专用服务账号 {USER} 无法访问 {}；请选择可穿越且受 root 保护的安装位置，不会修改父目录权限",
+        path.display()
+    );
+    Ok(())
+}
+fn verify_state(service: &Service, uid: u32, gid: u32) -> Result<()> {
+    verify_dir(service.root())?;
+    let meta = fs::symlink_metadata(service.state())?;
+    ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.gid() == gid && meta.mode() & 0o777 == 0o700,
+        "状态目录须归专用服务账号所有且权限为 0700，不能接管其他账户目录或链接"
+    );
+    Ok(())
+}
+
+pub(super) fn prepare_staging(service: &Service, path: &Path) -> Result<()> {
+    require_admin()?;
+    verify_dir(&service.management())?;
+    verify_dir(path)?;
+    let (_, gid) = account(false)?;
+    std::os::unix::fs::chown(path, None, Some(gid))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o750))?;
+    Ok(())
+}
+
+fn anchor() -> Result<Option<Service>> {
+    let path = Path::new(ANCHOR);
+    let directory = path.parent().unwrap();
+    match fs::symlink_metadata(directory) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => {
+            other?;
+        }
+    }
+    if !controlled_file(path)? {
+        return Ok(None);
+    }
+    read_anchor(path)
+}
+pub(super) fn remember(service: &Service) -> Result<()> {
+    let path = Path::new(ANCHOR);
+    create_dir(path.parent().unwrap(), 0o755)?;
+    if let Some(old) = anchor()? {
+        ensure!(old.root() == service.root(), "不同安装位置已有系统登记");
+        return Ok(());
+    }
+    write_anchor(path, service)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
+    fs::File::open(path.parent().unwrap())?.sync_all()?;
+    Ok(())
+}
+pub(super) fn forget(service: &Service) -> Result<()> {
+    require_admin()?;
+    if let Some(old) = anchor()? {
+        ensure!(
+            old.root() == service.root(),
+            "拒绝清除其他安装位置的系统登记"
+        );
+        remove_dangling_wants(service)?;
+        fs::remove_file(ANCHOR)?;
+        fs::File::open(Path::new(ANCHOR).parent().unwrap())?.sync_all()?;
+    }
+    // 专用账号保留：安装器没有遍历所有磁盘核实 UID 引用，不能允许该 UID 被其他账户重用。
+    if account(false).is_ok() {
+        println!(
+            "保留已锁定的专用系统账号 {USER}：未扫描其他磁盘和保留的数据，避免其 UID 被其他账户重用。"
+        );
+    }
+    Ok(())
+}
+
+fn quote_systemd(arg: &std::ffi::OsStr) -> String {
+    // systemd 先解码转义后展开 specifier；双写 % 并对整条 ExecStart 禁止环境变量替换。
+    let mut out = String::from("\"");
+    for &byte in arg.as_bytes() {
+        match byte {
+            b'%' => out.push_str("%%"),
+            b'!'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'/'
+            | b':'
+            | b'0'..=b'9'
+            | b'A'..=b'Z'
+            | b'_'
+            | b'a'..=b'z' => out.push(byte.into()),
+            _ => out.push_str(&format!("\\x{byte:02x}")),
+        }
+    }
+    out.push('"');
+    out
+}
+fn unit(service: &Service) -> Result<String> {
+    let exe = std::ffi::OsString::from(format!(":{}", service.agent().display()));
+    let mut command = quote_systemd(&exe);
+    for arg in service.serve_arguments() {
+        command.push(' ');
+        command.push_str(&quote_systemd(&arg));
+    }
+    Ok(format!(
+        "{MARKER}{}\n[Unit]\nDescription=GSManager Agent\nAfter=network.target\n\n[Service]\nType=exec\nUser={USER}\nGroup={USER}\nUMask=0077\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\nExecStart={command}\nKillMode=mixed\nTimeoutStartSec=30s\nTimeoutStopSec=30s\n\n[Install]\nWantedBy=multi-user.target\n",
+        serde_json::to_string(service)?
+    ))
+}
+
+fn unit_registration(old: Option<&Service>) -> Result<Option<Service>> {
+    let path = Path::new(UNIT);
+    if !controlled_file(path)? {
+        return Ok(None);
+    }
+    let old = old.context("同名 systemd 服务已存在，但没有本安装器的登记；拒绝接管")?;
+    let bytes = fs::read_to_string(path)?;
+    let line = bytes
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix(MARKER))
+        .context("同名 systemd 服务不是本安装器管理的服务")?;
+    let record: Service = serde_json::from_str(line).context("systemd 服务登记损坏")?;
+    let record = Service::new(record.root(), record.listen(), record.advertise())?;
+    ensure!(
+        old.root() == record.root() && bytes == unit(&record)?,
+        "systemd 服务命令、账户或登记与安装器记录不符；拒绝接管"
+    );
+    Ok(Some(record))
+}
+
+pub(super) fn discover() -> Result<Option<Service>> {
+    let Some(found) = anchor()? else {
+        return Ok(None);
+    };
+    for directory in [
+        found.root().to_path_buf(),
+        found.root().join("bin"),
+        found.management(),
+    ] {
+        match fs::symlink_metadata(&directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            other => {
+                other?;
+                verify_dir(&directory)?;
+            }
+        }
+    }
+    match fs::symlink_metadata(found.state()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        other => {
+            let state = other?;
+            ensure!(state.is_dir(), "状态目录不能是链接或其他文件类型");
+            // 发现只读取受 root 保护的登记；不因系统账号损坏阻止打开恢复菜单。
+            // 启动和每个本机 CLI 仍必须分别核对准确的 UID/GID 与 0700 权限。
+            let account_state =
+                account(false).and_then(|(uid, gid)| verify_state(&found, uid, gid));
+            if let Err(error) = account_state {
+                eprintln!("安装状态需修复：{error:#}；不会更改既有目录的所有者");
+            }
+        }
+    }
+    Ok(unit_registration(Some(&found))?.or(Some(found)))
+}
+
+fn properties() -> Result<std::collections::BTreeMap<String, String>> {
+    let output = systemctl(&[
+        "--no-pager",
+        "show",
+        "--property=LoadState,FragmentPath,DropInPaths,ActiveState,SubState,MainPID,Result,ExecMainCode,ExecMainStatus,NeedDaemonReload",
+        "--",
+        NAME,
+    ])?;
+    Ok(String::from_utf8(output.stdout)?
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect())
+}
+
+fn owned(service: &Service) -> Result<Option<Status>> {
+    let anchor = anchor()?;
+    let registration = unit_registration(anchor.as_ref())?;
+    let info = properties()?;
+    let property = |key: &str| info.get(key).map(String::as_str).unwrap_or("");
+    if registration.is_none() {
+        ensure!(
+            property("LoadState") == "not-found"
+                && property("FragmentPath").is_empty()
+                && property("DropInPaths").is_empty()
+                && property("ActiveState") == "inactive",
+            "同名 systemd 服务已在其他位置登记或未完全退出，拒绝接管（{}）",
+            property("FragmentPath")
+        );
+        return Ok(None);
+    }
+    ensure!(
+        registration.as_ref() == Some(service),
+        "systemd 服务登记不再匹配本次操作参数"
+    );
+    ensure!(
+        property("LoadState") == "loaded"
+            && property("FragmentPath") == UNIT
+            && property("DropInPaths").is_empty()
+            && property("NeedDaemonReload") == "no",
+        "systemd 实际加载位置、drop-in 或磁盘状态不匹配；拒绝操作（LoadState={} FragmentPath={} DropInPaths={} NeedDaemonReload={}）",
+        property("LoadState"),
+        property("FragmentPath"),
+        property("DropInPaths"),
+        property("NeedDaemonReload")
+    );
+    let status = match property("ActiveState") {
+        "active" if property("SubState") == "running" => {
+            let pid = property("MainPID").parse()?;
+            ensure!(pid != 0, "systemd 显示运行，但没有服务主进程");
+            Status::Running { pid }
+        }
+        "activating" | "reloading" => Status::Starting,
+        "deactivating" => Status::Stopping,
+        "inactive" => Status::Stopped,
+        "failed" => Status::Failed(format!(
+            "systemd Result={} ExecMainCode={} ExecMainStatus={}；查看服务日志",
+            property("Result"),
+            property("ExecMainCode"),
+            property("ExecMainStatus")
+        )),
+        other => bail!(
+            "systemd 服务报告未识别状态 {other}/{}",
+            property("SubState")
+        ),
+    };
+    Ok(Some(status))
+}
+
+pub(super) fn status(service: &Service) -> Result<Status> {
+    Ok(owned(service)?.unwrap_or(Status::Missing))
+}
+
+fn verify_program(service: &Service, executable: &Path) -> Result<(u32, u32)> {
+    let (uid, gid) = account(false)?;
+    verify_state(service, uid, gid)?;
+    ensure!(
+        controlled_file(executable)?,
+        "没有安装可核对的程序 {}",
+        executable.display()
+    );
+    account_access(uid, gid, "-x", executable)?;
+    Ok((uid, gid))
+}
+fn verify_agent(service: &Service) -> Result<(u32, u32)> {
+    verify_program(service, &service.agent())
+}
+
+fn wants_link() -> Result<bool> {
+    let path = Path::new(WANTS);
+    let parent = path.parent().unwrap();
+    if !parent.exists() {
+        return Ok(false);
+    }
+    verify_dir(parent)?;
+    checked_wants_link(path, 0)
+}
+
+fn checked_wants_link(path: &Path, owner: u32) -> Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("不能核对同名开机启动链接"),
+    };
+    ensure!(
+        meta.is_symlink() && meta.uid() == owner && fs::read_link(path)? == Path::new(WANT_TARGET),
+        "同名开机启动项的类型、所有者或目标不符，拒绝接管"
+    );
+    Ok(true)
+}
+
+fn remove_wants() -> Result<bool> {
+    if !wants_link()? {
+        return Ok(false);
+    }
+    fs::remove_file(WANTS)?;
+    fs::File::open(Path::new(WANTS).parent().unwrap())?.sync_all()?;
+    Ok(true)
+}
+
+fn remove_dangling_wants(service: &Service) -> Result<()> {
+    // 首次安装会在建立锚点前拒绝既有同名开机链接。仅在当前锚点与本次安装一致、
+    // 单元文件确实消失且 systemd 也未加载同名服务时，允许收尾这一精确的相对链接。
+    ensure!(
+        anchor()?.is_some_and(|registered| registered.root() == service.root()),
+        "没有匹配的安装锚点，拒绝清理开机链接"
+    );
+    ensure!(
+        owned(service)?.is_none(),
+        "仍有同名 systemd 单元，拒绝清理残留链接"
+    );
+    if remove_wants()? {
+        systemctl(&["daemon-reload"])?;
+    }
+    Ok(())
+}
+
+pub(super) fn register(service: &Service) -> Result<()> {
+    require_admin()?;
+    verify_agent(service)?;
+    ensure!(
+        anchor()?.is_some_and(|record| record.root() == service.root()),
+        "不存在匹配的系统安装锚点"
+    );
+    let registered = anchor()?;
+    if let Some(existing) = unit_registration(registered.as_ref())? {
+        ensure!(existing == *service, "systemd 服务磁盘登记已变化，拒绝覆盖");
+        let info = properties()?;
+        ensure!(
+            info.get("DropInPaths").is_none_or(String::is_empty)
+                && info
+                    .get("FragmentPath")
+                    .is_none_or(|source| source.is_empty() || source == UNIT),
+            "systemd 已加载其他位置的同名服务或额外 drop-in，拒绝接管"
+        );
+        if info
+            .get("LoadState")
+            .is_some_and(|state| state == "not-found")
+            || info
+                .get("NeedDaemonReload")
+                .is_some_and(|value| value == "yes")
+        {
+            systemctl(&["daemon-reload"])?;
+        }
+        ensure!(owned(service)?.is_some(), "systemd 未加载本安装服务");
+    } else {
+        remove_dangling_wants(service)?;
+        let content = unit(service)?;
+        let mut file = tempfile::NamedTempFile::new_in(Path::new(UNIT).parent().unwrap())?;
+        use std::io::Write;
+        file.write_all(content.as_bytes())?;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(UNIT)
+            .context("无法安装 systemd 单元；同名文件可能已存在")?;
+        systemctl(&["daemon-reload"])?;
+        ensure!(owned(service)?.is_some(), "systemd 未加载刚登记的服务");
+    }
+    let wants = Path::new(WANTS);
+    create_dir(wants.parent().unwrap(), 0o755)?;
+    if !wants_link()? {
+        std::os::unix::fs::symlink(WANT_TARGET, wants).context("无法登记开机启动链接")?;
+        fs::File::open(wants.parent().unwrap())?.sync_all()?;
+        systemctl(&["daemon-reload"])?;
+    }
+    Ok(())
+}
+
+pub(super) fn start(service: &Service) -> Result<()> {
+    require_admin()?;
+    verify_agent(service)?;
+    ensure!(owned(service)?.is_some(), "尚未登记后台服务");
+    systemctl(&["start", "--", NAME])?;
+    match status(service)? {
+        Status::Running { .. } => Ok(()),
+        state => bail!("后台服务未进入运行状态：{state:?}"),
+    }
+}
+pub(super) fn stop(service: &Service) -> Result<()> {
+    require_admin()?;
+    match owned(service)? {
+        None | Some(Status::Stopped | Status::Failed(_)) => return Ok(()),
+        Some(_) => (),
+    }
+    systemctl(&["stop", "--", NAME])?;
+    ensure!(
+        matches!(status(service)?, Status::Stopped | Status::Failed(_)),
+        "systemd 未确认后台服务退出"
+    );
+    Ok(())
+}
+pub(super) fn unregister(service: &Service) -> Result<()> {
+    require_admin()?;
+    if owned(service)?.is_none() {
+        return if anchor()?.is_some() {
+            remove_dangling_wants(service)
+        } else {
+            Ok(())
+        };
+    }
+    stop(service)?;
+    ensure!(owned(service)?.is_some(), "服务登记已被其他操作更改");
+    remove_wants()?;
+    ensure!(
+        unit_registration(anchor()?.as_ref())?.as_ref() == Some(service),
+        "解除开机启动后服务文件已更改，拒绝删除"
+    );
+    fs::remove_file(UNIT)?;
+    fs::File::open(Path::new(UNIT).parent().unwrap())?.sync_all()?;
+    // 清理 failed 状态的驻留单元，否则旧记录可能在 daemon-reload 后留在管理器内。
+    let _ = systemctl(&["reset-failed", "--", NAME]);
+    systemctl(&["daemon-reload"])?;
+    ensure!(
+        status(service)? == Status::Missing,
+        "systemd 中仍有同名服务，未确认后台注销"
+    );
+    Ok(())
+}
+
+pub(super) fn reconfigure(old: &Service, next: &Service) -> Result<()> {
+    require_admin()?;
+    ensure!(
+        matches!(owned(old)?, Some(Status::Stopped | Status::Failed(_))),
+        "仅能修改已登记且停止的服务"
+    );
+    replace_unit(next)?;
+    if let Err(error) = systemctl(&["daemon-reload"]).and_then(|_| owned(next).map(|_| ())) {
+        replace_unit(old)
+            .and_then(|_| systemctl(&["daemon-reload"]).map(|_| ()))
+            .context("写入新配置失败，且还原原 systemd 配置失败")?;
+        return Err(error).context("新 systemd 配置无法加载，已还原原服务配置");
+    }
+    Ok(())
+}
+fn replace_unit(service: &Service) -> Result<()> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(Path::new(UNIT).parent().unwrap())?;
+    file.write_all(unit(service)?.as_bytes())?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))?;
+    file.as_file().sync_all()?;
+    file.persist(UNIT)?;
+    Ok(())
+}
+
+pub(super) fn logs(service: &Service) -> Result<String> {
+    ensure!(
+        owned(service)?.is_some(),
+        "尚未登记后台服务，没有可核对的 systemd 日志"
+    );
+    let out = checked("journalctl", &["--no-pager", "--lines=40", "--unit", NAME])?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub(super) fn agent_command(service: &Service) -> Result<Command> {
+    installed_command(service, &service.agent())
+}
+pub(super) fn client_command(service: &Service) -> Result<Command> {
+    installed_command(service, &service.root().join("bin/gsm-dev-client"))
+}
+fn installed_command(service: &Service, executable: &Path) -> Result<Command> {
+    require_admin()?;
+    let (uid, gid) = verify_program(service, executable)?;
+    let mut command = Command::new(executable);
+    command
+        .uid(uid)
+        .gid(gid)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("HOME", service.state())
+        .current_dir(service.root());
+    Ok(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn validates_dangling_link_identity_without_touching_systemd() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let nominal = temp.path().join("gsm-agent.service");
+        let uid = fs::symlink_metadata(temp.path())?.uid();
+        assert!(!checked_wants_link(&nominal, uid)?);
+        std::os::unix::fs::symlink(WANT_TARGET, &nominal)?;
+        assert!(checked_wants_link(&nominal, uid)?);
+        assert!(checked_wants_link(&nominal, uid ^ 1).is_err());
+        fs::remove_file(&nominal)?;
+        std::os::unix::fs::symlink("../foreign-unit.service", &nominal)?;
+        assert!(checked_wants_link(&nominal, uid).is_err());
+        assert_eq!(
+            fs::read_link(&nominal)?,
+            Path::new("../foreign-unit.service")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn validates_rendered_unit_without_registration() -> Result<()> {
+        let executable = match tool("systemd-analyze") {
+            Ok(path) => path,
+            Err(_) => return Ok(()),
+        };
+        let temp = tempfile::tempdir_in(std::env::current_dir()?)?;
+        let root = temp.path().join("with %n $HOME ; 中文 and space");
+        let service = Service::new(
+            &root,
+            "127.0.0.1:36650".parse()?,
+            Some("https://node.example/a%25?x=$HOME"),
+        )?;
+        fs::create_dir_all(root.join("bin"))?;
+        fs::copy(tool("true")?, service.agent())?;
+        let path = temp.path().join("gsm-platform-parser-test.service");
+        fs::write(&path, unit(&service)?)?;
+        let out = Command::new(executable)
+            .args(["verify", "--man=no"])
+            .arg(&path)
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "systemd 拒绝生成的服务配置：{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+    #[test]
+    fn escapes_service_argument_as_data() {
+        let service = Service::new(
+            Path::new("/opt/my Agent %n $HOME ; 'quote\" \\ 中文"),
+            "127.0.0.1:3000".parse().unwrap(),
+            Some("https://node.example/%n?y=$HOME"),
+        )
+        .unwrap();
+        let text = unit(&service).unwrap();
+        assert!(text.contains("ExecStart=\":/opt/my\\x20Agent\\x20%%n\\x20\\x24HOME\\x20\\x3b"));
+        assert!(text.contains("%%n\\x3fy\\x3d\\x24HOME"));
+        assert_eq!(text.matches("ExecStart=").count(), 1);
+        assert!(
+            Service::new(
+                Path::new("/opt/evil\nExecStart=/bin/sh"),
+                "127.0.0.1:3000".parse().unwrap(),
+                None
+            )
+            .is_err()
+        );
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "gsm-dev-client"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+gsm-node-api = { path = "../../crates/node-api" }
+gsm-runtime-log = { path = "../../crates/runtime-log" }
+prost = "0.14"
+prost-reflect = { version = "0.16", features = ["serde"] }
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync", "fs"] }
+tonic = { version = "0.14", features = ["transport"] }
+zeroize = "1"
+tempfile = "3"
+uuid.workspace = true
+
+[dev-dependencies]
+prost-types = "0.14"

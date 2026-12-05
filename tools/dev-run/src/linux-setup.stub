@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# 离线安装入口。此文件末尾自带管理程序，不从候选包中执行安装代码。
+[ -n "${BASH_VERSION:-}" ] || { printf '%s\n' '请使用 bash 运行：bash gsm-setup.sh' >&2; exit 1; }
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+for tool in readlink dirname mktemp tail base64 gzip sha256sum chmod rm rmdir; do
+    command -v "$tool" >/dev/null || { printf '缺少离线安装所需系统工具：%s。未执行安装。\n' "$tool" >&2; exit 1; }
+done
+script=$(readlink -f -- "${BASH_SOURCE[0]}")
+source_dir=$(dirname -- "$script")
+run_manager() {
+    set -euo pipefail
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    umask 077
+    local script=$1 source_dir=$2 digest payload tmp
+    tmp=$(mktemp -d -- /tmp/gsm-setup.XXXXXXXX)
+    payload="$tmp/gsm-setup"
+    # EXIT trap 在函数返回后执行，不能再引用其局部变量。
+    trap "rm -f -- '$payload'; rmdir -- '$tmp'" EXIT
+    if ! tail -n +@PAYLOAD_LINE@ -- "$script" | base64 --decode | gzip -dc > "$payload"; then
+        printf '%s\n' '无法展开安装入口本身；请重新取得完整脚本。未执行安装。' >&2
+        return 1
+    fi
+    digest=$(sha256sum < "$payload")
+    if [[ ${digest%% *} != '@SHA256@' ]]; then
+        printf '%s\n' '安装入口本身的校验失败；未执行安装。' >&2
+        return 1
+    fi
+    chmod 700 -- "$payload"
+    local status=0
+    "$payload" --source-dir "$source_dir" || status=$?
+    if (( status == 126 )); then
+        printf '%s\n' '无法执行安装程序；请核对本机架构以及 /tmp 是否允许执行。' >&2
+    fi
+    return "$status"
+}
+if (( EUID == 0 )); then
+    run_manager "$script" "$source_dir"
+else
+    command -v sudo >/dev/null || { printf '%s\n' '本机没有 sudo；请在受信任的管理员终端中使用 bash 运行本脚本。' >&2; exit 1; }
+    printf '%s\n' '管理 systemd 节点需要管理员权限。只对你信任的安装入口授权。'
+    read -r -p '使用 sudo 继续？[y/N] ' consent || exit 0
+    [[ $consent == [yY] ]] || exit 0
+    # 提权后使用固定脚本逻辑和预期摘要；不执行普通用户可替换的暂存 ELF。
+    sudo -- /bin/bash -p -c "$(declare -f run_manager); run_manager \"\$@\"" gsm-setup "$script" "$source_dir"
+fi
+exit $?

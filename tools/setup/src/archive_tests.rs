@@ -1,0 +1,347 @@
+use super::*;
+use flate2::{Compression, write::GzEncoder};
+use serde_json::{Value, json};
+
+const WORKER: &[u8] = b"sample worker";
+const AGENT: &[u8] = b"sample agent";
+const README: &[u8] = b"release notes";
+
+fn sha(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+
+struct Fixture {
+    manifest: Value,
+    payload: Vec<(String, Vec<u8>)>,
+    plugin_entry: String,
+    agent_entry: String,
+}
+
+fn fixture(format: Format) -> Fixture {
+    let os = format.os();
+    let suffix = if os == "windows" { ".exe" } else { "" };
+    let name = format!("demo-worker{suffix}");
+    let plugin_entry = format!("plugins/demo.sample/{name}");
+    let agent_entry = format!("bin/gsm-agent{suffix}");
+    let plugin_manifest = format!(
+        r#"{{ "entry": "{name}", "ipcMajor": 1, "pluginId": "demo.sample", "os": "{os}", "arch": "{ARCH}", "version": "0.2.0" }}"#,
+    );
+    // 独立按宿主字段顺序拼写紧凑 JSON，确认实际文件的字段顺序、空格不影响包标识。
+    let compact = format!(
+        r#"{{"pluginId":"demo.sample","version":"0.2.0","os":"{os}","arch":"{ARCH}","entry":"{name}","ipcMajor":1}}"#,
+    );
+    let package_digest = sha(format!("{compact}{}", sha(WORKER)).as_bytes());
+    let manifest = json!({
+        "formatVersion": 1, "os": os, "arch": ARCH,
+        "files": [{"path": "README.md", "sha256": sha(README)}],
+        "components": [
+            {"id": "gsm-agent", "kind": "agent", "version":"0.1.0", "path": agent_entry,
+             "dependencies":[], "files":[{"path":agent_entry, "sha256":sha(AGENT)}]},
+            {"id": "demo.sample", "kind": "plugin", "version":"0.2.0", "path": "plugins/demo.sample",
+             "packageDigest":package_digest, "dependencies":[{"id":"gsm-agent", "ipcMajor":1}],
+             "files":[{"path":plugin_entry, "sha256":sha(WORKER)},
+                      {"path":"plugins/demo.sample/plugin.json", "sha256":sha(plugin_manifest.as_bytes())}]}
+        ]
+    });
+    let payload = vec![
+        ("README.md".into(), README.to_vec()),
+        (agent_entry.clone(), AGENT.to_vec()),
+        (
+            "plugins/demo.sample/plugin.json".into(),
+            plugin_manifest.into_bytes(),
+        ),
+        (plugin_entry.clone(), WORKER.to_vec()),
+    ];
+    Fixture {
+        manifest,
+        payload,
+        plugin_entry,
+        agent_entry,
+    }
+}
+
+fn bundle(path: &Path, format: Format, fixture: &Fixture) -> Result<()> {
+    let file = File::create(path)?;
+    let mut entries = fixture.payload.clone();
+    entries.push((
+        MANIFEST.into(),
+        serde_json::to_vec_pretty(&fixture.manifest)?,
+    ));
+    match format {
+        Format::Zip => {
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, data) in entries {
+                zip.start_file(name, options)?;
+                zip.write_all(&data)?;
+            }
+            zip.finish()?;
+        }
+        Format::TarGz => {
+            let mut tar = tar::Builder::new(GzEncoder::new(file, Compression::fast()));
+            for (name, data) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                tar.append_data(&mut header, name, data.as_slice())?;
+            }
+            tar.into_inner()?.finish()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stages_only_selected_components_in_both_formats() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    for format in [Format::Zip, Format::TarGz] {
+        let path = temp.path().join("renamed.backup");
+        let fixture = fixture(format);
+        bundle(&path, format, &fixture)?;
+        let package = Package::open_for(&path, format.os(), ARCH)?;
+        assert_eq!(package.path(), path);
+        assert_eq!(package.fingerprint(), sha(&fs::read(&path)?));
+        assert_eq!(package.manifest().components[1].id, "demo.sample");
+        assert_eq!(
+            package.manifest().components[1].dependencies[0].ipc_major,
+            Some(1)
+        );
+        assert!(Package::open_for(&path, format.os(), "other-arch").is_err());
+        assert!(package.stage(&["missing"]).is_err());
+        assert!(package.stage(&["demo.sample", "demo.sample"]).is_err());
+        let stage = package.stage(&["demo.sample"])?;
+        let staged_dir = stage.path().to_owned();
+        let worker = staged_dir.join(fixture.plugin_entry);
+        assert_eq!(fs::read(&worker)?, WORKER);
+        assert!(!staged_dir.join(&fixture.agent_entry).exists());
+        assert!(!staged_dir.join("README.md").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(worker)?.permissions().mode() & 0o777, 0o700);
+        }
+        drop(stage);
+        assert!(!staged_dir.exists());
+        let stage = package.stage(&["gsm-agent"])?;
+        assert_eq!(fs::read(stage.path().join(fixture.agent_entry))?, AGENT);
+        assert!(!stage.path().join("plugins").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn discovers_by_contents_and_reports_invalid_candidates() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let native = if OS == "windows" {
+        Format::Zip
+    } else {
+        Format::TarGz
+    };
+    let path = temp.path().join("release.with-no-format-suffix");
+    bundle(&path, native, &fixture(native))?;
+    let opposite = if native == Format::Zip {
+        Format::TarGz
+    } else {
+        Format::Zip
+    };
+    bundle(&temp.path().join("foreign"), opposite, &fixture(opposite))?;
+    fs::write(temp.path().join("notes.zip"), b"not an archive")?;
+    let result = discover(temp.path())?;
+    assert_eq!(result.packages.len(), 1);
+    assert_eq!(result.packages[0].path(), path);
+    assert_eq!(result.rejected.len(), 1);
+    assert!(result.rejected[0].0.ends_with("foreign"));
+    Ok(())
+}
+
+#[test]
+fn rejects_replaced_archive_even_with_same_manifest() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("bundle");
+    let mut fixture = fixture(Format::Zip);
+    bundle(&path, Format::Zip, &fixture)?;
+    let original = Package::open_for(&path, "windows", ARCH)?;
+    fixture.payload.reverse();
+    bundle(&path, Format::Zip, &fixture)?;
+    let replacement = Package::open_for(&path, "windows", ARCH)?;
+    assert_ne!(replacement.fingerprint(), original.fingerprint());
+    assert!(original.stage(&["gsm-agent"]).is_err());
+    assert!(replacement.stage(&["gsm-agent"]).is_ok());
+    Ok(())
+}
+
+#[test]
+fn verifies_selected_sha_and_plugin_package_digest() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    for format in [Format::Zip, Format::TarGz] {
+        let path = temp.path().join("bundle");
+        let mut data = fixture(format);
+        data.manifest["components"][1]["files"][0]["sha256"] = json!(sha(b"other build"));
+        bundle(&path, format, &data)?;
+        let package = Package::open_for(&path, format.os(), ARCH)?;
+        assert!(package.stage(&["gsm-agent"]).is_ok());
+        assert!(
+            format!("{:#}", package.stage(&["demo.sample"]).err().unwrap()).contains("SHA-256")
+        );
+        let mut data = fixture(format);
+        data.manifest["components"][1]["packageDigest"] = json!(sha(b"other build"));
+        bundle(&path, format, &data)?;
+        let package = Package::open_for(&path, format.os(), ARCH)?;
+        assert!(
+            format!("{:#}", package.stage(&["demo.sample"]).err().unwrap())
+                .contains("packageDigest")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn validates_inventory_and_component_roles_before_any_staging() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("bundle");
+    let mut data = fixture(Format::Zip);
+    data.payload.pop();
+    bundle(&path, Format::Zip, &data)?;
+    assert!(Package::open_for(&path, "windows", ARCH).is_err());
+    let mut data = fixture(Format::Zip);
+    data.payload.push(("notes.txt".into(), Vec::new()));
+    bundle(&path, Format::Zip, &data)?;
+    assert!(Package::open_for(&path, "windows", ARCH).is_err());
+    let mut data = fixture(Format::Zip);
+    data.manifest["components"][0]["path"] = json!("README.md");
+    bundle(&path, Format::Zip, &data)?;
+    assert!(Package::open_for(&path, "windows", ARCH).is_err());
+    let mut data = fixture(Format::Zip);
+    data.manifest["components"][1]["dependencies"][0]["ipcMajor"] = json!(2);
+    bundle(&path, Format::Zip, &data)?;
+    assert!(Package::open_for(&path, "windows", ARCH).is_err());
+    Ok(())
+}
+
+#[test]
+fn path_validation_preserves_portable_paths_and_rejects_aliases() -> Result<()> {
+    for path in [
+        "bin/gsm-agent.exe",
+        "plugins/demo.future/worker_1",
+        "docs/info.md",
+    ] {
+        safe_path(path)?;
+    }
+    for path in [
+        "a/../b",
+        "/file",
+        "C:/file",
+        "a\\b",
+        "a//b",
+        "a/./b",
+        "bin/a.",
+        "bin/a ",
+        "bin/a:b",
+        "bin/CON.txt",
+        "bin/FILE~1.TXT",
+        "a/naïve",
+        "a\0b",
+    ] {
+        assert!(safe_path(path).is_err(), "{path:?}");
+    }
+    let mut catalog = Catalog::default();
+    catalog.add("bin", true, 0)?;
+    catalog.add("bin/file", false, 0)?;
+    assert!(catalog.add("bin/file", false, 0).is_err());
+    assert!(catalog.add("bin/File", false, 0).is_err());
+    assert!(catalog.add("BIN/other", false, 0).is_err());
+    assert!(catalog.add("bin/file/other", false, 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn enforces_actual_stream_lengths_before_writing_more() -> Result<()> {
+    let mut target = tempfile::tempfile()?;
+    assert!(copy_verified(&mut &b"extra"[..], &mut target, 4, 10, &sha(b"extr")).is_err());
+    assert_eq!(target.metadata()?.len(), 0);
+    assert!(copy_verified(&mut &b"short"[..], &mut target, 6, 10, &sha(b"short")).is_err());
+    let mut tar = TarBudget {
+        inner: &b"sample"[..],
+        used: 0,
+        max: 4,
+    };
+    assert!(tar.read(&mut [0; 8]).is_err());
+    Ok(())
+}
+
+#[test]
+fn tar_accepts_r1_gnu_long_paths() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("bundle");
+    let mut data = fixture(Format::TarGz);
+    let long = format!("docs/{}.md", "long-path-".repeat(12));
+    data.manifest["files"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":long, "sha256":sha(README)}));
+    data.payload.push((long, README.to_vec()));
+    bundle(&path, Format::TarGz, &data)?;
+    Package::open_for(&path, "linux", ARCH)?;
+    Ok(())
+}
+
+#[test]
+fn tar_allows_regular_entries_but_rejects_link_types() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("bundle");
+    for kind in [
+        tar::EntryType::Regular,
+        tar::EntryType::Link,
+        tar::EntryType::Symlink,
+    ] {
+        let gz = GzEncoder::new(File::create(&path)?, Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(0);
+        header.set_entry_type(kind);
+        tar.append_data(&mut header, "entry", io::empty())?;
+        tar.into_inner()?.finish()?;
+        assert_eq!(
+            walk(File::open(&path)?, Format::TarGz, |_, _, _| Ok(())).is_ok(),
+            kind.is_file()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn open_existing_r1_archives_when_available() -> Result<()> {
+    let dist = Path::new(file!())
+        .parent()
+        .unwrap()
+        .join("../../../dist/r1");
+    for format in [Format::Zip, Format::TarGz] {
+        let os = format.os();
+        let ext = if format == Format::Zip {
+            "zip"
+        } else {
+            "tar.gz"
+        };
+        for stem in ["gsm-agent", "demo-echo-0.2.0"] {
+            let path = dist.join(format!("{stem}-{os}-x86_64.{ext}"));
+            if path.is_file() {
+                let package = Package::open_for(&path, os, "x86_64")?;
+                let selected: Vec<_> = package
+                    .manifest()
+                    .components
+                    .iter()
+                    .map(|c| c.id.as_str())
+                    .collect();
+                let staged = package.stage(&selected)?;
+                assert!(
+                    staged
+                        .path()
+                        .join("plugins/demo.echo/plugin.json")
+                        .is_file()
+                );
+            }
+        }
+    }
+    Ok(())
+}

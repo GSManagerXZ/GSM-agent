@@ -1,0 +1,417 @@
+mod admin;
+mod lifecycle;
+mod node;
+mod privacy;
+mod store;
+mod worker;
+
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand};
+use gsm_node_api::{AccessInfo, ConfiguredTls, Connection, DESCRIPTOR_SET, Identity, proto};
+use gsm_runtime_log::{DEFAULT_RETENTION, Level, Log};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tonic::Request;
+use uuid::Uuid;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Parser)]
+#[command(version, about = "GSManager R1 Agent")]
+struct Cli {
+    #[arg(long, global = true)]
+    state: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:4941")]
+        listen: SocketAddr,
+        #[arg(long)]
+        advertise: Option<String>,
+        #[arg(long, requires = "tls_key")]
+        tls_cert: Option<PathBuf>,
+        #[arg(long, requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
+        #[arg(long, requires = "tls_cert")]
+        tls_pin: bool,
+        #[arg(long)]
+        log_dir: Option<PathBuf>,
+        #[arg(long, default_value = "info")]
+        log_level: Level,
+        #[arg(long, default_value_t = DEFAULT_RETENTION)]
+        log_retention_days: u32,
+    },
+    Health,
+    ConnectionInfo,
+    Stop {
+        #[arg(long)]
+        boot_id: Option<String>,
+    },
+    Plugin {
+        #[command(subcommand)]
+        command: Plugin,
+    },
+    Invoke {
+        #[arg(long)]
+        plugin_id: String,
+        #[arg(long)]
+        action: String,
+        #[arg(long, default_value = "{}")]
+        input: String,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    Descriptor {
+        output: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum Plugin {
+    Status,
+    Apply {
+        #[arg(long = "package", required = true)]
+        packages: Vec<PathBuf>,
+    },
+    Reload {
+        #[arg(long)]
+        id: String,
+    },
+    Uninstall {
+        #[arg(long)]
+        id: String,
+    },
+    Rollback {
+        #[arg(long)]
+        id: String,
+    },
+    Snapshot {
+        path: PathBuf,
+    },
+    Restore {
+        path: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("\u{64cd}\u{4f5c}\u{5931}\u{8d25}: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    if let Command::Descriptor { output } = cli.command {
+        std::fs::write(output, DESCRIPTOR_SET)?;
+        return Ok(());
+    }
+    let state = privacy::open(&cli.state.map(Ok).unwrap_or_else(default_state)?)?;
+    match cli.command {
+        Command::Serve {
+            listen,
+            advertise,
+            tls_cert,
+            tls_key,
+            tls_pin,
+            log_dir,
+            log_level,
+            log_retention_days,
+        } => {
+            let tls = tls_cert
+                .zip(tls_key)
+                .map(|(cert_path, key_path)| ConfiguredTls {
+                    cert_path,
+                    key_path,
+                    publish_fingerprint: tls_pin,
+                });
+            let log_dir = log_dir.unwrap_or_else(|| state.join("logs"));
+            serve(
+                &state,
+                listen,
+                advertise,
+                tls,
+                &log_dir,
+                log_level,
+                log_retention_days,
+            )
+            .await
+        }
+        Command::ConnectionInfo => print_json(AccessInfo::from_state(&state)?),
+        Command::Health => health(&state).await,
+        Command::Stop { boot_id } => {
+            let active = online(&state)?;
+            ensure!(
+                boot_id.is_none_or(|expected| expected == active.boot_id),
+                "Agent boot ID changed; refusing to stop a different session"
+            );
+            admin::send::<()>(&state, &active, admin::Request::Stop).await
+        }
+        Command::Plugin { command } => plugin(&state, command).await,
+        Command::Invoke {
+            plugin_id,
+            action,
+            input,
+            request_id,
+        } => invoke(&state, plugin_id, action, input, request_id).await,
+        Command::Descriptor { .. } => unreachable!(),
+    }
+}
+
+fn default_state() -> Result<PathBuf> {
+    #[cfg(windows)]
+    let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let root = std::env::var_os("XDG_STATE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")));
+    Ok(root
+        .context("cannot locate default state directory; specify --state")?
+        .join("GSM-agent"))
+}
+
+async fn serve(
+    state: &Path,
+    listen: SocketAddr,
+    advertise: Option<String>,
+    tls: Option<ConfiguredTls>,
+    log_dir: &Path,
+    log_level: Level,
+    retention: u32,
+) -> Result<()> {
+    let _lease = admin::take_lease(state)?.context("this state directory is already in use")?;
+    admin::forget_active(state)?;
+    let log = Log::open(log_dir, "agent", log_level, retention)?;
+    let boot_id = Uuid::new_v4().to_string();
+    log.info(format!(
+        "starting Agent version={VERSION} boot_id={boot_id}"
+    ));
+    let listener = TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("bind Agent at {listen}"))?;
+    let addr = listener.local_addr()?;
+    let bound = format!("https://{addr}");
+    let local = if addr.ip().is_unspecified() {
+        format!("https://127.0.0.1:{}", addr.port())
+    } else {
+        bound.clone()
+    };
+    let endpoint = advertise.unwrap_or_else(|| local.clone());
+    let can_pin = tls.as_ref().is_none_or(|value| value.publish_fingerprint);
+    let local_endpoint = if can_pin && endpoint != local {
+        Some(local)
+    } else {
+        None
+    };
+    let identity = Identity::load_or_create(state, tls)?;
+    log.set_redactor(identity.log_redactor())?;
+    let info = proto::NodeInfo {
+        node_id: identity.node_id().into(),
+        boot_id: boot_id.clone(),
+        agent_version: VERSION.into(),
+        api_major: 1,
+        api_minor: 0,
+    };
+    let build = store::sha256_file(&std::env::current_exe()?)?;
+    let runtime = lifecycle::Runtime::open(state, log.clone()).await?;
+    identity.publish_access(state, &endpoint)?;
+    let control_dir = admin::publish(state, boot_id.clone(), build, local_endpoint)?;
+    let (shutdown, stop) = oneshot::channel();
+    let api = gsm_node_api::serve(
+        listener,
+        identity,
+        node::AgentApi {
+            info,
+            runtime: runtime.clone(),
+        },
+        async {
+            let _ = stop.await;
+        },
+    );
+    tokio::pin!(api);
+    let control = admin::serve(control_dir.path().to_owned(), runtime.clone(), log.clone());
+    tokio::pin!(control);
+    let maintenance_log = log.clone();
+    let maintenance = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(20));
+        loop {
+            interval.tick().await;
+            if let Err(error) = maintenance_log.maintain() {
+                maintenance_log.warn(format!("could not clean old logs: {error}"));
+            }
+        }
+    });
+    log.info(format!("gRPC listening at {bound} boot_id={boot_id}"));
+    let (api_done, initial_result) = tokio::select! {
+        result = &mut api => (true, result.map_err(anyhow::Error::from)),
+        result = &mut control => (false, match result {
+            Ok(acknowledgement) => { acknowledgement.delivered().await; Ok(()) },
+            Err(error) => Err(error.context("local control service stopped")),
+        }),
+        result = interrupt() => (false, result),
+    };
+    log.info(format!("stopping Agent boot_id={boot_id}"));
+    maintenance.abort();
+    let _ = shutdown.send(());
+    let worker_stop = runtime.shutdown();
+    let api_stop = async {
+        if !api_done {
+            tokio::time::timeout(Duration::from_secs(18), &mut api)
+                .await
+                .context("gRPC shutdown exceeded time budget")??;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (workers, grpc) = tokio::join!(worker_stop, api_stop);
+    drop(control_dir);
+    let forget = admin::forget_active(state);
+    initial_result
+        .and(workers)
+        .and(grpc)
+        .and(forget.map_err(Into::into))?;
+    log.info(format!("Agent stopped boot_id={boot_id}"));
+    Ok(())
+}
+
+async fn interrupt() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! { result = tokio::signal::ctrl_c() => result?, _ = terminate.recv() => () }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}
+
+fn online(state: &Path) -> Result<admin::Active> {
+    admin::read_active(state)
+}
+
+async fn local_connection(state: &Path, session: &admin::Active) -> Result<Connection> {
+    let mut access = AccessInfo::from_state(state)?;
+    if let Some(endpoint) = &session.probe_endpoint {
+        access.endpoint.clone_from(endpoint);
+    }
+    Ok(Connection::connect(&access).await?)
+}
+
+async fn health(state: &Path) -> Result<()> {
+    let active = online(state)?;
+    let connection = local_connection(state, &active).await?;
+    let mut client = proto::node_service_client::NodeServiceClient::new(connection.channel());
+    let mut req = Request::new(());
+    connection.authorize(&mut req);
+    req.set_timeout(Duration::from_secs(5));
+    let node = tokio::time::timeout(Duration::from_secs(5), client.get_node_info(req))
+        .await
+        .context("health RPC timed out")??
+        .into_inner();
+    ensure!(
+        node.boot_id == active.boot_id,
+        "gRPC answered for a different boot ID"
+    );
+    print_json(
+        json!({"nodeId":node.node_id,"bootId":node.boot_id,"agentVersion":node.agent_version,"apiMajor":node.api_major,"apiMinor":node.api_minor,"buildId":active.build_id,"pid":active.pid}),
+    )
+}
+
+async fn invoke(
+    state: &Path,
+    plugin_id: String,
+    action: String,
+    input: String,
+    request_id: Option<String>,
+) -> Result<()> {
+    let input: Map<String, Value> =
+        serde_json::from_str(&input).context("input must be a JSON object")?;
+    let active = online(state)?;
+    let connection = local_connection(state, &active).await?;
+    let mut client = proto::plugin_service_client::PluginServiceClient::new(connection.channel());
+    let request_id = request_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let mut req = Request::new(proto::InvokeRequest {
+        request_id,
+        plugin_id,
+        action,
+        input: Some(node::to_struct(input)),
+    });
+    connection.authorize(&mut req);
+    req.set_timeout(Duration::from_secs(20));
+    let reply = tokio::time::timeout(Duration::from_secs(20), client.invoke(req))
+        .await
+        .context("Invoke timed out; result unknown, request was not retried")??
+        .into_inner();
+    let output = node::from_struct(reply.output.unwrap_or_default())
+        .context("invalid Struct returned by Agent")?;
+    print_json(
+        json!({"requestId":reply.request_id,"pluginVersion":reply.plugin_version,"generation":reply.generation,"output":output}),
+    )
+}
+
+async fn plugin(state: &Path, command: Plugin) -> Result<()> {
+    use lifecycle::{Change, Status};
+    use store::Snapshot;
+    let store = store::Store::new(state);
+    let owner = admin::node_busy(state)?;
+    let change = match command {
+        Plugin::Status => {
+            return print_json(match owner {
+                admin::Owner::Online(active) => {
+                    admin::send::<Status>(state, &active, admin::Request::Status).await?
+                }
+                admin::Owner::Offline { _lease } => lifecycle::offline_status(&store.load()?),
+            });
+        }
+        Plugin::Snapshot { path } => {
+            let snapshot: Snapshot = match owner {
+                admin::Owner::Online(active) => {
+                    admin::send(state, &active, admin::Request::Snapshot).await?
+                }
+                admin::Owner::Offline { _lease } => store.load()?,
+            };
+            return store::write_json(&path, &snapshot);
+        }
+        Plugin::Apply { packages } => Change::Apply {
+            packages: packages
+                .into_iter()
+                .map(std::path::absolute)
+                .collect::<std::io::Result<_>>()?,
+        },
+        Plugin::Reload { id } => Change::Reload { id },
+        Plugin::Rollback { id } => Change::Rollback { id },
+        Plugin::Uninstall { id } => Change::Uninstall { id },
+        Plugin::Restore { path } => Change::Restore {
+            snapshot: store::read_json(&path)?,
+        },
+    };
+    let status = match owner {
+        admin::Owner::Online(active) => {
+            admin::send::<Status>(state, &active, admin::Request::Change { change }).await?
+        }
+        admin::Owner::Offline { _lease } => lifecycle::offline_change(&store, change)?,
+    };
+    print_json(status)
+}
+
+fn print_json(data: impl Serialize) -> Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, &data)?;
+    writeln!(out)?;
+    Ok(())
+}

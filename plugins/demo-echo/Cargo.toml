@@ -1,0 +1,11 @@
+[package]
+name = "gsm-demo-echo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gsm-plugin-sdk = { path = "../../crates/plugin-sdk" }
+serde_json.workspace = true
+tokio.workspace = true

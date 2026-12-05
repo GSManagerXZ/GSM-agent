@@ -1,0 +1,528 @@
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
+use gsm_node_api::{Connection, DESCRIPTOR_SET, R1_METHODS};
+use prost::Message;
+use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, MethodDescriptor};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tonic::{
+    Code, Request, Status,
+    client::Grpc,
+    codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder},
+    metadata::{Ascii, Binary, MetadataKey, MetadataValue},
+};
+
+pub const INFO: &str = "/gsm.agent.v1.NodeService/GetNodeInfo";
+pub const CAPABILITIES: &str = "/gsm.agent.v1.NodeService/ListCapabilities";
+pub const INVOKE: &str = "/gsm.agent.v1.PluginService/Invoke";
+
+#[derive(Clone)]
+pub struct Methods {
+    methods: BTreeMap<String, MethodDescriptor>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Method {
+    service: String,
+    name: String,
+    path: String,
+    input: String,
+    output: String,
+    implemented: bool,
+}
+
+impl Methods {
+    pub fn new() -> Result<Self, String> {
+        let pool =
+            DescriptorPool::decode(DESCRIPTOR_SET).map_err(|_| "无法解码随包 Protobuf 描述符")?;
+        let methods = pool
+            .services()
+            .flat_map(|service| service.methods().collect::<Vec<_>>())
+            .map(|method| {
+                (
+                    format!("/{}/{}", method.parent_service().full_name(), method.name()),
+                    method,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        for path in [INFO, CAPABILITIES, INVOKE] {
+            if !methods.get(path).is_some_and(implemented) {
+                return Err("随包描述符缺少 R1 一元方法".to_owned());
+            }
+        }
+        Ok(Self { methods })
+    }
+
+    pub fn list(&self) -> Vec<Method> {
+        self.methods
+            .iter()
+            .map(|(path, method)| Method {
+                path: path.clone(),
+                service: method.parent_service().full_name().to_owned(),
+                name: method.name().to_owned(),
+                input: method.input().full_name().to_owned(),
+                output: method.output().full_name().to_owned(),
+                implemented: implemented(method),
+            })
+            .collect()
+    }
+
+    pub fn prepare(&self, frame: Frame) -> Result<Prepared, Box<Reply>> {
+        let method = self
+            .methods
+            .get(&frame.method)
+            .filter(|m| implemented(m))
+            .ok_or_else(|| Reply::local("该方法不属于当前客户端可发送的 R1 方法"))?;
+        let path = frame
+            .method
+            .parse()
+            .map_err(|_| Reply::local("描述符的方法路径无效"))?;
+        let mut json = serde_json::Deserializer::from_str(&frame.message);
+        let message = DynamicMessage::deserialize(method.input(), &mut json)
+            .map_err(|error| Reply::local(format!("Protobuf JSON 无法编码：{error}")))?;
+        json.end()
+            .map_err(|error| Reply::local(format!("Protobuf JSON 无法编码：{error}")))?;
+        let request_id = if frame.method == INVOKE {
+            message
+                .get_field_by_name("request_id")
+                .as_deref()
+                .and_then(prost_reflect::Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let mut request = Request::new(message);
+        let deadline = Duration::from_millis(frame.deadline_ms);
+        if !(1..=300_000).contains(&frame.deadline_ms) {
+            return Err(Reply::local("deadline 须在 1–300000 毫秒内").into());
+        }
+        let metadata: BTreeMap<String, MetadataInput> = serde_json::from_str(&frame.metadata)
+            .map_err(|_| Reply::local("metadata 须为 JSON 对象，值须为字符串或字符串数组"))?;
+        for (key, values) in metadata {
+            if reserved_metadata(&key) {
+                return Err(Reply::local("不允许覆盖连接认证或 gRPC 协议 metadata").into());
+            }
+            let values = match values {
+                MetadataInput::One(value) => vec![value],
+                MetadataInput::Many(values) => values,
+            };
+            for value in values {
+                if key.ends_with("-bin") {
+                    let key: MetadataKey<Binary> = key
+                        .parse()
+                        .map_err(|_| Reply::local("二进制 metadata 键无效"))?;
+                    let bytes = STANDARD
+                        .decode(&value)
+                        .or_else(|_| STANDARD_NO_PAD.decode(&value))
+                        .map_err(|_| Reply::local("二进制 metadata 值须为 Base64"))?;
+                    request
+                        .metadata_mut()
+                        .append_bin(key, MetadataValue::from_bytes(&bytes));
+                } else {
+                    let key: MetadataKey<Ascii> =
+                        key.parse().map_err(|_| Reply::local("metadata 键无效"))?;
+                    let value = value
+                        .parse()
+                        .map_err(|_| Reply::local("文本 metadata 值须为可打印 ASCII"))?;
+                    request.metadata_mut().append(key, value);
+                }
+            }
+        }
+        Ok(Prepared {
+            request,
+            request_id,
+            path,
+            output: method.output(),
+            deadline,
+            invoke: frame.method == INVOKE,
+        })
+    }
+
+    pub fn read_only(&self, method: &str) -> Result<Prepared, Box<Reply>> {
+        self.prepare(Frame {
+            method: method.to_owned(),
+            message: "{}".to_owned(),
+            metadata: "{}".to_owned(),
+            deadline_ms: 3500,
+        })
+    }
+}
+
+fn implemented(method: &MethodDescriptor) -> bool {
+    !method.is_client_streaming()
+        && !method.is_server_streaming()
+        && R1_METHODS.contains(&(method.parent_service().full_name(), method.name()))
+}
+
+fn reserved_metadata(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.starts_with("grpc-")
+        || matches!(
+            key.as_str(),
+            "authorization"
+                | "proxy-authorization"
+                | "cookie"
+                | "set-cookie"
+                | "host"
+                | "content-type"
+                | "content-length"
+                | "connection"
+                | "transfer-encoding"
+                | "te"
+                | "user-agent"
+        )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Frame {
+    pub method: String,
+    pub message: String,
+    pub metadata: String,
+    pub deadline_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MetadataInput {
+    One(String),
+    Many(Vec<String>),
+}
+
+pub struct Prepared {
+    request: Request<DynamicMessage>,
+    request_id: Option<String>,
+    path: tonic::codegen::http::uri::PathAndQuery,
+    output: MessageDescriptor,
+    deadline: Duration,
+    invoke: bool,
+}
+
+impl Prepared {
+    pub async fn send(self, connection: &Connection) -> Reply {
+        let Self {
+            mut request,
+            request_id,
+            path,
+            output,
+            deadline,
+            invoke,
+        } = self;
+        let started = Instant::now();
+        let mut grpc = Grpc::new(connection.channel());
+        let result = tokio::time::timeout(deadline, grpc.ready()).await;
+        let mut reply = match result {
+            Ok(Ok(())) => {
+                let remaining = deadline.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    Reply::failure("not_sent", None, "发送前已超过 deadline", false)
+                } else {
+                    request.set_timeout(remaining);
+                    connection.authorize(&mut request);
+                    match tokio::time::timeout(
+                        remaining,
+                        grpc.unary(request, path, DynamicCodec(output)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(response)) => match serde_json::to_value(response.into_inner()) {
+                            Ok(response) => Reply {
+                                phase: "rpc",
+                                code: Some("OK"),
+                                reason: None,
+                                response: Some(response),
+                                request_id: None,
+                                elapsed_ms: 0,
+                                outcome_unknown: false,
+                            },
+                            Err(_) => Reply::failure(
+                                "response",
+                                Some("OK"),
+                                "已收到成功状态，但无法解码响应",
+                                invoke,
+                            ),
+                        },
+                        Ok(Err(status)) => {
+                            let code = status.code();
+                            let uncertain = invoke
+                                && matches!(
+                                    code,
+                                    Code::Cancelled
+                                        | Code::Aborted
+                                        | Code::Unknown
+                                        | Code::DeadlineExceeded
+                                        | Code::Internal
+                                        | Code::Unavailable
+                                        | Code::DataLoss
+                                );
+                            Reply::failure(
+                                "rpc",
+                                Some(code_name(code)),
+                                status.message(),
+                                uncertain,
+                            )
+                        }
+                        Err(_) => Reply::failure(
+                            "deadline",
+                            None,
+                            "本地 deadline 已到，未收到 gRPC 回执",
+                            invoke,
+                        ),
+                    }
+                }
+            }
+            _ => Reply::failure("not_sent", None, "gRPC 通道尚未就绪；未提交本次请求", false),
+        };
+        reply.request_id = request_id;
+        reply.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        reply
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reply {
+    pub phase: &'static str,
+    pub code: Option<&'static str>,
+    pub reason: Option<String>,
+    pub response: Option<Value>,
+    pub request_id: Option<String>,
+    pub elapsed_ms: u64,
+    pub outcome_unknown: bool,
+}
+
+impl Reply {
+    pub fn local(reason: impl Into<String>) -> Self {
+        Self::failure("not_sent", None, reason, false)
+    }
+
+    pub fn failure(
+        phase: &'static str,
+        code: Option<&'static str>,
+        reason: impl Into<String>,
+        outcome_unknown: bool,
+    ) -> Self {
+        Self {
+            phase,
+            code,
+            reason: Some(reason.into()),
+            response: None,
+            request_id: None,
+            elapsed_ms: 0,
+            outcome_unknown,
+        }
+    }
+
+    pub fn redact(&mut self, token: &str) {
+        self.redact_using(|text| redact_text(text, token));
+    }
+
+    pub fn redact_ascii_case(&mut self, secret: &str) {
+        let secret = secret.to_ascii_lowercase();
+        self.redact_using(|text| {
+            let folded = text.to_ascii_lowercase();
+            let mut matches = folded.match_indices(&secret);
+            let Some(first) = matches.next() else {
+                return Cow::Borrowed(text);
+            };
+            let mut clean = String::new();
+            let mut start = 0;
+            for (index, _) in std::iter::once(first).chain(matches) {
+                clean.push_str(&text[start..index]);
+                clean.push_str("[已隐藏]");
+                start = index + secret.len();
+            }
+            clean.push_str(&text[start..]);
+            Cow::Owned(clean)
+        });
+    }
+
+    fn redact_using(&mut self, redact: impl for<'a> Fn(&'a str) -> Cow<'a, str>) {
+        if let Some(reason) = &mut self.reason {
+            *reason = redact(reason).into_owned();
+        }
+        if let Some(id) = &mut self.request_id {
+            *id = redact(id).into_owned();
+        }
+        if let Some(response) = &mut self.response {
+            redact_value(response, &redact);
+        }
+    }
+}
+
+fn code_name(code: Code) -> &'static str {
+    match code {
+        Code::Ok => "OK",
+        Code::Cancelled => "CANCELLED",
+        Code::Unknown => "UNKNOWN",
+        Code::InvalidArgument => "INVALID_ARGUMENT",
+        Code::DeadlineExceeded => "DEADLINE_EXCEEDED",
+        Code::NotFound => "NOT_FOUND",
+        Code::AlreadyExists => "ALREADY_EXISTS",
+        Code::PermissionDenied => "PERMISSION_DENIED",
+        Code::ResourceExhausted => "RESOURCE_EXHAUSTED",
+        Code::FailedPrecondition => "FAILED_PRECONDITION",
+        Code::Aborted => "ABORTED",
+        Code::OutOfRange => "OUT_OF_RANGE",
+        Code::Unimplemented => "UNIMPLEMENTED",
+        Code::Internal => "INTERNAL",
+        Code::Unavailable => "UNAVAILABLE",
+        Code::DataLoss => "DATA_LOSS",
+        Code::Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
+fn redact_text<'a>(text: &'a str, token: &str) -> Cow<'a, str> {
+    if !token.is_empty() && text.contains(token) {
+        text.replace(token, "[已隐藏]").into()
+    } else {
+        text.into()
+    }
+}
+
+fn redact_value(value: &mut Value, redact: &impl for<'a> Fn(&'a str) -> Cow<'a, str>) {
+    match value {
+        Value::String(text) => *text = redact(text).into_owned(),
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| redact_value(value, redact)),
+        Value::Object(values) => {
+            *values = std::mem::take(values)
+                .into_iter()
+                .map(|(key, mut value)| {
+                    let sensitive = matches!(
+                        key.to_ascii_lowercase().replace(['-', '_'], "").as_str(),
+                        "authorization"
+                            | "proxyauthorization"
+                            | "token"
+                            | "nodetoken"
+                            | "accesstoken"
+                            | "refreshtoken"
+                            | "privatekey"
+                            | "password"
+                            | "cookie"
+                            | "setcookie"
+                    );
+                    if sensitive {
+                        value = json!("[已隐藏]");
+                    } else {
+                        redact_value(&mut value, redact);
+                    }
+                    (redact(&key).into_owned(), value)
+                })
+                .collect();
+        }
+        _ => {}
+    }
+}
+
+struct DynamicCodec(MessageDescriptor);
+struct DynamicEncoder;
+struct DynamicDecoder(MessageDescriptor);
+
+impl Codec for DynamicCodec {
+    type Encode = DynamicMessage;
+    type Decode = DynamicMessage;
+    type Encoder = DynamicEncoder;
+    type Decoder = DynamicDecoder;
+    fn encoder(&mut self) -> Self::Encoder {
+        DynamicEncoder
+    }
+    fn decoder(&mut self) -> Self::Decoder {
+        DynamicDecoder(self.0.clone())
+    }
+}
+
+impl Encoder for DynamicEncoder {
+    type Item = DynamicMessage;
+    type Error = Status;
+    fn encode(&mut self, value: DynamicMessage, buf: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        value
+            .encode(buf)
+            .map_err(|_| Status::internal("请求编码失败"))
+    }
+}
+
+impl Decoder for DynamicDecoder {
+    type Item = DynamicMessage;
+    type Error = Status;
+    fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> Result<Option<DynamicMessage>, Status> {
+        DynamicMessage::decode(self.0.clone(), buf)
+            .map(Some)
+            .map_err(|_| Status::internal("响应解码失败"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(message: &str, metadata: &str) -> Frame {
+        Frame {
+            method: INVOKE.to_owned(),
+            message: message.to_owned(),
+            metadata: metadata.to_owned(),
+            deadline_ms: 4000,
+        }
+    }
+
+    #[test]
+    fn descriptor_and_strict_json() {
+        let methods = Methods::new().unwrap();
+        assert_eq!(methods.list().iter().filter(|m| m.implemented).count(), 3);
+        assert!(methods.list().iter().any(|m| !m.implemented));
+        let valid = methods.prepare(frame(r#"{"requestId":"r-17","pluginId":"unused","action":"echo","input":{"text":"C:\\path with spaces\""}}"#, r#"{"x-test":["alpha","beta"],"x-test-bin":"AQI="}"#));
+        assert_eq!(
+            valid
+                .unwrap_or_else(|_| panic!("valid request rejected"))
+                .request_id
+                .as_deref(),
+            Some("r-17")
+        );
+        assert!(
+            methods
+                .prepare(frame(r#"{"requestId":123}"#, "{}"))
+                .is_err()
+        );
+        assert!(
+            methods
+                .prepare(frame(r#"{"notFound":true}"#, "{}"))
+                .is_err()
+        );
+        assert!(methods.prepare(frame("{} {}", "{}")).is_err());
+        assert!(
+            methods
+                .prepare(frame("{}", r#"{"Authorization":"Bearer user"}"#))
+                .is_err()
+        );
+        assert!(
+            methods
+                .prepare(frame("{}", r#"{"grpc-timeout":"10S"}"#))
+                .is_err()
+        );
+        assert!(
+            methods
+                .prepare(frame("{}", r#"{"x-test-bin":"invalid%"}"#))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn redacts_active_credential_and_named_secret_but_preserves_other_text() {
+        let mut value = json!({"output":{"text":"prefix synthetic-value","path":"D:\\other path", "authorization":"different-secret"},"synthetic-value": 42});
+        redact_value(&mut value, &|text| redact_text(text, "synthetic-value"));
+        assert_eq!(value["output"]["text"], "prefix [已隐藏]");
+        assert_eq!(value["output"]["path"], "D:\\other path");
+        assert_eq!(value["output"]["authorization"], "[已隐藏]");
+        assert_eq!(value["[已隐藏]"], 42);
+    }
+}

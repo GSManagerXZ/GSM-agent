@@ -73,8 +73,8 @@ struct Live {
     snapshot: Snapshot,
 }
 
-struct Peer {
-    connection: Connection,
+pub(crate) struct Peer {
+    pub(crate) connection: Connection,
     token: Zeroizing<String>,
     manual_fingerprint: Option<String>,
 }
@@ -335,6 +335,10 @@ impl Session {
             Ok(request) => request.send(&peer.connection).await,
             Err(reply) => *reply,
         }
+    }
+
+    pub(crate) async fn terminal_peer(&self) -> Option<Arc<Peer>> {
+        self.0.live.read().await.peer.clone()
     }
 
     pub async fn send(&self, frame: Frame) -> Reply {

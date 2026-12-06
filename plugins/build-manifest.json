@@ -33,6 +33,20 @@
         {"os": "linux", "arch": "aarch64"}
       ],
       "probe": {"action": "identity", "input": {}}
+    },
+    {
+      "id": "terminal.pty",
+      "package": "gsm-plugin-terminal-pty",
+      "binary": "gsm-plugin-terminal-pty",
+      "version": "0.1.0",
+      "name": "原生 PTY 终端",
+      "description": "独立持有原生交互终端；离开网页或重启 Agent 不等于停止会话。",
+      "defaultEnabled": false,
+      "agentVersionRequirement": ">=0.4.0",
+      "supportedTargets": [
+        {"os": "windows", "arch": "x86_64"},
+        {"os": "linux", "arch": "x86_64"}
+      ]
     }
   ]
 }

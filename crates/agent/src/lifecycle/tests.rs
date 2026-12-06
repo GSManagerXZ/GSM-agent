@@ -38,7 +38,8 @@ async fn force_stop_preempts_pending_uninstall_without_touching_unrelated_worker
                 unrelated_dir.path().to_owned(),
             ],
         },
-    )?;
+    )
+    .await?;
     let runtime = Runtime::open(state.path(), log.clone()).await?;
     let original_unrelated = runtime
         .status()
@@ -316,8 +317,8 @@ fn package(manifest: &Manifest) -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 
-#[test]
-fn offline_upgrade_rollback_and_retry_preserve_disabled_intent() -> Result<()> {
+#[tokio::test]
+async fn offline_upgrade_rollback_and_retry_preserve_disabled_intent() -> Result<()> {
     let state = tempfile::tempdir()?;
     let store = Store::new(state.path());
     let mut m = manifest("a", "1.0.0", &[]);
@@ -331,28 +332,126 @@ fn offline_upgrade_rollback_and_retry_preserve_disabled_intent() -> Result<()> {
             },
         )
     };
-    assert!(!apply(&first)?.plugins[0].enabled);
+    assert!(!apply(&first).await?.plugins[0].enabled);
     m.default_enabled = Some(true);
     m.version = "1.1.0".into();
     let second = package(&m)?;
-    assert!(!apply(&second)?.plugins[0].enabled);
-    let rolled = offline_change(&store, Change::Rollback { id: "a".into() })?;
+    assert!(!apply(&second).await?.plugins[0].enabled);
+    let rolled = offline_change(&store, Change::Rollback { id: "a".into() }).await?;
     assert_eq!(rolled.plugins[0].plugin_version, "1.0.0");
     assert!(!rolled.plugins[0].enabled);
     let first_number = store.next_generation()?;
     let guard = store.guard_worker("a", first_number)?;
     let active = store.load()?.plugins["a"].active.clone();
     let uninstall = || offline_change(&store, Change::Uninstall { id: "a".into() });
-    assert!(uninstall().is_err());
+    assert!(uninstall().await.is_err());
     let pending = store.load()?;
     assert!(pending.plugins["a"].uninstall_pending);
     assert!(!pending.plugins["a"].enabled);
     assert!(store.verify(&active)?.is_file());
-    assert!(apply(&second).is_err());
+    assert!(apply(&second).await.is_err());
     assert!(Store::new(state.path()).next_generation()? > first_number);
     guard.confirm_exit()?;
-    assert!(uninstall()?.plugins.is_empty());
+    assert!(uninstall().await?.plugins.is_empty());
     assert!(store.verify(&active).is_err());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn offline_pending_uninstall_checks_live_historical_image_and_preserves_other_plugins()
+-> Result<()> {
+    use std::{fs, process::Stdio};
+    use tokio::process::Command;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let state = tempfile::tempdir()?;
+    let _lease = crate::admin::take_lease(state.path())?.context("test node lease unavailable")?;
+    let store = Store::new(state.path());
+    let root = std::env::var_os("SystemRoot").context("SystemRoot missing")?;
+    let cmd = Path::new(&root).join("System32/cmd.exe");
+    let mut m = manifest("target", "1.0.0", &[]);
+    m.default_enabled = Some(false);
+    m.entry = "worker.exe".into();
+    let mut versions = Vec::new();
+    for version in ["1.0.0", "1.1.0", "1.2.0"] {
+        m.version = version.into();
+        let source = package(&m)?;
+        fs::copy(&cmd, source.path().join(&m.entry))?;
+        offline_change(
+            &store,
+            Change::Apply {
+                packages: vec![source.path().to_owned()],
+            },
+        )
+        .await?;
+        versions.push(store.load()?.plugins["target"].active.clone());
+    }
+    m.plugin_id = "unrelated".into();
+    let unrelated = package(&m)?;
+    offline_change(
+        &store,
+        Change::Apply {
+            packages: vec![unrelated.path().to_owned()],
+        },
+    )
+    .await?;
+    let historical = store.verify(&versions[0])?;
+    let number = store.next_generation()?;
+    let _legacy_guard = store.guard_worker("target", number)?;
+    let marker = historical
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join(format!("worker-{number}.running"));
+    let mut child = Command::new(&historical)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/d", "/q", "/k"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let uninstall = || {
+        offline_change(
+            &store,
+            Change::Uninstall {
+                id: "target".into(),
+            },
+        )
+    };
+    assert!(uninstall().await.is_err());
+    let before = store.load()?;
+    assert!(before.plugins["target"].uninstall_pending);
+    let error = uninstall()
+        .await
+        .err()
+        .context("live historical Worker was not protected")?;
+    assert!(format!("{error:#}").contains("保留映像已退出"));
+    assert!(child.try_wait()?.is_none());
+    assert!(marker.is_file());
+    assert_eq!(store.load()?, before);
+    for version in &versions {
+        store.verify(version)?;
+    }
+    child.kill().await?;
+
+    // 历史目录还在但缺少载荷时，不能把没有检查到文件当成退出证明。
+    fs::remove_file(&historical)?;
+    assert!(uninstall().await.is_err());
+    assert!(marker.is_file());
+    assert_eq!(store.load()?, before);
+    fs::copy(&cmd, &historical)?;
+    assert_eq!(uninstall().await?.plugins.len(), 1);
+    assert_eq!(
+        store.load()?.plugins["unrelated"],
+        before.plugins["unrelated"]
+    );
+    assert!(!marker.exists());
+    for version in &versions {
+        assert!(store.verify(version).is_err());
+    }
     Ok(())
 }
 

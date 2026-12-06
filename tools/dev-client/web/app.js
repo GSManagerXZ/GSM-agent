@@ -2,6 +2,7 @@ import { buildFields, element } from './schema.js';
 
 import { startNodes } from './nodes.js';
 import { attachPluginManagement } from './plugin-management.js';
+import { attachTerminal } from './terminal.js';
 const pretty = (value) => JSON.stringify(value, null, 2);
 const invoke = '/gsm.agent.v1.PluginService/Invoke';
 const phases = { not_sent:'未发送', rpc:'gRPC', deadline:'等待回执超时', response:'响应解码失败', config:'接入信息错误', identity:'节点身份或协议不匹配', certificate:'证书指纹不匹配', tls:'TLS 失败', transport:'节点不可达', local:'本地界面连接中断' };
@@ -24,11 +25,13 @@ const ui = Object.fromEntries(['state','node','version','boot','reconnect','refr
 const model = { snapshot: null, methods, actionKey:'', actionSignature:'', options:[], read:() => ({}), history:[], active: null, prepared: null, drafts: new Map(), sending:false, refreshing:false, revision:0 };
 const call = (path, data) => api(`nodes/${target.id}/${path}`, data);
 const updatePluginManagement = attachPluginManagement(root, call, explain, () => refresh('refresh'));
+const terminal = attachTerminal(root, {targetId:target.id, call, explain});
 root.querySelector('#target-name').textContent = target.name;
 
 function renderSnapshot(snapshot) {
   model.snapshot = snapshot;
   updatePluginManagement(snapshot);
+  terminal.update(snapshot);
   const {connected, problem, node, capabilities, capabilityProblem} = snapshot;
   ui.state.dataset.state = connected ? 'connected' : problem ? 'offline' : 'waiting';
   ui.state.textContent = connected ? '节点已连接' : problem ? '节点未连接' : '正在查询节点';
@@ -255,6 +258,7 @@ ui.copy.addEventListener('click', async () => {
 renderMethods();
 return {
   root,
+  deactivate: terminal.deactivate,
   revision: () => model.revision,
   applySnapshot(snapshot, revision) {
     if (!model.refreshing && model.revision === revision) renderSnapshot(snapshot);

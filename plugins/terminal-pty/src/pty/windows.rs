@@ -1,0 +1,546 @@
+use super::{PlatformControl, PlatformSession};
+use crate::model::{CreateSpec, ExitInfo};
+use anyhow::{Context, Result, bail};
+use std::env;
+use std::ffi::{OsStr, c_void};
+use std::fs::File;
+use std::io;
+use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex};
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, HANDLE, WAIT_FAILED, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Console::{
+    COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject,
+};
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::{
+    CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
+};
+
+pub(super) fn spawn(spec: &CreateSpec) -> Result<PlatformSession> {
+    spec.validate()?;
+    let mut in_job = 0;
+    win32(
+        unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job) },
+        "IsProcessInJob",
+    )?;
+    if in_job != 0 {
+        bail!("Windows PTY Runner 位于外部 Job 内，无法独立托管进程");
+    }
+
+    let cwd = spec.cwd.as_deref().map(std::path::absolute).transpose()?;
+    let program = resolve_program(&spec.program, cwd.as_deref())?;
+    let application = wide_nul(program.as_os_str());
+    let mut command = command_line(OsStr::new(&spec.program), &spec.args)?;
+    let cwd = cwd.as_deref().map(|path| wide_nul(path.as_os_str()));
+    let size = dimensions(spec.cols, spec.rows)?;
+    let job = create_job()?;
+    let (con_input, input) = pipe()?;
+    let (output, con_output) = pipe()?;
+    let mut hpc = 0;
+    check_hresult(
+        unsafe { CreatePseudoConsole(size, raw(&con_input), raw(&con_output), 0, &mut hpc) },
+        "CreatePseudoConsole",
+    )?;
+    let console = Console(hpc);
+    // ConPTY 已复制它的端点；Runner 不得保留会阻止 EOF 的多余端点。
+    drop(con_input);
+    drop(con_output);
+
+    let process = match start_process(&application, &mut command, cwd.as_deref(), &console, &job) {
+        Ok(process) => process,
+        Err(error) => {
+            // 未启动输出线程；先断开管道，避免旧版 ConHost 同步关闭时等读端。
+            drop(input);
+            drop(output);
+            drop(job);
+            drop(console);
+            return Err(error);
+        }
+    };
+    let control = Arc::new(Control(Mutex::new(State {
+        job: Some(job),
+        console: Some(console),
+    })));
+    let waiter = Arc::clone(&control);
+    Ok(PlatformSession {
+        reader: Box::new(File::from(output)),
+        writer: Box::new(File::from(input)),
+        control,
+        wait: Box::new(move || waiter.wait(process)),
+    })
+}
+
+fn resolve_program(program: &str, cwd: Option<&Path>) -> Result<PathBuf> {
+    if program.contains('"') {
+        bail!("Windows 程序路径不能包含双引号；参数应单独传递");
+    }
+    let program = Path::new(program);
+    reject_batch(program)?;
+    let cwd = match cwd {
+        Some(cwd) => cwd.to_path_buf(),
+        None => env::current_dir()?,
+    };
+    let explicit = program.file_name() != Some(program.as_os_str());
+    let resolve = |path: PathBuf| -> Result<Option<PathBuf>> {
+        let path = std::path::absolute(path)?;
+        let mut candidate = path.clone();
+        if candidate.extension().is_none() {
+            candidate.set_extension("exe");
+            if candidate.is_file() {
+                return checked_executable(candidate).map(Some);
+            }
+        }
+        if path.is_file() {
+            return checked_executable(path).map(Some);
+        }
+        Ok(None)
+    };
+    if let Some(path) = resolve(cwd.join(program))? {
+        return Ok(path);
+    }
+    if !explicit && let Some(path) = env::var_os("PATH") {
+        for directory in env::split_paths(&path) {
+            if let Some(path) = resolve(cwd.join(directory).join(program))? {
+                return Ok(path);
+            }
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::NotFound))
+        .with_context(|| format!("找不到 Windows 程序 {program:?}"))
+}
+
+fn checked_executable(path: PathBuf) -> Result<PathBuf> {
+    // 解析 NT 路径和符号链接后再判断，避免别名把原生启动意外变成脚本解释。
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("无法解析程序路径 {path:?}"))?;
+    reject_batch(&path)?;
+    create_process_path(path)
+}
+
+fn create_process_path(path: PathBuf) -> Result<PathBuf> {
+    let Some(value) = path.to_str() else {
+        return Ok(path);
+    };
+    if let Some(drive_path) = value.strip_prefix(r"\\?\") {
+        let bytes = drive_path.as_bytes();
+        if bytes.len() >= 3 && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/') {
+            if drive_path.encode_utf16().count() < 260 {
+                return Ok(PathBuf::from(drive_path));
+            }
+        }
+        if let Some(unc_path) = drive_path.strip_prefix("UNC\\") {
+            let conventional = format!(r"\\{unc_path}");
+            if conventional.encode_utf16().count() < 260 {
+                return Ok(PathBuf::from(conventional));
+            }
+        }
+    }
+    Ok(path)
+}
+
+fn reject_batch(path: &Path) -> Result<()> {
+    if let Some(name) = path.file_name() {
+        let name = name.to_string_lossy();
+        let name = name
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches([' ', '.']);
+        if Path::new(name).extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("bat") || extension.eq_ignore_ascii_case("cmd")
+        }) {
+            bail!("不能直接启动 Windows 批处理文件；需要时请显式指定 cmd.exe");
+        }
+    }
+    Ok(())
+}
+
+fn wide_nul(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain([0]).collect()
+}
+
+fn command_line(program: &OsStr, args: &[String]) -> Result<Vec<u16>> {
+    const QUOTE: u16 = b'"' as u16;
+    let mut line = vec![QUOTE];
+    // CRT 对 argv[0] 使用独立规则；合法程序路径本身不含引号。
+    line.extend(program.encode_wide());
+    line.push(QUOTE);
+    for arg in args {
+        line.push(b' ' as u16);
+        push_argument(&mut line, arg);
+    }
+    line.push(0);
+    if line.len() > 32_767 {
+        bail!("Windows 命令行超过 32767 个 UTF-16 单元（含终止符）");
+    }
+    Ok(line)
+}
+
+fn push_argument(line: &mut Vec<u16>, arg: &str) {
+    const QUOTE: u16 = b'"' as u16;
+    const SLASH: u16 = b'\\' as u16;
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        line.extend(arg.encode_utf16());
+        return;
+    }
+    line.push(QUOTE);
+    let mut slashes = 0;
+    for unit in arg.encode_utf16() {
+        if unit == SLASH {
+            slashes += 1;
+            continue;
+        }
+        line.extend(std::iter::repeat_n(
+            SLASH,
+            if unit == QUOTE {
+                slashes * 2 + 1
+            } else {
+                slashes
+            },
+        ));
+        line.push(unit);
+        slashes = 0;
+    }
+    line.extend(std::iter::repeat_n(SLASH, slashes * 2));
+    line.push(QUOTE);
+}
+
+fn pipe() -> Result<(OwnedHandle, OwnedHandle)> {
+    let (mut read, mut write) = (null_mut(), null_mut());
+    win32(
+        unsafe { CreatePipe(&mut read, &mut write, null(), 0) },
+        "CreatePipe",
+    )?;
+    Ok(unsafe {
+        (
+            OwnedHandle::from_raw_handle(read),
+            OwnedHandle::from_raw_handle(write),
+        )
+    })
+}
+
+fn raw(handle: &OwnedHandle) -> HANDLE {
+    handle.as_raw_handle()
+}
+
+fn create_job() -> Result<OwnedHandle> {
+    let job = unsafe { CreateJobObjectW(null(), null()) };
+    if job.is_null() {
+        return Err(last_error("CreateJobObjectW"));
+    }
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    win32(
+        unsafe {
+            SetInformationJobObject(
+                raw(&job),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        },
+        "SetInformationJobObject",
+    )?;
+    Ok(job)
+}
+
+struct Console(HPCON);
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        unsafe { ClosePseudoConsole(self.0) };
+    }
+}
+
+struct Attributes {
+    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    _storage: Vec<usize>,
+}
+
+impl Attributes {
+    fn new(console: &Console) -> Result<Self> {
+        let mut bytes = 0;
+        // 第一次调用只探测缓冲区长度；ERROR_INSUFFICIENT_BUFFER 是预期结果。
+        let rc = unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes) };
+        let error = io::Error::last_os_error();
+        if rc != 0 || bytes == 0 || error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+            return Err(error).context("InitializeProcThreadAttributeList（查询长度）");
+        }
+        let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        let list = storage.as_mut_ptr().cast::<c_void>();
+        win32(
+            unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut bytes) },
+            "InitializeProcThreadAttributeList",
+        )?;
+        let attributes = Self {
+            list,
+            _storage: storage,
+        };
+        // 此属性接收 HPCON 值本身，不是 HPCON 变量的地址。
+        win32(
+            unsafe {
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                    console.0 as *const c_void,
+                    size_of::<HPCON>(),
+                    null_mut(),
+                    null(),
+                )
+            },
+            "UpdateProcThreadAttribute(PSEUDOCONSOLE)",
+        )?;
+        Ok(attributes)
+    }
+}
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        unsafe { DeleteProcThreadAttributeList(self.list) };
+    }
+}
+
+struct PendingProcess(Option<OwnedHandle>);
+
+impl Drop for PendingProcess {
+    fn drop(&mut self) {
+        if let Some(process) = &self.0 {
+            // Job 分配失败时，挂起的进程还不受 KILL_ON_JOB_CLOSE 保护。
+            unsafe { TerminateProcess(raw(process), 1) };
+        }
+    }
+}
+
+fn start_process(
+    application: &[u16],
+    command: &mut [u16],
+    cwd: Option<&[u16]>,
+    console: &Console,
+    job: &OwnedHandle,
+) -> Result<OwnedHandle> {
+    let attributes = Attributes::new(console)?;
+    let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    // 即使禁用句柄继承，Windows 也可能复制 Runner 重定向的标准句柄。
+    // 显式指定三个空句柄，让 ConPTY 初始化子进程的标准 I/O。
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.lpAttributeList = attributes.list;
+    let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+    win32(
+        unsafe {
+            CreateProcessW(
+                application.as_ptr(),
+                command.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
+                null(),
+                cwd.map_or(null(), |cwd| cwd.as_ptr()),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        },
+        "CreateProcessW",
+    )?;
+    let mut pending = PendingProcess(Some(unsafe { OwnedHandle::from_raw_handle(info.hProcess) }));
+    let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
+    win32(
+        unsafe { AssignProcessToJobObject(raw(job), info.hProcess) },
+        "AssignProcessToJobObject",
+    )?;
+    match unsafe { ResumeThread(raw(&thread)) } {
+        1 => Ok(pending.0.take().expect("pending process owns handle")),
+        u32::MAX => Err(last_error("ResumeThread")),
+        count => bail!("ResumeThread 返回异常的原挂起计数 {count}"),
+    }
+}
+
+struct Control(Mutex<State>);
+
+struct State {
+    // 自动析构时先关 Job，再关闭控制台。
+    job: Option<OwnedHandle>,
+    console: Option<Console>,
+}
+
+impl Control {
+    fn wait(&self, process: OwnedHandle) -> Result<ExitInfo> {
+        let result = wait_process(&process);
+        let (job_result, console) = {
+            let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            // 主进程自然退出后也不能遗留该会话的子进程。
+            let job_result = state.terminate_job();
+            drop(state.job.take());
+            (job_result, state.console.take())
+        };
+        // 关闭可能同步写出剩余终端数据；必须让独立输出线程继续读到 EOF。
+        // 不在持锁期间关闭，也不要求输入线程先完成可能阻塞的写入。
+        drop(console);
+        let code = result?;
+        job_result?;
+        Ok(ExitInfo {
+            code: Some(code),
+            signal: None,
+            stopped: false,
+        })
+    }
+}
+
+impl State {
+    fn terminate_job(&mut self) -> Result<()> {
+        if let Some(job) = &self.job {
+            win32(
+                unsafe { TerminateJobObject(raw(job), 1) },
+                "TerminateJobObject",
+            )?;
+            drop(self.job.take());
+        }
+        Ok(())
+    }
+}
+
+impl PlatformControl for Control {
+    fn resize(&self, cols: u16, rows: u16) -> Result<(u16, u16)> {
+        let size = dimensions(cols, rows)?;
+        let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let console = state.console.as_ref().context("Windows 伪控制台已关闭")?;
+        check_hresult(
+            unsafe { ResizePseudoConsole(console.0, size) },
+            "ResizePseudoConsole",
+        )?;
+        Ok((cols, rows))
+    }
+
+    fn kill(&self) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .terminate_job()
+    }
+}
+
+fn wait_process(process: &OwnedHandle) -> Result<i32> {
+    match unsafe { WaitForSingleObject(raw(process), INFINITE) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_FAILED => return Err(last_error("WaitForSingleObject")),
+        status => bail!("WaitForSingleObject 返回异常状态 {status:#x}"),
+    }
+    let mut code = 0;
+    win32(
+        unsafe { GetExitCodeProcess(raw(process), &mut code) },
+        "GetExitCodeProcess",
+    )?;
+    Ok(code as i32)
+}
+
+fn dimensions(cols: u16, rows: u16) -> Result<COORD> {
+    if cols == 0 || rows == 0 {
+        bail!("Windows 伪控制台的行列必须大于 0");
+    }
+    Ok(COORD {
+        X: i16::try_from(cols)?,
+        Y: i16::try_from(rows)?,
+    })
+}
+
+fn check_hresult(status: i32, operation: &str) -> Result<()> {
+    if status < 0 {
+        bail!("{operation} 失败（HRESULT 0x{:08X}）", status as u32);
+    }
+    Ok(())
+}
+
+fn last_error(operation: &str) -> anyhow::Error {
+    anyhow::Error::new(io::Error::last_os_error()).context(operation.to_owned())
+}
+
+fn win32(success: i32, operation: &str) -> Result<()> {
+    if success == 0 {
+        return Err(last_error(operation));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crt_command_line_keeps_arguments_and_metacharacters_separate() {
+        let args = [
+            "",
+            "ordinary",
+            "a b",
+            "a\tb",
+            "x\"y",
+            r#"a\"b"#,
+            r"x y\",
+            "&|^%PATH%!<>",
+        ]
+        .map(str::to_owned);
+        let line = command_line(OsStr::new(r"C:\space dir\run.exe"), &args).unwrap();
+        let expected = concat!(
+            r#""C:\space dir\run.exe" "" ordinary "a b" "#,
+            "\"a\tb\"",
+            r#" "x\"y" "a\\\"b" "x y\\" &|^%PATH%!<>"#,
+            "\0",
+        );
+        assert_eq!(String::from_utf16(&line).unwrap(), expected);
+    }
+
+    #[test]
+    fn create_process_path_normalizes_extended_dos_and_unc_paths() {
+        assert_eq!(
+            create_process_path(PathBuf::from(
+                r"\\?\C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+            ))
+            .unwrap(),
+            PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        );
+        assert_eq!(
+            create_process_path(PathBuf::from(r"\\?\UNC\server\share\worker.exe")).unwrap(),
+            PathBuf::from(r"\\server\share\worker.exe")
+        );
+        assert_eq!(
+            create_process_path(PathBuf::from(r"\\?\Volume{abc}\worker.exe")).unwrap(),
+            PathBuf::from(r"\\?\Volume{abc}\worker.exe")
+        );
+        let long_path = PathBuf::from(format!(r"\\?\C:\{}", "x".repeat(260)));
+        assert_eq!(create_process_path(long_path.clone()).unwrap(), long_path);
+    }
+
+    #[test]
+    fn batch_paths_are_rejected_without_disabling_explicit_shells() {
+        for name in ["test.bat", "test.CmD. ", r"C:\test dir\test.BAT::$DATA"] {
+            assert!(reject_batch(Path::new(name)).is_err(), "{name}");
+        }
+        for name in ["cmd.exe", "pwsh", "test.cmd.exe", r"C:\dir.cmd\test.exe"] {
+            assert!(reject_batch(Path::new(name)).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn command_line_limit_includes_the_nul_terminator() {
+        assert!(command_line(OsStr::new("p"), &["a".repeat(32_762)]).is_ok());
+        assert!(command_line(OsStr::new("p"), &["a".repeat(32_763)]).is_err());
+    }
+}

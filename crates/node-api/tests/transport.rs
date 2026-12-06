@@ -8,7 +8,8 @@ use std::{
 
 use gsm_node_api::{
     AccessInfo, Backend, ConfiguredTls, ConnectError, Connection, DESCRIPTOR_SET, Identity,
-    PLUGIN_MANAGEMENT_METHODS, R1_METHODS, TASK_METHODS, TaskManagement, proto, serve,
+    PLUGIN_MANAGEMENT_METHODS, R1_METHODS, TASK_METHODS, TaskManagement, Terminal, TerminalEvents,
+    proto, serve,
 };
 use prost::Message;
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
@@ -40,6 +41,20 @@ impl Backend for TestBackend {
 
     fn task_management(&self) -> Option<&dyn TaskManagement> {
         Some(self)
+    }
+
+    fn terminal(&self) -> Option<&dyn Terminal> {
+        Some(self)
+    }
+}
+
+#[tonic::async_trait]
+impl Terminal for TestBackend {
+    async fn attach(
+        &self,
+        _: tonic::Streaming<proto::TerminalRequest>,
+    ) -> Result<TerminalEvents, Status> {
+        Err(Status::unimplemented("无就绪插件"))
     }
 }
 
@@ -341,6 +356,14 @@ async fn tls_and_r1_rpc_distinguish_failures_and_preserve_payload() {
             .code(),
         Code::Unauthenticated
     );
+    let mut bad_terminal =
+        proto::terminal_service_client::TerminalServiceClient::new(bad.channel());
+    let mut req = Request::new(tokio_stream::empty::<proto::TerminalRequest>());
+    bad.authorize(&mut req);
+    assert_eq!(
+        bad_terminal.attach(req).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 
     let good = Connection::connect(&access).await.unwrap();
@@ -424,6 +447,15 @@ async fn tls_and_r1_rpc_distinguish_failures_and_preserve_payload() {
     let task = tasks_good.cancel_task(req).await.unwrap().into_inner();
     assert_eq!(task.task_id, "task-1");
     assert_eq!(task.state, proto::TaskState::Cancelled as i32);
+
+    let mut terminal = proto::terminal_service_client::TerminalServiceClient::new(good.channel());
+    let mut req = Request::new(tokio_stream::empty::<proto::TerminalRequest>());
+    good.authorize(&mut req);
+    assert_eq!(
+        terminal.attach(req).await.unwrap_err().code(),
+        Code::Unimplemented
+    );
+    drop((terminal, bad_terminal));
 
     let mut files =
         proto::file_transfer_service_client::FileTransferServiceClient::new(good.channel());

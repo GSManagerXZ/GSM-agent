@@ -10,7 +10,9 @@ mod tls;
 pub use access::{AccessInfo, CONNECTION_INFO_FILE};
 pub use connection::{ConnectError, Connection};
 pub use identity::{ConfiguredTls, Identity};
-pub use server::{Backend, PluginManagement, ServeError, TaskManagement, serve};
+pub use server::{
+    Backend, PluginManagement, ServeError, TaskManagement, Terminal, TerminalEvents, serve,
+};
 pub use state::StateError;
 
 pub mod proto {

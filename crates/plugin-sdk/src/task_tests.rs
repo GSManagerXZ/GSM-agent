@@ -24,6 +24,7 @@ async fn task_entry_rejects_unsupported_host_before_start_hook() -> Result<()> {
         host.send(Ok(HostFrame::Hello {
             ipc_major: IPC_MAJOR,
             task_protocol,
+            stream_protocol: 0,
         }))
         .await?;
         let result = serve_frames(
@@ -33,6 +34,7 @@ async fn task_entry_rejects_unsupported_host_before_start_hook() -> Result<()> {
             "1.0.0",
             vec![],
             Some(vec![]),
+            None,
             |_, _| async { Ok(Object::new()) },
             Hooks::default().on_start(|| async { panic!("startup should not run") }),
         )
@@ -76,7 +78,7 @@ async fn tasks_roundtrip_from_sync_handler_and_dispatch_with_task_id() -> Result
         let (host, reader) = tokio::sync::mpsc::channel(8);
         let (writer, mut replies) = tokio::io::duplex(1024);
         let serving = tokio::spawn(serve_frames(
-            reader, writer, "demo", "1.0.0", vec![action("manage"), action("work")], Some(vec!["work".into()]),
+            reader, writer, "demo", "1.0.0", vec![action("manage"), action("work")], Some(vec!["work".into()]), None,
             |call, ctx| async move {
                 if call.action == "work" {
                     assert_eq!(ctx.task_id.as_deref(), Some("t-1"));
@@ -91,7 +93,7 @@ async fn tasks_roundtrip_from_sync_handler_and_dispatch_with_task_id() -> Result
             },
             Hooks::default(),
         ));
-        host.send(Ok(HostFrame::Hello { ipc_major: IPC_MAJOR, task_protocol: TASK_PROTOCOL })).await?;
+        host.send(Ok(HostFrame::Hello { ipc_major: IPC_MAJOR, task_protocol: TASK_PROTOCOL, stream_protocol: STREAM_PROTOCOL + 1 })).await?;
         assert!(matches!(read_frame(&mut replies).await?, Some(WorkerFrame::Ready { async_actions, .. }) if async_actions == ["work"]));
         let call = |sequence, action: &str, task_id: Option<String>| HostFrame::Call {
             sequence, request_id: "outer".into(), action: action.into(), input: Object::new(), task_id,

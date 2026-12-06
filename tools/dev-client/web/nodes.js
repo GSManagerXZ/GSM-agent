@@ -42,6 +42,7 @@ export function startNodes({ api, explain, createWorkbench }) {
 
   function choose(id) {
     const target = nodes.find((node) => node.id === id);
+    if (selected !== (target?.id ?? null)) workbenches.get(selected)?.deactivate();
     selected = target?.id ?? null;
     updateChooser();
     if (!target) {
@@ -72,7 +73,10 @@ export function startNodes({ api, explain, createWorkbench }) {
       methods = view.methods;
       nodes = view.nodes;
       const present = new Set(nodes.map((node) => node.id));
-      for (const key of workbenches.keys()) if (!present.has(key)) workbenches.delete(key);
+      for (const [key, entry] of workbenches) if (!present.has(key)) {
+        entry.deactivate();
+        workbenches.delete(key);
+      }
       if (!initialized) {
         initialized = true;
         nodeNotice.textContent = '';
@@ -117,6 +121,7 @@ export function startNodes({ api, explain, createWorkbench }) {
       if (problem) nodeNotice.textContent = explain(problem);
       else {
         nodes = nodes.filter(({ id }) => id !== target.id);
+        workbenches.get(target.id)?.deactivate();
         workbenches.delete(target.id);
         if (selected === target.id) choose(null);
         nodeNotice.textContent = '已从本机移除节点；远端节点不受影响。';

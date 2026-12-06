@@ -23,6 +23,13 @@ const JS: &str = include_str!("../web/app.js");
 const NODES_JS: &str = include_str!("../web/nodes.js");
 const SCHEMA: &str = include_str!("../web/schema.js");
 const PLUGIN_MANAGEMENT_JS: &str = include_str!("../web/plugin-management.js");
+const TERMINAL_JS: &str = include_str!("../web/terminal.js");
+const TERMINAL_CSS: &str = include_str!("../web/terminal.css");
+const XTERM_JS: &str = include_str!("../web/vendor/xterm/lib/xterm.js");
+const XTERM_CSS: &str = include_str!("../web/vendor/xterm/css/xterm.css");
+const FIT_JS: &str = include_str!("../web/vendor/xterm-fit/lib/addon-fit.js");
+const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
+const STYLESHEET: &str = "text/css; charset=utf-8";
 
 pub fn router(nodes: Nodes, host: String) -> Router {
     Router::new()
@@ -67,6 +74,27 @@ pub fn router(nodes: Nodes, host: String) -> Router {
                 )
             }),
         )
+        .route(
+            "/terminal.js",
+            get(|| async { ([(header::CONTENT_TYPE, JAVASCRIPT)], TERMINAL_JS) }),
+        )
+        .route(
+            "/terminal.css",
+            get(|| async { ([(header::CONTENT_TYPE, STYLESHEET)], TERMINAL_CSS) }),
+        )
+        .route(
+            "/vendor/xterm.js",
+            get(|| async { ([(header::CONTENT_TYPE, JAVASCRIPT)], XTERM_JS) }),
+        )
+        .route(
+            "/vendor/xterm.css",
+            get(|| async { ([(header::CONTENT_TYPE, STYLESHEET)], XTERM_CSS) }),
+        )
+        .route(
+            "/vendor/addon-fit.js",
+            get(|| async { ([(header::CONTENT_TYPE, JAVASCRIPT)], FIT_JS) }),
+        )
+        .route("/api/nodes/{node}/terminal", get(crate::terminal::upgrade))
         .route("/health", get(|| async { "gsm-dev-client\n" }))
         .route("/api/view", post(view))
         .route("/api/import-files", post(import_files))
@@ -96,7 +124,7 @@ struct SameOrigin {
     origin: String,
 }
 
-fn permitted(method: &Method, headers: &HeaderMap, expected: &SameOrigin) -> bool {
+fn permitted(method: &Method, headers: &HeaderMap, expected: &SameOrigin, websocket: bool) -> bool {
     let exact = |name, value: &str| {
         let mut values = headers.get_all(name).iter();
         values
@@ -107,17 +135,23 @@ fn permitted(method: &Method, headers: &HeaderMap, expected: &SameOrigin) -> boo
     if !exact("host", &expected.host) {
         return false;
     }
-    if method == Method::POST {
+    let same_origin = || {
         exact("origin", &expected.origin)
             && (!headers.contains_key("sec-fetch-site") || exact("sec-fetch-site", "same-origin"))
-            && exact("x-gsm-dev-client", "1")
+    };
+    if websocket {
+        method == Method::GET && same_origin()
+    } else if method == Method::POST {
+        same_origin() && exact("x-gsm-dev-client", "1")
     } else {
         method == Method::GET || method == Method::HEAD
     }
 }
 
 async fn local_only(State(expected): State<SameOrigin>, request: Request, next: Next) -> Response {
-    let mut response = if permitted(request.method(), request.headers(), &expected) {
+    let websocket = request.uri().path().starts_with("/api/nodes/")
+        && request.uri().path().ends_with("/terminal");
+    let mut response = if permitted(request.method(), request.headers(), &expected, websocket) {
         next.run(request).await
     } else {
         Response::builder()
@@ -129,7 +163,8 @@ async fn local_only(State(expected): State<SameOrigin>, request: Request, next: 
     for (key, value) in [
         (
             "content-security-policy",
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            // xterm 的 DOM 渲染器动态生成调色板和字符尺寸的 style 元素。
+            "default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         ),
         ("x-content-type-options", "nosniff"),
         ("cross-origin-resource-policy", "same-origin"),
@@ -322,6 +357,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn websocket_upgrade_requires_explicit_same_origin() {
+        let expected = SameOrigin {
+            host: "127.0.0.1:9320".into(),
+            origin: "http://127.0.0.1:9320".into(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:9320"));
+        assert!(!permitted(&Method::GET, &headers, &expected, true));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://other.invalid"),
+        );
+        assert!(!permitted(&Method::GET, &headers, &expected, true));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:9320"),
+        );
+        assert!(permitted(&Method::GET, &headers, &expected, true));
+        assert!(!permitted(&Method::POST, &headers, &expected, true));
+        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(!permitted(&Method::GET, &headers, &expected, true));
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        headers.append(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:9320"),
+        );
+        assert!(!permitted(&Method::GET, &headers, &expected, true));
+    }
+
+    #[test]
     fn rejects_rebinding_cross_origin_and_simple_posts() {
         let expected = SameOrigin {
             host: "127.0.0.1:9320".into(),
@@ -332,25 +397,25 @@ mod tests {
             header::HOST,
             HeaderValue::from_static("rebound.invalid:9320"),
         );
-        assert!(!permitted(&Method::GET, &headers, &expected));
+        assert!(!permitted(&Method::GET, &headers, &expected, false));
         headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:9320"));
-        assert!(permitted(&Method::GET, &headers, &expected));
-        assert!(!permitted(&Method::POST, &headers, &expected));
+        assert!(permitted(&Method::GET, &headers, &expected, false));
+        assert!(!permitted(&Method::POST, &headers, &expected, false));
         headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("http://other.invalid"),
         );
         headers.insert("x-gsm-dev-client", HeaderValue::from_static("1"));
-        assert!(!permitted(&Method::POST, &headers, &expected));
+        assert!(!permitted(&Method::POST, &headers, &expected, false));
         headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("http://127.0.0.1:9320"),
         );
-        assert!(permitted(&Method::POST, &headers, &expected));
+        assert!(permitted(&Method::POST, &headers, &expected, false));
         headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        assert!(!permitted(&Method::POST, &headers, &expected));
+        assert!(!permitted(&Method::POST, &headers, &expected, false));
         headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
         headers.append(header::HOST, HeaderValue::from_static("127.0.0.1:9320"));
-        assert!(!permitted(&Method::POST, &headers, &expected));
+        assert!(!permitted(&Method::POST, &headers, &expected, false));
     }
 }

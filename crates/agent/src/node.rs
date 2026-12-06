@@ -1,3 +1,5 @@
+mod terminal;
+
 use crate::lifecycle::{RouteError, Runtime};
 use crate::plugin_management::PluginAdmin;
 use crate::store::valid_identifier;
@@ -29,6 +31,10 @@ impl Backend for AgentApi {
         Some(self)
     }
 
+    fn terminal(&self) -> Option<&dyn gsm_node_api::Terminal> {
+        Some(self)
+    }
+
     async fn capabilities(&self) -> Result<proto::CapabilityList, Status> {
         Ok(proto::CapabilityList {
             plugins: self
@@ -51,7 +57,11 @@ impl Backend for AgentApi {
                                 output_schema: Some(to_struct(action.output_schema)),
                             })
                             .collect(),
-                        streaming_methods: vec![],
+                        streaming_methods: item
+                            .streaming_methods
+                            .into_iter()
+                            .map(|method| method.path().to_string())
+                            .collect(),
                     })
                 })
                 .collect(),
@@ -210,6 +220,8 @@ fn to_status(error: RouteError) -> Status {
             CallCode::InvalidArgument => Status::invalid_argument(message),
             CallCode::NotFound => Status::not_found(message),
             CallCode::ResourceExhausted => Status::resource_exhausted(message),
+            CallCode::Unavailable => Status::unavailable(message),
+            CallCode::OutcomeUnknown => Status::aborted(message),
             CallCode::Internal => Status::internal(message),
         },
     }

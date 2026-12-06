@@ -106,7 +106,7 @@ fn current_sid() -> Result<String> {
             .map_err(|_| anyhow::anyhow!("当前用户 SID 无法识别"))
     }
 }
-fn require_standard() -> Result<()> {
+pub(super) fn is_admin() -> Result<bool> {
     let token = token()?;
     let mut elevation = TOKEN_ELEVATION::default();
     let mut size = 0;
@@ -122,15 +122,7 @@ fn require_standard() -> Result<()> {
     {
         return Err(io::Error::last_os_error()).context("无法判断当前令牌是否已提升");
     }
-    ensure!(
-        elevation.TokenIsElevated == 0,
-        "Windows 后台只以当前普通用户运行，请关闭管理员窗口后重新打开安装器"
-    );
-    Ok(())
-}
-pub(super) fn is_admin() -> Result<bool> {
-    require_standard()?;
-    Ok(true)
+    Ok(elevation.TokenIsElevated != 0)
 }
 fn local_app_data() -> Result<PathBuf> {
     let mut path = null_mut();
@@ -199,7 +191,7 @@ fn trusted_sid(sid: &str, current: &str) -> bool {
     ) || sid == current
 }
 fn verify_acl(path: &Path, ancestor: bool) -> Result<()> {
-    let current = current_sid()?;
+    let current = sddl_account(&current_sid()?)?;
     let path_w = winpath(path)?;
     let mut sd = null_mut();
     let flags = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
@@ -266,11 +258,18 @@ fn attrs(descriptor: &Local) -> SECURITY_ATTRIBUTES {
     }
 }
 
+fn sddl_parts(text: &str) -> Option<(&str, &str)> {
+    text.strip_prefix("O:")?.split_once("D:")
+}
+fn sddl_account(sid: &str) -> Result<String> {
+    // Windows 可能把内置 Administrator 的数字 SID 转为 LA。用系统的同一转换取出该账户的表示，不把 LA 加入信任名单。
+    let descriptor = security_descriptor(&format!("O:{sid}D:(A;;GA;;;{sid})"))?;
+    let text = acl_text(descriptor.0)?;
+    let (owner, _) = sddl_parts(&text).context("无法识别 Windows 账户的 SDDL 标识")?;
+    Ok(owner.to_owned())
+}
 fn safe_sddl(text: &str, user: &str, ancestor: bool) -> bool {
-    let Some((owner, acl)) = text
-        .strip_prefix("O:")
-        .and_then(|text| text.split_once("D:"))
-    else {
+    let Some((owner, acl)) = sddl_parts(text) else {
         return false;
     };
     if !trusted_sid(owner, user) || acl.contains("NO_ACCESS_CONTROL") || !acl.contains('(') {
@@ -399,7 +398,6 @@ fn anchor() -> Result<Option<Service>> {
     read_anchor(&path)
 }
 pub(super) fn discover() -> Result<Option<Service>> {
-    require_standard()?;
     let Some(service) = anchor()? else {
         return Ok(None);
     };
@@ -416,7 +414,6 @@ pub(super) fn discover() -> Result<Option<Service>> {
     Ok(Some(service))
 }
 pub(super) fn prepare_root(service: &Service) -> Result<()> {
-    require_standard()?;
     dos_root(service.root())?;
     ensure!(
         anchor()?.is_none_or(|old| old.root() == service.root()),
@@ -432,7 +429,6 @@ pub(super) fn prepare_root(service: &Service) -> Result<()> {
     Ok(())
 }
 pub(super) fn prepare_staging(service: &Service, path: &Path) -> Result<()> {
-    require_standard()?;
     verify_dir(&service.management())?;
     verify_dir(path)
 }
@@ -448,7 +444,6 @@ pub(super) fn remember(service: &Service) -> Result<()> {
     write_anchor(&anchor_path()?, service)
 }
 pub(super) fn forget(service: &Service) -> Result<()> {
-    require_standard()?;
     let _lock = lock()?;
     if let Some(old) = anchor()? {
         ensure!(
@@ -481,7 +476,6 @@ fn lock() -> Result<InstallationLock> {
     named_lock("background")
 }
 fn named_lock(kind: &str) -> Result<InstallationLock> {
-    require_standard()?;
     let sid = current_sid()?;
     // 同一用户的不同登录会话共享一把锁；命名对象在最后持有者退出后自动清除。
     let name = wide(OsStr::new(&format!("Global\\GSManagerSetup-{sid}-{kind}")));
@@ -509,8 +503,11 @@ fn named_lock(kind: &str) -> Result<InstallationLock> {
             .context("无法核对安装事务锁的权限");
     }
     let text = acl_text(actual.0)?;
+    let expected = acl_text(sd.0)?;
+    let (owner, _) = sddl_parts(&expected).context("无法识别安装事务锁的预期所有者")?;
     ensure!(
-        text.starts_with(&format!("O:{sid}D:")) && safe_sddl(&text, &sid, false),
+        sddl_parts(&text).is_some_and(|(actual_owner, _)| actual_owner == owner)
+            && safe_sddl(&text, owner, false),
         "安装事务锁归属或权限不匹配"
     );
     match unsafe { WaitForSingleObject(raw, 120_000) } {
@@ -751,7 +748,6 @@ fn recover_pending(service: &Service) -> Result<()> {
 }
 
 pub(super) fn status(service: &Service) -> Result<Status> {
-    require_standard()?;
     if !verify_registration(service)? {
         return Ok(Status::Missing);
     }
@@ -773,7 +769,6 @@ pub(super) fn status(service: &Service) -> Result<Status> {
 }
 
 pub(super) fn register(service: &Service) -> Result<()> {
-    require_standard()?;
     let _lock = lock()?;
     ensure!(controlled_file(&service.agent())?, "未安装 Agent 程序");
     ensure!(
@@ -787,7 +782,6 @@ pub(super) fn register(service: &Service) -> Result<()> {
     Ok(())
 }
 pub(super) fn start(service: &Service) -> Result<()> {
-    require_standard()?;
     let _lock = lock()?;
     ensure!(verify_registration(service)?, "尚未登记后台节点");
     recover_pending(service)?;
@@ -900,12 +894,10 @@ fn stop_locked(service: &Service) -> Result<()> {
     Ok(())
 }
 pub(super) fn stop(service: &Service) -> Result<()> {
-    require_standard()?;
     let _lock = lock()?;
     stop_locked(service)
 }
 pub(super) fn unregister(service: &Service) -> Result<()> {
-    require_standard()?;
     let _lock = lock()?;
     if verify_registration(service)? {
         stop_locked(service)?;
@@ -922,7 +914,6 @@ pub(super) fn unregister(service: &Service) -> Result<()> {
     Ok(())
 }
 pub(super) fn reconfigure(old: &Service, next: &Service) -> Result<()> {
-    require_standard()?;
     let _lock = lock()?;
     ensure!(
         matches!(status(old)?, Status::Stopped | Status::Failed(_)),
@@ -947,7 +938,6 @@ pub(super) fn client_command(service: &Service) -> Result<Command> {
     installed_command(service, &service.root().join("bin/gsm-dev-client.exe"))
 }
 pub(super) fn installed_command(service: &Service, executable: &Path) -> Result<Command> {
-    require_standard()?;
     ensure!(
         controlled_file(executable)?,
         "未安装可核对的程序 {}",
@@ -1028,6 +1018,34 @@ mod tests {
         );
         drop(held);
         assert!(pending_clearance(&guard, &lease)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn built_in_administrator_sddl_alias_matches_only_its_account() -> Result<()> {
+        use windows_sys::Win32::Security::GetSecurityDescriptorOwner;
+
+        let descriptor = security_descriptor("O:LAD:P(A;;GA;;;SY)(A;;GA;;;LA)")?;
+        let mut owner = null_mut();
+        let mut defaulted = 0;
+        ensure!(
+            unsafe { GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut defaulted) } != 0,
+            "无法读取内置管理员测试 SID"
+        );
+        let mut sid = null_mut();
+        ensure!(
+            unsafe { ConvertSidToStringSidW(owner, &mut sid) } != 0,
+            "无法转换内置管理员测试 SID"
+        );
+        let _sid = Local(sid.cast());
+        let sid = unsafe { from_wide_ptr(sid) };
+        let account = sddl_account(sid.to_str().context("测试 SID 无法识别")?)?;
+        let text = acl_text(descriptor.0)?;
+        assert!(safe_sddl(&text, &account, false));
+        let foreign = "S-1-5-21-1-2-3-1000";
+        assert!(!safe_sddl(&text, foreign, false));
+        let (_, acl) = sddl_parts(&text).unwrap();
+        assert!(!safe_sddl(&format!("O:SYD:{acl}"), foreign, false));
         Ok(())
     }
 

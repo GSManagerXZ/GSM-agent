@@ -152,6 +152,9 @@ async fn dispatch(runtime: Arc<Runtime>, mut stop: watch::Receiver<bool>) {
                     Ok((plugin, task_id, result)) => {
                         let (state, output, message) = match result {
                             Ok(output) => (TaskState::Succeeded, Some(output), None),
+                            Err(InvokeError::Worker(gsm_plugin_sdk::CallCode::OutcomeUnknown, message)) => {
+                                (TaskState::OutcomeUnknown, None, Some(message))
+                            }
                             Err(InvokeError::Worker(_, message)) => (TaskState::Failed, None, Some(message)),
                             Err(_) => (TaskState::OutcomeUnknown, None, Some("未收到 Worker 的确定回执，任务不会自动重跑".into())),
                         };

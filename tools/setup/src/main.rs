@@ -37,10 +37,19 @@ fn run() -> Result<()> {
         return Ok(());
     };
     // Linux 只从发行脚本的受保护提取流程请求权限，不 sudo 执行普通用户可改写的 ELF。
+    #[cfg(target_os = "linux")]
     ensure!(
         platform::is_admin()?,
         "请从同目录的正式安装入口运行：bash gsm-setup.sh；该脚本会在需要时请求权限"
     );
+    #[cfg(windows)]
+    match platform::is_admin() {
+        Ok(true) => eprintln!(
+            "警告：安装器正以管理员权限运行。由本次操作启动的 Agent 及其插件也会继承管理员权限。只使用可信的安装包、插件和节点客户端；不需要管理员权限时，建议从非提权窗口运行。"
+        ),
+        Ok(false) => (),
+        Err(error) => eprintln!("警告：无法确认当前 Windows 进程权限：{error:#}。可以继续操作。"),
+    }
     ui::run(&source)
 }
 

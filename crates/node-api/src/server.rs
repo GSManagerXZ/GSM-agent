@@ -1,10 +1,10 @@
-use std::{future::Future, sync::Arc};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::net::TcpListener;
-use tokio_stream::wrappers::TcpListenerStream;
+use tokio_stream::{Stream, wrappers::TcpListenerStream};
 use tonic::{
     Request, Response, Status,
     service::Routes,
@@ -21,6 +21,7 @@ use crate::{
         },
         plugin_service_server::{PluginService, PluginServiceServer},
         task_service_server::{TaskService, TaskServiceServer},
+        terminal_service_server::{TerminalService, TerminalServiceServer},
     },
 };
 
@@ -37,6 +38,20 @@ pub trait Backend: Send + Sync + 'static {
     fn task_management(&self) -> Option<&dyn TaskManagement> {
         None
     }
+
+    fn terminal(&self) -> Option<&dyn Terminal> {
+        None
+    }
+}
+
+pub type TerminalEvents = Pin<Box<dyn Stream<Item = Result<proto::TerminalEvent, Status>> + Send>>;
+
+#[tonic::async_trait]
+pub trait Terminal: Send + Sync {
+    async fn attach(
+        &self,
+        requests: tonic::Streaming<proto::TerminalRequest>,
+    ) -> Result<TerminalEvents, Status>;
 }
 
 #[tonic::async_trait]
@@ -121,13 +136,38 @@ fn management_routes(backend: impl Backend, token_hash: [u8; 32]) -> Routes {
     } else {
         routes
     };
-    if backend.task_management().is_some() {
+    let routes = if backend.task_management().is_some() {
         routes.add_service(TaskServiceServer::with_interceptor(
+            Rpc(Arc::clone(&backend)),
+            authenticate,
+        ))
+    } else {
+        routes
+    };
+    if backend.terminal().is_some() {
+        routes.add_service(TerminalServiceServer::with_interceptor(
             Rpc(backend),
             authenticate,
         ))
     } else {
         routes
+    }
+}
+
+#[tonic::async_trait]
+impl<B: Backend> TerminalService for Rpc<B> {
+    type AttachStream = TerminalEvents;
+
+    async fn attach(
+        &self,
+        request: Request<tonic::Streaming<proto::TerminalRequest>>,
+    ) -> Result<Response<Self::AttachStream>, Status> {
+        self.0
+            .terminal()
+            .ok_or_else(|| Status::unimplemented("节点未提供终端流"))?
+            .attach(request.into_inner())
+            .await
+            .map(Response::new)
     }
 }
 

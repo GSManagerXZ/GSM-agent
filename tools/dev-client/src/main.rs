@@ -4,6 +4,7 @@ mod nodes;
 mod private_windows;
 mod rpc;
 mod session;
+mod terminal;
 mod web;
 
 use std::{

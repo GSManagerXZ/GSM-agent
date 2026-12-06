@@ -14,7 +14,7 @@ fn main() -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     assert_eq!(
         get_frame(&mut stdin)?,
-        br#"{"type":"hello","ipcMajor":1,"taskProtocol":1}"#
+        br#"{"type":"hello","ipcMajor":1,"taskProtocol":1,"streamProtocol":1}"#
     );
     let id = if cfg!(hang_stop) {
         "target"

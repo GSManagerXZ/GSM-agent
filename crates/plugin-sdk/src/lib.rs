@@ -6,7 +6,12 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinSet;
 
+mod stream;
 mod task;
+pub use stream::{
+    MAX_STREAM_PAYLOAD, MAX_STREAMS, STREAM_PROTOCOL, StreamCode, StreamError, StreamMethod,
+    StreamOutput, StreamPeer,
+};
 pub use task::{
     TASK_PROTOCOL, TaskClient, TaskContext, TaskError, TaskErrorCode, TaskRequest, TaskSnapshot,
     TaskState,
@@ -36,6 +41,8 @@ pub enum HostFrame {
         ipc_major: u32,
         #[serde(default, skip_serializing_if = "is_zero")]
         task_protocol: u32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        stream_protocol: u32,
     },
     Call {
         sequence: u64,
@@ -48,6 +55,21 @@ pub enum HostFrame {
     TaskReply {
         sequence: u64,
         result: std::result::Result<TaskSnapshot, TaskError>,
+    },
+    StreamOpen {
+        stream_id: u64,
+        method: StreamMethod,
+        payload: Vec<u8>,
+    },
+    StreamInput {
+        stream_id: u64,
+        payload: Vec<u8>,
+    },
+    StreamPoll {
+        stream_id: u64,
+    },
+    StreamCancel {
+        stream_id: u64,
     },
     Shutdown,
 }
@@ -70,6 +92,17 @@ pub enum WorkerFrame {
         actions: Vec<Action>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         async_actions: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        streaming_methods: Vec<StreamMethod>,
+    },
+    StreamEvent {
+        stream_id: u64,
+        payload: Vec<u8>,
+    },
+    StreamClosed {
+        stream_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<StreamError>,
     },
     TaskRequest {
         sequence: u64,
@@ -102,6 +135,10 @@ pub enum CallCode {
     NotFound,
     ResourceExhausted,
     Internal,
+    /// 执行方暂不可用，不能从此错误推断目标不存在。
+    Unavailable,
+    /// 有副作用的操作已派发，但执行结果未得到确认；不能盲目重试。
+    OutcomeUnknown,
 }
 
 pub struct CallError {
@@ -245,6 +282,7 @@ where
         version,
         actions,
         None,
+        None,
         move |call, _| handler(call),
         hooks,
     )
@@ -271,6 +309,41 @@ where
         version,
         actions,
         Some(async_actions),
+        None,
+        handler,
+        hooks,
+    )
+    .await
+}
+
+/// 注册任务动作和可流式调用的方法。非空方法列表要求宿主支持 `STREAM_PROTOCOL`。
+/// 同一 IPC 连接的 Open ID 必须非零且严格递增；未打开或已关闭流的其他帧不会排队。
+/// 输出初始没有额度，每次 Poll 只允许一个事件；终态不占额度。
+/// 宿主须持续读取共享 IPC 并分流。SDK 不等待插件消费输入，队列满则仅关闭对应流。
+/// 正常退出和 IPC 错误都回收 SDK 管理的流处理器；不要将订阅移入脱离处理器的后台任务。
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_streams<F, Fut, S, SFut>(
+    plugin_id: &str,
+    version: &str,
+    actions: Vec<Action>,
+    async_actions: Vec<String>,
+    streaming_methods: Vec<StreamMethod>,
+    handler: F,
+    on_stream: S,
+    hooks: Hooks,
+) -> Result<()>
+where
+    F: Fn(Call, TaskContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = std::result::Result<Object, CallError>> + Send + 'static,
+    S: Fn(StreamMethod, Vec<u8>, StreamPeer) -> SFut + Send + Sync + 'static,
+    SFut: Future<Output = std::result::Result<(), StreamError>> + Send + 'static,
+{
+    serve_stdio(
+        plugin_id,
+        version,
+        actions,
+        Some(async_actions),
+        Some(stream::Extension::new(streaming_methods, on_stream)),
         handler,
         hooks,
     )
@@ -282,6 +355,7 @@ async fn serve_stdio<F, Fut>(
     version: &str,
     actions: Vec<Action>,
     task_actions: Option<Vec<String>>,
+    stream_extension: Option<stream::Extension>,
     handler: F,
     hooks: Hooks,
 ) -> Result<()>
@@ -299,6 +373,7 @@ where
         version,
         actions,
         task_actions,
+        stream_extension,
         handler,
         hooks,
     )
@@ -344,6 +419,7 @@ async fn serve_frames<W, F, Fut>(
     version: &str,
     actions: Vec<Action>,
     task_actions: Option<Vec<String>>,
+    stream_extension: Option<stream::Extension>,
     handler: F,
     hooks: Hooks,
 ) -> Result<()>
@@ -352,11 +428,12 @@ where
     F: Fn(Call, TaskContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = std::result::Result<Object, CallError>> + Send + 'static,
 {
-    let task_protocol = match reader.recv().await.transpose()? {
+    let (task_protocol, stream_protocol) = match reader.recv().await.transpose()? {
         Some(HostFrame::Hello {
             ipc_major: IPC_MAJOR,
             task_protocol,
-        }) => task_protocol,
+            stream_protocol,
+        }) => (task_protocol, stream_protocol),
         _ => bail!("missing or incompatible host hello"),
     };
     let tasks_enabled = task_actions.is_some();
@@ -377,6 +454,25 @@ where
             }
         })
     };
+    let streaming_methods = stream_extension
+        .as_ref()
+        .map(|extension| extension.methods.clone())
+        .unwrap_or_default();
+    let incompatibility = incompatibility.or_else(|| {
+        if !streaming_methods.is_empty() && stream_protocol != STREAM_PROTOCOL {
+            Some(format!(
+                "宿主流协议不兼容：需要版本 {STREAM_PROTOCOL}，实际版本 {stream_protocol}（0 表示未声明）"
+            ))
+        } else if streaming_methods
+            .iter()
+            .enumerate()
+            .any(|(index, method)| streaming_methods[..index].contains(method))
+        {
+            Some("重复声明流方法".into())
+        } else {
+            None
+        }
+    });
     if let Some(message) = incompatibility {
         let error = anyhow::Error::msg(message);
         let _ = write_frame(
@@ -408,6 +504,7 @@ where
             version: version.into(),
             actions,
             async_actions: async_actions.clone(),
+            streaming_methods,
         },
     )
     .await?;
@@ -415,8 +512,10 @@ where
     let (client, mut task_requests) = TaskClient::channel();
     let mut pending = task::Pending::default();
     let mut tasks = JoinSet::new();
-    let shutdown = loop {
-        tokio::select! {
+    let (mut streams, mut stream_events) = stream::Streams::new(stream_extension);
+    let shutdown: Result<bool> = async {
+        loop {
+            tokio::select! {
             incoming = reader.recv() => match incoming.transpose()? {
                 Some(HostFrame::Call { sequence, request_id, action, input, task_id }) => {
                     if async_actions.contains(&action) != task_id.is_some() {
@@ -438,8 +537,17 @@ where
                     }
                 }
                 Some(HostFrame::TaskReply { sequence, result }) => pending.resolve(sequence, result),
-                Some(HostFrame::Shutdown) => break true,
-                None => break false,
+                Some(HostFrame::StreamOpen { stream_id, method, payload }) => {
+                    anyhow::ensure!(stream_protocol == STREAM_PROTOCOL, "收到未协商的流帧");
+                    if let Some(frame) = streams.open(stream_id, method, payload)? {
+                        write_frame(&mut writer, &frame).await?;
+                    }
+                }
+                Some(HostFrame::StreamInput { stream_id, payload }) => streams.input(stream_id, payload),
+                Some(HostFrame::StreamPoll { stream_id }) => streams.poll(stream_id),
+                Some(HostFrame::StreamCancel { stream_id }) => streams.close(stream_id, None),
+                Some(HostFrame::Shutdown) => return Ok(true),
+                None => return Ok(false),
                 Some(HostFrame::Hello { .. }) => bail!("unexpected hello after ready"),
             },
             command = task_requests.recv(), if tasks_enabled => {
@@ -451,12 +559,22 @@ where
                 let frame = done.expect("nonempty task set").context("plugin action terminated unexpectedly")?;
                 encode_reply(frame)?.write(&mut writer).await?;
             }
+            (frame, written) = streams.next_output(&mut stream_events) => {
+                if let Some(frame) = frame {
+                    write_frame(&mut writer, &frame).await?;
+                }
+                if let Some(written) = written {
+                    let _ = written.send(());
+                }
+            }
+            }
         }
-    };
+    }.await;
     drop(task_requests);
     drop(pending);
-    tasks.shutdown().await;
-    if shutdown
+    drop(stream_events);
+    tokio::join!(tasks.shutdown(), streams.shutdown());
+    if shutdown?
         && let Some(stop) = hooks.stop
         && let Err(error) = stop().await
     {
@@ -483,7 +601,9 @@ fn encode_reply(frame: WorkerFrame) -> Result<EncodedFrame> {
             WorkerFrame::Ready { .. }
             | WorkerFrame::StartupFailed { .. }
             | WorkerFrame::ShutdownFailed { .. }
-            | WorkerFrame::TaskRequest { .. } => Err(error),
+            | WorkerFrame::TaskRequest { .. }
+            | WorkerFrame::StreamEvent { .. }
+            | WorkerFrame::StreamClosed { .. } => Err(error),
             WorkerFrame::Result {
                 sequence,
                 request_id,
@@ -504,11 +624,34 @@ fn encode_reply(frame: WorkerFrame) -> Result<EncodedFrame> {
 }
 
 #[cfg(test)]
+mod stream_tests;
+#[cfg(test)]
 mod task_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_error_codes_roundtrip_without_changing_legacy_values() -> Result<()> {
+        for (code, wire) in [
+            (CallCode::InvalidArgument, "invalid_argument"),
+            (CallCode::NotFound, "not_found"),
+            (CallCode::ResourceExhausted, "resource_exhausted"),
+            (CallCode::Internal, "internal"),
+            (CallCode::Unavailable, "unavailable"),
+            (CallCode::OutcomeUnknown, "outcome_unknown"),
+        ] {
+            let encoded = serde_json::to_value(code)?;
+            assert_eq!(encoded, wire);
+            let decoded: CallCode = serde_json::from_value(encoded)?;
+            assert_eq!(
+                std::mem::discriminant(&decoded),
+                std::mem::discriminant(&code)
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn hooks_run_once_after_valid_hello_and_before_ready_and_stop() -> Result<()> {
@@ -533,6 +676,7 @@ mod tests {
             "1.0.0",
             vec![],
             None,
+            None,
             move |_, _| {
                 let handler = handler.clone();
                 async move {
@@ -545,6 +689,7 @@ mod tests {
         host.send(Ok(HostFrame::Hello {
             ipc_major: IPC_MAJOR,
             task_protocol: 0,
+            stream_protocol: 0,
         }))
         .await?;
         assert!(matches!(
@@ -590,12 +735,14 @@ mod tests {
                 "1.0.0",
                 vec![],
                 None,
+                None,
                 |_, _| async { Ok(Object::new()) },
                 hooks,
             ));
             host.send(Ok(HostFrame::Hello {
                 ipc_major: IPC_MAJOR,
                 task_protocol: 0,
+                stream_protocol: 0,
             }))
             .await?;
             if start_failure {
@@ -624,6 +771,7 @@ mod tests {
         host.send(Ok(HostFrame::Hello {
             ipc_major: IPC_MAJOR + 1,
             task_protocol: 0,
+            stream_protocol: 0,
         }))
         .await?;
         let hooks = Hooks::default().on_start(|| async {
@@ -636,6 +784,7 @@ mod tests {
                 "demo",
                 "1.0.0",
                 vec![],
+                None,
                 None,
                 |_, _| async { Ok(Object::new()) },
                 hooks
@@ -682,6 +831,7 @@ mod tests {
             &HostFrame::Hello {
                 ipc_major: IPC_MAJOR,
                 task_protocol: 0,
+                stream_protocol: 0,
             },
         )
         .await?;
@@ -694,6 +844,7 @@ mod tests {
             Some(HostFrame::Hello {
                 ipc_major: IPC_MAJOR,
                 task_protocol: 0,
+                stream_protocol: 0,
             })
         ));
         assert!(matches!(

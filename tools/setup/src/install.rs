@@ -1034,6 +1034,12 @@ impl Installation {
         let _lock = self.lock()?;
         self.no_pending()?;
         let record = self.files.record()?;
+        if state::directory(&self.files.root.join("state/plugin-owners"))? {
+            let build = &record.as_ref()
+                .context("存在独立的插件所有者，但已没有可核验的 Agent；请修复安装后再卸载")?
+                .agent;
+            self.agent(build, ["plugin", "removal-preflight"])?;
+        }
         self.stop_checked()?;
         self.ensure_no_foreign_agent()?;
         if let Some(record) = &record {

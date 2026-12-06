@@ -1,4 +1,5 @@
 mod dependencies;
+mod owners;
 mod plan;
 mod task_routing;
 #[cfg(test)]
@@ -9,9 +10,9 @@ pub use plan::preflight;
 
 use crate::store::{Manifest, Package, Snapshot, Store, check_compatibility};
 use crate::tasks::{TaskStore, WorkerTasks};
-use crate::worker::{InvokeError, StopOutcome, Worker};
+use crate::worker::{InvokeError, StopOutcome, Worker, stream};
 use anyhow::{Context, Result, bail, ensure};
-use gsm_plugin_sdk::Object;
+use gsm_plugin_sdk::{Object, StreamError, StreamMethod};
 use gsm_runtime_log::Log;
 use rutis::host::{CtxHost, FiberView};
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,8 @@ pub struct PluginStatus {
     pub actions: Vec<gsm_plugin_sdk::Action>,
     #[serde(default)]
     pub async_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub streaming_methods: Vec<StreamMethod>,
     pub manifest: Manifest,
     pub enabled: bool,
     pub stopping_generations: Vec<u64>,
@@ -93,6 +96,12 @@ pub struct Runtime {
 pub enum RouteError {
     Missing,
     Invoke(InvokeError),
+}
+
+pub enum StreamRouteError {
+    Unsupported,
+    UnknownProvider,
+    Worker(StreamError),
 }
 
 impl Runtime {
@@ -230,6 +239,43 @@ impl Runtime {
         Ok(())
     }
 
+    pub fn open_stream(
+        &self,
+        provider: &str,
+        method: StreamMethod,
+        payload: Vec<u8>,
+    ) -> Result<stream::PendingOpen, StreamRouteError> {
+        let shown = self.visible.read().unwrap();
+        if let Some(active) = shown.current.get(provider)
+            && active.worker.streaming_methods.contains(&method)
+        {
+            return if shown.is_ready(provider) {
+                active
+                    .worker
+                    .open_stream(method, payload)
+                    .map_err(StreamRouteError::Worker)
+            } else {
+                Err(StreamRouteError::Worker(stream::unavailable()))
+            };
+        }
+        if shown
+            .snapshot
+            .plugins
+            .get(provider)
+            .is_some_and(|item| item.enabled)
+            && !shown.is_ready(provider)
+        {
+            return Err(StreamRouteError::Worker(stream::unavailable()));
+        }
+        if shown.current.iter().any(|(id, entry)| {
+            entry.worker.streaming_methods.contains(&method) && shown.is_ready(id)
+        }) {
+            Err(StreamRouteError::UnknownProvider)
+        } else {
+            Err(StreamRouteError::Unsupported)
+        }
+    }
+
     pub async fn invoke(
         &self,
         plugin: &str,
@@ -289,8 +335,10 @@ impl Runtime {
             visible.prune_stopping();
         }
         let old = self.snapshot();
+        let removed = uninstall_target(&change);
         let plan = plan::plan(&self.store, &old, change)?;
         let next = plan.next;
+        prepare_owner_removal(&self.store, &old, &next, removed.as_deref()).await?;
         let graph = dependencies::graph(&next);
         let (order, _) = dependencies::topology(&graph);
         let needed: BTreeSet<_> = {
@@ -602,6 +650,7 @@ impl Visible {
 
     fn retire(&mut self, id: &str) -> Option<Arc<Generation>> {
         let entry = self.current.remove(id)?;
+        entry.worker.retire_streams();
         self.stopping
             .entry(id.to_owned())
             .or_default()
@@ -718,6 +767,9 @@ impl Visible {
                         async_actions: ready
                             .map(|entry| entry.worker.async_actions.iter().cloned().collect())
                             .unwrap_or_default(),
+                        streaming_methods: ready
+                            .map(|entry| entry.worker.streaming_methods.as_ref().clone())
+                            .unwrap_or_default(),
                         manifest: item.active.manifest.clone(),
                         enabled: item.enabled,
                         stopping_generations,
@@ -818,17 +870,55 @@ impl rutis::Plugin for WorkerAdapter {
     }
 }
 
-pub fn offline_change(store: &Store, change: Change) -> Result<Status> {
+fn uninstall_target(change: &Change) -> Option<String> {
+    match change {
+        Change::Uninstall { id } => Some(id.clone()),
+        _ => None,
+    }
+}
+
+async fn prepare_owner_removal(
+    store: &Store,
+    old: &Snapshot,
+    next: &Snapshot,
+    uninstall: Option<&str>,
+) -> Result<()> {
+    if let Some(id) = uninstall {
+        owners::retire(store, old, id).await?;
+        owners::forget(store, id)?;
+    }
+    for id in old
+        .plugins
+        .keys()
+        .filter(|id| !next.plugins.contains_key(*id))
+    {
+        owners::retire(store, old, id).await?;
+        owners::forget(store, id)?;
+    }
+    Ok(())
+}
+
+pub async fn removal_preflight(store: &Store) -> Result<()> {
+    owners::check(store, &store.load()?).await
+}
+
+pub async fn offline_change(store: &Store, change: Change) -> Result<Status> {
     if matches!(change, Change::Reload { .. }) {
         bail!("cannot reload while Agent is stopped");
     }
     let old = store.load()?;
+    let removed = uninstall_target(&change);
     let plan = plan::plan(store, &old, change)?;
     let mut next = plan.next;
+    prepare_owner_removal(store, &old, &next, removed.as_deref()).await?;
     if old != next {
         store.save(&next)?;
     }
     if let Some(id) = plan.uninstall {
+        #[cfg(windows)]
+        if let Some(entry) = old.plugins.get(&id).filter(|entry| entry.uninstall_pending) {
+            store.confirm_legacy_worker_exits(&id, entry)?;
+        }
         plan::complete_uninstall(store, &mut next, &id)?;
     }
     Ok(offline_status(&next))

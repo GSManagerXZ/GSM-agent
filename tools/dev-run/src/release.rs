@@ -526,6 +526,21 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
                 .context("无法导出 Agent 的协议描述符")?;
             ensure!(status.success(), "导出协议描述符失败（{status}）");
             files.push(payload(&stage, descriptor)?);
+        } else if id == "gsm-dev-client" {
+            fs::create_dir_all(stage.join("docs"))?;
+            for (name, license) in [
+                (
+                    "docs/xterm-license.txt",
+                    include_str!("../../dev-client/web/vendor/xterm/LICENSE"),
+                ),
+                (
+                    "docs/xterm-fit-license.txt",
+                    include_str!("../../dev-client/web/vendor/xterm-fit/LICENSE"),
+                ),
+            ] {
+                fs::write(stage.join(name), license)?;
+                files.push(payload(&stage, name)?);
+            }
         }
     }
     for plugin in &selected.plugins {
@@ -601,7 +616,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn demo_packaging_round_trips_verified_metadata() -> Result<()> {
+    fn plugin_packaging_round_trips_verified_metadata() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let host = temp.path().join("host");
         let stage = temp.path().join("payload");
@@ -613,7 +628,12 @@ mod tests {
         for plugin in config.plugins {
             for os in ["windows", "linux"] {
                 for arch in ["x86_64", "aarch64"] {
-                    assert!(plugin.target_issue(os, arch).is_none());
+                    assert_eq!(
+                        plugin.target_issue(os, arch).is_none(),
+                        arch == "x86_64" || plugin.id != "terminal.pty",
+                        "{} on {os}/{arch}",
+                        plugin.id,
+                    );
                 }
             }
             assert!(
@@ -622,6 +642,9 @@ mod tests {
                     .unwrap()
                     .contains("macos/aarch64")
             );
+            if plugin.target_issue(OS, ARCH).is_some() {
+                continue;
+            }
             fs::write(host.join(executable(&plugin.binary)), b"not a real Worker")?;
             components.push(collect_plugin(&stage, &host, &plugin)?);
         }
@@ -649,6 +672,13 @@ mod tests {
             assert!(manifest.description.is_some());
             assert_eq!(manifest.default_enabled, Some(false));
             assert_eq!(manifest.supported_targets.len(), 4);
+        }
+        if ARCH == "x86_64" {
+            let terminal = package.plugin_manifest("terminal.pty")?;
+            assert_eq!(terminal.supported_targets.len(), 2);
+            assert_eq!(terminal.default_enabled, Some(false));
+            assert!(terminal.compatibility(OS, ARCH, "0.3.0", 1).is_err());
+            terminal.compatibility(OS, ARCH, "0.4.0", 1)?;
         }
         Ok(())
     }

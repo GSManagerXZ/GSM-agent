@@ -559,7 +559,10 @@ impl Menu {
         if id.is_empty() {
             return Ok(());
         }
-        ensure!(plugins.contains_key(&id), "没有此已装插件");
+        let selected = plugins.get(&id).context("没有此已装插件")?;
+        if cfg!(windows) && !reload && selected.uninstall_pending {
+            println!("该插件上次未卸载完。若仍提示无法确认 Worker 退出，请从管理菜单停止 Agent，再回这里确认重试。重试不会强停旧 Worker，也不会跳过独立所有者检查。");
+        }
         if !reload
             && !confirmed(&format!(
                 "只卸载 {} 及其自有版本文件？[y/N]：",

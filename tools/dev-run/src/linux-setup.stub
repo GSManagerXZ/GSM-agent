@@ -8,29 +8,60 @@ for tool in readlink dirname mktemp tail base64 gzip sha256sum chmod rm rmdir; d
 done
 script=$(readlink -f -- "${BASH_SOURCE[0]}")
 source_dir=$(dirname -- "$script")
+cleanup_payload() {
+    if [[ -n ${setup_payload:-} ]]; then
+        rm -f -- "$setup_payload"
+    fi
+    if [[ -n ${setup_tmp:-} ]]; then
+        rmdir -- "$setup_tmp" 2>/dev/null || true
+    fi
+}
 run_manager() {
     set -euo pipefail
     PATH=/usr/sbin:/usr/bin:/sbin:/bin
     umask 077
-    local script=$1 source_dir=$2 digest payload tmp
-    tmp=$(mktemp -d -- /tmp/gsm-setup.XXXXXXXX)
-    payload="$tmp/gsm-setup"
-    # EXIT trap 在函数返回后执行，不能再引用其局部变量。
-    trap "rm -f -- '$payload'; rmdir -- '$tmp'" EXIT
-    if ! tail -n +@PAYLOAD_LINE@ -- "$script" | base64 --decode | gzip -dc > "$payload"; then
-        printf '%s\n' '无法展开安装入口本身；请重新取得完整脚本。未执行安装。' >&2
-        return 1
+    local script=$1 source_dir=$2 digest base status executable=0
+    setup_tmp=''
+    setup_payload=''
+    trap cleanup_payload EXIT
+    for base in /tmp /var/tmp; do
+        [[ -d $base && -w $base ]] || continue
+        setup_tmp=$(mktemp -d -- "$base/gsm-setup.XXXXXXXX" 2>/dev/null) || continue
+        setup_payload="$setup_tmp/gsm-setup"
+        if ! tail -n +@PAYLOAD_LINE@ -- "$script" | base64 --decode | gzip -dc > "$setup_payload"; then
+            printf '%s\n' '无法展开安装入口本身；请重新取得完整脚本。未执行安装。' >&2
+            return 1
+        fi
+        digest=$(sha256sum < "$setup_payload")
+        if [[ ${digest%% *} != '@SHA256@' ]]; then
+            printf '%s\n' '安装入口本身的校验失败；未执行安装。' >&2
+            return 1
+        fi
+        chmod 700 -- "$setup_payload"
+        # gsm-setup --help 必须在执行 source_dir 前返回成功，用于无副作用的可执行性检测。
+        if "$setup_payload" --help >/dev/null 2>&1; then
+            executable=1
+            break
+        else
+            status=$?
+        fi
+        rm -f -- "$setup_payload"
+        rmdir -- "$setup_tmp" 2>/dev/null || true
+        setup_payload=''
+        setup_tmp=''
+        if (( status != 126 )); then
+            printf '安装管理程序自检失败（退出码 %s）；未修改安装。\n' "$status" >&2
+            return "$status"
+        fi
+    done
+    if (( executable == 0 )); then
+        printf '%s\n' '无法执行自解包管理程序；请核对系统架构以及 /var/tmp、/tmp 的执行权限。未修改安装。' >&2
+        return 126
     fi
-    digest=$(sha256sum < "$payload")
-    if [[ ${digest%% *} != '@SHA256@' ]]; then
-        printf '%s\n' '安装入口本身的校验失败；未执行安装。' >&2
-        return 1
-    fi
-    chmod 700 -- "$payload"
-    local status=0
-    "$payload" --source-dir "$source_dir" || status=$?
+    status=0
+    "$setup_payload" --source-dir "$source_dir" || status=$?
     if (( status == 126 )); then
-        printf '%s\n' '无法执行安装程序；请核对本机架构以及 /tmp 是否允许执行。' >&2
+        printf '%s\n' '管理程序无法执行；请核对本机架构及暂存目录权限。' >&2
     fi
     return "$status"
 }
@@ -42,6 +73,6 @@ else
     read -r -p '使用 sudo 继续？[y/N] ' consent || exit 0
     [[ $consent == [yY] ]] || exit 0
     # 提权后使用固定脚本逻辑和预期摘要；不执行普通用户可替换的暂存 ELF。
-    sudo -- /bin/bash -p -c "$(declare -f run_manager); run_manager \"\$@\"" gsm-setup "$script" "$source_dir"
+    sudo -- /bin/bash -p -c "$(declare -f cleanup_payload); $(declare -f run_manager); run_manager \"\$@\"" gsm-setup "$script" "$source_dir"
 fi
 exit $?

@@ -6,6 +6,9 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+mod worker_recovery;
+
 pub use gsm_plugin_manifest::{Manifest, valid_identifier};
 
 pub fn check_compatibility(
@@ -61,6 +64,10 @@ impl Store {
         Self {
             state: state.to_owned(),
         }
+    }
+
+    pub fn state_directory(&self) -> &Path {
+        &self.state
     }
 
     pub fn load(&self) -> Result<Snapshot> {
@@ -212,9 +219,12 @@ impl Store {
                     .and_then(|name| name.strip_prefix("worker-"))
                     .and_then(|name| name.strip_suffix(".running"))
                 {
-                    bail!(
-                        "cannot clean plugin {id}: exit of Worker generation {number} was not confirmed; verify external process state before administrative recovery"
-                    );
+                    let recovery = if cfg!(windows) {
+                        "请从管理菜单停止 Agent 后，再确认卸载此插件；这不会强停旧 Worker"
+                    } else {
+                        "缺少可核验旧代次的证据；未移除 Worker 载荷"
+                    };
+                    bail!("插件 {id} 的 Worker 代次 {number} 未确认退出；{recovery}");
                 }
             }
             for item in fs::read_dir(&dir)? {

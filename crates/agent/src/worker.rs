@@ -1,9 +1,12 @@
+pub mod stream;
+
 use crate::store::{Manifest, Store, valid_identifier};
 use crate::tasks::WorkerTasks;
 use anyhow::{Context, Result, bail, ensure};
 use gsm_plugin_sdk::{
-    Action, CallCode, EncodedFrame, HostFrame, IPC_MAJOR, MAX_ACTIVE_CALLS, Object, TASK_PROTOCOL,
-    TaskError, TaskSnapshot, WorkerFrame, read_frame, write_frame,
+    Action, CallCode, EncodedFrame, HostFrame, IPC_MAJOR, MAX_ACTIVE_CALLS, Object,
+    STREAM_PROTOCOL, StreamError, StreamMethod, TASK_PROTOCOL, TaskError, TaskSnapshot,
+    WorkerFrame, read_frame, write_frame,
 };
 use gsm_runtime_log::{Level, Log};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,7 +31,10 @@ const MAX_TASK_REQUESTS: usize = 16;
 pub struct Worker {
     pub actions: Arc<Vec<Action>>,
     pub async_actions: Arc<BTreeSet<String>>,
+    pub streaming_methods: Arc<Vec<StreamMethod>>,
     sender: mpsc::Sender<CommandToWorker>,
+    stream_queue: stream::Queue,
+    stream_retired: watch::Sender<bool>,
     alive: Arc<AtomicBool>,
     force: watch::Sender<u64>,
     drain: watch::Sender<Option<Instant>>,
@@ -92,7 +98,8 @@ impl Worker {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
-                .env_clear();
+                .env_clear()
+                .env("GSM_NODE_STATE_DIRECTORY", store.state_directory());
             for key in [
                 "SystemRoot",
                 "WINDIR",
@@ -103,6 +110,7 @@ impl Worker {
                 "LANG",
                 "LC_ALL",
                 "TZ",
+                "GSM_TERMINAL_ACTIVATION",
             ] {
                 if let Some(value) = std::env::var_os(key) {
                     command.env(key, value);
@@ -141,6 +149,7 @@ impl Worker {
                 &HostFrame::Hello {
                     ipc_major: IPC_MAJOR,
                     task_protocol: TASK_PROTOCOL,
+                    stream_protocol: STREAM_PROTOCOL,
                 },
             )
             .await?;
@@ -151,6 +160,7 @@ impl Worker {
                     version,
                     actions,
                     async_actions,
+                    streaming_methods,
                 }) => {
                     ensure!(
                         ipc_major == IPC_MAJOR
@@ -173,7 +183,15 @@ impl Worker {
                             && async_names.iter().all(|name| names.contains(name.as_str())),
                         "插件异步动作必须是动作目录中不重复的子集"
                     );
-                    Ok((actions, async_names))
+                    let stream_paths: BTreeSet<_> = streaming_methods
+                        .iter()
+                        .map(|method| method.path())
+                        .collect();
+                    ensure!(
+                        stream_paths.len() == streaming_methods.len(),
+                        "插件重复声明流方法"
+                    );
+                    Ok((actions, async_names, streaming_methods))
                 }
                 Some(WorkerFrame::StartupFailed { message }) => {
                     bail!("worker on_start failed: {message}")
@@ -184,7 +202,7 @@ impl Worker {
         .await
         .context("worker handshake timed out")
         .and_then(|result| result);
-        let (actions, async_actions) = match handshake {
+        let (actions, async_actions, streaming_methods) = match handshake {
             Ok(actions) => actions,
             Err(error) => {
                 let killed = timeout(EXIT_LIMIT, child.kill()).await;
@@ -205,6 +223,8 @@ impl Worker {
             }
         };
         let (sender, commands) = mpsc::channel(MAX_ACTIVE_CALLS);
+        let (stream_queue, stream_commands) = stream::Queue::channel();
+        let (stream_retired, stream_retirement) = watch::channel(false);
         let (completion, stopped) = watch::channel(StopProgress::Running);
         let (force, forcing) = watch::channel(0);
         let (drain, draining) = watch::channel(None);
@@ -220,12 +240,20 @@ impl Worker {
                 writer,
                 commands,
                 frames,
+                streams: stream::Streams::default(),
+                stream_commands,
                 log,
                 source,
                 pending: BTreeMap::new(),
                 tasks,
             }
-            .run(forcing, draining, &completion, &actor_alive)
+            .run(
+                forcing,
+                draining,
+                stream_retirement,
+                &completion,
+                &actor_alive,
+            )
             .await;
             read_task.abort();
             stderr_task.abort();
@@ -241,6 +269,9 @@ impl Worker {
         Ok(Self {
             actions: Arc::new(actions),
             async_actions: Arc::new(async_actions),
+            streaming_methods: Arc::new(streaming_methods),
+            stream_queue,
+            stream_retired,
             sender,
             alive,
             force,
@@ -251,6 +282,25 @@ impl Worker {
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire) && !self.sender.is_closed()
+    }
+
+    pub fn open_stream(
+        &self,
+        method: StreamMethod,
+        payload: Vec<u8>,
+    ) -> std::result::Result<stream::PendingOpen, StreamError> {
+        if !self.is_alive()
+            || *self.stream_retired.borrow()
+            || !self.streaming_methods.contains(&method)
+        {
+            return Err(stream::unavailable());
+        }
+        self.stream_queue.open(method, payload)
+    }
+
+    pub fn retire_streams(&self) {
+        self.stream_retired
+            .send_if_modified(|retired| !std::mem::replace(retired, true));
     }
 
     pub fn enqueue(
@@ -312,6 +362,7 @@ impl Worker {
     }
 
     pub async fn drain(&self) -> Result<StopOutcome> {
+        self.retire_streams();
         let mut stopped = self.stopped.clone();
         // 撤路由后启动排空时钟；不让已满调用队列推迟该时钟。
         self.drain.send_if_modified(|deadline| {
@@ -376,6 +427,8 @@ struct Actor {
     writer: ChildStdin,
     commands: mpsc::Receiver<CommandToWorker>,
     frames: mpsc::Receiver<Result<WorkerFrame>>,
+    streams: stream::Streams,
+    stream_commands: mpsc::Receiver<stream::Command>,
     log: Log,
     source: String,
     pending: BTreeMap<u64, Pending>,
@@ -387,6 +440,7 @@ impl Actor {
         mut self,
         mut force: watch::Receiver<u64>,
         draining: watch::Receiver<Option<Instant>>,
+        stream_retirement: watch::Receiver<bool>,
         progress: &watch::Sender<StopProgress>,
         alive: &AtomicBool,
     ) -> Option<StopOutcome> {
@@ -394,9 +448,12 @@ impl Actor {
         let result = tokio::select! {
             biased;
             _ = force.changed() => None,
-            result = self.dispatch(draining) => Some(result),
+            result = self.dispatch(draining, stream_retirement) => Some(result),
         };
         alive.store(false, Ordering::Release);
+        self.streams = stream::Streams::default();
+        self.stream_commands.close();
+        while self.stream_commands.try_recv().is_ok() {}
         for (_, pending) in std::mem::take(&mut self.pending) {
             let _ = pending.reply.send(Err(InvokeError::Unknown));
         }
@@ -494,14 +551,27 @@ impl Actor {
         Ok(())
     }
 
-    async fn dispatch(&mut self, mut draining: watch::Receiver<Option<Instant>>) -> Result<()> {
+    async fn dispatch(
+        &mut self,
+        mut draining: watch::Receiver<Option<Instant>>,
+        mut stream_retirement: watch::Receiver<bool>,
+    ) -> Result<()> {
         let mut sequence: u64 = 0;
         let mut last_task_request = 0;
         let mut task_replies: JoinSet<(u64, std::result::Result<TaskSnapshot, TaskError>)> =
             JoinSet::new();
         let mut drain_until = None;
         let mut queue_empty = false;
+        let mut streams_closed = false;
+        let mut prune = tokio::time::interval(Duration::from_millis(100));
+        prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if !streams_closed && *stream_retirement.borrow_and_update() {
+                streams_closed = true;
+                self.stream_commands.close();
+                while self.stream_commands.try_recv().is_ok() {}
+                self.streams.retire(&mut self.writer).await?;
+            }
             if drain_until.is_none() {
                 drain_until = *draining.borrow_and_update();
             }
@@ -535,6 +605,12 @@ impl Actor {
                 frame = self.frames.recv() => {
                     let result = frame.context("worker response stream closed")??;
                     match result {
+                        WorkerFrame::StreamEvent { stream_id, payload } => {
+                            self.streams.output(&mut self.writer, stream_id, payload).await?;
+                        }
+                        WorkerFrame::StreamClosed { stream_id, error } => {
+                            self.streams.finish(stream_id, error);
+                        }
                         WorkerFrame::TaskRequest { sequence, request } => {
                             ensure!(sequence > last_task_request, "插件任务 IPC 请求序号重复或回退");
                             last_task_request = sequence;
@@ -557,6 +633,20 @@ impl Actor {
                     self.send_task_reply(sequence, result).await?;
                 }
                 _ = draining.changed(), if drain_until.is_none() => (),
+                _ = stream_retirement.changed(), if !streams_closed => (),
+                _ = prune.tick(), if !streams_closed && !self.streams.is_empty() => {
+                    self.streams.prune(&mut self.writer).await?;
+                }
+                command = self.stream_commands.recv(), if !streams_closed => match command {
+                    Some(command) if !*stream_retirement.borrow() => {
+                        self.streams.dispatch(&mut self.writer, command).await?;
+                    }
+                    Some(_) => (),
+                    None => {
+                        streams_closed = true;
+                        self.streams.retire(&mut self.writer).await?;
+                    }
+                },
                 command = self.commands.recv(), if !queue_empty => match command {
                     Some(CommandToWorker { request_id, action, input, task_id, reply }) => {
                         if reply.is_closed() { continue; }
@@ -611,6 +701,8 @@ fn resolve(pending: &mut BTreeMap<u64, Pending>, frame: WorkerFrame) -> bool {
         WorkerFrame::Ready { .. }
         | WorkerFrame::StartupFailed { .. }
         | WorkerFrame::ShutdownFailed { .. }
+        | WorkerFrame::StreamEvent { .. }
+        | WorkerFrame::StreamClosed { .. }
         | WorkerFrame::TaskRequest { .. } => return false,
     };
     if pending

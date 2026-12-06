@@ -121,6 +121,8 @@ enum Plugin {
         #[arg(long)]
         id: String,
     },
+    #[command(hide = true)]
+    RemovalPreflight,
     Rollback {
         #[arg(long)]
         id: String,
@@ -255,6 +257,8 @@ async fn serve(
     logging: LogOptions,
     plugin_package_dir: Option<PathBuf>,
 ) -> Result<()> {
+    #[cfg(windows)]
+    protect_standard_handles()?;
     let _lease = admin::take_lease(state)?.context("this state directory is already in use")?;
     admin::forget_active(state)?;
     let log = Log::open(
@@ -307,7 +311,7 @@ async fn serve(
         boot_id: boot_id.clone(),
         agent_version: VERSION.into(),
         api_major: 1,
-        api_minor: 2,
+        api_minor: 3,
     };
     let build = store::sha256_file(&std::env::current_exe()?)?;
     let runtime = lifecycle::Runtime::open(state, log.clone()).await?;
@@ -385,6 +389,25 @@ async fn serve(
         .and(db)
         .and(forget.map_err(Into::into))?;
     log.info(format!("Agent stopped boot_id={boot_id}"));
+    Ok(())
+}
+
+#[cfg(windows)]
+fn protect_standard_handles() -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation},
+        System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+    };
+    // 安装器用标准输入持有启动保护；只取消继承，不释放本进程持有的保护。
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        let handle = unsafe { GetStdHandle(id) };
+        if !handle.is_null()
+            && handle != INVALID_HANDLE_VALUE
+            && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            return Err(std::io::Error::last_os_error()).context("无法清除后台标准句柄的继承标志");
+        }
+    }
     Ok(())
 }
 
@@ -482,6 +505,10 @@ async fn plugin(state: &Path, command: Plugin) -> Result<()> {
             };
             return print_json(json!({"plugins":status.plugins,"bootId":boot_id}));
         }
+        Plugin::RemovalPreflight => {
+            lifecycle::removal_preflight(&store).await?;
+            return print_json(json!({"removable":true}));
+        }
         Plugin::Snapshot { path } => {
             let snapshot: Snapshot = match owner {
                 admin::Owner::Online(active) => {
@@ -525,7 +552,7 @@ async fn plugin(state: &Path, command: Plugin) -> Result<()> {
         admin::Owner::Online(active) => {
             admin::send::<Status>(state, &active, admin::Request::Change { change }).await?
         }
-        admin::Owner::Offline { _lease } => lifecycle::offline_change(&store, change)?,
+        admin::Owner::Offline { _lease } => lifecycle::offline_change(&store, change).await?,
     };
     print_json(status)
 }

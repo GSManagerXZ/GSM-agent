@@ -1,5 +1,8 @@
 use super::*;
 use anyhow::bail;
+
+#[path = "linux/runner.rs"]
+mod runner;
 use std::{
     os::unix::{
         ffi::OsStrExt,
@@ -234,6 +237,9 @@ pub(super) fn prepare_root(service: &Service) -> Result<()> {
     verify_state(service, uid, gid)?;
     account_access(uid, gid, "-x", service.root())?;
     account_access(uid, gid, "-x", &service.management())?;
+    remember(service)?;
+    upgrade_agent_unit(service)?;
+    runner::ensure_registered(service)?;
     Ok(())
 }
 fn account_access(uid: u32, gid: u32, flag: &str, path: &Path) -> Result<()> {
@@ -302,6 +308,7 @@ pub(super) fn remember(service: &Service) -> Result<()> {
 }
 pub(super) fn forget(service: &Service) -> Result<()> {
     require_admin()?;
+    runner::unregister(service)?;
     if let Some(old) = anchor()? {
         ensure!(
             old.root() == service.root(),
@@ -343,16 +350,67 @@ fn quote_systemd(arg: &std::ffi::OsStr) -> String {
     out
 }
 fn unit(service: &Service) -> Result<String> {
+    render_agent_unit(service, true)
+}
+fn legacy_unit(service: &Service) -> Result<String> {
+    render_agent_unit(service, false)
+}
+fn render_agent_unit(service: &Service, terminal_activation: bool) -> Result<String> {
     let exe = std::ffi::OsString::from(format!(":{}", service.agent().display()));
     let mut command = quote_systemd(&exe);
     for arg in service.serve_arguments() {
         command.push(' ');
         command.push_str(&quote_systemd(&arg));
     }
+    let environment = if terminal_activation {
+        "Environment=GSM_TERMINAL_ACTIVATION=systemd\n"
+    } else {
+        ""
+    };
     Ok(format!(
-        "{MARKER}{}\n[Unit]\nDescription=GSManager Agent\nAfter=network.target\n\n[Service]\nType=exec\nUser={USER}\nGroup={USER}\nUMask=0077\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\nExecStart={command}\nKillMode=mixed\nTimeoutStartSec=30s\nTimeoutStopSec=30s\n\n[Install]\nWantedBy=multi-user.target\n",
+        "{MARKER}{}\n[Unit]\nDescription=GSManager Agent\nAfter=network.target\n\n[Service]\nType=exec\nUser={USER}\nGroup={USER}\nUMask=0077\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\n{environment}ExecStart={command}\nKillMode=mixed\nTimeoutStartSec=30s\nTimeoutStopSec=30s\n\n[Install]\nWantedBy=multi-user.target\n",
         serde_json::to_string(service)?
     ))
+}
+
+fn upgrade_agent_unit(service: &Service) -> Result<()> {
+    let path = Path::new(UNIT);
+    if !controlled_file(path)? {
+        return Ok(());
+    }
+    let previous = fs::read_to_string(path)?;
+    parse_unit_registration(&previous, service)?;
+    if previous == unit(service)? {
+        return Ok(());
+    }
+    let info = properties()?;
+    ensure!(
+        info.get("LoadState").is_some_and(|value| value == "loaded")
+            && info.get("FragmentPath").is_some_and(|value| value == UNIT)
+            && info.get("DropInPaths").is_none_or(String::is_empty)
+            && info
+                .get("NeedDaemonReload")
+                .is_some_and(|value| value == "no"),
+        "无法安全迁移旧 Agent 单元；systemd 加载状态与本机登记不匹配"
+    );
+    replace_unit(service)?;
+    if let Err(error) = systemctl(&["daemon-reload"]).and_then(|_| owned(service).map(|_| ())) {
+        replace_unit_content(&previous).context("迁移失败且恢复旧 Agent 单元内容失败")?;
+        systemctl(&["daemon-reload"]).context("迁移失败且旧 Agent 单元恢复后无法重新加载")?;
+        return Err(error).context("升级 Agent 单元运行方式标记失败；已恢复原单元");
+    }
+    Ok(())
+}
+
+fn replace_unit_content(content: &str) -> Result<()> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(Path::new(UNIT).parent().unwrap())?;
+    file.write_all(content.as_bytes())?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))?;
+    file.as_file().sync_all()?;
+    file.persist(UNIT)?;
+    Ok(())
 }
 
 fn unit_registration(old: Option<&Service>) -> Result<Option<Service>> {
@@ -374,7 +432,7 @@ fn parse_unit_registration(bytes: &str, old: &Service) -> Result<Service> {
     let record: Service = serde_json::from_str(line).context("systemd 服务登记损坏")?;
     let record = record.validated()?;
     ensure!(
-        old.root() == record.root() && bytes == unit(&record)?,
+        old.root() == record.root() && (bytes == unit(&record)? || bytes == legacy_unit(&record)?),
         "systemd 服务命令、账户或登记与安装器记录不符；拒绝接管"
     );
     Ok(record)
@@ -558,6 +616,8 @@ pub(super) fn register(service: &Service) -> Result<()> {
         anchor()?.is_some_and(|record| record.root() == service.root()),
         "不存在匹配的系统安装锚点"
     );
+    upgrade_agent_unit(service)?;
+    runner::ensure_registered(service)?;
     let registered = anchor()?;
     if let Some(existing) = unit_registration(registered.as_ref())? {
         ensure!(existing == *service, "systemd 服务磁盘登记已变化，拒绝覆盖");
@@ -628,7 +688,9 @@ pub(super) fn stop(service: &Service) -> Result<()> {
 }
 pub(super) fn unregister(service: &Service) -> Result<()> {
     require_admin()?;
-    if owned(service)?.is_none() {
+    let agent_owned = owned(service)?.is_some();
+    runner::unregister(service)?;
+    if !agent_owned {
         return if anchor()?.is_some() {
             remove_dangling_wants(service)
         } else {
@@ -784,7 +846,9 @@ mod tests {
             parse_unit_registration(&unit_text.replace(" \"--plaintext\"", ""), &https).is_err()
         );
         let restored = plain.with_network(plain.listen(), None, Transport::Https)?;
-        assert_eq!(unit(&restored)?, legacy);
+        assert_eq!(legacy_unit(&restored)?, legacy);
+        assert!(unit(&restored)?.contains("Environment=GSM_TERMINAL_ACTIVATION=systemd\n"));
+        assert!(unit(&restored)?.contains("KillMode=mixed\n"));
         Ok(())
     }
 

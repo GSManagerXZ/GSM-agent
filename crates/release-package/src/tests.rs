@@ -61,12 +61,23 @@ fn fixture(format: Format) -> Fixture {
 }
 
 fn bundle(path: &Path, format: Format, fixture: &Fixture) -> Result<()> {
+    bundle_with_manifest(
+        path,
+        format,
+        fixture,
+        serde_json::to_vec_pretty(&fixture.manifest)?,
+    )
+}
+
+fn bundle_with_manifest(
+    path: &Path,
+    format: Format,
+    fixture: &Fixture,
+    manifest: Vec<u8>,
+) -> Result<()> {
     let file = File::create(path)?;
     let mut entries = fixture.payload.clone();
-    entries.push((
-        MANIFEST.into(),
-        serde_json::to_vec_pretty(&fixture.manifest)?,
-    ));
+    entries.push((MANIFEST.into(), manifest));
     match format {
         Format::Zip => {
             let mut zip = zip::ZipWriter::new(file);
@@ -89,6 +100,216 @@ fn bundle(path: &Path, format: Format, fixture: &Fixture) -> Result<()> {
             tar.into_inner()?.finish()?;
         }
     }
+    Ok(())
+}
+
+fn test_signing_key() -> Result<(ring::pkcs8::Document, ReleasePublicKey)> {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let doc = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+        .map_err(|_| anyhow::anyhow!("无法生成测试私钥"))?;
+    let key = Ed25519KeyPair::from_pkcs8(doc.as_ref())
+        .map_err(|_| anyhow::anyhow!("无法读取测试私钥"))?;
+    Ok((doc, key.public_key().as_ref().try_into()?))
+}
+
+#[test]
+fn unsigned_snapshot_validates_every_payload_without_reopening_the_source() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("unsigned.bundle");
+    for format in [Format::Zip, Format::TarGz] {
+        let mut data = fixture(format);
+        bundle(&path, format, &data)?;
+        let valid = Package::open_pinned_for(&path, format.os(), ARCH)?;
+        data.payload[3].1 = b"invalid worker bytes".to_vec();
+        bundle(&path, format, &data)?;
+        let broken = Package::open_pinned_for(&path, format.os(), ARCH)?;
+        valid.verify_payloads()?;
+        assert!(broken.verify_payloads().is_err());
+        assert_eq!(fs::read(valid.stage(&["gsm-agent"])?.path().join(&data.agent_entry))?, AGENT);
+    }
+    Ok(())
+}
+
+#[test]
+fn verified_package_stages_from_the_same_private_snapshot() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (key, public) = test_signing_key()?;
+    let (_, other) = test_signing_key()?;
+    let path = temp.path().join("signed.bundle");
+    for (format, version) in [(Format::Zip, 1), (Format::TarGz, 2)] {
+        let mut data = fixture(format);
+        data.manifest["formatVersion"] = json!(version);
+        bundle(&path, format, &data)?;
+        assert!(Package::open(&path).is_ok());
+        assert!(
+            Package::open_verified(&path, &[public])
+                .unwrap_err()
+                .to_string()
+                .contains("缺少")
+        );
+        let manifest = serde_json::to_vec_pretty(&data.manifest)?;
+        let envelope = sign_release_manifest(&manifest, key.as_ref())?;
+        data.payload.push((RELEASE_SIGNATURE_PATH.into(), envelope));
+        bundle_with_manifest(&path, format, &data, manifest)?;
+        Package::open_for(&path, format.os(), ARCH)?.stage(&["gsm-agent"])?;
+        assert!(Package::open_verified_for(&path, format.os(), "wrong-arch", &[public]).is_err());
+        let verified = Package::open_verified_for(&path, format.os(), ARCH, &[other, public])?;
+        assert_eq!(verified.key_id(), release_key_id(&public));
+        assert_eq!(verified.fingerprint(), sha(&fs::read(&path)?));
+        assert_eq!(verified.manifest().format_version, version);
+
+        // 删除来源，替换为可读但内容不同的未签名文件；认证对象不能再读该路径。
+        fs::remove_file(&path)?;
+        let replacement = fixture(format);
+        bundle(&path, format, &replacement)?;
+        assert!(Package::open_verified(&path, &[public]).is_err());
+        assert_eq!(
+            verified.plugin_manifest("demo.sample")?.plugin_id,
+            "demo.sample"
+        );
+        let staged = verified.stage_plugin_for("demo.sample", format.os(), ARCH)?;
+        assert_eq!(fs::read(staged.path().join(&data.plugin_entry))?, WORKER);
+        assert!(!staged.path().join(RELEASE_SIGNATURE_PATH).exists());
+        assert_eq!(
+            fs::read(
+                verified
+                    .stage(&["gsm-agent"])?
+                    .path()
+                    .join(&data.agent_entry)
+            )?,
+            AGENT
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn signature_rejects_wrong_keys_forgery_and_manifest_changes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("bundle");
+    let format = Format::Zip;
+    let (key, public) = test_signing_key()?;
+    let (wrong_key, wrong_public) = test_signing_key()?;
+    let mut data = fixture(format);
+    let manifest = serde_json::to_vec_pretty(&data.manifest)?;
+    let envelope = sign_release_manifest(&manifest, key.as_ref())?;
+    assert!(sign_release_manifest(&manifest, b"not a private key").is_err());
+    data.payload
+        .push((RELEASE_SIGNATURE_PATH.into(), envelope.clone()));
+    bundle(&path, format, &data)?;
+    assert!(Package::open_verified(&path, &[]).is_err());
+    assert!(
+        Package::open_verified(&path, &[wrong_public])
+            .unwrap_err()
+            .to_string()
+            .contains("受信")
+    );
+
+    // 不重序列化验证：JSON 语义相同，原字节不同也必须拒绝。
+    let mut changed = manifest.clone();
+    changed.push(b'\n');
+    bundle_with_manifest(&path, format, &data, changed)?;
+    assert!(
+        Package::open_verified(&path, &[public])
+            .unwrap_err()
+            .to_string()
+            .contains("验证失败")
+    );
+
+    let mut forgery: Value =
+        serde_json::from_slice(&sign_release_manifest(&manifest, wrong_key.as_ref())?)?;
+    forgery["keyId"] = json!(release_key_id(&public));
+    data.payload.last_mut().unwrap().1 = serde_json::to_vec(&forgery)?;
+    bundle(&path, format, &data)?;
+    assert!(
+        Package::open_verified(&path, &[public])
+            .unwrap_err()
+            .to_string()
+            .contains("验证失败")
+    );
+    let mut injected: Value = serde_json::from_slice(&envelope)?;
+    injected["publicKey"] = json!(vec![0u8; 32]);
+    data.payload.last_mut().unwrap().1 = serde_json::to_vec(&injected)?;
+    bundle(&path, format, &data)?;
+    assert!(
+        Package::open_verified(&path, &[public])
+            .unwrap_err()
+            .to_string()
+            .contains("JSON")
+    );
+    Ok(())
+}
+
+#[test]
+fn signed_manifest_does_not_bypass_payload_hashes_or_reserved_entry_rules() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("bundle");
+    let (key, public) = test_signing_key()?;
+    for format in [Format::Zip, Format::TarGz] {
+        let mut data = fixture(format);
+        let manifest = serde_json::to_vec_pretty(&data.manifest)?;
+        let envelope = sign_release_manifest(&manifest, key.as_ref())?;
+        data.payload
+            .push((RELEASE_SIGNATURE_PATH.into(), envelope.clone()));
+        let worker = data
+            .payload
+            .iter_mut()
+            .find(|(name, _)| name == &data.plugin_entry)
+            .unwrap();
+        worker.1[0] ^= 1;
+        bundle(&path, format, &data)?;
+        let verified = Package::open_verified(&path, &[public])?;
+        let Err(error) = verified.stage(&["demo.sample"]) else {
+            panic!("已验签的清单不应放行被篡改的 Worker")
+        };
+        assert!(format!("{error:#}").contains("SHA-256"));
+
+        data.payload.last_mut().unwrap().1 = vec![b' '; signature::MAX_SIGNATURE_JSON as usize + 1];
+        bundle(&path, format, &data)?;
+        assert!(
+            Package::open_verified(&path, &[public])
+                .unwrap_err()
+                .to_string()
+                .contains("大小")
+        );
+        for name in [
+            "Release-signature.json",
+            "release-signature.json/other",
+            "meta/release-signature.json",
+        ] {
+            *data.payload.last_mut().unwrap() = (name.into(), envelope.clone());
+            bundle(&path, format, &data)?;
+            assert!(Package::open_verified(&path, &[public]).is_err());
+        }
+        *data.payload.last_mut().unwrap() = (RELEASE_SIGNATURE_PATH.into(), envelope.clone());
+        data.manifest["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path": RELEASE_SIGNATURE_PATH, "sha256": sha(&envelope)}));
+        data.payload.last_mut().unwrap().1 =
+            sign_release_manifest(&serde_json::to_vec_pretty(&data.manifest)?, key.as_ref())?;
+        bundle(&path, format, &data)?;
+        assert!(
+            Package::open_verified(&path, &[public])
+                .unwrap_err()
+                .to_string()
+                .contains("重复声明")
+        );
+        if format == Format::TarGz {
+            data.payload.push((RELEASE_SIGNATURE_PATH.into(), envelope));
+            bundle(&path, format, &data)?;
+            assert!(
+                Package::open_verified(&path, &[public])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("重复条目")
+            );
+        }
+    }
+    let mut catalog = Catalog::default();
+    assert!(catalog.add(RELEASE_SIGNATURE_PATH, true, 0).is_err());
+    catalog.add(RELEASE_SIGNATURE_PATH, false, 100)?;
+    assert!(catalog.add(RELEASE_SIGNATURE_PATH, false, 100).is_err());
     Ok(())
 }
 
@@ -435,7 +656,7 @@ fn tar_allows_regular_entries_but_rejects_link_types() -> Result<()> {
         tar.append_data(&mut header, "entry", io::empty())?;
         tar.into_inner()?.finish()?;
         assert_eq!(
-            walk(File::open(&path)?, Format::TarGz, |_, _, _| Ok(())).is_ok(),
+            walk(&mut File::open(&path)?, Format::TarGz, |_, _, _| Ok(())).is_ok(),
             kind.is_file()
         );
     }

@@ -22,6 +22,31 @@ pub(super) struct InfoReply {
     pub(super) os_type: String,
     #[serde(rename = "ServerVersion")]
     pub(super) server_version: String,
+    #[serde(flatten)]
+    pub(super) resource_capabilities: ResourceCapabilities,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub(crate) struct ResourceCapabilities {
+    #[serde(rename = "CpuCfsPeriod", default)]
+    pub(crate) cpu_period: bool,
+    #[serde(rename = "CpuCfsQuota", default)]
+    pub(crate) cpu_quota: bool,
+    #[serde(rename = "MemoryLimit", default)]
+    pub(crate) memory_limit: bool,
+    #[serde(rename = "PidsLimit", default)]
+    pub(crate) pids_limit: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct HostLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) nano_cpus: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) memory: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pids_limit: Option<i64>,
 }
 
 fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -50,8 +75,16 @@ pub(super) struct ContainerListEntry {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-pub(super) struct Created {
-    pub(super) id: String,
+pub(crate) struct Created {
+    pub(crate) id: String,
+    #[serde(default, deserialize_with = "present_warnings")]
+    pub(crate) warnings: Option<Vec<String>>,
+}
+
+fn present_warnings<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    null_to_default(de).map(Some)
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +96,7 @@ pub(crate) struct ContainerInspect {
     pub(crate) open_stdin: bool,
     pub(crate) stdin_once: bool,
     pub(crate) auto_remove: bool,
+    pub(crate) limits: HostLimits,
     pub(crate) state: ContainerState,
 }
 
@@ -106,6 +140,8 @@ struct InspectConfig {
 #[serde(rename_all = "PascalCase")]
 struct InspectHostConfig {
     auto_remove: bool,
+    #[serde(flatten)]
+    limits: HostLimits,
 }
 
 impl From<InspectReply> for ContainerInspect {
@@ -118,6 +154,7 @@ impl From<InspectReply> for ContainerInspect {
             open_stdin: wire.config.open_stdin,
             stdin_once: wire.config.stdin_once,
             auto_remove: wire.host_config.auto_remove,
+            limits: wire.host_config.limits,
             state: wire.state,
         }
     }
@@ -135,6 +172,7 @@ pub(crate) struct CreateConfig {
 pub(crate) struct CreateHostConfig {
     pub(crate) port_bindings: BTreeMap<String, Vec<PortBinding>>,
     pub(crate) mounts: Vec<BindMount>,
+    pub(crate) limits: HostLimits,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -174,6 +212,8 @@ struct HostConfig<'a> {
     auto_remove: bool,
     port_bindings: &'a BTreeMap<String, Vec<PortBinding>>,
     mounts: Vec<Mount<'a>>,
+    #[serde(flatten)]
+    limits: HostLimits,
 }
 
 #[derive(Serialize)]
@@ -215,6 +255,7 @@ impl<'a> From<&'a CreateConfig> for CreateRequest<'a> {
                         read_only: mount.read_only,
                     })
                     .collect(),
+                limits: config.host_config.limits,
             },
         }
     }

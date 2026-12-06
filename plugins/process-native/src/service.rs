@@ -7,6 +7,7 @@ use crate::{
     wire::{Answer, Command, Fault},
 };
 use anyhow::Result;
+use gsm_plugin_sdk::resource::{RESOURCE_GET_ACTION, ResourceQuery};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -35,10 +36,12 @@ pub struct Service {
     logs: RunLogs,
     policy: Mutex<PathBuf>,
     terminals: Terminals,
+    resources: platform::Resources,
+    resource_environment: bool,
 }
 
 impl Service {
-    pub fn open(path: &Path, owner: Uuid) -> Result<Self> {
+    pub fn open(path: &Path, owner: Uuid, delegated: bool) -> Result<Self> {
         let directory = store::directory(path);
         crate::activation::private_directory(&directory)?;
         let mut data = store::read_data(path)?;
@@ -74,10 +77,16 @@ impl Service {
             logs,
             policy: Mutex::new(policy),
             terminals: Terminals::default(),
+            resources: platform::Resources::new(path, delegated),
+            resource_environment: delegated,
         })
     }
 
-    pub fn dispatch(self: &Arc<Self>, command: Command) -> Answer {
+    pub fn resource_environment(&self) -> bool {
+        self.resource_environment
+    }
+
+    pub fn dispatch(self: &Arc<Self>, command: Command, peer_resources: bool) -> Answer {
         match command {
             Command::Check | Command::Retire => {
                 let mut inner = self.inner.lock().unwrap();
@@ -120,15 +129,23 @@ impl Service {
                 value(self.logs.apply(config).map_err(Fault::internal)?)
             }
             Command::Terminal { operation } => self.terminals.dispatch(operation),
+            Command::ResourceSample { query } if peer_resources => self.resource_sample(query),
+            Command::ResourceSample { .. } => Err(Fault::unavailable("请求方未协商当前资源协议")),
             Command::Invoke {
                 action,
                 input,
                 task_id,
-            } => self.invoke(&action, input, task_id),
+            } => self.invoke(&action, input, task_id, peer_resources),
         }
     }
 
-    fn invoke(self: &Arc<Self>, action: &str, input: Value, task_id: Option<String>) -> Answer {
+    fn invoke(
+        self: &Arc<Self>,
+        action: &str,
+        input: Value,
+        task_id: Option<String>,
+        peer_resources: bool,
+    ) -> Answer {
         match action {
             "instance.list" | "instance.get" | "instance.operation" => {
                 read_action(&self.inner.lock().unwrap().data, action, input)
@@ -171,7 +188,9 @@ impl Service {
                     ),
                 }
             }
-            "instance.save" => self.save(parse(input)?),
+            RESOURCE_GET_ACTION if peer_resources => self.resource_sample(parse(input)?),
+            RESOURCE_GET_ACTION => Err(Fault::unavailable("请求方未协商当前资源协议")),
+            "instance.save" => self.save(parse(input)?, peer_resources),
             "instance.delete" => self.delete(parse::<InstanceInput>(input)?.instance_id),
             "instance.start" | "instance.stop" | "instance.restart" => {
                 let key = task_id
@@ -188,6 +207,32 @@ impl Service {
         }
     }
 
+    fn resource_sample(&self, query: ResourceQuery) -> Answer {
+        let (id, run_id) = crate::resource::target(&query)?;
+        let process =
+            {
+                let inner = self.inner.lock().unwrap();
+                let run = find(&inner.data, id)?
+                    .run
+                    .as_ref()
+                    .filter(|run| run.run_id == run_id && run.state.busy())
+                    .ok_or_else(|| Fault::missing("指定运行代次已结束或不存在"))?;
+                if run.mode != model::Mode::Native {
+                    return Err(Fault::unavailable("PTY 不提供普通进程资源统计"));
+                }
+                inner.active.get(&id).cloned().ok_or_else(|| {
+                    Fault::unavailable("原生 Runner 没有该运行代次的已核验进程句柄")
+                })?
+            };
+        // 只持有已锁定代次的进程对象；不按实例 ID 重查，不读取下一代次。
+        let mut process = process.lock().map_err(Fault::internal)?;
+        let sample = process
+            .sample()
+            .map_err(|error| Fault::unavailable(format!("资源统计不可用：{error:#}")))?
+            .ok_or_else(|| Fault::missing("指定运行代次已结束"))?;
+        value(sample)
+    }
+
     fn commit(&self, inner: &mut Inner, update: impl FnOnce(&mut Data)) -> Result<(), Fault> {
         let mut next = inner.data.clone();
         update(&mut next);
@@ -196,8 +241,9 @@ impl Service {
         Ok(())
     }
 
-    fn save(&self, input: Save) -> Answer {
+    fn save(&self, input: Save, peer_resources: bool) -> Answer {
         input.config.validate_dimensions().map_err(Fault::invalid)?;
+        input.config.validate_limits().map_err(Fault::invalid)?;
         if input.name.trim().is_empty()
             || input.config.program.trim().is_empty()
             || input.config.program.contains('\0')
@@ -224,6 +270,18 @@ impl Service {
                 run: None,
             }
         };
+        if !peer_resources
+            && (!input.config.limits.is_empty() || !instance.config.limits.is_empty())
+        {
+            return Err(Fault::unavailable(
+                "请求方未协商当前资源协议，不能写入或清除已配置限额",
+            ));
+        }
+        if !input.config.limits.is_empty() {
+            self.resources
+                .verify_limits(&input.config.limits)
+                .map_err(limit_unavailable)?;
+        }
         instance.name = input.name;
         instance.config = input.config;
         instance.revision = instance
@@ -293,6 +351,15 @@ impl Service {
                 ));
             }
             let config = instance.config.clone();
+            if kind != Lifecycle::Stop {
+                config.validate_limits().map_err(Fault::invalid)?;
+                if kind == Lifecycle::Restart && !config.limits.is_empty() {
+                    // 限额不可用时保留原运行；实际新运行仍在 exec 前再次设置核验。
+                    self.resources
+                        .verify_limits(&config.limits)
+                        .map_err(limit_unavailable)?;
+                }
+            }
             self.commit(&mut inner, |data| {
                 data.operations.insert(
                     key.clone(),
@@ -335,7 +402,7 @@ impl Service {
         if config.mode == model::Mode::Pty {
             return self.start_pty(id, config, run);
         }
-        let spawned = match platform::spawn(&config, &self.path) {
+        let spawned = match platform::spawn(&config, &self.path, &self.resources, run.run_id) {
             Ok(spawned) => spawned,
             Err(error) => {
                 let detail = format!("启动原生程序失败：{error:#}");
@@ -629,6 +696,10 @@ impl Service {
     }
 }
 
+fn limit_unavailable(error: anyhow::Error) -> Fault {
+    Fault::unavailable(format!("无法应用限额：{error:#}"))
+}
+
 fn writable(inner: &Inner) -> Result<(), Fault> {
     if inner.retiring {
         return Err(Fault::unavailable("Runner 正在退役"));
@@ -727,15 +798,19 @@ mod tests {
             args: vec!["a & b".into()],
             cwd: None,
             record_logs: false,
+            limits: Default::default(),
             cols: None,
             rows: None,
         };
         let saved = service
-            .save(Save {
-                instance_id: None,
-                name: "test".into(),
-                config: config.clone(),
-            })
+            .save(
+                Save {
+                    instance_id: None,
+                    name: "test".into(),
+                    config: config.clone(),
+                },
+                true,
+            )
             .unwrap();
         (
             Uuid::parse_str(saved["instanceId"].as_str().unwrap()).unwrap(),
@@ -744,9 +819,60 @@ mod tests {
     }
 
     #[test]
+    fn legacy_worker_cannot_clear_limits_and_wrong_generation_cannot_sample() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Arc::new(Service::open(root.path(), Uuid::new_v4(), false).unwrap());
+        let (id, config) = sample(&service);
+        let run = Run::starting(&config);
+        service
+            .commit(&mut service.inner.lock().unwrap(), |data| {
+                data.update_run(id, run.clone());
+                data.instances
+                    .get_mut(&id)
+                    .unwrap()
+                    .config
+                    .limits
+                    .task_limit = Some(2);
+            })
+            .unwrap();
+        assert!(matches!(
+            service
+                .save(
+                    Save {
+                        instance_id: Some(id),
+                        name: "legacy".into(),
+                        config: config.clone()
+                    },
+                    false
+                )
+                .unwrap_err()
+                .code,
+            CallCode::Unavailable
+        ));
+        let query = |run_id: Uuid| ResourceQuery {
+            instance_id: id.to_string(),
+            run_id: run_id.to_string(),
+        };
+        assert!(matches!(
+            service
+                .resource_sample(query(Uuid::new_v4()))
+                .unwrap_err()
+                .code,
+            CallCode::NotFound
+        ));
+        assert!(matches!(
+            service.resource_sample(query(run.run_id)).unwrap_err().code,
+            CallCode::Unavailable
+        ));
+        let durable = store::read_data(root.path()).unwrap();
+        assert_eq!(durable.instances[&id].config.limits.task_limit, Some(2));
+        assert_eq!(durable.instances[&id].name, "test");
+    }
+
+    #[test]
     fn wrong_generation_does_not_change_persistent_run_or_record_a_signal() {
         let root = tempfile::tempdir().unwrap();
-        let service = Arc::new(Service::open(root.path(), Uuid::new_v4()).unwrap());
+        let service = Arc::new(Service::open(root.path(), Uuid::new_v4(), false).unwrap());
         let (id, config) = sample(&service);
         let mut run = Run::starting(&config);
         run.state = State::Exited;
@@ -801,7 +927,7 @@ mod tests {
     #[test]
     fn offline_fallback_keeps_run_identity_but_does_not_report_it_running() {
         let root = tempfile::tempdir().unwrap();
-        let service = Service::open(root.path(), Uuid::new_v4()).unwrap();
+        let service = Service::open(root.path(), Uuid::new_v4(), false).unwrap();
         let (id, config) = sample(&service);
         let mut run = Run::starting(&config);
         run.state = State::Running;

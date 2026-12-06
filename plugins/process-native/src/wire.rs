@@ -11,7 +11,20 @@ pub struct Hello {
     pub owner_id: Uuid,
     #[serde(default)]
     pub terminal_attach: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resource_protocol: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub resource_environment: bool,
 }
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+pub const RESOURCE_PROTOCOL: u32 = 1;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +51,9 @@ pub enum Command {
     },
     Terminal {
         operation: crate::terminal::Operation,
+    },
+    ResourceSample {
+        query: gsm_plugin_sdk::resource::ResourceQuery,
     },
     Check,
     Retire,
@@ -88,6 +104,22 @@ impl Fault {
             code: CallCode::OutcomeUnknown,
             message: msg.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_hello_stays_compatible_and_does_not_claim_resources() {
+        let legacy = json!({"protocol":1,"nodeId":Uuid::new_v4(),"ownerId":Uuid::new_v4(),"terminalAttach":true});
+        let mut hello: Hello = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(hello.resource_protocol, 0);
+        assert_eq!(serde_json::to_value(&hello).unwrap(), legacy);
+        hello.resource_protocol = RESOURCE_PROTOCOL;
+        assert_eq!(serde_json::to_value(hello).unwrap()["resourceProtocol"], 1);
     }
 }
 

@@ -5,7 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use http::{HeaderValue, Method, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use std::sync::Arc;
 use tonic::{Code, Status};
 
@@ -57,6 +57,14 @@ pub(crate) fn grant_reply(
     endpoint: &str,
     grant: TransferGrant,
 ) -> Result<proto::TransferAccess, Status> {
+    grant_reply_at(endpoint, ROUTE_PREFIX, grant)
+}
+
+pub(crate) fn grant_reply_at(
+    endpoint: &str,
+    prefix: &'static str,
+    grant: TransferGrant,
+) -> Result<proto::TransferAccess, Status> {
     let uri = access::endpoint_uri(endpoint)
         .ok_or_else(|| Status::unavailable("节点未配置可发布的 HTTP(S) 端点"))?;
     if !valid_key(&grant.id) || !valid_key(&grant.ticket) || grant.expires_at_unix_seconds <= 0 {
@@ -64,7 +72,7 @@ pub(crate) fn grant_reply(
     }
     let authority = uri.authority().expect("validated HTTPS authority");
     let url = format!(
-        "{}://{authority}{ROUTE_PREFIX}/{}/{}",
+        "{}://{authority}{prefix}/{}/{}",
         uri.scheme_str().expect("validated HTTP scheme"),
         grant.id,
         grant.ticket
@@ -151,12 +159,9 @@ async fn dispatch<B: Backend>(
             }
         }
         Method::PUT => {
-            let length = match request.headers().get(header::CONTENT_LENGTH) {
-                Some(header) => match header.to_str().ok().and_then(|value| value.parse().ok()) {
-                    Some(length) => Some(length),
-                    None => return StatusCode::BAD_REQUEST.into_response(),
-                },
-                None => None,
+            let length = match body_length(request.headers()) {
+                Ok(length) => length,
+                Err(status) => return status.into_response(),
             };
             match provider
                 .upload(id, ticket, length, request.into_body())
@@ -170,7 +175,26 @@ async fn dispatch<B: Backend>(
     }
 }
 
-fn error_response(error: Status) -> Response {
+pub(crate) fn body_length(headers: &HeaderMap) -> Result<Option<u64>, StatusCode> {
+    let all = headers.get_all(header::CONTENT_LENGTH);
+    let mut values = all.iter();
+    let length = values
+        .next()
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .ok_or(StatusCode::BAD_REQUEST)
+        })
+        .transpose()?;
+    if values.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(length)
+}
+
+pub(crate) fn error_response(error: Status) -> Response {
     let code = match error.code() {
         Code::InvalidArgument => StatusCode::BAD_REQUEST,
         Code::NotFound | Code::PermissionDenied | Code::Unauthenticated => StatusCode::NOT_FOUND,
@@ -184,7 +208,7 @@ fn error_response(error: Status) -> Response {
     (code, "文件传输未完成，请从节点管理界面查询实际状态").into_response()
 }
 
-fn valid_key(value: &str) -> bool {
+pub(crate) fn valid_key(value: &str) -> bool {
     value.len() == 32
         && value
             .bytes()

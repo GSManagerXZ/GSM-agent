@@ -39,15 +39,18 @@ impl Build {
 
     fn go(&self) -> Command {
         let mut command = Command::new("go");
-        command.current_dir(&self.module).envs([
-            ("GOOS", self.os.as_str()),
-            ("GOARCH", self.arch),
-            ("GOAMD64", "v1"),
-            ("CGO_ENABLED", "0"),
-            ("GOTOOLCHAIN", "local"),
-            ("GOWORK", "off"),
-            ("GOFLAGS", ""),
-        ]);
+        command
+            .current_dir(&self.module)
+            .env_remove(super::SIGNING_KEY_ENV)
+            .envs([
+                ("GOOS", self.os.as_str()),
+                ("GOARCH", self.arch),
+                ("GOAMD64", "v1"),
+                ("CGO_ENABLED", "0"),
+                ("GOTOOLCHAIN", "local"),
+                ("GOWORK", "off"),
+                ("GOFLAGS", ""),
+            ]);
         command
     }
 

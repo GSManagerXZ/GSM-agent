@@ -16,6 +16,7 @@ const INPUT_CAPACITY: usize = 16;
 pub enum StreamMethod {
     TerminalAttach,
     FileTransfer,
+    ResourceWatch,
 }
 
 impl StreamMethod {
@@ -23,6 +24,7 @@ impl StreamMethod {
         match self {
             Self::TerminalAttach => "/gsm.agent.v1.TerminalService/Attach",
             Self::FileTransfer => crate::file_transfer::METHOD,
+            Self::ResourceWatch => crate::resource::RESOURCE_WATCH_METHOD,
         }
     }
 }

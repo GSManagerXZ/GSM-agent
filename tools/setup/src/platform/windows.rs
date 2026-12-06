@@ -365,6 +365,20 @@ fn create_dir(path: &Path) -> Result<()> {
     }
     verify_dir(path)
 }
+pub(super) fn updater_directory(path: &Path, create: bool) -> Result<bool> {
+    if create {
+        create_dir(path)?;
+    } else if !exists(path, true)? {
+        return Ok(false);
+    }
+    verify_dir(path)?;
+    Ok(true)
+}
+
+pub(super) fn updater_file(path: &Path) -> Result<bool> {
+    controlled_file(path)
+}
+
 fn controlled_file(path: &Path) -> Result<bool> {
     verify_dir(path.parent().context("文件没有父级")?)?;
     if !exists(path, false)? {

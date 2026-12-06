@@ -1,5 +1,6 @@
 use gsm_release_package as archive;
 mod install;
+mod package_updater;
 mod platform;
 mod state;
 mod transport;
@@ -60,6 +61,20 @@ fn run() -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(OsStr::new(archive::maintenance::UPDATER_COMMAND)) {
+        return match if args.next().is_none() {
+            package_updater::run()
+        } else {
+            Err(anyhow::anyhow!("更新执行器不接受其他参数"))
+        } {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("更新执行未完成：{error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

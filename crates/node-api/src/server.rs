@@ -11,15 +11,17 @@ use tokio_stream::{Stream, wrappers::TcpListenerStream};
 use tonic::{Request, Response, Status, service::Routes, transport::Server};
 
 use crate::{
-    FileTransfer, Identity, file_transfer,
+    FileTransfer, Identity, PackageMaintenance, file_transfer, package,
     proto::{
         self,
         file_transfer_service_server::{FileTransferService, FileTransferServiceServer},
         node_service_server::{NodeService, NodeServiceServer},
+        package_service_server::{PackageService, PackageServiceServer},
         plugin_management_service_server::{
             PluginManagementService, PluginManagementServiceServer,
         },
         plugin_service_server::{PluginService, PluginServiceServer},
+        resource_service_server::{ResourceService, ResourceServiceServer},
         task_service_server::{TaskService, TaskServiceServer},
         terminal_service_server::{TerminalService, TerminalServiceServer},
     },
@@ -43,6 +45,14 @@ pub trait Backend: Send + Sync + 'static {
         None
     }
 
+    fn resources(&self) -> Option<&dyn Resources> {
+        None
+    }
+
+    fn package_maintenance(&self) -> Option<&dyn PackageMaintenance> {
+        None
+    }
+
     fn file_transfer(&self) -> Option<&dyn FileTransfer> {
         None
     }
@@ -56,6 +66,14 @@ pub trait Terminal: Send + Sync {
         &self,
         requests: tonic::Streaming<proto::TerminalRequest>,
     ) -> Result<TerminalEvents, Status>;
+}
+
+pub type ResourceEvents =
+    Pin<Box<dyn Stream<Item = Result<proto::ResourceReading, Status>> + Send>>;
+
+#[tonic::async_trait]
+pub trait Resources: Send + Sync {
+    async fn watch(&self, request: proto::ResourceWatchRequest) -> Result<ResourceEvents, Status>;
 }
 
 #[tonic::async_trait]
@@ -107,7 +125,7 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServeError> {
     let mut tls = identity.server_config().map_err(|_| ServeError::Tls)?;
-    let mixed = backend.file_transfer().is_some();
+    let mixed = backend.file_transfer().is_some() || backend.package_maintenance().is_some();
     let routes = management_routes(backend, identity.token_hash(), mixed);
     drop(identity);
     let mut server = Server::builder().accept_http1(mixed);
@@ -186,17 +204,45 @@ fn management_routes(backend: impl Backend, token_hash: [u8; 32], mixed: bool) -
     } else {
         routes
     };
+    let routes = if backend.resources().is_some() {
+        routes.add_service(ResourceServiceServer::with_interceptor(
+            Rpc(Arc::clone(&backend)),
+            authenticate,
+        ))
+    } else {
+        routes
+    };
     if !mixed {
         return routes;
     }
-    let routes = routes.add_service(FileTransferServiceServer::with_interceptor(
-        Rpc(Arc::clone(&backend)),
-        authenticate,
-    ));
-    let router = routes
+    let files = backend.file_transfer().is_some();
+    let packages = backend.package_maintenance().is_some();
+    let routes = if files {
+        routes.add_service(FileTransferServiceServer::with_interceptor(
+            Rpc(Arc::clone(&backend)),
+            authenticate,
+        ))
+    } else {
+        routes
+    };
+    let routes = if packages {
+        routes.add_service(PackageServiceServer::with_interceptor(
+            Rpc(Arc::clone(&backend)),
+            authenticate,
+        ))
+    } else {
+        routes
+    };
+    let mut router = routes
         .into_axum_router()
         .route_layer(axum::middleware::from_fn(require_h2));
-    file_transfer::routes(router, backend).into()
+    if files {
+        router = file_transfer::routes(router, Arc::clone(&backend));
+    }
+    if packages {
+        router = package::routes(router, backend);
+    }
+    router.into()
 }
 
 async fn require_h2(
@@ -251,6 +297,78 @@ impl<B: Backend> TerminalService for Rpc<B> {
             .attach(request.into_inner())
             .await
             .map(Response::new)
+    }
+}
+
+#[tonic::async_trait]
+impl<B: Backend> ResourceService for Rpc<B> {
+    type WatchStream = ResourceEvents;
+
+    async fn watch(
+        &self,
+        request: Request<proto::ResourceWatchRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        self.0
+            .resources()
+            .ok_or_else(|| Status::unimplemented("节点未提供资源订阅"))?
+            .watch(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+}
+
+#[tonic::async_trait]
+impl<B: Backend> PackageService for Rpc<B> {
+    async fn get_policy(&self, _: Request<()>) -> Result<Response<proto::PackagePolicy>, Status> {
+        Ok(Response::new(self.packages()?.policy()))
+    }
+
+    async fn begin_upload(
+        &self,
+        request: Request<proto::BeginPackageUploadRequest>,
+    ) -> Result<Response<proto::TransferAccess>, Status> {
+        let provider = self.packages()?;
+        let grant = provider.begin_upload(request.into_inner()).await?;
+        file_transfer::grant_reply_at(provider.endpoint(), package::ROUTE_PREFIX, grant)
+            .map(Response::new)
+    }
+
+    async fn get_upload(
+        &self,
+        request: Request<proto::TransferQuery>,
+    ) -> Result<Response<proto::PackageUpload>, Status> {
+        self.packages()?
+            .get_upload(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn prepare(
+        &self,
+        request: Request<proto::PreparePackageRequest>,
+    ) -> Result<Response<proto::TaskStatus>, Status> {
+        self.packages()?
+            .prepare(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn apply(
+        &self,
+        request: Request<proto::ApplyPackageRequest>,
+    ) -> Result<Response<proto::TaskStatus>, Status> {
+        self.packages()?
+            .apply(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+}
+
+impl<B: Backend> Rpc<B> {
+    fn packages(&self) -> Result<&dyn PackageMaintenance, Status> {
+        self.0
+            .package_maintenance()
+            .ok_or_else(|| Status::unimplemented("节点未提供包维护"))
     }
 }
 

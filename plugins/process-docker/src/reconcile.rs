@@ -2,13 +2,15 @@ use crate::{
     PLUGIN_ID,
     engine::{
         BindMount, ContainerInspect, CreateConfig, CreateHostConfig, Engine, EngineError,
-        PortBinding,
+        EngineInfo, HostLimits, PortBinding,
     },
+    limits::check_create_warnings,
     model::*,
     store::{Guard, Store},
 };
 use chrono::{DateTime, SecondsFormat};
-use gsm_plugin_sdk::{TaskClient, TaskSnapshot, TaskState};
+use gsm_plugin_sdk::{TaskClient, TaskSnapshot, TaskState, resource::ResourceLimits};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -27,8 +29,20 @@ const STOP_SECS: u32 = 10;
 pub struct Service {
     pub(crate) store: Store,
     pub(crate) node: Uuid,
-    socket: PathBuf,
+    pub(crate) socket: PathBuf,
+    pub(crate) resource_permits: tokio::sync::Semaphore,
 }
+
+// 仅在读取到当前容器时返回，不写入持久记录，也不从保存配置推断。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstanceView {
+    #[serde(flatten)]
+    instance: Instance,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    running_limits: Option<ResourceLimits>,
+}
+
 pub struct TerminalTarget {
     pub engine: Engine,
     pub container_id: String,
@@ -46,6 +60,7 @@ impl Service {
             store,
             node,
             socket: settings.socket_path.clone(),
+            resource_permits: tokio::sync::Semaphore::new(crate::resources::MAX_SAMPLERS),
         })
     }
     pub async fn startup(&self) -> Result<(), Fault> {
@@ -77,13 +92,16 @@ impl Service {
         Engine::new(&binding.socket_path).map_err(unavailable)
     }
     pub(crate) async fn verify_engine(engine: &Engine, data: &Data) -> Result<String, Fault> {
+        Ok(Self::probe_engine(engine, data).await?.id)
+    }
+    async fn probe_engine(engine: &Engine, data: &Data) -> Result<EngineInfo, Fault> {
         let info = engine.probe().await.map_err(unavailable)?;
         if info.id.is_empty() || data.engine.as_ref().is_some_and(|e| e.id != info.id) {
             return Err(Fault::unavailable(
                 "当前 socket 不是先前绑定的 Docker Engine",
             ));
         }
-        Ok(info.id)
+        Ok(info)
     }
     async fn engine(&self, data: &Data) -> Result<(Engine, String), Fault> {
         if data
@@ -113,6 +131,7 @@ impl Service {
     }
     pub fn save(&self, input: Save) -> Result<Value, Fault> {
         input.config.validate()?;
+        HostLimits::requested(&input.config.limits)?;
         if input.name.trim().is_empty() || input.name.len() > 512 {
             return Err(Fault::invalid("实例名称不能为空且不能超过 512 字节"));
         }
@@ -174,18 +193,16 @@ impl Service {
         let mut views = Vec::with_capacity(ids.len());
         for id in ids {
             let mut error = None;
+            let mut observed = None;
             if let Some(remote) = &remote
                 && data.instances[&id].binding.is_some()
             {
-                let result = match remote {
-                    Ok((engine, _)) => self
-                        .refresh(engine, &guard, &mut data, id)
-                        .await
-                        .map(|_| ()),
-                    Err(e) => Err(e.clone()),
-                };
-                if let Err(e) = result {
-                    error = Some(e.message);
+                match remote {
+                    Ok((engine, _)) => match self.refresh(engine, &guard, &mut data, id).await {
+                        Ok(container) => observed = container,
+                        Err(e) => error = Some(e.message),
+                    },
+                    Err(e) => error = Some(e.message.clone()),
                 }
             }
             if let Some(entry) = data.instances.get(&id) {
@@ -201,7 +218,13 @@ impl Service {
                         run.error = Some(error);
                     }
                 }
-                views.push(view);
+                let running_limits = observed
+                    .filter(|c| view.state == State::Running && c.state.running)
+                    .map(|c| c.limits.reported());
+                views.push(InstanceView {
+                    instance: view,
+                    running_limits,
+                });
             }
         }
         match id {
@@ -361,6 +384,18 @@ impl Service {
         mut current: Option<ContainerInspect>,
     ) -> Result<Value, Fault> {
         let id = target.instance_id;
+        let config = get(data, id)?.instance.config.clone();
+        let requested = if matches!(kind, Lifecycle::Start | Lifecycle::Restart) {
+            let requested = HostLimits::requested(&config.limits)?;
+            if !config.limits.is_empty() {
+                // 重启先检查目标限额，避免停服后才发现新配额无法部署。
+                let info = Self::probe_engine(engine, data).await?;
+                requested.require_support(info.resource_capabilities)?;
+            }
+            requested
+        } else {
+            HostLimits::default()
+        };
         if let Some(run_id) = target.run_id {
             let run = get(data, id)?
                 .instance
@@ -437,16 +472,32 @@ impl Service {
                 if observed.state.restarting {
                     return Err(Fault::unavailable("容器正在重启，尚无可确认的新代次"));
                 }
-                return value(&get(data, id)?.instance);
+                let entry = get(data, id)?;
+                if !config.limits.is_empty() {
+                    if entry
+                        .binding
+                        .as_ref()
+                        .is_some_and(|b| b.resource_unverified)
+                    {
+                        return Err(Fault::unavailable(
+                            "当前容器的创建限额未核实；未修改正在运行的容器",
+                        ));
+                    }
+                    if requested.verify(observed.limits).is_err() {
+                        return Err(Fault::unavailable(
+                            "当前运行代次的配额与保存配置不符；未热调限，也未重启容器",
+                        ));
+                    }
+                }
+                return value(&entry.instance);
             }
         }
-        let config = get(data, id)?.instance.config.clone();
         let config_digest = digest(&config)?;
         if let Some(observed) = current.as_ref() {
             if get(data, id)?
                 .binding
                 .as_ref()
-                .is_none_or(|b| b.digest != config_digest)
+                .is_none_or(|b| b.digest != config_digest || b.resource_unverified)
             {
                 self.remove(guard, data, engine, task, id, observed.clone(), false)
                     .await?;
@@ -460,12 +511,16 @@ impl Service {
                 nonce: Uuid::new_v4(),
                 digest: config_digest,
                 container_id: None,
+                resource_unverified: !config.limits.is_empty(),
             };
             let labels = labels(self.node, id, &binding);
             let name = format!("gsm-{}-{}", self.node.simple(), id.simple());
             get_mut(data, id)?.binding = Some(binding);
             phase(guard, data, task, Some(Phase::Creating))?;
-            let created = match engine.create(&name, &create_config(config, labels)).await {
+            let created = match engine
+                .create(&name, &create_config(&config, labels, requested))
+                .await
+            {
                 Ok(id) => id,
                 Err(e) => {
                     if definitive(&e) {
@@ -490,7 +545,7 @@ impl Service {
                 .await
                 .map_err(as_unknown)?;
             let observed = engine
-                .inspect(&created)
+                .inspect(&created.id)
                 .await
                 .map_err(|e| Fault::unknown(format!("无法核验已创建容器：{e}")))?;
             check_labels(
@@ -499,17 +554,20 @@ impl Service {
                 get(data, id)?.binding.as_ref().expect("created binding"),
                 &observed,
             )?;
-            if observed.id != created {
+            if observed.id != created.id {
                 return Err(Fault::unknown("创建回执与 Inspect 容器 ID 不一致"));
             }
             get_mut(data, id)?
                 .binding
                 .as_mut()
                 .expect("created binding")
-                .container_id = Some(created.clone());
+                .container_id = Some(created.id.clone());
             current = Some(observed);
             phase(guard, data, task, None)?;
-            created
+            if !config.limits.is_empty() {
+                check_create_warnings(created.warnings.as_deref())?;
+            }
+            created.id
         };
         let prior = current
             .as_ref()
@@ -518,6 +576,17 @@ impl Service {
             .flatten();
         if current.as_ref().is_some_and(active) {
             return Err(Fault::unknown("启动前容器被其他操作者启动，未继续操作"));
+        }
+        if !config.limits.is_empty() {
+            let observed = current
+                .as_ref()
+                .ok_or_else(|| Fault::unknown("未取得启动前的容器限额"))?;
+            requested.verify(observed.limits)?;
+            get_mut(data, id)?
+                .binding
+                .as_mut()
+                .expect("confirmed binding")
+                .resource_unverified = false;
         }
         phase(
             guard,
@@ -804,7 +873,7 @@ fn writable(data: &Data) -> Result<(), Fault> {
 fn deleted(id: Uuid) -> Value {
     json!({"instanceId":id,"deleted":true})
 }
-fn value(v: &impl serde::Serialize) -> Result<Value, Fault> {
+pub(crate) fn value(v: &impl serde::Serialize) -> Result<Value, Fault> {
     serde_json::to_value(v).map_err(Fault::internal)
 }
 fn snapshot_view(data: Data, selected: Option<Uuid>) -> Result<Value, Fault> {
@@ -922,7 +991,7 @@ fn labels(node: Uuid, id: Uuid, binding: &Binding) -> BTreeMap<String, String> {
     .map(|(k, v)| (k.to_owned(), v))
     .collect()
 }
-fn check_labels(
+pub(crate) fn check_labels(
     node: Uuid,
     id: Uuid,
     binding: &Binding,
@@ -940,33 +1009,38 @@ fn check_labels(
     }
     Ok(())
 }
-fn create_config(config: Config, labels: BTreeMap<String, String>) -> CreateConfig {
+fn create_config(
+    config: &Config,
+    labels: BTreeMap<String, String>,
+    limits: HostLimits,
+) -> CreateConfig {
     let mut port_bindings = BTreeMap::<_, Vec<_>>::new();
-    for port in config.ports {
+    for port in &config.ports {
         port_bindings
             .entry(format!("{}/tcp", port.container_port))
             .or_default()
             .push(PortBinding {
-                host_ip: port.host_ip.unwrap_or_default(),
+                host_ip: port.host_ip.clone().unwrap_or_default(),
                 host_port: port.host_port.to_string(),
             });
     }
     let mounts = config
         .mounts
-        .into_iter()
+        .iter()
         .map(|mount| BindMount {
-            source: mount.source,
-            target: mount.target,
+            source: mount.source.clone(),
+            target: mount.target.clone(),
             read_only: mount.read_only,
         })
         .collect();
     CreateConfig {
-        image: config.image,
-        cmd: config.args,
+        image: config.image.clone(),
+        cmd: config.args.clone(),
         labels,
         host_config: CreateHostConfig {
             port_bindings,
             mounts,
+            limits,
         },
     }
 }

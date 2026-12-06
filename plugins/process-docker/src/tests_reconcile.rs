@@ -32,6 +32,7 @@ async fn complete_start_failure_releases_intent_but_transport_absence_does_not()
         nonce: Uuid::new_v4(),
         digest: digest(&config).unwrap(),
         container_id: Some(cid.clone()),
+        resource_unverified: false,
     };
     let expected_labels = labels(node, id, &binding);
     data.engine = Some(EngineBinding {
@@ -194,4 +195,188 @@ async fn complete_start_failure_releases_intent_but_transport_absence_does_not()
     assert!(data.operations["create-without-reply"].result.is_none());
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn requested_limits_require_capability_clean_create_and_matching_inspect_before_start() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    for (cpu_support, warnings, inspected_cpu, should_start) in [
+        (false, json!([]), 250_000_000, false),
+        (
+            true,
+            json!(["CFS quota cannot be used"]),
+            250_000_000,
+            false,
+        ),
+        (true, json!([]), 0, false),
+        (true, json!(null), 250_000_000, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let node = Uuid::new_v4();
+        let node_file = root.path().join("node-identity.json");
+        fs::write(&node_file, json!({"nodeId":node}).to_string()).unwrap();
+        fs::set_permissions(&node_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let socket = root.path().join("test.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let service = Service::new(
+            root.path(),
+            &Settings {
+                socket_path: socket.clone(),
+            },
+        )
+        .unwrap();
+        let saved = service.save(serde_json::from_value(json!({"name":"probe","config":{"mode":"docker","image":"test:local","limits":{"cpuMillicores":250}}})).unwrap()).unwrap();
+        let id = saved["instanceId"].as_str().unwrap().parse().unwrap();
+        let guard = service.store.lock().unwrap();
+        let mut data = guard.read().unwrap();
+        data.engine = Some(EngineBinding {
+            socket_path: socket,
+            id: "quota-engine".into(),
+        });
+        data.operations.insert(
+            "quota".into(),
+            Operation {
+                instance_id: id,
+                digest: "test".into(),
+                phase: None,
+                result: None,
+            },
+        );
+        guard.write(&data).unwrap();
+        let cid = "a".repeat(64);
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let counts = seen.clone();
+        let server = tokio::spawn(async move {
+            let mut labels = json!({});
+            let mut running = false;
+            loop {
+                let (io, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(io);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((key, len)) = line.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        length = len.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).await.unwrap();
+                let (status, api, body) = match path.as_str() {
+                    "/_ping" => ("200 OK", "API-Version: 1.44\r\n", "OK".into()),
+                    "/version" => ("200 OK", "", json!({"Version":"fixture","ApiVersion":"1.44","MinAPIVersion":"1.43","Os":"linux"}).to_string()),
+                    "/v1.44/info" => ("200 OK", "", json!({"ID":"quota-engine","OSType":"linux","ServerVersion":"fixture","CpuCfsPeriod":true,"CpuCfsQuota":cpu_support}).to_string()),
+                    s if s.contains("/containers/create?") => {
+                        counts.fetch_or(1, Ordering::Relaxed);
+                        let request: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(request["HostConfig"]["NanoCpus"], 250_000_000);
+                        labels = request["Labels"].clone();
+                        ("201 Created", "", json!({"Id":cid,"Warnings":warnings}).to_string())
+                    }
+                    s if s.ends_with("/start") => {
+                        counts.fetch_or(2, Ordering::Relaxed);
+                        running = true;
+                        ("204 No Content", "", String::new())
+                    }
+                    s if s.contains("/containers/json?") => ("200 OK", "", json!([{"Id":cid,"Labels":labels}]).to_string()),
+                    s if s.ends_with("/json") => ("200 OK", "", json!({
+                        "Id":cid,"Image":"fixture-image",
+                        "Config":{"Labels":labels,"Tty":true,"OpenStdin":true,"StdinOnce":false},
+                        "HostConfig":{"AutoRemove":false,"NanoCpus":inspected_cpu},
+                        "State":{"Status":if running {"running"} else {"created"},"Running":running,
+                        "Restarting":false,"Paused":false,"Dead":false,"OOMKilled":false,"ExitCode":0,"Error":"",
+                        "StartedAt":if running {"2026-12-06T00:00:00Z"} else {"0001-01-01T00:00:00Z"},
+                        "FinishedAt":"0001-01-01T00:00:00Z"}}).to_string()),
+                    _ => panic!("unexpected mock HTTP path {path}"),
+                };
+                let wire = format!(
+                    "HTTP/1.1 {status}\r\n{api}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader.get_mut().write_all(wire.as_bytes()).await.unwrap();
+            }
+        });
+        let (engine, _) = service.engine(&data).await.unwrap();
+        let result = service
+            .execute(
+                &guard,
+                &mut data,
+                &engine,
+                "quota",
+                Lifecycle::Start,
+                &Target {
+                    instance_id: id,
+                    run_id: None,
+                },
+                None,
+            )
+            .await;
+        assert_eq!(
+            seen.load(Ordering::Relaxed),
+            if should_start {
+                3
+            } else {
+                usize::from(cpu_support)
+            }
+        );
+        if should_start {
+            assert_eq!(result.unwrap()["state"], "running");
+            assert!(
+                !data.instances[&id]
+                    .binding
+                    .as_ref()
+                    .unwrap()
+                    .resource_unverified
+            );
+            drop(guard);
+            let next_config = serde_json::from_value(json!({
+                "instanceId": id, "name": "probe",
+                "config": {"mode":"docker", "image":"test:local", "limits":{"cpuMillicores":500}}
+            }))
+            .unwrap();
+            service.save(next_config).unwrap();
+            let view = service.query(Some(id)).await.unwrap();
+            assert_eq!(view["config"]["limits"]["cpuMillicores"], 500);
+            assert_eq!(view["runningLimits"], json!({"cpuMillicores":250}));
+            assert_eq!(service.query(None).await.unwrap()["instances"][0], view);
+        } else {
+            assert!(result.unwrap_err().is_unavailable());
+            if cpu_support {
+                assert!(
+                    guard.read().unwrap().instances[&id]
+                        .binding
+                        .as_ref()
+                        .unwrap()
+                        .resource_unverified
+                );
+            } else {
+                assert!(data.instances[&id].binding.is_none());
+            }
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+}
+
+#[test]
+fn legacy_configs_reproduce_summary_and_digest_without_optional_limits() {
+    let prior = r#"{"mode":"docker","image":"probe","args":[],"ports":[],"mounts":[]}"#;
+    let mut config: Config = serde_json::from_str(prior).unwrap();
+    assert_eq!(serde_json::to_string(&config).unwrap(), prior);
+    let old_digest = hex::encode(Sha256::digest(prior.as_bytes()));
+    assert_eq!(digest(&config).unwrap(), old_digest);
+    config.limits.cpu_millicores = Some(100);
+    assert_ne!(digest(&config).unwrap(), old_digest);
+    assert_eq!(
+        serde_json::to_value(&config).unwrap()["limits"]["cpuMillicores"],
+        100
+    );
 }

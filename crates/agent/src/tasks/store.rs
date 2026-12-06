@@ -326,6 +326,40 @@ impl TaskStore {
         .await
     }
 
+    pub(crate) async fn finish_handoff(
+        &self,
+        task_id: String,
+        archive_sha256: String,
+        applied: bool,
+        output: Object,
+        error: Option<String>,
+    ) -> StoreResult<()> {
+        use crate::package_maintenance::{APPLY, OWNER};
+        let output = encode_payload(&output)?;
+        self.call(move |db| {
+            let task = get_owned(db, &task_id, Some(OWNER.into()))?;
+            let input: Vec<u8> = db.query_row("SELECT input FROM tasks WHERE task_id = ?1", [&task_id], |row| row.get(0))
+                .map_err(|e| sqlite("读取更新任务原始参数", e))?;
+            if task.action != APPLY || decode_input(&input)?.get("archiveSha256").and_then(|v| v.as_str()) != Some(&archive_sha256) {
+                return Err(err(TaskErrorCode::FailedPrecondition, "更新回执与持久任务不匹配"));
+            }
+            let state = if applied { TaskState::Succeeded } else { TaskState::Failed };
+            if task.state == state {
+                return Ok(()); // 上一次已经记录同一终态，只剩交接文件清理。
+            }
+            let state = if applied { "succeeded" } else { "failed" };
+            let changed = db.execute(
+                "UPDATE tasks SET state = ?1, output = ?2, error = ?3, updated_at_ms = MAX(updated_at_ms, ?4)
+                 WHERE task_id = ?5 AND plugin_id = ?6 AND action = ?7 AND state IN ('running', 'outcome_unknown')",
+                params![state, output, error, now_ms(), task_id, OWNER, APPLY],
+            ).map_err(|e| sqlite("核对 Agent 更新终态", e))?;
+            if changed == 0 {
+                return Err(err(TaskErrorCode::FailedPrecondition, "原任务不等待更新回执"));
+            }
+            Ok(())
+        }).await
+    }
+
     async fn call<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Connection) -> StoreResult<T> + Send + 'static,
@@ -419,8 +453,13 @@ fn open_database(path: &Path) -> StoreResult<Connection> {
     .map_err(|error| sqlite("核验任务库表结构", error))?;
     tx.prepare(FIRST_ELIGIBLE)
         .map_err(|error| sqlite("核验任务领取索引", error))?;
+    let handed_off = path
+        .parent()
+        .and_then(crate::package_maintenance::pending_handoff)
+        .unwrap_or_default();
     tx.execute("UPDATE tasks SET state = 'outcome_unknown', updated_at_ms = MAX(updated_at_ms, ?1), error = ?2
-                WHERE state = 'running'", params![now_ms(), RECOVERY_ERROR])
+                WHERE state = 'running' AND NOT (task_id = ?3 AND plugin_id = ?4 AND action = ?5)",
+        params![now_ms(), RECOVERY_ERROR, handed_off, crate::package_maintenance::OWNER, crate::package_maintenance::APPLY])
         .map_err(|error| sqlite("恢复运行中的任务", error))?;
     tx.commit()
         .map_err(|error| sqlite("提交任务库启动事务", error))?;

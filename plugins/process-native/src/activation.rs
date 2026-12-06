@@ -51,8 +51,13 @@ pub struct Link {
     pub state: PathBuf,
     node: Uuid,
     owner: Uuid,
+    resource_protocol: u32,
 }
 impl Link {
+    pub fn supports_resources(&self) -> bool {
+        self.resource_protocol == crate::wire::RESOURCE_PROTOCOL
+    }
+
     pub async fn request(
         &self,
         command: Command,
@@ -126,52 +131,76 @@ async fn lock(state: &Path, deadline: Instant) -> Result<File> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_marker(state: &Path, name: &str, expected: &[u8]) -> Result<bool> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let directory = state
+        .parent()
+        .context("节点状态目录没有上级目录")?
+        .join(".gsm-setup");
+    let path = directory.join(name);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("不能读取原生进程 systemd 登记"),
+    };
+    let parent = fs::symlink_metadata(&directory)?;
+    ensure!(
+        parent.is_dir() && parent.uid() == 0 && parent.mode() & 0o022 == 0,
+        "原生进程 systemd 登记目录不受保护"
+    );
+    let protected = |meta: &fs::Metadata| {
+        meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0 && meta.nlink() == 1
+    };
+    ensure!(
+        protected(&meta),
+        "原生进程 systemd 登记文件不受保护：{name}"
+    );
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let opened = file.metadata()?;
+    ensure!(
+        protected(&opened) && opened.ino() == meta.ino() && opened.dev() == meta.dev(),
+        "原生进程 systemd 登记文件已变化：{name}"
+    );
+    let mut bytes = Vec::new();
+    file.take(128).read_to_end(&mut bytes)?;
+    ensure!(bytes == expected, "原生进程 systemd 登记内容不兼容：{name}");
+    Ok(true)
+}
+
+fn resources_registered(state: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = state;
+        false
+    }
+    #[cfg(target_os = "linux")]
+    match linux_marker(
+        state,
+        "process-native-resources",
+        b"gsm-process-native-cgroup-v1\n",
+    ) {
+        Ok(registered) => registered,
+        Err(error) => {
+            eprintln!("WARN process-native 委派登记未确认，继续原有运行：{error:#}");
+            false
+        }
+    }
+}
+
 fn systemd(state: &Path) -> Result<bool> {
     #[cfg(target_os = "linux")]
     {
-        use std::io::Read;
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let directory = state
-            .parent()
-            .context("节点状态目录没有上级目录")?
-            .join(".gsm-setup");
-        let path = directory.join("process-native-systemd");
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                let parent = fs::symlink_metadata(&directory)?;
-                ensure!(
-                    parent.is_dir()
-                        && !parent.file_type().is_symlink()
-                        && parent.uid() == 0
-                        && parent.mode() & 0o022 == 0,
-                    "原生进程 systemd 登记目录不受保护"
-                );
-                ensure!(
-                    meta.is_file()
-                        && !meta.file_type().is_symlink()
-                        && meta.uid() == 0
-                        && meta.mode() & 0o022 == 0,
-                    "原生进程 systemd 登记文件不受保护"
-                );
-                let file = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(path)?;
-                let meta = file.metadata()?;
-                ensure!(
-                    meta.is_file() && meta.uid() == 0 && meta.mode() & 0o022 == 0,
-                    "原生进程 systemd 登记文件已变化"
-                );
-                let mut bytes = Vec::new();
-                file.take(128).read_to_end(&mut bytes)?;
-                ensure!(
-                    bytes == b"gsm-process-native-systemd-v1\n",
-                    "原生进程 systemd 登记内容不兼容"
-                );
-                return Ok(true);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error).context("不能读取原生进程 systemd 登记"),
+        if linux_marker(
+            state,
+            "process-native-systemd",
+            b"gsm-process-native-systemd-v1\n",
+        )? {
+            return Ok(true);
         }
         ensure!(
             std::env::var("GSM_TERMINAL_ACTIVATION").as_deref() != Ok("systemd"),
@@ -241,27 +270,59 @@ fn require_terminal(supported: bool) -> Result<()> {
 
 pub async fn start(state: &Path) -> Result<Link> {
     let state = state.canonicalize().context("无法解析节点状态目录")?;
-    let deadline = Instant::now() + CONTROL;
+    let mut deadline = Instant::now() + CONTROL;
     let guard = lock(&state, deadline).await?;
     let node = marker::read_node_identity(&state)?.node_id;
     let dir = transient(&state);
     private_directory(&dir)?;
     files::mark_managed(&state)?;
     let systemd = systemd(&state)?;
-    let old = claim(&state, node)?;
+    let mut old = claim(&state, node)?;
     if let Some(owner) = &old
         && owner.state == Phase::Running
-        && let Ok(terminal) = ipc::hello(&state, node, owner.owner_id).await
+        && let Ok(hello) = ipc::hello(&state, node, owner.owner_id).await
     {
-        require_terminal(terminal)?;
-        if files::dev_intent(&dir, node)?.is_some() {
-            files::clear_dev_intent(&dir)?;
+        require_terminal(hello.terminal_attach)?;
+        let update_environment = systemd
+            && resources_registered(&state)
+            && hello.resource_protocol == crate::wire::RESOURCE_PROTOCOL
+            && !hello.resource_environment;
+        let retired = if hello.resource_protocol == 0 || update_environment {
+            // 只在 Worker 激活时尝试一次。旧版 Retire 原子核对活运行与在途操作；不得强制退出。
+            match ipc::request(
+                &state,
+                node,
+                owner.owner_id,
+                Command::Retire,
+                Duration::from_secs(2),
+            )
+            .await
+            {
+                Ok(Ok(_)) => true,
+                Ok(Err(fault)) if matches!(fault.code, gsm_plugin_sdk::CallCode::Unavailable) => {
+                    false
+                }
+                Ok(Err(fault)) => return Err(anyhow!(fault.message)),
+                Err(error) if error.after_dispatch => true,
+                Err(error) => return Err(error.source).context("没有向原 Runner 派发协作退役"),
+            }
+        } else {
+            false
+        };
+        if !retired {
+            if files::dev_intent(&dir, node)?.is_some() {
+                files::clear_dev_intent(&dir)?;
+            }
+            return Ok(Link {
+                state,
+                node,
+                owner: owner.owner_id,
+                resource_protocol: hello.resource_protocol,
+            });
         }
-        return Ok(Link {
-            state,
-            node,
-            owner: owner.owner_id,
-        });
+        wait_retired(&state, &dir, node, owner.owner_id, Instant::now() + CONTROL).await?;
+        old = claim(&state, node)?;
+        deadline = Instant::now() + CONTROL;
     }
     let stale_owner = old
         .as_ref()
@@ -310,9 +371,9 @@ pub async fn start(state: &Path) -> Result<Link> {
     loop {
         if let Some(current) = claim(&state, node)?
             && current.state == Phase::Running
-            && let Ok(terminal) = ipc::hello(&state, node, current.owner_id).await
+            && let Ok(hello) = ipc::hello(&state, node, current.owner_id).await
         {
-            require_terminal(terminal)?;
+            require_terminal(hello.terminal_attach)?;
             let _lock = lock(&state, deadline).await?;
             let verified = claim(&state, node)?.context("Runner 所有者记录消失")?;
             ensure!(
@@ -324,6 +385,7 @@ pub async fn start(state: &Path) -> Result<Link> {
                 state,
                 node,
                 owner: current.owner_id,
+                resource_protocol: hello.resource_protocol,
             });
         }
         ensure!(
@@ -393,8 +455,15 @@ pub async fn run(
     }
     ipc::clear_absent_endpoint(&state)?;
     let prepared = (|| {
+        #[cfg(target_os = "linux")]
+        let delegated = activate
+            && std::env::var("GSM_NATIVE_RESOURCE_DELEGATION").as_deref() == Ok("systemd")
+            && systemd(&state)?
+            && resources_registered(&state);
+        #[cfg(not(target_os = "linux"))]
+        let delegated = false;
         Ok::<_, anyhow::Error>((
-            Arc::new(Service::open(&state, owner.owner_id)?),
+            Arc::new(Service::open(&state, owner.owner_id, delegated)?),
             ipc::Listener::bind(&state, node)?,
         ))
     })();
@@ -417,6 +486,36 @@ pub async fn run(
     store::atomic_json(&record, &owner)?;
     lifetime.unlock()?;
     Ok(())
+}
+
+// 调用方持有激活锁，退出证明须同时核对所有者、端点与生命周期锁。
+async fn wait_retired(
+    state: &Path,
+    dir: &Path,
+    node: Uuid,
+    owner: Uuid,
+    deadline: Instant,
+) -> Result<()> {
+    loop {
+        let current = claim(state, node)?.context("正在退役的原生 Runner 记录消失")?;
+        ensure!(
+            current.owner_id == owner,
+            "退役过程中原生 Runner 身份已变化"
+        );
+        if current.state == Phase::Stopped && ipc::endpoint_absent(state, node).await? {
+            let held = open_runner_lock(dir, false)?;
+            match held.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(std::fs::TryLockError::WouldBlock) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "没有收到原生 Runner 干净退役证明"
+        );
+        sleep(STEP).await;
+    }
 }
 
 pub async fn owner_command(mode: &str, state: &Path) -> Result<()> {
@@ -469,26 +568,7 @@ pub async fn owner_command(mode: &str, state: &Path) -> Result<()> {
                 return Ok(());
             }
         }
-        loop {
-            let current = claim(&state, node)?.context("正在退役的原生 Runner 记录消失")?;
-            ensure!(
-                current.owner_id == owner.owner_id,
-                "退役过程中原生 Runner 身份已变化"
-            );
-            if current.state == Phase::Stopped && ipc::endpoint_absent(&state, node).await? {
-                let held = open_runner_lock(&dir, false)?;
-                match held.try_lock() {
-                    Ok(()) => break,
-                    Err(std::fs::TryLockError::WouldBlock) => (),
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            ensure!(
-                Instant::now() < deadline,
-                "没有收到原生 Runner 干净退役证明"
-            );
-            sleep(STEP).await;
-        }
+        wait_retired(&state, &dir, node, owner.owner_id, deadline).await?;
     } else {
         ensure!(
             ipc::endpoint_absent(&state, node).await?,

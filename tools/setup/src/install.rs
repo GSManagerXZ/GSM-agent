@@ -1,5 +1,7 @@
 use crate::{
-    archive::{Component, Package},
+    archive::{
+        Component, Package, PinnedPackage, ReleaseManifest, Staged, maintenance::UpdateRequest,
+    },
     platform::{Service, Status},
     state::{self, AGENT, Build, CLIENT, Files, Record, Transaction},
 };
@@ -122,7 +124,19 @@ impl Installation {
             "缺少程序目录"
         );
         self.files.verify_build(AGENT, build)?;
-        let mut command = self.service.agent_command()?;
+        let args: Vec<_> = args.into_iter().collect();
+        let owner_operation = args.first().is_some_and(|arg| arg.as_ref() == "plugin")
+            && args.get(1).is_some_and(|arg| {
+                matches!(
+                    arg.as_ref().to_str(),
+                    Some("removal-preflight" | "uninstall")
+                )
+            });
+        let mut command = if owner_operation {
+            self.service.owner_command()?
+        } else {
+            self.service.agent_command()?
+        };
         let output = command
             .args(args)
             .stdin(Stdio::null())
@@ -148,7 +162,7 @@ impl Installation {
         Ok(health)
     }
 
-    fn wait_ready(&self, build: &Build) -> Result<Health> {
+    pub(super) fn wait_ready(&self, build: &Build) -> Result<Health> {
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
             let error = match self.health(build) {
@@ -220,7 +234,8 @@ impl Installation {
 
     fn no_pending(&self) -> Result<()> {
         ensure!(
-            self.files.transaction()?.is_none(),
+            self.files.transaction()?.is_none()
+                && !crate::package_updater::has_pending(&self.service)?,
             "上次更新未收尾；请先执行恢复"
         );
         Ok(())
@@ -245,7 +260,7 @@ impl Installation {
             .values()
             .filter(|plugin| plugin.enabled && !plugin.uninstall_pending)
         {
-            self.service.prepare_plugin_owner(&plugin.plugin_id)?;
+            self.service.prepare_plugin_owner(&plugin.plugin_id, true)?;
         }
         let starting = if was_running {
             Ok(())
@@ -309,7 +324,7 @@ impl Installation {
                 self.plugins(&record.agent)?.contains_key(id),
                 "未找到所选的插件"
             );
-            self.service.prepare_plugin_owner(id)?;
+            self.service.prepare_plugin_owner(id, true)?;
             #[cfg(target_os = "linux")]
             if id == FILE_PLUGIN {
                 let node = file_manager::node(&self.service.state())?;
@@ -412,7 +427,7 @@ impl Installation {
                 selected.enabled && !selected.uninstall_pending,
                 "只可重载已启用且未待卸载的插件"
             );
-            self.service.prepare_plugin_owner(id)?;
+            self.service.prepare_plugin_owner(id, true)?;
         }
         self.agent(
             &record.agent,
@@ -494,6 +509,28 @@ impl Installation {
                 .context("授权处理完成，但插件未能恢复启用")?;
         }
         result
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn native_delegation_plan(&self) -> Result<crate::platform::NativeDelegationPlan> {
+        let record = self.need_record()?;
+        let plugins = self.plugins(&record.agent)?;
+        let enabled = plugins
+            .get("process.native")
+            .is_some_and(|plugin| plugin.enabled && !plugin.uninstall_pending);
+        self.service.plan_native_delegation(enabled)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn update_native_delegation(
+        &self,
+        approved: crate::platform::NativeDelegationPlan,
+    ) -> Result<crate::platform::NativeDelegationStatus> {
+        let _lock = self.lock()?;
+        self.no_pending()?;
+        let plan = self.native_delegation_plan()?;
+        ensure!(plan == approved, "Runner 资源委派计划已变化，请重新确认");
+        self.service.configure_native_delegation(plan)
     }
 
     #[cfg(target_os = "linux")]
@@ -586,6 +623,41 @@ impl Installation {
         file_root: Option<&Path>,
     ) -> Result<()> {
         let _lock = crate::platform::installation_lock()?;
+        self.apply_inner(
+            package.manifest(),
+            |ids| package.stage(ids),
+            ids,
+            (enable_docker, file_root),
+            None,
+        )
+    }
+
+    /// 调用方已持有本机安装锁，且只传入核对过交接摘要的私有快照。
+    pub(super) fn apply_agent_update_locked(
+        &self,
+        package: &PinnedPackage,
+        request: &UpdateRequest,
+        node_id: &str,
+    ) -> Result<()> {
+        request.validate()?;
+        self.apply_inner(
+            package.manifest(),
+            |ids| package.stage(ids),
+            &BTreeSet::from([AGENT.into()]),
+            (false, None),
+            Some((request, node_id)),
+        )
+    }
+
+    fn apply_inner(
+        &self,
+        manifest: &ReleaseManifest,
+        stage_package: impl FnOnce(&[&str]) -> Result<Staged>,
+        ids: &BTreeSet<String>,
+        options: (bool, Option<&Path>),
+        remote: Option<(&UpdateRequest, &str)>,
+    ) -> Result<()> {
+        let (enable_docker, file_root) = options;
         let registered = crate::platform::discover()?;
         if let Some(service) = &registered {
             ensure!(
@@ -607,8 +679,11 @@ impl Installation {
                     && ids.contains(DOCKER_PLUGIN)),
             "仅 Linux 首装可同时启用所选 Docker 插件"
         );
-        package.check_target(std::env::consts::OS, std::env::consts::ARCH)?;
-        let mut chosen = select(package, ids)?;
+        ensure!(
+            manifest.os == std::env::consts::OS && manifest.arch == std::env::consts::ARCH,
+            "离线包目标与当前平台不匹配"
+        );
+        let mut chosen = select(manifest, ids)?;
         ensure!(!chosen.is_empty(), "没有选择组件");
         validate_dependencies(&chosen, before_record.as_ref())?;
         // 原始包首先校验并解到归档适配器的私有暂存，不触碰安装。
@@ -625,8 +700,7 @@ impl Installation {
             .collect();
         #[cfg(target_os = "linux")]
         let executor = if ids.contains(FILE_PLUGIN) {
-            let component = package
-                .manifest()
+            let component = manifest
                 .components
                 .iter()
                 .find(|c| c.id == file_manager::EXECUTOR)
@@ -638,13 +712,19 @@ impl Installation {
         };
         #[cfg(not(target_os = "linux"))]
         let _ = &mut id_list;
-        let raw = package
-            .stage(&id_list)
-            .context("选定载荷未通过校验，未应用更新")?;
-        self.service.prepare_root()?;
-        self.no_pending()?;
+        let raw = stage_package(&id_list).context("选定载荷未通过校验，未应用更新")?;
+        if remote.is_none() {
+            self.no_pending()?;
+            self.service.prepare_root()?;
+        } else {
+            ensure!(
+                self.files.transaction()?.is_none(),
+                "已有不属于本次远程更新的安装事务"
+            );
+        }
         if let Some(old) = before_record.as_ref() {
             if !state::regular(&self.files.binary(AGENT))? {
+                ensure!(remote.is_none(), "远程更新不能修复缺失的原 Agent");
                 return self.repair_binary(old, &chosen, raw.path(), AGENT);
             }
             if old.client.is_some()
@@ -674,6 +754,17 @@ impl Installation {
         } else {
             None
         };
+        if let Some((request, node_id)) = remote {
+            let health = before_health
+                .as_ref()
+                .context("远程更新需要原 Agent 正在运行")?;
+            ensure!(
+                health.boot_id == request.expected_boot_id
+                    && health.build_id == request.expected_agent_sha256
+                    && health.node_id == node_id,
+                "运行中的原 Agent 已变化，未应用远程更新"
+            );
+        }
         chosen.retain(|c| {
             installed_build(old.as_ref(), &before, &c.id)
                 .is_none_or(|old| Some(old) != component_build(c).ok())
@@ -682,6 +773,20 @@ impl Installation {
             println!("所选组件均无变化，未修改安装。");
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        let executor = executor.filter(|_| chosen.iter().any(|c| c.id == FILE_PLUGIN));
+        #[cfg(target_os = "linux")]
+        let retain_file_executor = if let Some(component) = executor.filter(|_| old.is_some()) {
+            let node = file_manager::node(&self.service.state())?;
+            file_manager::retain_active_executor(
+                &node,
+                &component.version,
+                &component.files[0].sha256,
+                file_manager::service_peer()?,
+            )?
+        } else {
+            false
+        };
         let agent = chosen
             .iter()
             .find(|c| c.id == AGENT)
@@ -739,8 +844,8 @@ impl Installation {
                 candidate,
                 &next.agent,
                 &plugins,
-                &before,
-                &manifests,
+                (&before, &manifests),
+                remote.is_some(),
             )
             .context("选定方案预检失败；未停止或切换现有 Agent")?;
         }
@@ -779,6 +884,13 @@ impl Installation {
             "存在不明暂存目录，不会覆盖：{}",
             self.files.staging().display()
         );
+        if let Some((request, node_id)) = remote {
+            let original = self.health(&old.as_ref().context("远程更新须有已安装记录")?.agent)?;
+            ensure!(
+                original.boot_id == request.expected_boot_id && original.node_id == node_id,
+                "预检后原 Agent 已变化，未开始切换"
+            );
+        }
         let mut tx = Transaction {
             old,
             next,
@@ -826,7 +938,8 @@ impl Installation {
                 let staging = self.stage_plugins(raw.path(), &plugins)?;
                 let mut args = vec![OsString::from("plugin"), OsString::from("apply")];
                 for component in &plugins {
-                    self.service.prepare_plugin_owner(&component.id)?;
+                    self.service
+                        .prepare_plugin_owner(&component.id, targets[&component.id].1)?;
                     args.push(OsString::from("--package"));
                     args.push(staging.join(&component.path).into_os_string());
                 }
@@ -842,6 +955,10 @@ impl Installation {
                 }
             }
             if matches!(self.service.status()?, Status::Missing) {
+                ensure!(
+                    remote.is_none(),
+                    "保留的 Agent 登记已消失，远程更新不会新建服务"
+                );
                 self.service.register().context("无法登记 Agent 后台托管")?;
             }
             #[cfg(target_os = "linux")]
@@ -855,11 +972,14 @@ impl Installation {
             };
             let should_run = tx.old.is_none() || tx.was_running;
             let restarting = tx.agent_change && tx.was_running;
+            if tx.old.is_none() {
+                crate::package_updater::deploy(&self.service).context("未能部署远程更新执行器")?;
+            }
             if tx.old.is_none() || restarting {
                 self.service.start().context("无法启动候选 Agent")?;
             }
             #[cfg(target_os = "linux")]
-            if let Some(component) = executor {
+            if let Some(component) = executor.filter(|_| !retain_file_executor) {
                 if tx.old.is_none() {
                     self.wait_ready(&tx.next.agent)?;
                 }
@@ -913,6 +1033,10 @@ impl Installation {
             Ok(())
         })();
         if let Err(error) = result {
+            if remote.is_some() {
+                // 远程更新执行器在同一把锁下对账并调用同一恢复函数；保留事务供它识别回退。
+                return Err(error);
+            }
             #[cfg(target_os = "linux")]
             let error = if let Some(node) = first_file_node {
                 match file_manager::uninstall(&node) {
@@ -932,6 +1056,10 @@ impl Installation {
         self.files
             .cleanup_transaction()
             .context("安装已提交，但清理未完成；请在管理菜单执行恢复")?;
+        #[cfg(target_os = "linux")]
+        if retain_file_executor {
+            println!("保留已核验的现有文件执行器和原授权；未重启文件执行器。");
+        }
         println!(
             "已校验并应用所选组件；Agent {}",
             status_text(&self.service.status()?)
@@ -982,6 +1110,7 @@ impl Installation {
         // 自选根允许带无关文件；只拒绝可能冒充受管状态的预置数据。
         if state::directory(&self.files.root)? {
             self.files.ensure_unclaimed_control()?;
+            crate::package_updater::ensure_unclaimed(&self.service)?;
             let data = self.files.root.join("state");
             if state::directory(&data)? {
                 for file in OWNED_STATE {
@@ -1053,9 +1182,10 @@ impl Installation {
         framework: Option<&Component>,
         build: &Build,
         plugins: &[&Component],
-        before: &Plugins,
-        manifests: &BTreeMap<String, Manifest>,
+        plugins_before: (&Plugins, &BTreeMap<String, Manifest>),
+        remote: bool,
     ) -> Result<()> {
+        let (before, manifests) = plugins_before;
         let staged = tempfile::Builder::new()
             .prefix("preflight-")
             .tempdir_in(self.service.management())?;
@@ -1069,6 +1199,20 @@ impl Installation {
                 &build.digest,
                 false,
             )?;
+            if remote {
+                let output = self
+                    .service
+                    .agent_command_for(&candidate)?
+                    .arg("package-update-preflight")
+                    .output()
+                    .context("无法检测候选 Agent 的更新回执协议")?;
+                let version: serde_json::Value = serde_json::from_slice(&output.stdout)
+                    .context("候选 Agent 未提供兼容的更新回执协议")?;
+                ensure!(
+                    output.status.success() && version == serde_json::json!({"handoffVersion": 1}),
+                    "候选 Agent 不支持当前更新回执协议"
+                );
+            }
             self.service.agent_command_for(&candidate)?
         } else {
             self.files.verify_build(AGENT, build)?;
@@ -1136,12 +1280,27 @@ impl Installation {
         Ok(())
     }
 
-    pub fn recover(&self) -> Result<()> {
+    pub fn deploy_package_updater(&self) -> Result<()> {
         let _lock = self.lock()?;
-        self.recover_locked()
+        self.no_pending()?;
+        let record = self.need_record()?;
+        self.files.verify_build(AGENT, &record.agent)?;
+        crate::package_updater::deploy(&self.service)
     }
 
-    fn recover_locked(&self) -> Result<()> {
+    pub fn recover(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        if crate::package_updater::recover_locked(self)? {
+            return Ok(());
+        }
+        self.recover_locked()?;
+        if crate::package_updater::has_pending(&self.service)? {
+            crate::package_updater::process_request_locked(self)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn recover_locked(&self) -> Result<()> {
         let Some(mut tx) = self.files.transaction()? else {
             return Ok(());
         };
@@ -1197,6 +1356,7 @@ impl Installation {
                 }
             }
         } else {
+            crate::package_updater::uninstall(&self.service)?;
             #[cfg(target_os = "linux")]
             if tx.new_plugins.iter().any(|id| id == FILE_PLUGIN)
                 && state::regular(&self.service.state().join("node-identity.json"))?
@@ -1346,6 +1506,7 @@ impl Installation {
             self.remove_binary(AGENT, Some(&record.agent))?;
         }
         self.remove_owned_state()?;
+        crate::package_updater::uninstall(&self.service)?;
         self.files.cleanup_control()?;
         self.service.forget_registration()?;
         // 永远不递归删除用户选择的安装根。只移除已空的下级目录。
@@ -1488,9 +1649,8 @@ impl Installation {
     }
 }
 
-fn select<'a>(package: &'a Package, ids: &BTreeSet<String>) -> Result<Vec<&'a Component>> {
-    let result: Vec<_> = package
-        .manifest()
+fn select<'a>(manifest: &'a ReleaseManifest, ids: &BTreeSet<String>) -> Result<Vec<&'a Component>> {
+    let result: Vec<_> = manifest
         .components
         .iter()
         .filter(|c| ids.contains(&c.id))

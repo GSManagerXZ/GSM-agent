@@ -1,6 +1,10 @@
+mod cgroup;
+pub use cgroup::Resources;
+
 use super::{Exit, Spawned, candidates, cwd};
 use crate::model::Config;
 use anyhow::{Context, Result, ensure};
+use gsm_plugin_sdk::resource::ResourceSample;
 use std::{
     fs, io,
     os::{
@@ -14,6 +18,7 @@ use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
+use uuid::Uuid;
 
 pub struct Process {
     child: Child,
@@ -21,9 +26,16 @@ pub struct Process {
     sid: i32,
     stop_at: Option<Instant>,
     empty_scans: u8,
+    group: Option<cgroup::Group>,
+    group_stop_signalled: bool,
 }
 
-pub fn spawn(config: &Config, default_dir: &Path) -> Result<Spawned> {
+pub fn spawn(
+    config: &Config,
+    default_dir: &Path,
+    resources: &Resources,
+    run: Uuid,
+) -> Result<Spawned> {
     // 在创建进程前确认内核支持身份安全的信号，不能事后退回裸 PID。
     let probe = pidfd(std::process::id() as i32)
         .context("原生 Runner 需要 Linux pidfd_open（Linux 5.3+）")?;
@@ -60,21 +72,33 @@ pub fn spawn(config: &Config, default_dir: &Path) -> Result<Spawned> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let group = resources.group(&config.limits, run)?;
+    let entry = group.as_ref().map(cgroup::Group::entry).transpose()?;
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             if libc::setsid() < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
+                return Err(io::Error::last_os_error());
             }
+            if let Some(entry) = &entry {
+                cgroup::enter_current(entry)?;
+            }
+            Ok(())
         });
     }
-    let mut child = command.spawn().context("原生程序启动失败")?;
+    let mut child = command
+        .spawn()
+        .context("原生程序启动失败（含 exec 前入组）")?;
+    drop(command);
     let pid = child.id();
     let leader = match pidfd(pid as i32) {
         Ok(fd) => fd,
         Err(error) => {
-            // 直属子进程尚未 wait，不可能发生 PID 回收。
+            // 直属子进程尚未 wait，不可能发生 PID 回收；若已入组也终止全部后代。
+            if let Some(group) = &group {
+                if let Err(error) = group.kill() {
+                    eprintln!("WARN process-native 启动确认失败后的整组终止未确认：{error:#}");
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
             return Err(error).context("无法持有此运行的 pidfd");
@@ -83,13 +107,18 @@ pub fn spawn(config: &Config, default_dir: &Path) -> Result<Spawned> {
     let stdout = Box::new(child.stdout.take().expect("stdout pipe configured"));
     let stderr = Box::new(child.stderr.take().expect("stderr pipe configured"));
     Ok(Spawned {
-        process: Process {
-            child,
-            leader,
-            sid: pid as i32,
-            stop_at: None,
-            empty_scans: 0,
-        },
+        process: super::Process::new(
+            Process {
+                child,
+                leader,
+                sid: pid as i32,
+                stop_at: None,
+                empty_scans: 0,
+                group,
+                group_stop_signalled: false,
+            },
+            config.limits.clone(),
+        ),
         pid,
         stdout,
         stderr,
@@ -105,7 +134,33 @@ impl Process {
         self.stop_at.is_some()
     }
 
+    pub fn sample(&self) -> Result<(Option<u64>, ResourceSample)> {
+        self.group
+            .as_ref()
+            .context("此运行沿旧启动路径启动，无法准确统计全进程树")?
+            .sample()
+    }
+
     pub fn poll(&mut self) -> Result<Option<Exit>> {
+        if let Some(group) = &mut self.group {
+            if group.populated()? {
+                if let Some(start) = self.stop_at {
+                    if start.elapsed() >= Duration::from_millis(750) {
+                        // 原子整组终止，涵盖新建会话、派生及未被扫描到的后代。
+                        group.kill()?;
+                    } else if !self.group_stop_signalled {
+                        signal(&self.leader, libc::SIGTERM).context("通知原运行首进程停止失败")?;
+                        self.group_stop_signalled = true;
+                    }
+                }
+                return Ok(None);
+            }
+            if !leader_exited(&self.leader)? {
+                return Ok(None);
+            }
+            group.remove()?;
+            return self.reap();
+        }
         if self.stop_at.is_none() && !leader_exited(&self.leader)? {
             return Ok(None);
         }
@@ -155,6 +210,10 @@ impl Process {
         if self.empty_scans < 2 {
             return Ok(None);
         }
+        self.reap()
+    }
+
+    fn reap(&mut self) -> Result<Option<Exit>> {
         let status = self.child.wait().context("无法读取直属子进程退出信息")?;
         Ok(Some(Exit {
             code: status.code().map(i64::from),

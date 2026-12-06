@@ -1,3 +1,4 @@
+mod resources;
 mod terminal;
 mod transfer;
 
@@ -16,6 +17,7 @@ pub struct AgentApi {
     pub info: proto::NodeInfo,
     pub runtime: Arc<Runtime>,
     pub management: PluginAdmin,
+    pub packages: Option<crate::package_maintenance::Packages>,
     pub file_endpoint: String,
 }
 
@@ -37,8 +39,16 @@ impl Backend for AgentApi {
         Some(self)
     }
 
+    fn resources(&self) -> Option<&dyn gsm_node_api::Resources> {
+        Some(self)
+    }
+
     fn file_transfer(&self) -> Option<&dyn gsm_node_api::FileTransfer> {
         Some(self)
+    }
+
+    fn package_maintenance(&self) -> Option<&dyn gsm_node_api::PackageMaintenance> {
+        self.packages.as_ref().map(|packages| packages as _)
     }
 
     async fn capabilities(&self) -> Result<proto::CapabilityList, Status> {
@@ -197,7 +207,7 @@ fn task_invoke_reply(snapshot: TaskSnapshot) -> proto::InvokeReply {
     }
 }
 
-fn task_status(snapshot: TaskSnapshot) -> proto::TaskStatus {
+pub(crate) fn task_status(snapshot: TaskSnapshot) -> proto::TaskStatus {
     let state = match snapshot.state {
         TaskState::Queued => proto::TaskState::Queued,
         TaskState::Running => proto::TaskState::Running,
@@ -223,7 +233,7 @@ fn task_status(snapshot: TaskSnapshot) -> proto::TaskStatus {
     }
 }
 
-fn task_error_status(error: TaskError) -> Status {
+pub(crate) fn task_error_status(error: TaskError) -> Status {
     match error.code {
         TaskErrorCode::InvalidArgument => Status::invalid_argument(error.message),
         TaskErrorCode::NotFound => Status::not_found(error.message),

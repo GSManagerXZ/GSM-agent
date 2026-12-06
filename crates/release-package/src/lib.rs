@@ -9,8 +9,16 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 use tempfile::TempDir;
+
+pub mod maintenance;
+mod signature;
+pub use signature::{
+    RELEASE_SIGNATURE_PATH, ReleasePublicKey, release_key_id, release_public_key_from_pkcs8,
+    sign_release_manifest,
+};
 
 const MANIFEST: &str = "release-manifest.json";
 const MAX_COMPRESSED: u64 = 1024 * 1024 * 1024;
@@ -85,6 +93,92 @@ pub struct Package {
     manifest: ReleaseManifest,
 }
 
+/// 已解析的私有压缩快照，后续只读同一批字节，不依赖来源路径。
+#[derive(Debug)]
+pub struct PinnedPackage {
+    package: Package,
+    snapshot: Mutex<File>,
+}
+
+/// 显式要求独立验证发行签名的调用方使用此类型。
+#[derive(Debug)]
+pub struct VerifiedPackage {
+    package: PinnedPackage,
+    key_id: String,
+}
+
+impl VerifiedPackage {
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+}
+
+impl std::ops::Deref for VerifiedPackage {
+    type Target = PinnedPackage;
+
+    fn deref(&self) -> &Self::Target {
+        &self.package
+    }
+}
+
+impl PinnedPackage {
+    pub fn fingerprint(&self) -> &str {
+        self.package.fingerprint()
+    }
+
+    pub fn manifest(&self) -> &ReleaseManifest {
+        self.package.manifest()
+    }
+
+    pub fn check_target(&self, os: &str, arch: &str) -> Result<()> {
+        self.package.check_target(os, arch)
+    }
+
+    pub fn plugin_manifest(&self, id: &str) -> Result<Manifest> {
+        self.with_snapshot(|file| self.package.plugin_manifest_from(id, file))
+    }
+
+    pub fn stage(&self, selected: &[&str]) -> Result<Staged> {
+        self.with_snapshot(|file| self.package.stage_from(selected, file))
+    }
+
+    pub fn verify_payloads(&self) -> Result<()> {
+        let manifest = self.manifest();
+        let mut expected: BTreeMap<_, _> = manifest
+            .files
+            .iter()
+            .chain(manifest.components.iter().flat_map(|c| &c.files))
+            .map(|p| (p.path.as_str(), p.sha256.as_str()))
+            .collect();
+        self.with_snapshot(|file| {
+            walk(file, self.package.format, |name, size, data| {
+                if let Some(digest) = expected.remove(name) {
+                    copy_verified(data, &mut io::sink(), size, MAX_FILE, digest)
+                        .with_context(|| format!("载荷 {name} 校验失败"))?;
+                }
+                Ok(())
+            })?;
+            ensure!(expected.is_empty(), "归档的载荷不完整");
+            Ok(())
+        })
+    }
+
+    pub fn stage_plugin_for(&self, id: &str, os: &str, arch: &str) -> Result<Staged> {
+        self.check_target(os, arch)?;
+        self.package.plugin_component(id)?;
+        self.stage(&[id])
+    }
+
+    fn with_snapshot<T>(&self, read: impl FnOnce(&mut File) -> Result<T>) -> Result<T> {
+        // ZIP/TAR 解析会移动文件游标；同一快照只串行读取。
+        let mut file = self
+            .snapshot
+            .lock()
+            .map_err(|_| anyhow::anyhow!("包的私有快照不可用"))?;
+        read(&mut file)
+    }
+}
+
 pub struct Staged(TempDir);
 
 impl Staged {
@@ -146,10 +240,11 @@ fn discover_with(directory: &Path, target: Option<(&str, &str)>) -> Result<Disco
         }
         let path = item.path();
         let opened = (|| -> Result<_> {
-            let Some((snapshot, fingerprint, format)) = snapshot(&path)? else {
+            let Some((mut snapshot, fingerprint, format)) = snapshot(&path)? else {
                 return Ok(None);
             };
-            Package::inspect(&path, snapshot, fingerprint, format, target).map(Some)
+            Package::inspect(&path, &mut snapshot, fingerprint, format, target, None)
+                .map(|(package, _)| Some(package))
         })();
         match opened {
             Ok(Some(package)) => discovery.packages.push(package),
@@ -171,26 +266,91 @@ impl Package {
         Self::open_with(path, Some((os, arch)))
     }
 
+    /// 必须有匹配外部受信公钥的发行签名；暂存只使用验信时的私有快照。
+    pub fn open_verified(
+        path: &Path,
+        trusted_keys: &[ReleasePublicKey],
+    ) -> Result<VerifiedPackage> {
+        Self::open_verified_with(path, None, trusted_keys)
+    }
+
+    /// 与 `open_verified` 相同，同时要求发行清单与指定平台、架构匹配。
+    pub fn open_verified_for(
+        path: &Path,
+        os: &str,
+        arch: &str,
+        trusted_keys: &[ReleasePublicKey],
+    ) -> Result<VerifiedPackage> {
+        Self::open_verified_with(path, Some((os, arch)), trusted_keys)
+    }
+
+    fn open_verified_with(
+        path: &Path,
+        target: Option<(&str, &str)>,
+        trusted_keys: &[ReleasePublicKey],
+    ) -> Result<VerifiedPackage> {
+        ensure!(!trusted_keys.is_empty(), "节点未配置受信发行公钥");
+        let (package, key_id) = Self::open_pinned(path, target, Some(trusted_keys))?;
+        Ok(VerifiedPackage {
+            package,
+            key_id: key_id.context("缺少已验证的发行签名")?,
+        })
+    }
+
+    /// 从调用方已授权的来源获取私有快照，不要求发行签名。
+    pub fn open_pinned_for(path: &Path, os: &str, arch: &str) -> Result<PinnedPackage> {
+        Self::open_pinned(path, Some((os, arch)), None).map(|(package, _)| package)
+    }
+
+    fn open_pinned(
+        path: &Path,
+        target: Option<(&str, &str)>,
+        trusted_keys: Option<&[ReleasePublicKey]>,
+    ) -> Result<(PinnedPackage, Option<String>)> {
+        let path = std::path::absolute(path)?;
+        let (mut file, fingerprint, format) =
+            snapshot(&path)?.context("不是 ZIP 或 TAR.GZ 离线包")?;
+        let (package, key_id) =
+            Self::inspect(&path, &mut file, fingerprint, format, target, trusted_keys)?;
+        Ok((
+            PinnedPackage {
+                package,
+                snapshot: Mutex::new(file),
+            },
+            key_id,
+        ))
+    }
+
     fn open_with(path: &Path, target: Option<(&str, &str)>) -> Result<Self> {
         let path = std::path::absolute(path)?;
-        let (file, fingerprint, format) = snapshot(&path)?.context("不是 ZIP 或 TAR.GZ 离线包")?;
-        Self::inspect(&path, file, fingerprint, format, target)
+        let (mut file, fingerprint, format) =
+            snapshot(&path)?.context("不是 ZIP 或 TAR.GZ 离线包")?;
+        Self::inspect(&path, &mut file, fingerprint, format, target, None)
+            .map(|(package, _)| package)
             .with_context(|| format!("无法识别离线包 {}", path.display()))
     }
 
     fn inspect(
         path: &Path,
-        file: File,
+        file: &mut File,
         fingerprint: String,
         format: Format,
         target: Option<(&str, &str)>,
-    ) -> Result<Self> {
+        trusted_keys: Option<&[ReleasePublicKey]>,
+    ) -> Result<(Self, Option<String>)> {
         let mut files = Vec::new();
+        let mut envelope = None;
         let catalog = walk(file, format, |name, size, data| {
             if name == MANIFEST {
                 ensure!(size <= MAX_JSON, "发行清单超过大小上限");
                 data.take(MAX_JSON + 1).read_to_end(&mut files)?;
                 ensure!(files.len() as u64 == size, "发行清单实际大小不符");
+            } else if name == RELEASE_SIGNATURE_PATH {
+                let mut bytes = Vec::new();
+                data.take(signature::MAX_SIGNATURE_JSON + 1)
+                    .read_to_end(&mut bytes)?;
+                ensure!(bytes.len() as u64 == size, "发行签名实际大小不符");
+                envelope = Some(bytes);
             }
             Ok(())
         })?;
@@ -198,6 +358,12 @@ impl Package {
             catalog.files.contains(MANIFEST),
             "缺少包根发行清单 {MANIFEST}"
         );
+        let key_id = trusted_keys
+            .map(|keys| {
+                let envelope = envelope.as_deref().context("缺少包根发行签名")?;
+                signature::verify(&files, envelope, keys)
+            })
+            .transpose()?;
         let manifest: ReleaseManifest =
             serde_json::from_slice(&files).context("发行清单 JSON 无效")?;
         ensure!(
@@ -211,12 +377,15 @@ impl Package {
             match_target(&manifest, os, arch)?;
         }
         validate_inventory(&manifest, &catalog)?;
-        Ok(Self {
-            path: path.to_owned(),
-            fingerprint,
-            format,
-            manifest,
-        })
+        Ok((
+            Self {
+                path: path.to_owned(),
+                fingerprint,
+                format,
+                manifest,
+            },
+            key_id,
+        ))
     }
 
     pub fn path(&self) -> &Path {
@@ -234,6 +403,10 @@ impl Package {
     /// 读取受载荷 SHA-256 和 packageDigest 核验的清单；不会解出或执行 Worker。
     /// Worker 的实际载荷摘要在暂存时核验。
     pub fn plugin_manifest(&self, id: &str) -> Result<Manifest> {
+        self.plugin_manifest_from(id, &mut self.verified_snapshot()?)
+    }
+
+    fn plugin_manifest_from(&self, id: &str, file: &mut File) -> Result<Manifest> {
         let component = self.plugin_component(id)?;
         let payload_path = format!("{}/plugin.json", component.path);
         let payload = component
@@ -241,7 +414,6 @@ impl Package {
             .iter()
             .find(|p| p.path == payload_path)
             .context("缺少插件清单载荷")?;
-        let file = self.verified_snapshot()?;
         let mut bytes = Vec::new();
         walk(file, self.format, |name, size, input| {
             if name == payload_path {
@@ -282,6 +454,10 @@ impl Package {
     }
 
     pub fn stage(&self, selected: &[&str]) -> Result<Staged> {
+        self.stage_from(selected, &mut self.verified_snapshot()?)
+    }
+
+    fn stage_from(&self, selected: &[&str], file: &mut File) -> Result<Staged> {
         ensure!(!selected.is_empty(), "没有选择待暂存的组件");
         let mut ids = BTreeSet::new();
         let mut wanted = BTreeMap::new();
@@ -299,7 +475,6 @@ impl Package {
             }
             components.push(component);
         }
-        let file = self.verified_snapshot()?;
         // 仅写新建的临时目录，暂存失败即释放。这里不接触任何已安装文件。
         let dir = tempfile::Builder::new()
             .prefix("gsm-stage-")
@@ -491,6 +666,20 @@ struct Catalog {
 impl Catalog {
     fn add(&mut self, name: &str, dir: bool, size: u64) -> Result<()> {
         safe_path(name)?;
+        if name
+            .split('/')
+            .next()
+            .is_some_and(|root| root.eq_ignore_ascii_case(RELEASE_SIGNATURE_PATH))
+        {
+            ensure!(
+                name == RELEASE_SIGNATURE_PATH && !dir,
+                "发行签名必须是使用准确名称的归档根普通文件"
+            );
+            ensure!(
+                (1..=signature::MAX_SIGNATURE_JSON).contains(&size),
+                "发行签名条目为空或超过大小上限"
+            );
+        }
         self.entries += 1;
         ensure!(self.entries <= MAX_ENTRIES, "归档条目超过数量上限");
         ensure!(
@@ -530,6 +719,9 @@ impl Catalog {
 
 fn validate_inventory(manifest: &ReleaseManifest, catalog: &Catalog) -> Result<()> {
     let mut expected = BTreeSet::from([MANIFEST.to_owned()]);
+    if catalog.files.contains(RELEASE_SIGNATURE_PATH) {
+        expected.insert(RELEASE_SIGNATURE_PATH.to_owned());
+    }
     let mut ids = BTreeSet::new();
     let mut allowed_dirs = BTreeSet::new();
     ensure!(!manifest.components.is_empty(), "发行清单没有组件");
@@ -728,10 +920,11 @@ fn set_executable(_path: &Path) -> Result<()> {
 }
 
 fn walk(
-    file: File,
+    file: &mut File,
     format: Format,
     mut visit: impl FnMut(&str, u64, &mut dyn Read) -> Result<()>,
 ) -> Result<Catalog> {
+    file.rewind()?;
     match format {
         Format::Zip => walk_zip(file, &mut visit),
         Format::TarGz => walk_tar(file, &mut visit),
@@ -822,8 +1015,8 @@ fn le32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-fn walk_zip(mut file: File, visit: &mut Visitor<'_>) -> Result<Catalog> {
-    let (count, start) = zip_index(&mut file)?;
+fn walk_zip(file: &mut File, visit: &mut Visitor<'_>) -> Result<Catalog> {
+    let (count, start) = zip_index(file)?;
     let mut zip = zip::ZipArchive::new(BufReader::new(file)).context("ZIP 索引无效")?;
     ensure!(
         zip.len() == count && zip.central_directory_start() == start,
@@ -870,7 +1063,7 @@ impl<R: Read> Read for TarBudget<R> {
     }
 }
 
-fn walk_tar(file: File, visit: &mut Visitor<'_>) -> Result<Catalog> {
+fn walk_tar(file: &mut File, visit: &mut Visitor<'_>) -> Result<Catalog> {
     let input = TarBudget {
         inner: MultiGzDecoder::new(BufReader::new(file)),
         used: 0,

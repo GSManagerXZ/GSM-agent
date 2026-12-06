@@ -1,9 +1,12 @@
 use crate::model::Config;
 use anyhow::{Context, Result, ensure};
+use gsm_plugin_sdk::resource::{ResourceLimits, ResourceSample};
 use std::{
     io::Read,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
+use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -14,7 +17,76 @@ use linux as backend;
 #[cfg(windows)]
 use windows as backend;
 
-pub use backend::{Process, spawn};
+pub use backend::Resources;
+
+pub fn spawn(
+    config: &Config,
+    default_dir: &Path,
+    resources: &Resources,
+    run: Uuid,
+) -> Result<Spawned> {
+    backend::spawn(config, default_dir, resources, run)
+}
+
+pub struct Process {
+    backend: backend::Process,
+    limits: ResourceLimits,
+    latest: Option<(Instant, Option<u64>, ResourceSample)>,
+    ended: bool,
+}
+
+impl Process {
+    fn new(backend: backend::Process, limits: ResourceLimits) -> Self {
+        Self {
+            backend,
+            limits,
+            latest: None,
+            ended: false,
+        }
+    }
+
+    pub fn request_stop(&mut self) {
+        self.backend.request_stop();
+    }
+    pub fn stopping(&self) -> bool {
+        self.backend.stopping()
+    }
+
+    pub fn poll(&mut self) -> Result<Option<Exit>> {
+        let result = self.backend.poll();
+        if matches!(result, Ok(Some(_))) {
+            self.ended = true;
+        }
+        result
+    }
+
+    pub fn sample(&mut self) -> Result<Option<ResourceSample>> {
+        if self.ended {
+            return Ok(None);
+        }
+        // 同一运行的并发查询/订阅共用短缓存，不为每位订阅者遍历一次成员。
+        if let Some((at, _, sample)) = &self.latest
+            && at.elapsed() < Duration::from_millis(500)
+        {
+            return Ok(Some(sample.clone()));
+        }
+        let now = Instant::now();
+        let sampled_at = crate::model::now_ms();
+        let (cpu_ns, mut sample) = self.backend.sample()?;
+        sample.sampled_at_unix_ms = sampled_at;
+        sample.limits = self.limits.clone();
+        if let Some((at, previous, _)) = &self.latest {
+            sample.cpu_percent = cpu_percent(*previous, cpu_ns, now.duration_since(*at));
+        }
+        self.latest = Some((now, cpu_ns, sample.clone()));
+        Ok(Some(sample))
+    }
+}
+
+fn cpu_percent(previous: Option<u64>, current: Option<u64>, elapsed: Duration) -> Option<f64> {
+    let delta = current?.checked_sub(previous?)?;
+    (!elapsed.is_zero()).then(|| (delta as f64) / (elapsed.as_nanos() as f64) * 100.0)
+}
 
 pub struct Spawned {
     pub process: Process,
@@ -42,6 +114,21 @@ pub(crate) fn cwd(config: &Config, default_dir: &Path) -> Result<PathBuf> {
         path.display()
     );
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_is_one_core_percent_and_missing_or_regressed_counters_do_not_become_zero() {
+        let sec = Duration::from_secs(1);
+        assert_eq!(cpu_percent(Some(1), Some(2_000_000_001), sec), Some(200.0));
+        assert_eq!(cpu_percent(Some(9), Some(9), sec), Some(0.0));
+        assert_eq!(cpu_percent(Some(9), Some(8), sec), None);
+        assert_eq!(cpu_percent(None, Some(8), sec), None);
+        assert_eq!(cpu_percent(Some(1), Some(2), Duration::ZERO), None);
+    }
 }
 
 fn candidates(program: &Path, cwd: &Path) -> Vec<PathBuf> {

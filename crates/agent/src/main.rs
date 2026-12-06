@@ -1,6 +1,7 @@
 mod admin;
 mod lifecycle;
 mod node;
+mod package_maintenance;
 mod plugin_management;
 mod privacy;
 mod store;
@@ -60,6 +61,8 @@ enum Command {
         plugin_package_dir: Option<PathBuf>,
     },
     Health,
+    #[command(hide = true)]
+    PackageUpdatePreflight,
     ConnectionInfo,
     Stop {
         #[arg(long)]
@@ -151,6 +154,9 @@ async fn run(cli: Cli) -> Result<()> {
         std::fs::write(output, DESCRIPTOR_SET)?;
         return Ok(());
     }
+    if matches!(cli.command, Command::PackageUpdatePreflight) {
+        return print_json(json!({"handoffVersion":1}));
+    }
     let state_path = cli.state.map(Ok).unwrap_or_else(default_state)?;
     if let Command::Plugin {
         command: Plugin::Preflight { packages, snapshot },
@@ -221,7 +227,7 @@ async fn run(cli: Cli) -> Result<()> {
             input,
             request_id,
         } => invoke(&state, plugin_id, action, input, request_id).await,
-        Command::Descriptor { .. } => unreachable!(),
+        Command::Descriptor { .. } | Command::PackageUpdatePreflight => unreachable!(),
     }
 }
 
@@ -311,13 +317,27 @@ async fn serve(
         boot_id: boot_id.clone(),
         agent_version: VERSION.into(),
         api_major: 1,
-        api_minor: 6,
+        api_minor: 7,
     };
     let build = store::sha256_file(&std::env::current_exe()?)?;
     let runtime = lifecycle::Runtime::open(state, log.clone()).await?;
     identity.publish_access(state, &endpoint)?;
-    let control_dir = admin::publish(state, boot_id.clone(), build, local_endpoint)?;
-    let dispatcher = tasks::Dispatcher::start(runtime.clone());
+    let control_dir = admin::publish(state, boot_id.clone(), build.clone(), local_endpoint)?;
+    let packages = match package_maintenance::Packages::open(
+        state,
+        runtime.clone(),
+        endpoint.clone(),
+        boot_id.clone(),
+        build,
+    ) {
+        Ok(packages) => Some(packages),
+        Err(error) => {
+            log.warn(format!("无法初始化包维护，其他节点功能不受影响：{error:#}"));
+            None
+        }
+    };
+    let dispatcher = tasks::Dispatcher::start(runtime.clone(), packages.clone());
+    let package_recovery = packages.clone();
     let (shutdown, stop) = oneshot::channel();
     let api = gsm_node_api::serve(
         listener,
@@ -326,6 +346,7 @@ async fn serve(
             info,
             runtime: runtime.clone(),
             file_endpoint: endpoint,
+            packages,
             management: plugin_management::PluginAdmin::new(
                 runtime.clone(),
                 catalog,
@@ -349,6 +370,27 @@ async fn serve(
             }
         }
     });
+    let updates = package_recovery.map(|packages| {
+        let log = log.clone();
+        tokio::spawn(async move {
+            if let Err(error) = packages.recover_executor() {
+                log.warn(format!("无法恢复包更新执行器：{error:#}"));
+            }
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            let mut reported = false;
+            loop {
+                interval.tick().await;
+                match packages.reconcile().await {
+                    Ok(()) => reported = false,
+                    Err(error) if !reported => {
+                        log.warn(format!("无法对账 Agent 更新回执：{error:#}"));
+                        reported = true;
+                    }
+                    Err(_) => (),
+                }
+            }
+        })
+    });
     if plaintext {
         log.warn("管理 gRPC 已启用明文：令牌和数据未加密，无法验证节点身份。仅建议用于可信内网或加密隧道。");
     }
@@ -363,6 +405,10 @@ async fn serve(
     };
     log.info(format!("stopping Agent boot_id={boot_id}"));
     maintenance.abort();
+    if let Some(updates) = updates {
+        updates.abort();
+        let _ = updates.await;
+    }
     dispatcher.stop_claiming();
     let _ = shutdown.send(());
     let worker_stop = runtime.shutdown();

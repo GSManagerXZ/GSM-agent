@@ -5,6 +5,8 @@ use anyhow::bail;
 pub(crate) mod file_manager;
 #[path = "linux/runner.rs"]
 mod runner;
+#[path = "linux/runner_delegation.rs"]
+pub(super) mod runner_delegation;
 #[path = "linux/runtime.rs"]
 pub(super) mod runtime;
 use std::{
@@ -247,7 +249,7 @@ pub(super) fn prepare_root(service: &Service) -> Result<()> {
     account_access(uid, gid, "-x", &service.management())?;
     remember(service)?;
     upgrade_agent_unit(service)?;
-    runner::ensure_registered(service, runner::Runner::Pty)?;
+    runner::ensure_registered(service, runner::Runner::Pty, false)?;
     Ok(())
 }
 fn account_access(uid: u32, gid: u32, flag: &str, path: &Path) -> Result<()> {
@@ -268,6 +270,12 @@ fn account_access(uid: u32, gid: u32, flag: &str, path: &Path) -> Result<()> {
     );
     Ok(())
 }
+pub(super) fn updater_state_owner(service: &Service) -> Result<(u32, u32)> {
+    let (uid, gid) = account(false)?;
+    verify_state(service, uid, gid)?;
+    Ok((uid, gid))
+}
+
 fn verify_state(service: &Service, uid: u32, gid: u32) -> Result<()> {
     verify_dir(service.root())?;
     let meta = fs::symlink_metadata(service.state())?;
@@ -314,16 +322,30 @@ pub(super) fn remember(service: &Service) -> Result<()> {
     fs::File::open(path.parent().unwrap())?.sync_all()?;
     Ok(())
 }
-pub(super) fn prepare_plugin_owner(service: &Service, id: &str) -> Result<()> {
+fn check_native_owner_registration(service: &Service) -> Result<()> {
+    require_admin()?;
+    ensure!(
+        anchor()?.is_some_and(|old| old.root() == service.root()),
+        "原生 Runner 没有匹配的安装登记"
+    );
+    Ok(())
+}
+
+pub(super) fn prepare_plugin_owner(service: &Service, id: &str, enabled: bool) -> Result<()> {
     if id == "process.native" {
-        require_admin()?;
-        ensure!(
-            anchor()?.is_some_and(|old| old.root() == service.root()),
-            "原生 Runner 没有匹配的安装登记"
-        );
-        runner::ensure_registered(service, runner::Runner::Native)?;
+        check_native_owner_registration(service)?;
+        let delegate = runner_delegation::plan(enabled)?.delegate;
+        runner::ensure_registered(service, runner::Runner::Native, delegate)?;
     }
     Ok(())
+}
+
+pub(super) fn configure_native_delegation(
+    service: &Service,
+    delegate: bool,
+) -> Result<NativeDelegationStatus> {
+    check_native_owner_registration(service)?;
+    runner::configure_delegation(service, delegate)
 }
 
 pub(super) fn remove_plugin_owner(service: &Service, id: &str) -> Result<()> {
@@ -681,7 +703,7 @@ pub(super) fn register(service: &Service) -> Result<()> {
         "不存在匹配的系统安装锚点"
     );
     upgrade_agent_unit(service)?;
-    runner::ensure_registered(service, runner::Runner::Pty)?;
+    runner::ensure_registered(service, runner::Runner::Pty, false)?;
     let registered = anchor()?;
     if let Some(existing) = unit_registration(registered.as_ref())? {
         ensure!(existing == *service, "systemd 服务磁盘登记已变化，拒绝覆盖");
@@ -819,6 +841,33 @@ pub(super) fn logs(service: &Service) -> Result<String> {
 pub(super) fn client_command(service: &Service) -> Result<Command> {
     installed_command(service, &service.root().join("bin/gsm-dev-client"))
 }
+pub(super) fn owner_command(service: &Service) -> Result<Command> {
+    if owned(service)?.is_none() || !registered_docker(service)? {
+        return installed_command(service, &service.agent());
+    }
+    let (uid, gid) = verify_program(service, &service.agent())?;
+    let docker_gid =
+        runtime::docker_gid()?.context("Agent 已获 Docker 组授权，但相应组已不存在")?;
+    // 仅专用的所有者卸载检查和退役操作复用节点已配置的 Docker 附加组。
+    // 仍以 _gsm_agent 身份及 NoNewPrivileges 执行，不更改账号、socket 或 systemd 单元。
+    let mut command = Command::new(
+        tool("setpriv")
+            .context("缺少 util-linux 的 setpriv，无法以已授权运行身份检查独立所有者")?,
+    );
+    command
+        .arg("--no-new-privs")
+        .arg(format!("--reuid={uid}"))
+        .arg(format!("--regid={gid}"))
+        .arg(format!("--groups={docker_gid}"))
+        .arg("--")
+        .arg(service.agent())
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("HOME", service.state())
+        .current_dir(service.root());
+    Ok(command)
+}
+
 pub(super) fn installed_command(service: &Service, executable: &Path) -> Result<Command> {
     require_admin()?;
     let (uid, gid) = verify_program(service, executable)?;

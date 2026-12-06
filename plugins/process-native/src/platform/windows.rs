@@ -1,6 +1,10 @@
+mod resources;
+pub use resources::Resources;
+
 use super::{Exit, Spawned, candidates, cwd};
 use crate::model::Config;
 use anyhow::{Context, Result, bail, ensure};
+use gsm_plugin_sdk::resource::ResourceSample;
 use std::{
     ffi::OsStr,
     fs::{self, File},
@@ -13,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
+use uuid::Uuid;
 use windows_sys::Win32::{
     Foundation::{
         GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
@@ -32,7 +37,12 @@ pub struct Process {
     terminated: bool,
 }
 
-pub fn spawn(config: &Config, default_dir: &Path) -> Result<Spawned> {
+pub fn spawn(
+    config: &Config,
+    default_dir: &Path,
+    resources: &Resources,
+    _run: Uuid,
+) -> Result<Spawned> {
     let mut in_job = 0;
     check(
         unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job) },
@@ -45,19 +55,7 @@ pub fn spawn(config: &Config, default_dir: &Path) -> Result<Spawned> {
     let directory = wide(win32_path(directory).as_os_str());
     let mut command = command_line(OsStr::new(&config.program), &config.args)?;
     let job = owned(unsafe { CreateJobObjectW(null(), null()) }).context("无法创建进程树 Job")?;
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    check(
-        unsafe {
-            SetInformationJobObject(
-                raw(&job),
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        },
-        "无法设置进程树 Job",
-    )?;
+    resources.configure(raw(&job), &config.limits)?;
     let mut access = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: null_mut(),
@@ -124,12 +122,15 @@ pub fn spawn(config: &Config, default_dir: &Path) -> Result<Spawned> {
         return Err(error);
     }
     Ok(Spawned {
-        process: Process {
-            process,
-            job,
-            stopping: false,
-            terminated: false,
-        },
+        process: super::Process::new(
+            Process {
+                process,
+                job,
+                stopping: false,
+                terminated: false,
+            },
+            config.limits.clone(),
+        ),
         pid: info.dwProcessId,
         stdout: Box::new(File::from(output)),
         stderr: Box::new(File::from(errors)),
@@ -144,20 +145,12 @@ impl Process {
         self.stopping
     }
 
+    pub fn sample(&self) -> Result<(Option<u64>, ResourceSample)> {
+        resources::sample(raw(&self.job))
+    }
+
     pub fn poll(&mut self) -> Result<Option<Exit>> {
-        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        check(
-            unsafe {
-                QueryInformationJobObject(
-                    raw(&self.job),
-                    JobObjectBasicAccountingInformation,
-                    (&raw mut info).cast(),
-                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                    null_mut(),
-                )
-            },
-            "无法查询 Windows 进程树",
-        )?;
+        let info = resources::accounting(raw(&self.job))?;
         if info.ActiveProcesses != 0 {
             if self.stopping && !self.terminated {
                 check(
@@ -367,6 +360,97 @@ fn command_line(program: &OsStr, args: &[String]) -> Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "需在不受外部 Job 约束的独立 Windows 测试终端显式运行"]
+    fn real_job_reports_child_cpu_and_private_commit_and_enforces_active_limit() {
+        use gsm_plugin_sdk::resource::ResourceLimits;
+        use std::time::{Duration, Instant};
+
+        let directory = tempfile::tempdir().unwrap();
+        let helper = concat!(module_path!(), "::resource_fixture_child")
+            .split_once("::")
+            .unwrap()
+            .1;
+        for (task_limit, expect) in [(1, "blocked"), (2, "spawned")] {
+            let cwd = directory.path().join(task_limit.to_string());
+            fs::create_dir(&cwd).unwrap();
+            let config = Config {
+                mode: crate::model::Mode::Native,
+                program: std::env::current_exe().unwrap().to_str().unwrap().into(),
+                args: vec!["--ignored".into(), "--exact".into(), helper.into()],
+                cwd: None,
+                record_logs: false,
+                cols: None,
+                rows: None,
+                limits: ResourceLimits {
+                    cpu_millicores: Some(500),
+                    memory_bytes: Some(128 * 1024 * 1024),
+                    task_limit: Some(task_limit),
+                },
+            };
+            let mut run =
+                spawn(&config, &cwd, &Resources::new(&cwd, false), Uuid::new_v4()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let marker = cwd.join("child.result");
+            while !marker.is_file() {
+                assert!(Instant::now() < deadline && run.process.poll().unwrap().is_none());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(fs::read_to_string(marker).unwrap(), expect);
+            let first = run.process.sample().unwrap().unwrap();
+            assert_eq!(first.task_count, Some(u64::from(task_limit)));
+            assert_eq!(
+                first.memory_kind.as_deref(),
+                Some("windows_job_member_private_commit")
+            );
+            assert!(first.memory_bytes.unwrap() > 0);
+            assert_eq!(first.limits, config.limits);
+            assert!(first.cpu_percent.is_none());
+            std::thread::sleep(Duration::from_millis(550));
+            assert!(run.process.sample().unwrap().unwrap().cpu_percent.unwrap() > 0.0);
+            run.process.request_stop();
+            while run.process.poll().unwrap().is_none() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(run.process.sample().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "仅由独立 Windows Job 测试驱动"]
+    fn resource_fixture_child() {
+        let exe = std::env::current_exe().unwrap();
+        let grandchild = concat!(module_path!(), "::resource_fixture_grandchild")
+            .split_once("::")
+            .unwrap()
+            .1;
+        let child = std::process::Command::new(exe)
+            .args(["--ignored", "--exact", grandchild])
+            .spawn();
+        fs::write(
+            "child.result",
+            if child.is_ok() { "spawned" } else { "blocked" },
+        )
+        .unwrap();
+        let _keep = child;
+        resource_fixture_grandchild();
+    }
+
+    #[test]
+    #[ignore = "仅由独立 Windows Job 测试驱动"]
+    fn resource_fixture_grandchild() {
+        use std::time::{Duration, Instant};
+        let end = Instant::now() + Duration::from_secs(7);
+        let mut arena = vec![0u8; 8 * 1024 * 1024];
+        for index in (0..arena.len()).step_by(4096) {
+            arena[index] = 1;
+        }
+        while Instant::now() < end {
+            std::hint::black_box(&arena);
+        }
+    }
+
     #[test]
     fn preserves_crt_boundaries_without_shell() {
         let line = command_line(

@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     imports::Imports,
-    rpc::{CAPABILITIES, Frame, INFO, INVOKE, Methods, Reply},
+    rpc::{BEGIN_PACKAGE_UPLOAD, CAPABILITIES, Frame, INFO, INVOKE, Methods, Reply},
 };
 
 pub enum Source {
@@ -78,10 +78,11 @@ pub(crate) struct Peer {
     token: Zeroizing<String>,
     manual_fingerprint: Option<String>,
     file_transfer_http: bool,
+    endpoint: String,
 }
 
 impl Peer {
-    fn redact(&self, reply: &mut Reply) {
+    pub(crate) fn redact(&self, reply: &mut Reply) {
         reply.redact(&self.token);
         if let Some(fingerprint) = &self.manual_fingerprint {
             reply.redact_ascii_case(fingerprint);
@@ -292,6 +293,7 @@ impl Session {
             token: Zeroizing::new(std::mem::take(&mut access.token)),
             manual_fingerprint,
             file_transfer_http,
+            endpoint: std::mem::take(&mut access.endpoint),
         }))
         .await
     }
@@ -348,7 +350,36 @@ impl Session {
         self.0.live.read().await.peer.clone()
     }
 
+    pub(crate) async fn prepare_stream(
+        &self,
+        frame: Frame,
+    ) -> Result<(crate::rpc::Prepared, Arc<Peer>), Reply> {
+        let request = self
+            .0
+            .methods
+            .prepare_stream(frame)
+            .map_err(|reply| *reply)?;
+        let peer = self
+            .0
+            .live
+            .read()
+            .await
+            .peer
+            .clone()
+            .ok_or_else(|| Reply::local("节点当前未连接；未发送资源订阅"))?;
+        Ok((request, peer))
+    }
+
     pub async fn send(&self, frame: Frame) -> Reply {
+        self.send_inner(frame, false).await
+    }
+
+    pub async fn send_package_grant(&self, frame: Frame) -> Reply {
+        self.send_inner(frame, true).await
+    }
+
+    async fn send_inner(&self, frame: Frame, direct: bool) -> Reply {
+        let package_grant = frame.method == BEGIN_PACKAGE_UPLOAD;
         let peer = self.0.live.read().await.peer.clone();
         let method = match frame.method.as_str() {
             INFO => "GetNodeInfo",
@@ -363,6 +394,9 @@ impl Session {
         };
         if let Some(peer) = &peer {
             peer.redact(&mut reply);
+            if package_grant {
+                crate::package_ticket::constrain(&mut reply, &peer.endpoint, direct);
+            }
         } else if reply.phase == "not_sent"
             && reply
                 .reason

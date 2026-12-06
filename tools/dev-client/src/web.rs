@@ -23,7 +23,11 @@ const JS: &str = include_str!("../web/app.js");
 const NODES_JS: &str = include_str!("../web/nodes.js");
 const SCHEMA: &str = include_str!("../web/schema.js");
 const PLUGIN_MANAGEMENT_JS: &str = include_str!("../web/plugin-management.js");
+const PACKAGE_MAINTENANCE_JS: &str = include_str!("../web/package-maintenance.js");
+const PACKAGE_PROTOCOL_JS: &str = include_str!("../web/package-protocol.mjs");
 const INSTANCES_JS: &str = include_str!("../web/instances.js");
+const RESOURCES_JS: &str = include_str!("../web/resources.mjs");
+const INSTANCE_RESOURCES_JS: &str = include_str!("../web/instance-resources.js");
 const FILES_JS: &str = include_str!("../web/files.js");
 const FILE_PROTOCOL_JS: &str = include_str!("../web/file-protocol.mjs");
 const FILES_CSS: &str = include_str!("../web/files.css");
@@ -80,8 +84,24 @@ pub fn router(nodes: Nodes, host: String) -> Router {
             }),
         )
         .route(
+            "/package-maintenance.js",
+            get(|| async { ([(header::CONTENT_TYPE, JAVASCRIPT)], PACKAGE_MAINTENANCE_JS) }),
+        )
+        .route(
+            "/package-protocol.mjs",
+            get(|| async { ([(header::CONTENT_TYPE, JAVASCRIPT)], PACKAGE_PROTOCOL_JS) }),
+        )
+        .route(
             "/instances.js",
             get(|| async { ([(header::CONTENT_TYPE, JAVASCRIPT)], INSTANCES_JS) }),
+        )
+        .route(
+            "/resources.mjs",
+            get(|| async { ([(header::CONTENT_TYPE, JAVASCRIPT)], RESOURCES_JS) }),
+        )
+        .route(
+            "/instance-resources.js",
+            get(|| async { ([(header::CONTENT_TYPE, JAVASCRIPT)], INSTANCE_RESOURCES_JS) }),
         )
         .route(
             "/terminal.js",
@@ -136,6 +156,7 @@ pub fn router(nodes: Nodes, host: String) -> Router {
         .route("/api/nodes/{node}/refresh", post(refresh))
         .route("/api/nodes/{node}/reconnect", post(reconnect))
         .route("/api/nodes/{node}/send", post(send))
+        .route("/api/nodes/{node}/resources", post(crate::resources::watch))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(middleware::from_fn_with_state(
             SameOrigin {
@@ -383,7 +404,15 @@ async fn send(
                 && !headers
                     .get("x-gsm-direct-transfer")
                     .is_some_and(|value| value == "1");
-            let mut reply = session.send(frame).await;
+            let mut reply = if frame.method == crate::rpc::BEGIN_PACKAGE_UPLOAD
+                && headers
+                    .get("x-gsm-package-upload")
+                    .is_some_and(|value| value == "1")
+            {
+                session.send_package_grant(frame).await
+            } else {
+                session.send(frame).await
+            };
             if hide_ticket {
                 if let Some(response) = reply
                     .response

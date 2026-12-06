@@ -230,6 +230,35 @@ message TerminalEvent {
 message LogSubscription { Subscription cursor = 1; string source = 2; }
 message LogEvent { oneof frame { Output entry = 1; HistoryGap gap = 2; RunExit ended = 3; } }
 
+// 只订阅一个已存在的运行代次；结束订阅不等于停止实例，不回放历史样本。
+service ResourceService {
+  rpc Watch(ResourceWatchRequest) returns (stream ResourceReading);
+}
+message ResourceWatchRequest {
+  string plugin_id = 1;
+  RunRef run = 2;
+}
+message ResourceLimits {
+  optional uint32 cpu_millicores = 1;
+  optional uint64 memory_bytes = 2;
+  optional uint32 task_limit = 3;
+}
+message ResourceReading {
+  RunRef run = 1;
+  uint64 sampled_at_unix_ms = 2;
+  // 100% 表示占用一个逻辑核；缺省不是 0%。
+  optional double cpu_percent = 3;
+  optional uint64 memory_bytes = 4;
+  optional string memory_kind = 5;
+  optional uint64 task_count = 6;
+  optional string task_kind = 7;
+  optional uint64 rx_bytes = 8;
+  optional uint64 tx_bytes = 9;
+  optional uint64 read_bytes = 10;
+  optional uint64 write_bytes = 11;
+  ResourceLimits limits = 12;
+}
+
 // R4 文件插件：只在这里建任务、查状态；文件正文经浏览器可访问的 HTTPS 地址传输。
 service FileTransferService {
   rpc CreateTransfer(CreateTransferRequest) returns (TransferAccess);
@@ -270,4 +299,39 @@ message TransferStatus {
   uint64 bytes_transferred = 3;
   optional uint64 total_size = 4;
   string error = 5;
+}
+
+// 维护归档在框架私有区暂存，不经过文件插件、不接受宿主目标路径。
+service PackageService {
+  rpc GetPolicy(google.protobuf.Empty) returns (PackagePolicy);
+  rpc BeginUpload(BeginPackageUploadRequest) returns (TransferAccess);
+  rpc GetUpload(TransferQuery) returns (PackageUpload);
+  rpc Prepare(PreparePackageRequest) returns (TaskStatus);
+  rpc Apply(ApplyPackageRequest) returns (TaskStatus);
+}
+message PackagePolicy {
+  uint64 max_archive_bytes = 1;
+  bool supports_agent_update = 2;
+  // 旧节点返回的发行信任提示；新节点不再要求发行签名。
+  repeated string trusted_key_ids = 3 [deprecated = true];
+  bool accepts_unsigned_archives = 4;
+}
+message BeginPackageUploadRequest {
+  string request_id = 1;
+  uint64 size = 2;
+  optional string archive_sha256 = 3;
+}
+message PackageUpload {
+  TransferStatus transfer = 1;
+  optional string archive_sha256 = 2;
+}
+message PreparePackageRequest {
+  string request_id = 1;
+  string upload_id = 2;
+}
+message ApplyPackageRequest {
+  string request_id = 1;
+  string preparation_task_id = 2;
+  string archive_sha256 = 3;
+  repeated string component_ids = 4;
 }

@@ -1,4 +1,6 @@
 import { element } from './schema.js';
+import {dockerRunningLimitSummary, resourceLimitFields, resourcePanel} from './instance-resources.js';
+import {WATCH, resourceTarget} from './resources.mjs';
 
 const INVOKE = '/gsm.agent.v1.PluginService/Invoke';
 const GET_TASK = '/gsm.agent.v1.TaskService/GetTask';
@@ -34,7 +36,9 @@ function inputRow(container, fields, values = {}) {
   return Object.values(controls)[0];
 }
 
-export function attachInstances(root, { call, explain, inspect, openTerminal }) {
+export function attachInstances(root, {call, explain, inspect, openTerminal, openResources, onRunSelection}) {
+  const limits = resourceLimitFields();
+  const resources = resourcePanel({open:openResources, explain, inspect});
   const section = element('section'); section.className = 'instance-panel'; section.hidden = true;
   section.setAttribute('aria-label', '实例');
   const heading = element('header'); heading.className = 'pane-heading'; heading.append(element('h2', '实例'));
@@ -42,6 +46,7 @@ export function attachInstances(root, { call, explain, inspect, openTerminal }) 
   const provider = element('select'), picker = element('select');
   const refresh = button('刷新实例'), create = button('新建实例');
   const details = element('p'); details.className = 'instance-facts';
+  const runningLimits = element('p'); runningLimits.className = 'instance-facts';
   const start = button('启动'), stop = button('停止'), restart = button('重启'), remove = button('删除实例');
   const terminal = button('打开终端'), check = button('查询原任务'), discard = button('清除查询提示');
   const raw = button('查看原始请求'), rawTask = button('查看任务查询请求');
@@ -78,18 +83,18 @@ export function attachInstances(root, { call, explain, inspect, openTerminal }) 
   dockerFields.append(row(field('已有镜像', image), refreshImages), ports, row(addPort), mounts, row(addMount));
   const identity = element('div'); identity.className = 'instance-grid'; identity.append(field('实例名称', name), field('启动方式', mode));
   const save = button('保存配置', 'submit'); save.className = 'primary';
-  form.append(title, identity, nativeFields, dockerFields, args, row(addArg, save));
+  form.append(title, identity, nativeFields, dockerFields, limits.root, args, row(addArg, save));
 
   const logs = element('details'); logs.className = 'instance-logs';
   const logRun = element('select'), logRefresh = button('读取运行日志'), logNext = button('读取下一页');
   const logStatus = status(), output = element('pre'); output.tabIndex = 0; output.setAttribute('aria-label', '运行日志正文');
   logs.append(element('summary', '运行日志'), row(field('运行代次', logRun), logRefresh, logNext), logStatus, output);
-  body.append(selection, details, statusControls, result, error, row(check, discard, raw, rawTask), form, logs);
+  body.append(selection, details, runningLimits, statusControls, result, error, row(check, discard, raw, rawTask), resources.root, form, logs);
   section.append(heading, body); root.append(section);
 
   let providers = new Map(), catalog = new Map(), selected = '', editing = '', active = false, connected = false, verified = false;
   let busy = false, logBusy = false, logEpoch = 0, view = 0, cursor = null, lastFrame = null, lastTask = null;
-  let pending = null, timer = 0, images = [], imagesLoading = false;
+  let pending = null, timer = 0, images = [], imagesLoading = false, bootId, runSelection, standard = true;
   const online = () => active && root.isConnected && connected && verified && providers.has(provider.value);
   const info = () => catalog.get(selected);
   const supports = (action) => providers.get(provider.value)?.actions.some((item) => item.name === action);
@@ -121,6 +126,13 @@ export function attachInstances(root, { call, explain, inspect, openTerminal }) 
     refreshImages.disabled = !enabled || imagesLoading || !supports('image.list');
     terminal.hidden = !streamReady() || !hasRun || !['pty', 'docker'].includes(actualMode(item));
     terminal.disabled = !enabled || state !== 'running';
+    const target = resourceTarget(providers.get(provider.value), item, enabled && standard, bootId);
+    const nextSelection = JSON.stringify([provider.value, selected, item?.run?.runId]);
+    if (nextSelection !== runSelection) {
+      runSelection = nextSelection;
+      onRunSelection();
+    }
+    resources.update(target, provider.value === 'process.docker', standard && Boolean(item) && ['native', 'docker'].includes(actualMode(item)));
     logs.hidden = !item || !supports('instance.logs');
     logRefresh.disabled = !enabled || !logRun.value || logBusy;
     logNext.disabled = logRefresh.disabled || cursor === null;
@@ -134,13 +146,20 @@ export function attachInstances(root, { call, explain, inspect, openTerminal }) 
       item.run?.exitCode != null && `退出码 ${item.run.exitCode}`, item.run?.signal != null && `信号 ${item.run.signal}`,
       item.problem?.message || item.run?.error || item.error,
     ].filter(Boolean).join(' · ') : '';
+    runningLimits.textContent = provider.value === 'process.docker' && state === 'running'
+      ? dockerRunningLimitSummary(item.runningLimits) : '';
   }
   function configureMode() {
     const docker = mode.value === 'docker', pty = mode.value === 'pty';
     nativeFields.hidden = docker; dockerFields.hidden = !docker; recordField.hidden = docker || pty; layout.hidden = !pty;
     program.disabled = cwd.disabled = docker;
     image.disabled = !docker; cols.disabled = rows.disabled = !pty;
+    configureLimits();
     for (const input of dockerFields.querySelectorAll('input')) input.disabled = !docker;
+  }
+  function configureLimits() {
+    limits.configure(mode.value !== 'pty' && (supports('instance.resources.get') ||
+      providers.get(provider.value)?.streamingMethods?.includes(WATCH) || Boolean(editing && info()?.config?.limits)));
   }
   function renderImages(preferred) {
     image.replaceChildren(new Option(images.length ? '请选择节点已有镜像' : '没有可选镜像', ''), ...images.map(({id, tags}) =>
@@ -172,6 +191,7 @@ export function attachInstances(root, { call, explain, inspect, openTerminal }) 
     const config = item?.config || {};
     setModes(config.mode);
     name.value = item?.name ?? ''; program.value = config.program ?? ''; cwd.value = config.cwd ?? '';
+    limits.load(config.limits);
     renderImages(config.image); record.checked = config.recordLogs !== false;
     cols.value = config.cols ?? 80; rows.value = config.rows ?? 24;
     args.replaceChildren(); ports.replaceChildren(); mounts.replaceChildren();
@@ -197,6 +217,8 @@ export function attachInstances(root, { call, explain, inspect, openTerminal }) 
       if (mode.value === 'pty') Object.assign(config, {cols:cols.valueAsNumber, rows:rows.valueAsNumber});
       else config.recordLogs = record.checked;
     }
+    const requestedLimits = limits.read();
+    if (requestedLimits) config.limits = requestedLimits;
     return { ...input, config };
   }
   function updatePicker() {
@@ -229,6 +251,7 @@ export function attachInstances(root, { call, explain, inspect, openTerminal }) 
   async function editInstance(action, input) {
     if (!online() || busy) return;
     const token = view; busy = true; error.textContent = ''; render();
+    let refreshRunningLimits = false;
     try {
       const output = await invoke(action, input, true);
       if (token !== view) return;
@@ -237,9 +260,16 @@ export function attachInstances(root, { call, explain, inspect, openTerminal }) 
         if (!output?.instanceId || (input.instanceId && input.instanceId !== output.instanceId)) throw new Error('配置回执与所选实例不匹配；请刷新核对。');
         catalog.set(output.instanceId, output); choose(output.instanceId);
       }
-      result.textContent = action === 'instance.delete' ? '实例已删除' : '实例配置已保存';
+      refreshRunningLimits = action === 'instance.save' && provider.value === 'process.docker' && output.state === 'running';
+      result.textContent = action === 'instance.delete' ? '实例已删除' : refreshRunningLimits
+        ? '实例配置已保存，当前容器不变。需要应用更改时，请重启实例。' : '实例配置已保存';
     } catch (problem) { if (token === view) error.textContent = problem.message || '未取得写操作回执，请刷新核对。'; }
-    finally { if (token === view) { busy = false; render(); } }
+    finally {
+      if (token === view) {
+        busy = false; render();
+        if (refreshRunningLimits) void refreshList();
+      }
+    }
   }
   function schedule() {
     if (!active || !root.isConnected || !connected || !pending || pending.manual || pending.checking || pending.submitting || timer) return;
@@ -298,7 +328,11 @@ export function attachInstances(root, { call, explain, inspect, openTerminal }) 
     if (!item || (changesRun ? item.state !== 'running' || !item.run?.runId : !['exited','stopped'].includes(item.state))) return;
     if (changesRun && !window.confirm(`${action === 'instance.stop' ? '停止' : '重启'}此运行？\n${item.name}\n${item.run.runId}`)) return;
     const input = {instanceId:item.instanceId};
-    if (changesRun) input.runId = item.run.runId;
+    if (changesRun) {
+      input.runId = item.run.runId;
+      resources.stop('已撤订阅原运行；不会自动跟随新运行。');
+      onRunSelection();
+    }
     const record = {requestId:crypto.randomUUID(), pluginId:provider.value, instanceId:item.instanceId, action, submitting:true};
     const request = actionFrame(action, input, record.requestId);
     pending = record; lastFrame = request; lastTask = null;
@@ -373,7 +407,12 @@ export function attachInstances(root, { call, explain, inspect, openTerminal }) 
   mode.addEventListener('change', configureMode);
   refreshImages.addEventListener('click', () => void loadImages());
   refresh.addEventListener('click', () => { error.textContent = ''; void refreshList(); });
-  form.addEventListener('submit', (event) => { event.preventDefault(); if (form.reportValidity()) void editInstance('instance.save', readForm()); });
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!form.reportValidity()) return;
+    try { void editInstance('instance.save', readForm()); }
+    catch (problem) { error.textContent = problem.message; }
+  });
   start.addEventListener('click', () => void transition('instance.start'));
   stop.addEventListener('click', () => void transition('instance.stop'));
   restart.addEventListener('click', () => void transition('instance.restart'));
@@ -396,10 +435,15 @@ export function attachInstances(root, { call, explain, inspect, openTerminal }) 
   logRun.addEventListener('change', () => { cursor = null; output.textContent = ''; logStatus.textContent = ''; render(); });
   logRefresh.addEventListener('click', () => void readLogs(false));
   logNext.addEventListener('click', () => void readLogs(true));
-  function deactivate() { active = false; clearTimeout(timer); timer = 0; ++view; ++logEpoch; busy = logBusy = imagesLoading = false; }
+  function deactivate() {
+    active = false; clearTimeout(timer); timer = 0; ++view; ++logEpoch; busy = logBusy = imagesLoading = false;
+    resources.update(null, false, false);
+  }
   function update(snapshot) {
     const wasOnline = online(), prior = provider.value, hadStream = streamReady();
-    active = true; connected = Boolean(snapshot?.connected);
+    const nextBoot = snapshot?.node?.bootId;
+    const bootChanged = Boolean(bootId && nextBoot && bootId !== nextBoot);
+    active = true; connected = Boolean(snapshot?.connected); bootId = nextBoot;
     verified = Array.isArray(snapshot?.capabilities?.plugins);
     if (verified) {
       providers = new Map(snapshot.capabilities.plugins.filter((plugin) => Object.hasOwn(labels, plugin.pluginId) &&
@@ -413,9 +457,12 @@ export function attachInstances(root, { call, explain, inspect, openTerminal }) 
     if (prior !== provider.value) changeProvider();
     else {
       if (hadStream !== streamReady()) setModes(mode.value);
-      if (online() && !wasOnline) { void refreshList(); void loadImages(); }
+      if (online() && (!wasOnline || bootChanged)) { void refreshList(); void loadImages(); }
     }
-    render(); schedule();
+    configureLimits(); render(); schedule();
   }
-  return {update, deactivate};
+  return {
+    update, deactivate, stopResources:resources.stop,
+    showMode(mode) { standard = mode === 'standard'; render(); },
+  };
 }

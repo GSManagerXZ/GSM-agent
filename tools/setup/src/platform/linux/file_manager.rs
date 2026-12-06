@@ -6,6 +6,8 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 pub(crate) const EXECUTOR: &str = "gsm-file-executor";
+// 既有授权未记载载荷版本；只允许经实际握手验证的现行 0.1.0 执行器协议复用。
+const REUSABLE_EXECUTOR_VERSION: &str = "0.1.0";
 const CONFIG: &str = "/etc/gsm/file-manager";
 const PAYLOAD: &str = "/var/lib/gsm-file-manager";
 const SOCKETS: &str = "/run/gsm-file-manager";
@@ -136,6 +138,43 @@ pub(crate) fn root_dir(input: &Path, protected: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
+fn check_reusable_build(version: &str, same_digest: bool) -> Result<()> {
+    ensure!(
+        same_digest || version == REUSABLE_EXECUTOR_VERSION,
+        "当前文件授权不能复用此执行器版本 {version}；未更换执行器或修改授权，请先只更新其他组件"
+    );
+    Ok(())
+}
+
+pub(crate) fn retain_active_executor(
+    id: &str,
+    version: &str,
+    digest: &str,
+    peer: (u32, u32),
+) -> Result<bool> {
+    let Some(runtime) = installed(id)? else {
+        return Ok(false);
+    };
+    let path = executor(id);
+    ensure!(
+        controlled_file(&path)?,
+        "已有文件授权，但可信执行器缺失；未修改授权"
+    );
+    let same_digest = crate::state::verify_digest(&path, digest).is_ok();
+    check_reusable_build(version, same_digest)?;
+    ensure!(
+        (runtime.peer_uid, runtime.peer_gid) == peer && root(id)?.is_some(),
+        "已有文件授权的节点身份或登记不一致；请从“更新运行环境”检查文件授权"
+    );
+    let meta = fs::symlink_metadata(&runtime.grant.root).context("现有授权根不可访问")?;
+    ensure!(
+        meta.is_dir() && (meta.dev(), meta.ino()) == (runtime.dev, runtime.ino),
+        "现有授权根身份已变化；未修改授权"
+    );
+    probe(&runtime).context("未能核验现有文件执行器；未修改授权")?;
+    Ok(true)
+}
+
 pub(crate) fn publish_executor(id: &str, source: &Path, digest: &str) -> Result<()> {
     create_dir(Path::new(PAYLOAD), 0o755)?;
     create_dir(&base(id), 0o755)?;
@@ -148,8 +187,8 @@ pub(crate) fn publish_executor(id: &str, source: &Path, digest: &str) -> Result<
         return Ok(());
     }
     ensure!(
-        !present || installed(id)?.is_none(),
-        "已有活动授权，不能更换受信执行器构建；请先撤销授权"
+        installed(id)?.is_none(),
+        "已有活动授权，不能直接替换受信执行器；未修改授权"
     );
     crate::state::publish_binary(source, &path, digest, present)
 }
@@ -611,6 +650,14 @@ fn verify_development_node(state: &Path, id: &str, uid: u32, gid: u32) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_build_allows_current_protocol_but_not_an_unknown_replacement() -> Result<()> {
+        check_reusable_build(REUSABLE_EXECUTOR_VERSION, false)?;
+        check_reusable_build("99.0.0", true)?;
+        assert!(check_reusable_build("99.0.0", false).is_err());
+        Ok(())
+    }
 
     #[test]
     fn normalizes_id_and_rejects_invalid_id() -> Result<()> {

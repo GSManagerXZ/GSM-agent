@@ -79,6 +79,34 @@
         <h2>离线安装候选</h2><div data-plugin-candidates></div>
       </fieldset>
     </details>
+    <details class="plugin-management package-maintenance" data-package>
+      <summary>节点包维护</summary>
+      <p class="minor">选择完整平台包或单独插件包，点击上传并更新。无需发行签名；完整包先更新 Agent，再应用可远程更新的插件。</p>
+      <p class="minor" data-package-policy></p>
+      <p class="minor" data-package-transport></p>
+      <div class="actions"><button type="button" data-package-refresh>读取节点包策略</button><button type="button" data-package-inspect>查看包维护原始请求</button></div>
+      <div class="package-fields">
+        <label>本机发行包<input type="file" data-package-file></label>
+        <label>归档 SHA-256（可选）<input type="text" spellcheck="false" autocomplete="off" data-package-digest></label>
+      </div>
+      <div class="actions">
+        <button type="button" class="primary" data-package-upload>上传并更新</button><button type="button" data-package-cancel>停止浏览器上传</button>
+        <button type="button" data-package-recheck>刷新原上传和任务</button>
+      </div>
+      <p class="package-diagnostics" data-package-transfer></p>
+      <details>
+        <summary>分步维护</summary>
+        <div class="actions"><button type="button" data-package-upload-only>仅上传</button><button type="button" data-package-prepare>验证并预览</button><button type="button" data-package-apply>仅应用所选组件</button></div>
+        <div class="package-preview" data-package-preview></div>
+      </details>
+      <p class="package-diagnostics" data-package-apply-result role="status"></p>
+      <p class="package-diagnostics" data-package-status role="status"></p>
+      <details class="package-recovery">
+        <summary>按原 ID 查找上传或任务</summary>
+        <div class="package-fields"><label>原传输或任务 ID<input data-package-lookup-id autocomplete="off" spellcheck="false"></label></div>
+        <div class="actions"><button type="button" data-package-lookup-upload>查询上传</button><button type="button" data-package-lookup-task>查询任务</button></div>
+      </details>
+    </details>
     <details class="file-panel" data-files hidden>
       <summary>文件管理</summary>
       <p data-file-notice role="status" class="file-notice" hidden></p>
@@ -131,7 +159,7 @@
           <label for="message">Protobuf JSON</label><textarea id="message" rows="9" spellcheck="false">{}</textarea>
           <label for="metadata">Metadata · JSON</label><textarea id="metadata" rows="3" spellcheck="false">{}</textarea>
           <label for="deadline">Deadline · 毫秒</label><input type="number" id="deadline" value="10000" min="1" max="300000" step="1" required>
-          <div class="actions"><button type="submit" id="send" class="primary" disabled>发送请求</button><button type="button" id="use-standard" hidden>载入标准请求</button></div>
+          <div class="actions"><button type="submit" id="send" class="primary" disabled>发送请求</button><button type="button" id="stop-resources" hidden>停止资源订阅</button><button type="button" id="direct-package" hidden>用原始请求直传所选包</button><button type="button" id="use-standard" hidden>载入标准请求</button></div>
         </form>
       </section>
       <section class="response" aria-labelledby="response-title">

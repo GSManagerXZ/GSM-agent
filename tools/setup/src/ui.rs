@@ -59,7 +59,9 @@ pub fn run(source: &Path) -> Result<()> {
 impl Menu {
     fn run(mut self) -> Result<()> {
         loop {
-            let pending = self.discovered && self.installation.files.transaction()?.is_some();
+            let pending = self.discovered
+                && (self.installation.files.transaction()?.is_some()
+                    || crate::package_updater::has_pending(&self.installation.service)?);
             let first = !self.discovered || self.installation.files.record()?.is_none();
             let title = if first {
                 "GSManager 离线安装"
@@ -435,12 +437,56 @@ impl Menu {
         Ok(confirmed("确认授权该目录？[y/N]：")?.then_some(root))
     }
 
+    fn update_package_updater(&self) -> Result<()> {
+        if !confirmed("部署或更新本机远程更新执行器？不会立即重启 Agent。[y/N]：")?
+        {
+            return Ok(());
+        }
+        self.installation.deploy_package_updater()?;
+        println!("远程更新执行器已部署并核验。");
+        Ok(())
+    }
+
     fn update_runtime(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
-            println!("1. Docker 运行环境  2. 文件管理授权  0. 返回");
+            println!(
+                "1. Docker 运行环境  2. 文件管理授权  3. 普通进程资源委派  4. 节点远程更新执行器  0. 返回"
+            );
             match ask("选择项目：")?.as_deref() {
                 Some("1") => (),
+                Some("4") => return self.update_package_updater(),
+                Some("3") => {
+                    use crate::platform::NativeDelegationStatus::*;
+                    let plan = self.installation.native_delegation_plan()?;
+                    println!("{}", plan.note);
+                    println!("不会停止 Agent、普通进程 Runner 或现有游戏进程。");
+                    if !confirmed("更新普通进程 Runner 的资源委派？[y/N]：")? {
+                        return Ok(());
+                    }
+                    match self.installation.update_native_delegation(plan)? {
+                        Unregistered => println!("尚未登记普通进程 Runner，无需修改。"),
+                        WaitingForIdle => println!(
+                            "Runner 尚未退出，未撤销现有委派。请让实例停止并等原 Runner 退出后再重试。"
+                        ),
+                        NextActivation {
+                            enabled: true,
+                            runner_active: true,
+                        } => println!(
+                            "下次激活的委派配置已核验。当前 Runner 未停止；旧 Runner 不会取得新启动环境，待实例排空后可从菜单 3 重载普通进程插件以尝试切换。"
+                        ),
+                        NextActivation {
+                            enabled: true,
+                            runner_active: false,
+                        } => {
+                            println!("下次激活的委派配置已核验；实际控制器由新 Runner 启动时验证。")
+                        }
+                        NextActivation { enabled: false, .. } => {
+                            println!("已核验普通进程 Runner 单元未配置资源委派。")
+                        }
+                    }
+                    return Ok(());
+                }
                 Some("2") => {
                     let current = self.installation.file_root()?;
                     println!(
@@ -484,7 +530,10 @@ impl Menu {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            println!("当前平台没有需要更新的宿主运行环境项目。");
+            println!("4. 节点远程更新执行器  0. 返回");
+            if ask("选择项目：")?.as_deref() == Some("4") {
+                self.update_package_updater()?;
+            }
             Ok(())
         }
     }

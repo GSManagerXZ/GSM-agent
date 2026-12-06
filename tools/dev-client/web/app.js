@@ -6,12 +6,19 @@ import { attachTerminal } from './terminal.js';
 import { attachInstances } from './instances.js';
 import { attachFiles } from './files.js';
 import { safeDraft, CREATE, OFFLINE_SUBMIT } from './file-protocol.mjs';
+import {WATCH, resourceSubscription} from './resources.mjs';
+import {attachPackageMaintenance} from './package-maintenance.js';
+import {BEGIN, isMutation as packageMutation} from './package-protocol.mjs';
 const pretty = (value) => JSON.stringify(value, null, 2);
 const invoke = '/gsm.agent.v1.PluginService/Invoke';
 const phases = { not_sent:'未发送', rpc:'gRPC', deadline:'等待回执超时', response:'响应解码失败', config:'接入信息错误', identity:'节点身份或协议不匹配', certificate:'证书指纹不匹配', tls:'TLS 失败', transport:'节点不可达', local:'本地界面连接中断' };
 
+function post(path, data, headers, signal) {
+  return fetch(`/api/${path}`, { method:'POST', mode:'same-origin', credentials:'omit', cache:'no-store', redirect:'error', headers:{'X-GSM-Dev-Client':'1', 'Content-Type':'application/json', ...headers}, body:JSON.stringify(data ?? {}), signal });
+}
+
 async function api(path, data, headers) {
-  const response = await fetch(`/api/${path}`, { method:'POST', mode:'same-origin', credentials:'omit', cache:'no-store', redirect:'error', headers:{'X-GSM-Dev-Client':'1', 'Content-Type':'application/json', ...headers}, body:JSON.stringify(data ?? {}) });
+  const response = await post(path, data, headers);
   if (!response.ok) throw new Error('local request failed');
   return response.json();
 }
@@ -24,19 +31,32 @@ function explain(reply) {
 
 function createWorkbench(target, methods) {
 const root = document.getElementById('workbench-template').content.firstElementChild.cloneNode(true);
-const ui = Object.fromEntries(['state','node','version','boot','reconnect','refresh','connection-problem','standard-tab','advanced-tab','standard','advanced','action','action-detail','fields','form-problem','run','inspect','method','signature','message','metadata','deadline','send','use-standard','receipt','receipt-meta','result-problem','response','copy','copy-status','history'].map((id) => [id, root.querySelector(`#${id}`)]));
+const ui = Object.fromEntries(['state','node','version','boot','reconnect','refresh','connection-problem','standard-tab','advanced-tab','standard','advanced','action','action-detail','fields','form-problem','run','inspect','method','signature','message','metadata','deadline','send','stop-resources','direct-package','use-standard','receipt','receipt-meta','result-problem','response','copy','copy-status','history'].map((id) => [id, root.querySelector(`#${id}`)]));
 const model = { snapshot: null, methods, actionKey:'', actionSignature:'', options:[], read:() => ({}), history:[], active: null, prepared: null, drafts: new Map(), sending:false, refreshing:false, revision:0 };
 const call = (path, data, headers) => api(`nodes/${target.id}/${path}`, data, headers);
 const files = attachFiles(root, {call, explain, inspect:inspectFrame});
 const updatePluginManagement = attachPluginManagement(root, call, explain, () => refresh('refresh'));
+const packages = attachPackageMaintenance(root, {call, explain, inspect:inspectFrame, targetName:target.name,
+  refreshCapabilities:() => refresh('refresh'), rawBusy:() => model.sending,
+  onControls:() => { if (model.snapshot) renderControls(); }});
 const terminal = attachTerminal(root, {targetId:target.id, call, explain});
-const instances = attachInstances(root, { call, explain, openTerminal:terminal.openInstance, inspect:inspectFrame });
+const openResources = (frame, signal) => post(`nodes/${target.id}/resources`, frame, undefined, signal);
+const rawResources = resourceSubscription(openResources, renderRawResource);
+let rawProvider, rawGeneration;
+const resourceGeneration = (snapshot, provider) => snapshot?.capabilities?.plugins?.find((plugin) => plugin.pluginId === provider && plugin.streamingMethods?.includes(WATCH))?.generation;
+const instances = attachInstances(root, {call, explain, openTerminal:terminal.openInstance, inspect:inspectFrame,
+  openResources, onRunSelection:() => rawResources.stop('原运行选择已改变；已关闭资源订阅。')});
 root.insertBefore(root.querySelector('.instance-panel'), root.querySelector('.pty-panel'));
 root.querySelector('#target-name').textContent = target.name;
 
 function renderSnapshot(snapshot) {
+  const bootChanged = model.snapshot?.node?.bootId !== snapshot?.node?.bootId;
   model.snapshot = snapshot;
+  if (!snapshot.connected || bootChanged || (rawProvider && resourceGeneration(snapshot, rawProvider) !== rawGeneration)) {
+    rawResources.stop('节点连接或提供方代次已改变；已关闭资源订阅。');
+  }
   updatePluginManagement(snapshot);
+  packages.update(snapshot);
   terminal.update(snapshot);
   instances.update(snapshot);
   files.update(snapshot);
@@ -102,7 +122,10 @@ function renderMethods() {
 
 function showMethod() {
   const method = model.methods.find((item) => item.path === ui.method.value);
-  ui.signature.textContent = method ? `${method.input} → ${method.output}` : '';
+  const stream = method?.path === WATCH;
+  const detail = stream ? ' · 服务端流（deadline 0 = 手动停止）' : method?.path === BEGIN ? ' · 回执不显示一次性票据；可选用原始请求直传所选包。' : '';
+  ui.signature.textContent = method ? `${method.input} → ${method.output}${detail}` : '';
+  ui.deadline.min = stream ? '0' : '1';
   renderControls();
 }
 
@@ -112,7 +135,14 @@ function renderControls() {
   ui.action.disabled = !hasCapabilities || !model.options.length;
   ui.run.disabled = model.sending || !hasCapabilities || !model.actionKey;
   ui.inspect.disabled = !hasCapabilities || !model.actionKey;
-  ui.send.disabled = model.sending || !connected || !model.methods.some((method) => method.path === ui.method.value && method.implemented);
+  const watch = ui.method.value === WATCH;
+  ui.send.textContent = watch ? '开始资源订阅' : '发送请求';
+  ui.send.disabled = model.sending || rawResources.active() || !connected || !model.methods.some((method) => method.path === ui.method.value && method.implemented) ||
+    (packageMutation(ui.method.value) && !packages.canAdvanced());
+  ui['stop-resources'].hidden = !watch;
+  ui['stop-resources'].disabled = !rawResources.active();
+  ui['direct-package'].hidden = ui.method.value !== BEGIN;
+  ui['direct-package'].disabled = !packages.canDirect() || model.sending || rawResources.active();
   ui.refresh.disabled = model.refreshing || !connected;
   ui.reconnect.disabled = model.refreshing;
   ui['use-standard'].hidden = !model.prepared;
@@ -162,15 +192,22 @@ function loadStandard() {
 
 function inspectFrame(frame) {
   if (!model.methods.some((method) => method.path === frame.method && method.implemented)) return;
+  rawResources.stop('原请求已替换；已关闭资源订阅。');
+  instances.stopResources('已切换到原始请求；如需继续，请手动开始订阅。');
   saveDraft();
   ui.method.value = frame.method;
   model.selectedMethod = frame.method;
   fillDraft(frame);
+  showMethod();
   showMode('advanced');
 }
 
 function showMode(mode) {
-  if (mode !== 'advanced') clearSensitiveDraft();
+  if (mode !== 'advanced') {
+    clearSensitiveDraft();
+    rawResources.stop('已离开高级模式；已关闭资源订阅。');
+  } else instances.stopResources('已离开标准模式；已关闭资源订阅。');
+  instances.showMode(mode);
   files.show(mode);
   ui.standard.hidden = mode !== 'standard';
   ui.advanced.hidden = mode !== 'advanced';
@@ -179,10 +216,33 @@ function showMode(mode) {
   renderControls();
 }
 
-async function send(frame, source) {
-  if (model.sending || !root.isConnected || !model.snapshot?.connected) return;
-  model.sending = true;
+function renderRawResource(event) {
+  if (event.type === 'idle') { renderControls(); return; }
+  if (event.type === 'starting') {
+    ui.receipt.textContent = '等待资源订阅回执';
+    ui.receipt.removeAttribute('data-ok'); ui.receipt.removeAttribute('data-error');
+    ui['receipt-meta'].hidden = true;
+    ui.history.disabled = true;
+    model.active = null;
+    ui.response.textContent = '—'; ui.copy.disabled = true; ui['copy-status'].textContent = '';
+    notice(ui['result-problem'], '');
+  } else if (event.type === 'reading') {
+    renderReply({method:'Watch', reply:{phase:'rpc', code:'OK', response:event.reading}});
+    ui.receipt.textContent = 'Watch · 正在接收资源样本';
+  } else if (event.type === 'problem') {
+    renderReply({method:'Watch', reply:event.problem});
+  } else {
+    ui.receipt.textContent = event.type === 'ready' ? 'Watch · 已订阅，等待样本' : event.text || 'Watch · 订阅已结束';
+  }
+  if (!rawResources.active() || ['end', 'problem', 'stopped'].includes(event.type)) ui.history.disabled = !model.history.length;
   renderControls();
+}
+
+async function send(frame, source) {
+  if (model.sending || rawResources.active() || !root.isConnected || !model.snapshot?.connected ||
+      (packageMutation(frame.method) && !packages.canAdvanced())) return;
+  model.sending = true;
+  packages.render();
   ui.receipt.textContent = '等待节点回执';
   ui.receipt.removeAttribute('data-ok'); ui.receipt.removeAttribute('data-error');
   ui['receipt-meta'].hidden = true;
@@ -193,8 +253,9 @@ async function send(frame, source) {
   ui.history.disabled = true;
   let reply;
   try { reply = await call('send', frame); }
-  catch { reply = { phase:'local', reason:'本地连接中断，未取得回执', outcomeUnknown:frame.method === invoke || frame.method === CREATE || /\/PluginManagementService\/(?!ListPlugins$)/.test(frame.method) }; }
-  finally { model.sending = false; renderControls(); }
+  catch { reply = { phase:'local', reason:'本地连接中断，未取得回执', outcomeUnknown:frame.method === invoke || frame.method === CREATE || packageMutation(frame.method) || /\/PluginManagementService\/(?!ListPlugins$)/.test(frame.method) }; }
+  finally { model.sending = false; packages.render(); }
+  if (source === '高级') packages.trackAdvanced(frame, reply);
   const entry = {reply, source, method:frame.method.split('/').at(-1)};
   model.history.unshift(entry); model.history.length = Math.min(model.history.length, 30);
   ui.history.replaceChildren(...model.history.map(({reply,source,method}, index) => new Option(`${source} · ${method} · ${reply.code || phases[reply.phase] || '无状态'}${reply.requestId ? ` · ${reply.requestId}` : ''}`, String(index))));
@@ -253,15 +314,32 @@ ui.inspect.addEventListener('click', () => {
 });
 ui['use-standard'].addEventListener('click', loadStandard);
 ui.method.addEventListener('change', () => {
+  rawResources.stop('已切换方法；已关闭资源订阅。');
   saveDraft(); model.selectedMethod = ui.method.value;
-  fillDraft(model.drafts.get(model.selectedMethod) || { message:'{}', metadata:'{}', deadlineMs:10000 });
+  fillDraft(model.drafts.get(model.selectedMethod) || { message:'{}', metadata:'{}', deadlineMs:model.selectedMethod === WATCH ? 0 : 10000 });
   showMethod();
 });
 ui.advanced.addEventListener('submit', (event) => {
   event.preventDefault();
   const frame = {...currentDraft(), method:ui.method.value, deadlineMs:Number(ui.deadline.value)};
   clearSensitiveDraft();
-  void send(frame, '高级');
+  if (frame.method === WATCH) {
+    if (!model.sending && !rawResources.active() && root.isConnected && model.snapshot?.connected) {
+      rawProvider = undefined;
+      try { const message = JSON.parse(frame.message); rawProvider = message?.pluginId ?? message?.plugin_id; } catch { /* 由描述符编码回执说明语法错误。 */ }
+      rawGeneration = resourceGeneration(model.snapshot, rawProvider);
+      void rawResources.start(frame);
+    }
+  } else void send(frame, '高级');
+});
+ui['stop-resources'].addEventListener('click', () => rawResources.stop('已取消资源订阅。'));
+ui['direct-package'].addEventListener('click', () => {
+  if (ui.method.value !== BEGIN || !ui.advanced.reportValidity()) return;
+  packages.direct({...currentDraft(), method:BEGIN, deadlineMs:Number(ui.deadline.value)});
+});
+ui.reconnect.addEventListener('click', () => {
+  rawResources.stop('正在重连节点；已关闭资源订阅。');
+  instances.stopResources('正在重连节点；已关闭资源订阅。');
 });
 ui.refresh.addEventListener('click', () => void refresh('refresh'));
 ui.reconnect.addEventListener('click', () => void refresh('reconnect'));
@@ -280,7 +358,10 @@ ui.copy.addEventListener('click', async () => {
 renderMethods();
 return {
   root,
-  deactivate() { terminal.deactivate(); instances.deactivate(); files.deactivate(); clearSensitiveDraft(); },
+  deactivate() {
+    rawResources.stop('已离开节点；已关闭资源订阅。');
+    terminal.deactivate(); instances.deactivate(); files.deactivate(); packages.deactivate(); clearSensitiveDraft();
+  },
   revision: () => model.revision,
   applySnapshot(snapshot, revision) {
     if (!model.refreshing && model.revision === revision) renderSnapshot(snapshot);

@@ -31,6 +31,21 @@ impl RuntimePlan {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(target_os = "linux")]
+pub struct NativeDelegationPlan {
+    delegate: bool,
+    pub note: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(target_os = "linux")]
+pub enum NativeDelegationStatus {
+    Unregistered,
+    WaitingForIdle,
+    NextActivation { enabled: bool, runner_active: bool },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     Missing,
@@ -184,14 +199,25 @@ impl Service {
     pub fn register(&self) -> Result<()> {
         os::register(self)
     }
-    pub fn prepare_plugin_owner(&self, id: &str) -> Result<()> {
+    pub fn prepare_plugin_owner(&self, id: &str, enabled: bool) -> Result<()> {
         #[cfg(target_os = "linux")]
-        return os::prepare_plugin_owner(self, id);
+        return os::prepare_plugin_owner(self, id, enabled);
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = id;
+            let _ = (id, enabled);
             Ok(())
         }
+    }
+    #[cfg(target_os = "linux")]
+    pub fn plan_native_delegation(&self, enabled: bool) -> Result<NativeDelegationPlan> {
+        os::runner_delegation::plan(enabled)
+    }
+    #[cfg(target_os = "linux")]
+    pub fn configure_native_delegation(
+        &self,
+        plan: NativeDelegationPlan,
+    ) -> Result<NativeDelegationStatus> {
+        os::configure_native_delegation(self, plan.delegate)
     }
     pub fn remove_plugin_owner(&self, id: &str) -> Result<()> {
         #[cfg(target_os = "linux")]
@@ -277,6 +303,18 @@ impl Service {
         self.agent_command_for(&self.agent())
     }
 
+    pub fn owner_command(&self) -> Result<Command> {
+        #[cfg(target_os = "linux")]
+        let mut command = os::owner_command(self)?;
+        #[cfg(not(target_os = "linux"))]
+        let mut command = os::installed_command(self, &self.agent())?;
+        command
+            .arg("--state")
+            .arg(self.state())
+            .stdin(Stdio::null());
+        Ok(command)
+    }
+
     pub fn agent_command_for(&self, executable: &Path) -> Result<Command> {
         let mut command = os::installed_command(self, executable)?;
         command
@@ -296,6 +334,20 @@ pub fn is_admin() -> Result<bool> {
 pub fn discover() -> Result<Option<Service>> {
     os::discover()
 }
+#[cfg(target_os = "linux")]
+pub(super) fn updater_state_owner(service: &Service) -> Result<(u32, u32)> {
+    os::updater_state_owner(service)
+}
+
+#[cfg(windows)]
+pub(super) fn updater_directory(path: &Path, create: bool) -> Result<bool> {
+    os::updater_directory(path, create)
+}
+#[cfg(windows)]
+pub(super) fn updater_file(path: &Path) -> Result<bool> {
+    os::updater_file(path)
+}
+
 pub use os::InstallationLock;
 pub fn installation_lock() -> Result<InstallationLock> {
     os::installation_lock()

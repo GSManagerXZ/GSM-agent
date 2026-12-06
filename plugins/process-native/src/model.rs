@@ -1,3 +1,4 @@
+use gsm_plugin_sdk::resource::ResourceLimits;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -18,6 +19,8 @@ pub struct Config {
     pub cwd: Option<String>,
     #[serde(default = "record_default")]
     pub record_logs: bool,
+    #[serde(default, skip_serializing_if = "ResourceLimits::is_empty")]
+    pub limits: ResourceLimits,
     #[serde(
         default,
         deserialize_with = "dimension",
@@ -42,6 +45,14 @@ fn dimension<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<u16>
 }
 
 impl Config {
+    pub fn validate_limits(&self) -> Result<(), &'static str> {
+        self.limits.validate()?;
+        if self.mode == Mode::Pty && !self.limits.is_empty() {
+            return Err("PTY 不支持普通进程资源限额");
+        }
+        Ok(())
+    }
+
     pub fn validate_dimensions(&self) -> Result<(), &'static str> {
         if self.mode == Mode::Native && (self.cols.is_some() || self.rows.is_some()) {
             return Err("普通原生进程不能指定 PTY 尺寸");
@@ -174,6 +185,27 @@ pub struct Save {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn empty_limits_keep_legacy_serialization_and_pty_rejects_limits() {
+        let legacy = json!({"mode":"native","program":"test","args":[],"recordLogs":true});
+        let empty: Config =
+            serde_json::from_value(json!({"mode":"native","program":"test","args":[],"limits":{}}))
+                .unwrap();
+        assert_eq!(serde_json::to_value(empty).unwrap(), legacy);
+        let pty: Config = serde_json::from_value(
+            json!({"mode":"pty","program":"test","args":[],"limits":{"taskLimit":1}}),
+        )
+        .unwrap();
+        assert!(pty.validate_limits().is_err());
+        let native: Config = serde_json::from_value(json!({"mode":"native","program":"test","args":[],"limits":{"memoryBytes":"4096","taskLimit":1}})).unwrap();
+        assert!(native.validate_limits().is_ok());
+        let zero: Config = serde_json::from_value(
+            json!({"mode":"native","program":"test","args":[],"limits":{"taskLimit":0}}),
+        )
+        .unwrap();
+        assert!(zero.validate_limits().is_err());
+    }
 
     #[test]
     fn only_pty_accepts_supported_integer_dimensions() {

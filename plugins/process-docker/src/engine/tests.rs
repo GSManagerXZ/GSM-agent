@@ -105,7 +105,8 @@ async fn probes_supported_range_and_checks_engine_identity() {
                 EngineInfo {
                     id: "engine-id".into(),
                     api_version: selected.into(),
-                    version: "29.0.0".into()
+                    version: "29.0.0".into(),
+                    resource_capabilities: ResourceCapabilities::default(),
                 }
             );
             assert!(matches!(
@@ -325,12 +326,14 @@ async fn full_ids_only_and_typed_requests_keep_parameters_literal() {
                                 source: "/opt/game files:/data".into(),
                                 target: "/app/game files".into(),
                                 read_only: true
-                            }]
+                            }],
+                            limits: HostLimits::default(),
                         },
                     }
                 )
                 .await
-                .unwrap(),
+                .unwrap()
+                .id,
             ID
         );
         engine.start(ID).await.unwrap();
@@ -543,4 +546,92 @@ async fn rejects_oversized_bodies_without_false_success() {
     let config = CreateConfig::default();
     let ((), result) = tokio::join!(serve, engine.create("test", &config));
     assert!(result.unwrap_err().is_uncertain());
+}
+
+#[tokio::test]
+async fn single_stats_checks_full_id_and_cancellation_closes_socket() {
+    let (_dir, engine, listener) = socket();
+    pin(&engine);
+    assert!(matches!(
+        engine.stats("named-container").await,
+        Err(EngineError::Invalid(_))
+    ));
+    let path = format!("GET /v1.44/containers/{ID}/stats?stream=false");
+    let (received, ready) = tokio::sync::oneshot::channel();
+    let server = async {
+        let (socket, _, _) = accept(&listener, &path).await;
+        response(socket, "200 OK", "", &json!({"id":ALT_ID}).to_string()).await;
+        let (socket, _, _) = accept(&listener, &path).await;
+        response(socket, "200 OK", "", &json!({"id":ID}).to_string()).await;
+        let (mut socket, _, _) = accept(&listener, &path).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n")
+            .await
+            .unwrap();
+        received.send(()).unwrap();
+        let mut byte = [0];
+        let close = timeout(Duration::from_secs(2), socket.read(&mut byte))
+            .await
+            .unwrap();
+        // 有未读的分块正文时，连接取消在部分 Linux 版本上回报 RST，而不是普通 EOF。
+        assert!(
+            matches!(close, Ok(0))
+                || matches!(close, Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+    };
+    let client = async {
+        assert!(matches!(
+            engine.stats(ID).await,
+            Err(EngineError::Protocol(_))
+        ));
+        assert_eq!(engine.stats(ID).await.unwrap().id.as_deref(), Some(ID));
+        tokio::select! {
+            result = engine.stats(ID) => panic!("pending stats unexpectedly returned {result:?}"),
+            result = ready => result.unwrap(),
+        }
+    };
+    tokio::join!(server, client);
+}
+
+#[tokio::test]
+async fn limited_create_uses_exact_host_fields_and_preserves_warning_presence() {
+    let (_dir, engine, listener) = socket();
+    pin(&engine);
+    let serve = async {
+        for reply in [
+            json!({"Id":ID,"Warnings":["No memory support"]}),
+            json!({"Id":ID,"Warnings":null}),
+            json!({"Id":ID}),
+        ] {
+            let (socket, _, data) =
+                accept(&listener, "POST /v1.44/containers/create?name=test").await;
+            let request: Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!(
+                request["HostConfig"],
+                json!({"AutoRemove":false,"NanoCpus":125_000_000,"Memory":8_388_608,"PidsLimit":32,"PortBindings":{},"Mounts":[]})
+            );
+            assert_eq!(request["Tty"], true);
+            assert_eq!(request["OpenStdin"], true);
+            assert_eq!(request["StdinOnce"], false);
+            response(socket, "201 Created", "", &reply.to_string()).await;
+        }
+    };
+    let client = async {
+        let mut config = CreateConfig::default();
+        config.host_config.limits = HostLimits {
+            nano_cpus: Some(125_000_000),
+            memory: Some(8_388_608),
+            pids_limit: Some(32),
+        };
+        assert_eq!(
+            engine.create("test", &config).await.unwrap().warnings,
+            Some(vec!["No memory support".into()])
+        );
+        assert_eq!(
+            engine.create("test", &config).await.unwrap().warnings,
+            Some(vec![])
+        );
+        assert_eq!(engine.create("test", &config).await.unwrap().warnings, None);
+    };
+    tokio::join!(serve, client);
 }

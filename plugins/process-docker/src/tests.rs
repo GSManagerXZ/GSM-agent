@@ -149,6 +149,7 @@ fn reconnect_keeps_run_id_but_external_restart_replaces_it() {
         open_stdin: true,
         stdin_once: false,
         auto_remove: false,
+        limits: Default::default(),
         state: serde_json::from_value(serde_json::json!({
             "Status":"running", "Running":true, "Restarting":false, "Paused":false,
             "Dead":false, "OOMKilled":false, "StartedAt":"2026-12-06T00:00:00Z",

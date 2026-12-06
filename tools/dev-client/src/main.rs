@@ -1,7 +1,11 @@
 mod imports;
 mod nodes;
+#[cfg(test)]
+mod package_browser_tests;
+mod package_ticket;
 #[cfg(windows)]
 mod private_windows;
+mod resources;
 mod rpc;
 mod session;
 mod terminal;
@@ -114,11 +118,17 @@ async fn run(args: Args) -> Result<(), String> {
     });
     log.info(format!("本地界面已监听 http://{host}/"));
     println!("http://{host}/");
+    let (stop_resources, resource_shutdown) = tokio::sync::watch::channel(false);
     let outcome = axum::serve(
         listener,
-        web::router(nodes, host).into_make_service_with_connect_info::<SocketAddr>(),
+        web::router(nodes, host)
+            .layer(axum::Extension(resources::Shutdown(resource_shutdown)))
+            .into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown())
+    .with_graceful_shutdown(async move {
+        shutdown().await;
+        let _ = stop_resources.send(true);
+    })
     .await;
     maintenance.abort();
     log.info("客户端已退出");

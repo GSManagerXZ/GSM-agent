@@ -15,6 +15,7 @@ pub use bridge::{
     MAX_BRIDGE_STREAMS, bridge_object_fits,
 };
 mod reload;
+pub mod resource;
 mod stream;
 mod task;
 pub use config::{CONFIG_PATH_ENV, MAX_CONFIG_BYTES, PluginConfig};

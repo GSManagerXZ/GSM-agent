@@ -4,6 +4,7 @@ mod access;
 mod connection;
 mod file_transfer;
 mod identity;
+mod package;
 mod server;
 mod state;
 mod tls;
@@ -14,8 +15,10 @@ pub use file_transfer::{
     FileTransfer, TransferBody, TransferBytes, TransferDownload, TransferGrant,
 };
 pub use identity::{ConfiguredTls, Identity};
+pub use package::PackageMaintenance;
 pub use server::{
-    Backend, PluginManagement, ServeError, TaskManagement, Terminal, TerminalEvents, serve,
+    Backend, PluginManagement, ResourceEvents, Resources, ServeError, TaskManagement, Terminal,
+    TerminalEvents, serve,
 };
 pub use state::StateError;
 

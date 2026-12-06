@@ -1,4 +1,4 @@
-use gsm_plugin_sdk::{CallCode, CallError, StreamCode, StreamError};
+use gsm_plugin_sdk::{CallCode, CallError, StreamCode, StreamError, resource::ResourceLimits};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -51,6 +51,8 @@ pub struct Config {
     pub ports: Vec<Port>,
     #[serde(default)]
     pub mounts: Vec<Mount>,
+    #[serde(default, skip_serializing_if = "ResourceLimits::is_empty")]
+    pub limits: ResourceLimits,
 }
 impl Config {
     pub fn validate(&self) -> Result<(), Fault> {
@@ -79,6 +81,7 @@ impl Config {
                 "挂载源和目标须为绝对 Unix 路径，不能包含空字符",
             ));
         }
+        self.limits.validate().map_err(Fault::invalid)?;
         Ok(())
     }
 }
@@ -173,14 +176,16 @@ pub struct Instance {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Binding {
     pub nonce: Uuid,
     pub digest: String,
     pub container_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resource_unverified: bool,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct EngineBinding {
     pub socket_path: PathBuf,
     pub id: String,

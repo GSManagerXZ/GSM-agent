@@ -7,6 +7,7 @@ pub(crate) use progress::{Owner as ProgressOwner, Progress};
 pub(crate) use store::{Claimed, Target, TaskStore};
 
 use crate::lifecycle::Runtime;
+use crate::package_maintenance::{OWNER as PACKAGES, Packages};
 use crate::worker::InvokeError;
 use anyhow::{Context, Result};
 use gsm_plugin_sdk::{TaskError, TaskErrorCode, TaskRequest, TaskSnapshot, TaskState};
@@ -126,9 +127,9 @@ pub(crate) struct Dispatcher {
 }
 
 impl Dispatcher {
-    pub(crate) fn start(runtime: Arc<Runtime>) -> Self {
+    pub(crate) fn start(runtime: Arc<Runtime>, packages: Option<Packages>) -> Self {
         let (stop, signal) = watch::channel(false);
-        let handle = tokio::spawn(dispatch(runtime, signal));
+        let handle = tokio::spawn(dispatch(runtime, packages, signal));
         Self { stop, handle }
     }
 
@@ -141,7 +142,11 @@ impl Dispatcher {
     }
 }
 
-async fn dispatch(runtime: Arc<Runtime>, mut stop: watch::Receiver<bool>) {
+async fn dispatch(
+    runtime: Arc<Runtime>,
+    packages: Option<Packages>,
+    mut stop: watch::Receiver<bool>,
+) {
     let mut active = BTreeSet::new();
     let mut pending = JoinSet::new();
     let mut retry = tokio::time::interval(RECHECK);
@@ -153,11 +158,24 @@ async fn dispatch(runtime: Arc<Runtime>, mut stop: watch::Receiver<bool>) {
             break;
         }
         if claim && !stopping && !*stop.borrow() && active.len() < CONCURRENT_TASKS {
-            let targets = runtime.task_targets(&active);
+            let mut targets = runtime.task_targets(&active);
+            if let Some(packages) = &packages
+                && !active.contains(PACKAGES)
+                && packages.can_claim()
+            {
+                targets.push(Packages::target());
+            }
             match runtime.task_store().claim(targets).await {
                 Ok(Some(task)) => {
                     let plugin = task.target.plugin_id.clone();
                     let task_id = task.snapshot.task_id.clone();
+                    if !*stop.borrow() && plugin == PACKAGES {
+                        let packages = packages.as_ref().expect("只有维护提供方可领取任务").clone();
+                        active.insert(plugin.clone());
+                        pending
+                            .spawn(async move { (plugin, task_id, packages.execute(task).await) });
+                        continue;
+                    }
                     let result = if *stop.borrow() {
                         Err(InvokeError::Unavailable)
                     } else {
@@ -170,7 +188,7 @@ async fn dispatch(runtime: Arc<Runtime>, mut stop: watch::Receiver<bool>) {
                                 (
                                     plugin,
                                     task_id,
-                                    reply.await.unwrap_or(Err(InvokeError::Unknown)),
+                                    reply.await.unwrap_or(Err(InvokeError::Unknown)).map(Some),
                                 )
                             });
                             continue;
@@ -200,9 +218,14 @@ async fn dispatch(runtime: Arc<Runtime>, mut stop: watch::Receiver<bool>) {
                         }
                         active.remove(&plugin);
                     }
+                    Ok((plugin, _, Ok(None))) => {
+                        // 独立执行器跨停机继续处理；任务留在 running，由真实回执结束。
+                        active.remove(&plugin);
+                        claim = true;
+                    }
                     Ok((plugin, task_id, result)) => {
                         let (state, output, message) = match result {
-                            Ok(output) => (TaskState::Succeeded, Some(output), None),
+                            Ok(output) => (TaskState::Succeeded, output, None),
                             Err(InvokeError::Cancelled) => (TaskState::Cancelled, None, None),
                             Err(InvokeError::Worker(gsm_plugin_sdk::CallCode::OutcomeUnknown, message)) => {
                                 (TaskState::OutcomeUnknown, None, Some(message))

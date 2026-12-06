@@ -1,7 +1,8 @@
 use crate::{
     PLUGIN_ID,
     activation::{self, Link},
-    model::{Lifecycle, LifecycleInput},
+    model::{Lifecycle, LifecycleInput, Save},
+    resource,
     run_logs::LogConfig,
     service,
     wire::{Command, Fault},
@@ -9,13 +10,13 @@ use crate::{
 use anyhow::{Context, Result, anyhow, ensure};
 use gsm_plugin_sdk::{
     Action, Call, CallError, Hooks, Object, PluginConfig, StreamCode, StreamError, StreamMethod,
-    TaskContext, serve_with_streams,
+    TaskContext, resource::RESOURCE_GET_ACTION, serve_with_streams,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{Arc, RwLock},
     time::Duration,
 };
 
@@ -28,25 +29,40 @@ pub async fn run() -> Result<()> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .context("宿主未提供节点状态目录")?;
-    let link = Arc::new(OnceLock::new());
+    let link = Arc::new(RwLock::new(None));
     let start = link.clone();
     let reload = link.clone();
+    let reload_path = path.clone();
     let config = PluginConfig::new(LogConfig::default());
     let initial = config.clone();
     let hooks = Hooks::default()
         .on_start(move || async move {
             let connection = activation::start(&path).await?;
             apply(&connection, *initial.current()).await?;
-            start
-                .set(connection)
-                .map_err(|_| anyhow!("原生 Runner 已绑定"))
+            replace(&start, Some(connection))
         })
         .with_config_reload(
             config,
             |cfg| Ok(cfg.validate()?),
-            move |_, new| {
+            move |old, new| {
                 let reload = reload.clone();
-                async move { apply(reload.get().context("原生 Runner 尚未绑定")?, *new).await }
+                let path = reload_path.clone();
+                async move {
+                    // 只请求 Runner 原子协作退役；活跃实例继续复用原所有者。
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(2600);
+                    let connection = tokio::time::timeout_at(deadline, activation::start(&path))
+                        .await
+                        .context("配置重载未在时限内确认原生 Runner")??;
+                    rebind(
+                        &reload,
+                        connection,
+                        *old,
+                        *new,
+                        deadline,
+                        |link, config| async move { apply(&link, config).await },
+                    )
+                    .await
+                }
             },
         );
     let stream_link = link.clone();
@@ -55,32 +71,172 @@ pub async fn run() -> Result<()> {
         env!("CARGO_PKG_VERSION"),
         declarations(),
         ASYNC.iter().map(|name| (*name).into()).collect(),
-        vec![StreamMethod::TerminalAttach],
+        vec![StreamMethod::TerminalAttach, StreamMethod::ResourceWatch],
         move |call, task| {
             let link = link.clone();
             async move {
-                invoke(
-                    link.get()
-                        .ok_or_else(|| Fault::unavailable("原生 Runner 尚未绑定"))?,
-                    call,
-                    task,
-                )
-                .await
+                let connection = current(&link).map_err(Fault::unavailable)?;
+                invoke(&connection, call, task).await
             }
         },
-        move |_, payload, peer| {
+        move |method, payload, peer| {
             let stream_link = stream_link.clone();
             async move {
-                let link = stream_link.get().cloned().ok_or_else(|| StreamError {
+                let link = current(&stream_link).map_err(|message| StreamError {
                     code: StreamCode::Unavailable,
-                    message: "原生 Runner 尚未绑定".into(),
+                    message: message.into(),
                 })?;
-                crate::terminal::serve(link, payload, peer).await
+                match method {
+                    StreamMethod::TerminalAttach => {
+                        crate::terminal::serve(link, payload, peer).await
+                    }
+                    StreamMethod::ResourceWatch => resource::serve(link, payload, peer).await,
+                    _ => Err(StreamError {
+                        code: StreamCode::InvalidArgument,
+                        message: "原生插件不支持此流方法".into(),
+                    }),
+                }
             }
         },
         hooks,
     )
     .await
+}
+
+const REBIND_ROLLBACK: Duration = Duration::from_millis(650);
+
+fn current<T: Clone>(binding: &RwLock<Option<T>>) -> Result<T, &'static str> {
+    binding
+        .read()
+        .map_err(|_| "原生 Runner 连接锁不可用")?
+        .clone()
+        .ok_or("原生 Runner 尚未确认绑定")
+}
+
+fn replace<T>(binding: &RwLock<Option<T>>, connection: Option<T>) -> Result<()> {
+    *binding
+        .write()
+        .map_err(|_| anyhow!("原生 Runner 连接锁不可用"))? = connection;
+    Ok(())
+}
+
+async fn rebind<T: Clone, F, Fut>(
+    binding: &RwLock<Option<T>>,
+    connection: T,
+    old: LogConfig,
+    new: LogConfig,
+    deadline: tokio::time::Instant,
+    apply: F,
+) -> Result<()>
+where
+    F: Fn(T, LogConfig) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    // 新动作不能使用尚未确认日志配置的连接；已开始的流仍持有原连接副本。
+    replace(binding, None)?;
+    if old == new {
+        tokio::time::timeout_at(deadline, apply(connection.clone(), old)).await??;
+        return replace(binding, Some(connection));
+    }
+    let candidate_deadline = deadline - REBIND_ROLLBACK;
+    tokio::time::timeout_at(candidate_deadline, apply(connection.clone(), old))
+        .await
+        .context("原生 Runner 未及时确认已发布日志配置")??;
+    let candidate = tokio::time::timeout_at(candidate_deadline, apply(connection.clone(), new))
+        .await
+        .context("原生 Runner 未及时确认候选日志配置")
+        .and_then(|value| value);
+    match candidate {
+        Ok(()) => replace(binding, Some(connection)),
+        Err(error) => {
+            // 候选可能已提交但回执丢失；恢复旧值后才允许动作使用新连接。
+            tokio::time::timeout_at(deadline, apply(connection.clone(), old))
+                .await
+                .context("候选配置失败，原生 Runner 未及时确认恢复旧配置")?
+                .context("候选配置失败，且无法核实原生 Runner 的旧配置")?;
+            replace(binding, Some(connection))?;
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+mod rebind_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn unchanged_config_reconnects_and_keeps_existing_link_clones() {
+        let binding = RwLock::new(Some(1));
+        let existing_stream = current(&binding).unwrap();
+        let config = LogConfig::default();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        rebind(&binding, 2, config, config, deadline, |owner, applied| {
+            assert_eq!(owner, 2);
+            assert_eq!(applied, config);
+            assert!(current(&binding).is_err());
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(current(&binding).unwrap(), 2);
+        assert_eq!(existing_stream, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_candidate_restores_old_config_before_binding_new_owner() {
+        let binding = RwLock::new(Some(1));
+        let old = LogConfig::default();
+        let new = LogConfig {
+            instance_log_limit_mib: 0,
+            ..old
+        };
+        assert_ne!(old, new);
+        let attempts = Mutex::new(Vec::new());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let failure = rebind(&binding, 2, old, new, deadline, |owner, config| {
+            assert!(current(&binding).is_err());
+            attempts.lock().unwrap().push((owner, config));
+            std::future::ready(if config == new {
+                Err(anyhow!("候选失败"))
+            } else {
+                Ok(())
+            })
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(failure.to_string(), "候选失败");
+        assert_eq!(
+            attempts.into_inner().unwrap(),
+            [(2, old), (2, new), (2, old)]
+        );
+        assert_eq!(current(&binding).unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_rollback_does_not_publish_the_connection() {
+        let binding = RwLock::new(Some(1));
+        let old = LogConfig::default();
+        let new = LogConfig {
+            instance_log_limit_mib: 0,
+            ..old
+        };
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert!(
+            rebind(&binding, 2, old, new, deadline, |_, _| {
+                let first = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+                std::future::ready(if first {
+                    Ok(())
+                } else {
+                    Err(anyhow!("应用失败"))
+                })
+            })
+            .await
+            .is_err()
+        );
+        assert!(current(&binding).is_err());
+    }
 }
 
 async fn apply(link: &Link, config: LogConfig) -> Result<()> {
@@ -115,10 +271,34 @@ async fn apply_checked(link: &Link, config: LogConfig) -> Result<()> {
 
 async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, CallError> {
     let action = call.action;
-    let input = Value::Object(call.input);
+    let mut input = Value::Object(call.input);
     let is_task = ASYNC.contains(&action.as_str());
     if is_task != task.task_id.is_some() {
         return Err(CallError::invalid("生命周期操作必须走宿主持久任务"));
+    }
+    if action == RESOURCE_GET_ACTION {
+        let query =
+            serde_json::from_value(input).map_err(|error| Fault::invalid(error.to_string()))?;
+        return as_object(
+            serde_json::to_value(resource::sample(link, query).await?).map_err(Fault::internal)?,
+        );
+    }
+    if action == "instance.save"
+        && !link.supports_resources()
+        && input
+            .get("config")
+            .is_some_and(|cfg| cfg.get("limits").is_some())
+    {
+        let save: Save =
+            serde_json::from_value(input).map_err(|error| Fault::invalid(error.to_string()))?;
+        save.config.validate_limits().map_err(Fault::invalid)?;
+        if !save.config.limits.is_empty() {
+            return Err(
+                Fault::unavailable("现有原生 Runner 未协商限额能力；排空后重新加载插件").into(),
+            );
+        }
+        // 旧 Runner 的 Config 拒绝未知字段；显式空限额与原配置完全等价。
+        input = serde_json::to_value(save).map_err(Fault::internal)?;
     }
     let result = match link
         .request(
@@ -180,6 +360,10 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
             error.source
         ))),
     }?;
+    as_object(result)
+}
+
+fn as_object(result: Value) -> Result<Object, CallError> {
     result
         .as_object()
         .cloned()
@@ -193,9 +377,18 @@ fn declarations() -> Vec<Action> {
         &["instanceId", "runId"],
         json!({"instanceId":id,"runId":id}),
     );
+    let decimal = json!({"type":"string","pattern":"^[0-9]{1,20}$"});
+    let limits = schema(
+        &[],
+        json!({"cpuMillicores":{"type":"integer","minimum":1,"maximum":u32::MAX},"memoryBytes":decimal,"taskLimit":{"type":"integer","minimum":1,"maximum":u32::MAX}}),
+    );
     let config = schema(
         &["mode", "program", "args"],
-        json!({"mode":{"enum":["native","pty"]},"program":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"recordLogs":{"type":"boolean","default":true},"cols":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_COLS},"rows":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_ROWS}}),
+        json!({"mode":{"enum":["native","pty"]},"program":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"recordLogs":{"type":"boolean","default":true},"cols":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_COLS},"rows":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_ROWS},"limits":limits}),
+    );
+    let sample = schema(
+        &["sampledAtUnixMs"],
+        json!({"sampledAtUnixMs":decimal,"cpuPercent":{"type":"number","minimum":0},"memoryBytes":decimal,"memoryKind":{"type":"string"},"taskCount":decimal,"taskKind":{"type":"string"},"rxBytes":decimal,"txBytes":decimal,"readBytes":decimal,"writeBytes":decimal,"limits":limits}),
     );
     let run = json!({"type":"object","required":["runId","mode","state","recordLogs"],"properties":{"runId":id,"mode":{"enum":["native","pty"]},"state":{"enum":["starting","running","stopping","stopped","exited","unknown"]},"recordLogs":{"type":"boolean"}}});
     let instance = json!({"type":"object","required":["instanceId","name","config","revision","state"],"properties":{"instanceId":id,"name":{"type":"string"},"config":config,"revision":{"type":"integer"},"state":{"enum":["starting","running","stopping","stopped","exited","unknown"]},"run":run}});
@@ -206,6 +399,7 @@ fn declarations() -> Vec<Action> {
             json!({"type":"object","required":["instances"],"properties":{"instances":{"type":"array","items":instance}}}),
         ),
         ("instance.get", picked.clone(), instance.clone()),
+        (RESOURCE_GET_ACTION, targeted.clone(), sample),
         (
             "instance.save",
             schema(

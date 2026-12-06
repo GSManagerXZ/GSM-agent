@@ -5,7 +5,7 @@ const DOCKER_SOCKET: &str = "/run/docker.sock";
 const DOCKER_GROUP: &str = "docker";
 pub(super) const DOCKER_DIRECTIVE: &str = "SupplementaryGroups=docker\n";
 
-fn docker_gid() -> Result<Option<u32>> {
+pub(super) fn docker_gid() -> Result<Option<u32>> {
     let out = invoke("getent", &["group", DOCKER_GROUP])?;
     if out.status.code() == Some(2) {
         return Ok(None);

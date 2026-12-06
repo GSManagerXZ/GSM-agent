@@ -360,6 +360,31 @@ impl Runtime {
             .context("plugin lifecycle task terminated; query state before retrying")?
     }
 
+    pub(crate) async fn apply_selected(
+        self: &Arc<Self>,
+        packages: Vec<PathBuf>,
+        preview: BTreeMap<String, Option<String>>,
+    ) -> Result<Status> {
+        let _serialization = self.mutation.lock().await;
+        {
+            let mut visible = self.visible.write().unwrap();
+            ensure!(!visible.shutting_down, "Agent 正在停止");
+            for (id, expected) in &preview {
+                let actual = visible
+                    .snapshot
+                    .plugins
+                    .get(id)
+                    .map(|item| &item.active.digest);
+                ensure!(
+                    actual == expected.as_ref(),
+                    "插件 {id} 在预览之后改变；请重新预览"
+                );
+            }
+            visible.prune_stopping();
+        }
+        self.apply_change(Change::Apply { packages }).await
+    }
+
     async fn execute(self: &Arc<Self>, change: Change) -> Result<Status> {
         if let Change::ForceStop { id, generation } = change {
             return self.force_stop(&id, generation).await;

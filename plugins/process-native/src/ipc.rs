@@ -1,7 +1,7 @@
 use crate::{
     PROTOCOL_VERSION,
     service::Service,
-    wire::{Command, Hello, Reply, Request},
+    wire::{Command, Hello, RESOURCE_PROTOCOL, Reply, Request},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{io, path::Path, sync::Arc, time::Duration};
@@ -81,26 +81,32 @@ async fn handle(
             {
                 return Err(invalid("Runner 所有者身份不匹配"));
             }
+            let peer_resource_protocol = hello.resource_protocol;
             write(
                 &mut stream,
                 &Hello {
                     terminal_attach: true,
+                    resource_protocol: RESOURCE_PROTOCOL,
+                    resource_environment: service.resource_environment(),
                     ..hello
                 },
             )
-            .await
+            .await?;
+            Ok(peer_resource_protocol == RESOURCE_PROTOCOL)
         },
         IO_LIMIT,
     )
     .await;
-    if auth.is_err() {
+    let Ok(peer_resources) = auth else {
         return false;
-    }
+    };
     let Ok(request) = bounded(read::<Request>(&mut stream), IO_LIMIT).await else {
         return false;
     };
     let retiring = matches!(request.command, Command::Retire);
-    let Ok(result) = tokio::task::spawn_blocking(move || service.dispatch(request.command)).await
+    let Ok(result) =
+        tokio::task::spawn_blocking(move || service.dispatch(request.command, peer_resources))
+            .await
     else {
         return false;
     };
@@ -166,7 +172,7 @@ pub fn clear_absent_endpoint(state: &Path) -> io::Result<()> {
     }
 }
 
-async fn open(state: &Path, node: Uuid, owner: Uuid) -> io::Result<(Client, bool)> {
+async fn open(state: &Path, node: Uuid, owner: Uuid) -> io::Result<(Client, Hello)> {
     bounded(
         async {
             let mut stream = connect(state, node).await?;
@@ -177,6 +183,8 @@ async fn open(state: &Path, node: Uuid, owner: Uuid) -> io::Result<(Client, bool
                     node_id: node,
                     owner_id: owner,
                     terminal_attach: false,
+                    resource_protocol: RESOURCE_PROTOCOL,
+                    resource_environment: false,
                 },
             )
             .await?;
@@ -187,15 +195,15 @@ async fn open(state: &Path, node: Uuid, owner: Uuid) -> io::Result<(Client, bool
             {
                 return Err(invalid("Runner 回执所含身份不匹配"));
             }
-            Ok((stream, reply.terminal_attach))
+            Ok((stream, reply))
         },
         IO_LIMIT,
     )
     .await
 }
 
-pub async fn hello(state: &Path, node: Uuid, owner: Uuid) -> io::Result<bool> {
-    open(state, node, owner).await.map(|(_, terminal)| terminal)
+pub async fn hello(state: &Path, node: Uuid, owner: Uuid) -> io::Result<Hello> {
+    open(state, node, owner).await.map(|(_, hello)| hello)
 }
 
 pub struct TransportError {
@@ -210,12 +218,23 @@ pub async fn request(
     command: Command,
     limit: Duration,
 ) -> Result<crate::wire::Answer, TransportError> {
-    let (mut stream, _) = open(state, node, owner)
+    let (mut stream, hello) = open(state, node, owner)
         .await
         .map_err(|source| TransportError {
             after_dispatch: false,
             source,
         })?;
+    if matches!(command, Command::ResourceSample { .. })
+        && hello.resource_protocol != RESOURCE_PROTOCOL
+    {
+        return Err(TransportError {
+            after_dispatch: false,
+            source: io::Error::new(
+                io::ErrorKind::Unsupported,
+                "现有 Runner 不支持当前资源协议；保留其现有实例",
+            ),
+        });
+    }
     let request_id = Uuid::new_v4();
     let body = encode(&Request {
         request_id,

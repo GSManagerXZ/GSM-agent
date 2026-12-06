@@ -1,5 +1,6 @@
 //! 本机 Docker Engine 适配。实例归属和运行代次由调用方对账。
 
+mod stats;
 mod transport;
 mod wire;
 
@@ -15,11 +16,13 @@ use std::{
 use hyper::{Method, StatusCode};
 use tokio::sync::Semaphore;
 
+pub(crate) use stats::Stats;
 pub(crate) use transport::AttachStream;
 pub(crate) use wire::{
-    BindMount, ContainerInspect, CreateConfig, CreateHostConfig, ImageSummary, PortBinding,
+    BindMount, ContainerInspect, CreateConfig, CreateHostConfig, Created, HostLimits, ImageSummary,
+    PortBinding, ResourceCapabilities,
 };
-use wire::{ContainerListEntry, Created, InfoReply, VersionReply};
+use wire::{ContainerListEntry, InfoReply, VersionReply};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_STOP_WAIT: Duration = Duration::from_secs(120);
@@ -58,6 +61,7 @@ pub(crate) struct EngineInfo {
     pub id: String,
     pub api_version: String,
     pub version: String,
+    pub resource_capabilities: ResourceCapabilities,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -165,7 +169,27 @@ impl Engine {
             id: info.id,
             api_version: selected.to_string(),
             version: version.version,
+            resource_capabilities: info.resource_capabilities,
         })
+    }
+
+    pub(crate) fn pinned_identity(&self) -> Option<&str> {
+        self.identity.get().map(|(_, id)| id.as_str())
+    }
+
+    pub(crate) async fn check_identity(&self) -> Result<()> {
+        let path = self.path("/info")?;
+        let (_, id) = self
+            .identity
+            .get()
+            .expect("path requires a frozen identity");
+        let info: InfoReply = self.get(&path).await?.decode()?;
+        if info.id != *id || info.os_type != "linux" {
+            return Err(EngineError::Protocol(
+                "当前 socket 已不对应已核对的 Docker Engine".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn images(&self) -> Result<Vec<ImageSummary>> {
@@ -224,7 +248,7 @@ impl Engine {
         Ok(ids)
     }
 
-    pub(crate) async fn create(&self, name: &str, config: &CreateConfig) -> Result<String> {
+    pub(crate) async fn create(&self, name: &str, config: &CreateConfig) -> Result<Created> {
         if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
             return Err(EngineError::Invalid(
                 "容器名称为空、过长或含控制字符".into(),
@@ -248,7 +272,20 @@ impl Engine {
                 "Engine 创建回执未返回完整容器 ID".into(),
             ));
         }
-        Ok(reply.id)
+        Ok(reply)
+    }
+
+    pub(crate) async fn stats(&self, id: &str) -> Result<Stats> {
+        require_id(id)?;
+        // Engine 的 one-shot 直取路径可能缺 ID、宿主 CPU 或网络；关闭流仍只返回一个采样包。
+        let path = self.path(&format!("/containers/{id}/stats?stream=false"))?;
+        let stats: Stats = self.get(&path).await?.decode()?;
+        if stats.id.as_deref() != Some(id) {
+            return Err(EngineError::Protocol(
+                "Engine stats 未报告与请求一致的完整容器 ID".into(),
+            ));
+        }
+        Ok(stats)
     }
 
     pub(crate) async fn start(&self, id: &str) -> Result<()> {

@@ -26,6 +26,10 @@ pub const INFO: &str = "/gsm.agent.v1.NodeService/GetNodeInfo";
 pub const CAPABILITIES: &str = "/gsm.agent.v1.NodeService/ListCapabilities";
 pub const INVOKE: &str = "/gsm.agent.v1.PluginService/Invoke";
 pub const CREATE_TRANSFER: &str = "/gsm.agent.v1.FileTransferService/CreateTransfer";
+pub const RESOURCE_WATCH: &str = "/gsm.agent.v1.ResourceService/Watch";
+pub const BEGIN_PACKAGE_UPLOAD: &str = "/gsm.agent.v1.PackageService/BeginUpload";
+const PACKAGE_SERVICE: &str = "gsm.agent.v1.PackageService";
+const PACKAGE_METHODS: [&str; 5] = ["GetPolicy", "BeginUpload", "GetUpload", "Prepare", "Apply"];
 const FILE_TRANSFER_METHODS: [(&str, &str); 2] = [
     ("gsm.agent.v1.FileTransferService", "CreateTransfer"),
     ("gsm.agent.v1.FileTransferService", "GetTransferStatus"),
@@ -47,6 +51,7 @@ pub struct Method {
     input: String,
     output: String,
     implemented: bool,
+    server_streaming: bool,
 }
 
 impl Methods {
@@ -80,16 +85,32 @@ impl Methods {
                 name: method.name().to_owned(),
                 input: method.input().full_name().to_owned(),
                 output: method.output().full_name().to_owned(),
-                implemented: implemented(method),
+                implemented: implemented(method) || resource_watch(method),
+                server_streaming: method.is_server_streaming(),
             })
             .collect()
     }
 
     pub fn prepare(&self, frame: Frame) -> Result<Prepared, Box<Reply>> {
+        self.prepare_for(frame, implemented)
+    }
+
+    pub fn prepare_stream(&self, frame: Frame) -> Result<Prepared, Box<Reply>> {
+        if frame.method != RESOURCE_WATCH {
+            return Err(Reply::local("此入口只接受资源订阅方法").into());
+        }
+        self.prepare_for(frame, resource_watch)
+    }
+
+    fn prepare_for(
+        &self,
+        frame: Frame,
+        supports: impl Fn(&MethodDescriptor) -> bool,
+    ) -> Result<Prepared, Box<Reply>> {
         let method = self
             .methods
             .get(&frame.method)
-            .filter(|m| implemented(m))
+            .filter(|m| supports(m))
             .ok_or_else(|| Reply::local("当前客户端不支持发送该方法"))?;
         let path = frame
             .method
@@ -130,8 +151,13 @@ impl Methods {
             .map(str::to_owned);
         let mut request = Request::new(message);
         let deadline = Duration::from_millis(frame.deadline_ms);
-        if !(1..=300_000).contains(&frame.deadline_ms) {
-            return Err(Reply::local("deadline 须在 1–300000 毫秒内").into());
+        if frame.deadline_ms > 300_000 || (frame.deadline_ms == 0 && !resource_watch(method)) {
+            let range = if resource_watch(method) {
+                "0–300000"
+            } else {
+                "1–300000"
+            };
+            return Err(Reply::local(format!("deadline 须在 {range} 毫秒内")).into());
         }
         let metadata: BTreeMap<String, MetadataInput> = serde_json::from_str(&frame.metadata)
             .map_err(|_| Reply::local("metadata 须为 JSON 对象，值须为字符串或字符串数组"))?;
@@ -193,7 +219,15 @@ fn implemented(method: &MethodDescriptor) -> bool {
         && (R1_METHODS.contains(&key)
             || PLUGIN_MANAGEMENT_METHODS.contains(&key)
             || TASK_METHODS.contains(&key)
-            || FILE_TRANSFER_METHODS.contains(&key))
+            || FILE_TRANSFER_METHODS.contains(&key)
+            || (key.0 == PACKAGE_SERVICE && PACKAGE_METHODS.contains(&key.1)))
+}
+
+fn resource_watch(method: &MethodDescriptor) -> bool {
+    method.parent_service().full_name() == "gsm.agent.v1.ResourceService"
+        && method.name() == "Watch"
+        && !method.is_client_streaming()
+        && method.is_server_streaming()
 }
 
 fn reserved_metadata(key: &str) -> bool {
@@ -242,6 +276,54 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    pub fn stream_run(&self) -> Option<Value> {
+        serde_json::to_value(self.request.get_ref())
+            .ok()?
+            .get("run")
+            .cloned()
+    }
+
+    pub async fn start_stream(
+        self,
+        connection: &Connection,
+    ) -> Result<
+        (
+            tonic::Streaming<DynamicMessage>,
+            Option<tokio::time::Instant>,
+        ),
+        Reply,
+    > {
+        let started = tokio::time::Instant::now();
+        let deadline = (!self.deadline.is_zero()).then(|| started + self.deadline);
+        let open_by = deadline.unwrap_or(started + Duration::from_secs(10));
+        let mut grpc = Grpc::new(connection.channel());
+        if !matches!(
+            tokio::time::timeout_at(open_by, grpc.ready()).await,
+            Ok(Ok(()))
+        ) {
+            return Err(Reply::local("gRPC 通道尚未就绪；未提交资源订阅"));
+        }
+        let mut request = self.request;
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(Reply::local("发送前已超过 deadline"));
+            }
+            request.set_timeout(remaining);
+        }
+        connection.authorize(&mut request);
+        match tokio::time::timeout_at(
+            open_by,
+            grpc.server_streaming(request, self.path, DynamicCodec(self.output)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok((response.into_inner(), deadline)),
+            Ok(Err(status)) => Err(Reply::stream_status(&status)),
+            Err(_) => Err(Reply::stream_timeout()),
+        }
+    }
+
     pub async fn send(self, connection: &Connection) -> Reply {
         let Self {
             mut request,
@@ -255,6 +337,11 @@ impl Prepared {
         let file_transfer = path
             .path()
             .starts_with("/gsm.agent.v1.FileTransferService/");
+        let package_rpc = path
+            .path()
+            .strip_prefix('/')
+            .is_some_and(|path| path.starts_with(PACKAGE_SERVICE));
+        let keep_ticket = file_transfer || path.path() == BEGIN_PACKAGE_UPLOAD;
         let started = Instant::now();
         let mut grpc = Grpc::new(connection.channel());
         let result = tokio::time::timeout(deadline, grpc.ready()).await;
@@ -321,7 +408,11 @@ impl Prepared {
             _ => Reply::failure("not_sent", None, "gRPC 通道尚未就绪；未提交本次请求", false),
         };
         reply.request_id = request_id;
-        reply.redact_file_details(secret_input.as_deref(), file_transfer);
+        reply.redact_file_details(
+            secret_input.as_deref(),
+            file_transfer || package_rpc,
+            keep_ticket,
+        );
         reply.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
         reply
     }
@@ -340,6 +431,24 @@ pub struct Reply {
 }
 
 impl Reply {
+    pub fn stream_status(status: &Status) -> Self {
+        Self::failure(
+            "rpc",
+            Some(code_name(status.code())),
+            status.message(),
+            false,
+        )
+    }
+
+    pub fn stream_timeout() -> Self {
+        Self::failure(
+            "deadline",
+            Some("DEADLINE_EXCEEDED"),
+            "资源订阅已达到 deadline",
+            false,
+        )
+    }
+
     pub fn local(reason: impl Into<String>) -> Self {
         Self::failure("not_sent", None, reason, false)
     }
@@ -365,7 +474,12 @@ impl Reply {
         self.redact_using(|text| redact_text(text, token));
     }
 
-    fn redact_file_details(&mut self, secret_input: Option<&str>, transfer: bool) {
+    fn redact_file_details(
+        &mut self,
+        secret_input: Option<&str>,
+        transfer: bool,
+        keep_ticket: bool,
+    ) {
         let offline_task = self.response.as_ref().is_some_and(|value| {
             (value["pluginId"] == "file.manager" && value["action"] == OFFLINE_TASK)
                 || (value["task"]["pluginId"] == "file.manager"
@@ -374,12 +488,19 @@ impl Reply {
         if let Some(secret) = secret_input {
             self.redact(secret);
         }
-        if secret_input.is_some() || offline_task || transfer {
+        let package_task = self.response.as_ref().is_some_and(|value| {
+            value["pluginId"] == "@package-maintenance"
+                && matches!(
+                    value["action"].as_str(),
+                    Some("package.prepare" | "package.apply")
+                )
+        });
+        if secret_input.is_some() || offline_task || package_task || transfer {
             if let Some(reason) = &mut self.reason {
                 hide_url_diagnostic(reason);
             }
             if let Some(response) = &mut self.response {
-                redact_file_value(response, transfer);
+                redact_file_value(response, keep_ticket);
             }
         }
     }
@@ -418,7 +539,7 @@ impl Reply {
 }
 
 fn hide_url_diagnostic(text: &mut String) {
-    if text.contains("://") || text.contains(":\\/\\/") {
+    if text.contains("://") || text.contains(":\\/\\/") || text.contains("/gsm/package-upload/") {
         *text = "诊断含非公开 URL，已隐藏；请依据状态码与任务状态排查".into();
     }
 }
@@ -571,6 +692,8 @@ mod tests {
                 + PLUGIN_MANAGEMENT_METHODS.len()
                 + TASK_METHODS.len()
                 + FILE_TRANSFER_METHODS.len()
+                + PACKAGE_METHODS.len()
+                + 1
         );
         let list = methods
             .read_only("/gsm.agent.v1.PluginManagementService/ListPlugins")
@@ -697,7 +820,7 @@ mod tests {
         result.response = Some(
             json!({"task":{"pluginId":"file.manager","action":OFFLINE_TASK,"output":{"url":source,"error":"https://redirect.invalid/private","path":"/file"}}}),
         );
-        result.redact_file_details(Some(source), false);
+        result.redact_file_details(Some(source), false, false);
         let display = serde_json::to_string(&result).unwrap();
         assert!(!display.contains("secret"));
         assert!(!display.contains("redirect.invalid"));
@@ -705,12 +828,24 @@ mod tests {
         let mut ticket = Reply::local("unreachable https://agent.invalid/private");
         ticket.response =
             Some(json!({"httpsUrl":"https://agent.invalid/ticket","transferId":"id"}));
-        ticket.redact_file_details(None, true);
+        ticket.redact_file_details(None, true, true);
         assert_eq!(
             ticket.response.unwrap()["httpsUrl"],
             "https://agent.invalid/ticket"
         );
         assert!(!ticket.reason.unwrap().contains("agent.invalid"));
+    }
+
+    #[test]
+    fn package_task_diagnostics_do_not_expose_relative_tickets() {
+        let mut reply = Reply::local("failed /gsm/package-upload/id/one-time-private");
+        reply.response = Some(
+            json!({"pluginId":"@package-maintenance", "action":"package.apply", "error":"transfer /gsm/package-upload/id/one-time-private", "taskId":"original"}),
+        );
+        reply.redact_file_details(None, false, false);
+        let display = serde_json::to_string(&reply).unwrap();
+        assert!(!display.contains("one-time-private"));
+        assert!(display.contains("original"));
     }
 
     #[test]

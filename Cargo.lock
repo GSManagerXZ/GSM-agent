@@ -845,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-agent"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-process-docker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1118,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-process-native"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1190,8 +1190,10 @@ name = "gsm-release-package"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "flate2",
  "gsm-plugin-manifest",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",

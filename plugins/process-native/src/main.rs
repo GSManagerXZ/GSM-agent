@@ -2,6 +2,7 @@ mod activation;
 mod ipc;
 mod model;
 mod platform;
+mod resource;
 mod run_logs;
 mod service;
 mod store;

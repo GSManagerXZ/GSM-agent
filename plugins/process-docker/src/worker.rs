@@ -3,11 +3,12 @@ use crate::{
     model::{Fault, Lifecycle, Save, Settings, Target},
     owner,
     reconcile::Service,
-    terminal,
+    resources, terminal,
 };
 use anyhow::{Context, Result, ensure};
 use gsm_plugin_sdk::{
     Action, Call, Hooks, Object, PluginConfig, StreamCode, StreamError, StreamMethod, TaskContext,
+    resource::{RESOURCE_GET_ACTION, ResourceQuery},
     serve_with_streams,
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -78,7 +79,7 @@ async fn run(state: &Path) -> Result<()> {
         env!("CARGO_PKG_VERSION"),
         declarations(),
         ASYNC.iter().map(|s| (*s).into()).collect(),
-        vec![StreamMethod::TerminalAttach],
+        vec![StreamMethod::TerminalAttach, StreamMethod::ResourceWatch],
         move |call, context| {
             let actions = actions.clone();
             async move {
@@ -88,14 +89,21 @@ async fn run(state: &Path) -> Result<()> {
                 dispatch(service, call, context).await.map_err(Into::into)
             }
         },
-        move |_, first, peer| {
+        move |method, first, peer| {
             let service = service.clone();
             async move {
                 let service = service.get().ok_or_else(|| StreamError {
                     code: StreamCode::Unavailable,
                     message: "Docker Worker 未初始化".into(),
                 })?;
-                terminal::serve(service, first, peer).await
+                match method {
+                    StreamMethod::TerminalAttach => terminal::serve(service, first, peer).await,
+                    StreamMethod::ResourceWatch => resources::serve(service, first, peer).await,
+                    _ => Err(StreamError {
+                        code: StreamCode::Unavailable,
+                        message: "Docker Worker 不提供此流方法".into(),
+                    }),
+                }
             }
         },
         hooks,
@@ -132,6 +140,7 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
             service.query(Some(key.instance_id)).await?
         }
         "instance.save" => service.save(parse::<Save>(input)?)?,
+        RESOURCE_GET_ACTION => service.resources(parse::<ResourceQuery>(input)?).await?,
         "image.list" => {
             let _: Empty = parse(input)?;
             service.images().await?
@@ -192,13 +201,27 @@ fn declarations() -> Vec<Action> {
         &["source", "target"],
         json!({"source":{"type":"string"},"target":{"type":"string"},"readOnly":{"type":"boolean"}}),
     );
+    let decimal = json!({"type":"string","pattern":"^[0-9]{1,20}$"});
+    let positive = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+    let limits = schema(
+        &[],
+        json!({"cpuMillicores":positive,"memoryBytes":decimal,"taskLimit":positive}),
+    );
     let config = schema(
         &["mode", "image"],
-        json!({"mode":{"enum":["docker"]},"image":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"mounts":{"type":"array","items":mount},"ports":{"type":"array","items":port}}),
+        json!({"mode":{"enum":["docker"]},"image":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"mounts":{"type":"array","items":mount},"ports":{"type":"array","items":port},"limits":limits}),
+    );
+    let sample = schema(
+        &["sampledAtUnixMs"],
+        json!({
+            "sampledAtUnixMs":decimal,"cpuPercent":{"type":"number","minimum":0},
+            "memoryBytes":decimal,"memoryKind":{"type":"string"},"taskCount":decimal,"taskKind":{"type":"string"},
+            "rxBytes":decimal,"txBytes":decimal,"readBytes":decimal,"writeBytes":decimal,"limits":limits,
+        }),
     );
     let state = json!({"enum":["stopped","starting","running","stopping","exited","unknown"]});
     let run = json!({"type":"object","required":["runId","mode","state","containerId"],"properties":{"runId":id,"mode":{"enum":["docker"]},"state":state,"containerId":{"type":"string"}}});
-    let instance = json!({"type":"object","required":["instanceId","name","revision","state","config"],"properties":{"instanceId":id,"name":{"type":"string"},"revision":{"type":"integer"},"state":state,"config":config,"run":run}});
+    let instance = json!({"type":"object","required":["instanceId","name","revision","state","config"],"properties":{"instanceId":id,"name":{"type":"string"},"revision":{"type":"integer"},"state":state,"config":config,"run":run,"runningLimits":limits}});
     let deleted = json!({"type":"object","required":["instanceId","deleted"],"properties":{"instanceId":id,"deleted":{"type":"boolean"}}});
     let image = json!({"type":"object","required":["id","tags"],"properties":{"id":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}}});
     [
@@ -208,7 +231,8 @@ fn declarations() -> Vec<Action> {
         ("instance.delete", picked.clone(), deleted.clone()),
         ("instance.start", picked, instance.clone()),
         ("instance.stop", targeted.clone(), instance.clone()),
-        ("instance.restart", targeted, instance.clone()),
+        ("instance.restart", targeted.clone(), instance.clone()),
+        (RESOURCE_GET_ACTION, targeted, sample),
         ("instance.operation", schema(&["taskId"], json!({"taskId":{"type":"string","minLength":1}})), json!({"type":"object","anyOf":[instance,deleted]})),
         ("image.list", schema(&[], json!({})), json!({"type":"object","required":["images"],"properties":{"images":{"type":"array","items":image}}})),
     ].into_iter().map(|(name,input,output)| Action { name: name.into(), input_schema: input.as_object().unwrap().clone(), output_schema: output.as_object().unwrap().clone() }).collect()

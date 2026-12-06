@@ -33,6 +33,105 @@ fn expect_code<T>(result: StoreResult<T>, expected: TaskErrorCode) -> TaskError 
 }
 
 #[tokio::test]
+async fn restart_preserves_only_handed_off_update_and_records_matching_receipt() {
+    use crate::package_maintenance::{APPLY, Packages};
+    use gsm_release_package::maintenance::{REQUEST_DIRECTORY, REQUEST_FILE, UpdateRequest};
+    let (dir, path, store) = fixture().await;
+    let sha256 = "1b".repeat(32);
+    let update = store
+        .submit(
+            Packages::target(),
+            APPLY.into(),
+            "update-1".into(),
+            object(json!({"archiveSha256":sha256})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .claim(vec![Packages::target()])
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .task_id,
+        update.task_id
+    );
+    let plugin = target("demo.echo", "digest", "1.0", 1, &["hold"]);
+    let work = store
+        .submit(
+            plugin.clone(),
+            "hold".into(),
+            "normal".into(),
+            Object::new(),
+        )
+        .await
+        .unwrap();
+    store.claim(vec![plugin]).await.unwrap().unwrap();
+    let request_directory = dir.path().join(REQUEST_DIRECTORY);
+    std::fs::create_dir(&request_directory).unwrap();
+    let request = UpdateRequest {
+        task_id: update.task_id.clone(),
+        upload_id: "02".repeat(16),
+        archive_sha256: sha256.clone(),
+        component_ids: vec!["gsm-agent".into()],
+        expected_agent_sha256: "ab".repeat(32),
+        expected_boot_id: "01".repeat(16),
+    };
+    std::fs::write(
+        request_directory.join(REQUEST_FILE),
+        serde_json::to_vec(&request).unwrap(),
+    )
+    .unwrap();
+    store.close().await.unwrap();
+    let store = TaskStore::open(path).await.unwrap();
+    assert_eq!(
+        store.get(update.task_id.clone(), None).await.unwrap().state,
+        TaskState::Running
+    );
+    assert_eq!(
+        store.get(work.task_id.clone(), None).await.unwrap().state,
+        TaskState::OutcomeUnknown
+    );
+    assert!(
+        store
+            .finish_handoff(
+                update.task_id.clone(),
+                "f0".repeat(32),
+                true,
+                Object::new(),
+                None
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .finish_handoff(work.task_id, sha256.clone(), true, Object::new(), None)
+            .await
+            .is_err()
+    );
+    store
+        .finish_handoff(
+            update.task_id.clone(),
+            sha256.clone(),
+            false,
+            object(json!({"rolledBack":true})),
+            Some("候选失败，旧版已恢复".into()),
+        )
+        .await
+        .unwrap();
+    store
+        .finish_handoff(update.task_id.clone(), sha256, false, Object::new(), None)
+        .await
+        .unwrap();
+    let status = store.get(update.task_id, None).await.unwrap();
+    assert_eq!(status.state, TaskState::Failed);
+    assert_eq!(status.output.unwrap()["rolledBack"], true);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn concurrent_replay_serializes_and_ignores_target_digest() {
     let (_directory, _, store) = fixture().await;
     let old = target("echo", "old", "1.0", 1, &["a"]);

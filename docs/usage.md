@@ -1,6 +1,6 @@
 # GSM-agent 使用文档
 
-从这里安装节点、管理插件、连接调试客户端。Windows 与 Linux 使用相同的菜单编号。**R3a 原生终端已在下文列明的 Windows/Linux x86_64 离线包上通过验收，尚未公开发布。** 本轮不提供游戏进程管理、Docker 或独立日志订阅。日志中的颜色不是游戏终端。
+从这里安装节点、管理插件、连接调试客户端和使用原生终端。Windows 与 Linux 使用相同的菜单编号。**R3a 原生终端已通过本文列出的 Windows/Linux x86_64 离线包验收，尚未公开发布。** 游戏实例的普通进程管理、按实例选用 PTY 及 Docker 启动属于下一轮计划。
 
 [首次安装](#install) · [更新、启停和卸载](#update) · [插件管理](#manage-plugins) · [连接调试节点](#client) · [原生终端](#terminal) · [异步任务](#async-tasks) · [底层 CLI](#manual-cli) · [开发菜单](#development-menu) · [验证范围](#verification)
 
@@ -119,7 +119,9 @@
 
 ### R3a 双平台离线包验收（2026-12-06）
 
-**下表两套 x86_64 离线包通过 R3a 验收，不等于已公开发布。** Agent 为 0.4.0 / API 1.3，`terminal.pty` 为 0.1.0。组件基线是 `63554e7`；改动留在工作树，未提交、未推送、未更新主仓指针。只对下表摘要对应的包和对应隔离环境给出结论。
+两套 x86_64 候选包通过原生 PTY 离线验收。Agent 为 0.4.0 / API 1.3，`terminal.pty` 为 0.1.0。实现收录于 Agent 提交 `499a1fb`，开发起点为 `63554e7`。实测结果适用于下表所列摘要对应的包和测试环境。
+
+**Linux 的测试环境**由 Docker 提供独立的 Ubuntu 24.04/systemd 客体。验收覆盖客体内的 Agent、独立 Runner 和 Bash 原生 PTY。GSM 从镜像创建游戏容器、管理其生命周期及接入 Engine TTY 属于后续能力。
 
 | 早期候选包的预验 | 实测结果 |
 | --- | --- |
@@ -133,6 +135,8 @@
 | --- | --- | --- |
 | Linux x86_64 | `r1-FzdeBI`，`9e478f588d80db93c4f20e12e5305b1b7e548a0a6de6541b2fa3aae069650e5c` | `gsm-setup.sh`，`b5524ac3506c8eb4112a69f005eeb28ec112ae2fc8739f0ec418b332105176d2` |
 | Windows x86_64 | `r1-zxmPGH`，`fda4d3b93d7cd42f76ae33228c04e7d578cb4bb8a52b6115e23f1a0618da1668` | `gsm-setup.exe`，`97315052a84ed4abf22560a5fcdb365113101149b30e4f65cac4cec38b4be5da` |
+
+**交接复核（2026-12-06）。** 本地的两套压缩包和安装入口共四件文件，SHA-256 均与上表一致。两个归档均包含 `terminal.pty` 和两个示例插件。当前提交在本机执行 `cargo test --offline --locked -p gsm-plugin-terminal-pty`，34 项通过，1 项由父测试调用的子进程夹具按设计忽略。以下安装、浏览器和 Linux 行为来自原验收实测。
 
 - **Linux 安装与交互。** 同目录入口在 `/tmp` 为 `noexec` 时成功进入管理菜单。先用 `r1-lrteox` 更新框架、单装启用 PTY，再用 `r1-BViubX` 单独更新调试客户端。两个包的 Agent 与 PTY 摘要相同。关联的浏览器从标准表单以空工作目录创建 Bash，实际目录为 Runner 的状态目录。真实键盘验证中文、Tab、上方向键和 Ctrl+C，Ctrl+C 中断前台 `sleep` 后原 Bash 仍可输入。已修复 CSP 阻止 xterm 动态样式的问题，更新后 ANSI 红色计算样式为 `rgb(204, 0, 0)`。高级模式在原 `RunRef` 实发 Base64 输入和 resize，回执 `92×28` 与子进程 `stty size` 的 `28 92` 一致。网页确认停止后收到持久任务成功和退出事件。
 - **Linux 持续运行与退役。** PTY 同包热重载代次 `8 → 11`，原 Agent、无关 Worker、Runner 和 Bash 保持。另测无关插件重载与指定 PTY Worker 强停后重新启用。安装菜单停止并启动 Agent，节点标识保持、`bootId` 更新，Runner PID `2146` 与 Bash PID `2279` 保持，网页重新在同一运行上读回原随机值。Runner 在独立 systemd cgroup。活会话阻止卸载。停止会话后对容器内 Runner 注入异常退出，Agent 撤回能力，安装菜单禁用并卸载 PTY，清除端点和私有状态并保留 `terminal-pty-owner-history` 诊断，Agent 运行代次不变。
@@ -149,5 +153,6 @@
 **运行边界与隔离收尾**
 
 - 对有未确认激活意图的 `Starting` owner，退役仍保留启动保护。无激活意图、Runner 锁可独占且本机端点不存在时，显式退役才记录遗失。自动启用不会据此替换原所有者。Windows NTFS 恢复仅适用由安装器管理且保留版本载荷的节点；残留无法识别的暂存目录、载荷损坏或无法验证的卷会继续阻止恢复。两端异常退出复测不代表 Runner 崩溃后可以恢复原进程；旧 0.3.0 的未验收项不由 R3a 抵销。
-- Windows 两个隔离测试目录的日志及旧失联诊断按约定保留；无测试登记、客户端或浏览器监听。Linux 原隔离容器 `gsm-r3a-ncivvpna`（`192.168.10.66:/root/Code/GSManager4/pty-r3a.NcIvVPNa`）保留 Agent 和空闲 Runner，无测试 Shell、探针、客户端或转发；第二个容器核对全卸后已移除。正式 Linux 宿主服务仍为 active，原 PID 和单元摘要保持。
+- R3a 收尾时，Windows 保留两个隔离目录的日志与旧失联诊断，测试登记、客户端和浏览器监听已清理。Linux 原隔离容器 `gsm-r3a-ncivvpna`（`192.168.10.66:/root/Code/GSManager4/pty-r3a.NcIvVPNa`）保留 Agent 和空闲 Runner，测试 Shell、探针、客户端和转发已清理。第二个容器核对全卸后移除。测试期间记录的宿主服务 PID 和单元摘要属于当时的基线。
+- 交接时只读确认原 Docker 测试容器仍在运行，宿主 `gsm-agent.service` 为 `active`。本次读取到宿主 PID `46029`、单元 SHA-256 `645a343fc714e794c9268d750a6310803112dca71b23ecbdae353fc6a1f08f1b`，与上面的历史基线不同。此次复核只查询容器和服务状态、读取摘要。
 - 验收用包保留在 [Windows 构建目录](../.gsm-dev/releases/r1-zxmPGH/) 和 [Linux 构建目录](../.gsm-dev/releases/r1-FzdeBI/)；Linux 本地副本与指定机上的原档及入口逐一核验 SHA-256。

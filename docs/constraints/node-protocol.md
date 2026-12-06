@@ -7,7 +7,7 @@
 | R1 节点和插件 | 面板后端或临时客户端 → Agent | 原生 gRPC + Protobuf。`NodeService/GetNodeInfo`、`NodeService/ListCapabilities`、`PluginService/Invoke`，三个方法都是单次请求、单次响应 |
 | 插件生命周期（API 1.1） | 面板后端或临时客户端 → Agent | `PluginManagementService` 的一元 gRPC 方法；仅交换节点本地离线包的元数据、摘要、管理请求和回执 |
 | 插件异步任务（API 1.2） | 面板后端或临时客户端 → Agent | `Invoke` 按动作声明入队；`TaskService/GetTask` 与 `CancelTask` 共用管理监听与认证 |
-| R3a PTY（后续原生进程、容器可复用） | 面板后端或临时客户端 ↔ Agent | `TerminalService/Attach` 双向 gRPC 流：向指定运行代次发送输入字节和窗口尺寸，节点返回带序号输出、实际 resize 结果和退出事件。独立的 `LogService/FollowLogs` 是以后只订阅读日志的服务端流，不属于 PTY 轮 |
+| R3a 原生 PTY，R3b 原生实例与容器终端复用 | 面板后端或临时客户端 ↔ Agent | `TerminalService/Attach` 双向 gRPC 流。向指定运行代次发送输入字节和窗口尺寸，节点返回带序号输出、实际 resize 结果和退出事件。独立的 `LogService/FollowLogs` 留给日志订阅。 |
 | R4 文件管理与传输控制 | 面板后端或临时客户端 → Agent 文件插件 | 列目录、建目录、改名等作为插件动作；`FileTransferService/CreateTransfer`、`GetTransferStatus` 只交换传输任务、地址和状态 |
 | R4 文件内容 | 浏览器或其他下载/上传客户端 ↔ 节点文件插件 | 标准 HTTPS：下载 `GET`，上传 `PUT`。默认直达节点，不经面板转发字节，也不提供另一套 gRPC 文件上传/下载流 |
 

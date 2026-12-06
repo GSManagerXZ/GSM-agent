@@ -1,10 +1,12 @@
 pub(crate) mod bridge;
 pub mod stream;
 
-use gsm_plugin_sdk::{BRIDGE_PROTOCOL, BridgeCapability, TASK_PROGRESS_PROTOCOL};
+use gsm_plugin_sdk::{
+    BRIDGE_PROTOCOL, BridgeCapability, TASK_CANCEL_PROTOCOL, TASK_PROGRESS_PROTOCOL,
+};
 
 use crate::store::{Package, Store, valid_identifier};
-use crate::tasks::WorkerTasks;
+use crate::tasks::{Cancellation, WorkerTasks};
 use anyhow::{Context, Result, bail, ensure};
 use gsm_plugin_sdk::{
     Action, CONFIG_PATH_ENV, CallCode, EncodedFrame, HostFrame, IPC_MAJOR, MAX_ACTIVE_CALLS,
@@ -34,6 +36,7 @@ const MAX_TASK_REQUESTS: usize = 16;
 pub struct Worker {
     pub actions: Arc<Vec<Action>>,
     pub async_actions: Arc<BTreeSet<String>>,
+    pub cooperative_actions: Arc<BTreeSet<String>>,
     pub streaming_methods: Arc<Vec<StreamMethod>>,
     pub config_path: Option<std::path::PathBuf>,
     pub(crate) bridge_endpoint: bridge::Endpoint,
@@ -68,6 +71,7 @@ pub enum InvokeError {
     Worker(CallCode, String),
     Unavailable,
     Busy,
+    Cancelled,
     Unknown,
 }
 
@@ -104,6 +108,8 @@ struct Pending {
     request_id: String,
     reply: oneshot::Sender<Reply>,
     _progress: Option<crate::tasks::ProgressOwner>,
+    cancellation: Option<Cancellation>,
+    cancel_sent: bool,
 }
 
 struct CommandToWorker {
@@ -111,6 +117,7 @@ struct CommandToWorker {
     action: String,
     input: Object,
     task_id: Option<String>,
+    cancellation: Option<Cancellation>,
     reply: oneshot::Sender<Reply>,
 }
 
@@ -199,6 +206,7 @@ impl Worker {
                     reload_protocol: RELOAD_PROTOCOL,
                     bridge_protocol: BRIDGE_PROTOCOL,
                     task_progress_protocol: TASK_PROGRESS_PROTOCOL,
+                    task_cancel_protocol: TASK_CANCEL_PROTOCOL,
                 },
             )
             .await?;
@@ -209,6 +217,7 @@ impl Worker {
                     version,
                     actions,
                     async_actions,
+                    cooperative_actions,
                     streaming_methods,
                     reload_protocol,
                     has_config,
@@ -253,6 +262,13 @@ impl Worker {
                             && async_names.iter().all(|name| names.contains(name.as_str())),
                         "插件异步动作必须是动作目录中不重复的子集"
                     );
+                    let cooperative_names: BTreeSet<_> =
+                        cooperative_actions.iter().cloned().collect();
+                    ensure!(
+                        cooperative_names.len() == cooperative_actions.len()
+                            && cooperative_names.is_subset(&async_names),
+                        "Worker 协作取消动作必须是不重复的异步动作"
+                    );
                     let stream_paths: BTreeSet<_> = streaming_methods
                         .iter()
                         .map(|method| method.path())
@@ -268,6 +284,7 @@ impl Worker {
                     Ok((
                         actions,
                         async_names,
+                        cooperative_names,
                         streaming_methods,
                         reload_protocol,
                         has_config,
@@ -289,6 +306,7 @@ impl Worker {
         let (
             actions,
             async_actions,
+            cooperative_actions,
             streaming_methods,
             reload_protocol,
             has_config,
@@ -378,6 +396,7 @@ impl Worker {
         Ok(Self {
             actions: Arc::new(actions),
             async_actions: Arc::new(async_actions),
+            cooperative_actions: Arc::new(cooperative_actions),
             streaming_methods: Arc::new(streaming_methods),
             config_path: has_config.then_some(config_path),
             bridge_endpoint,
@@ -444,7 +463,7 @@ impl Worker {
         action: String,
         input: Object,
     ) -> std::result::Result<oneshot::Receiver<Reply>, InvokeError> {
-        self.enqueue_call(request_id, action, input, None)
+        self.enqueue_call(request_id, action, input, None, None)
     }
 
     pub fn enqueue_task(
@@ -453,8 +472,9 @@ impl Worker {
         action: String,
         input: Object,
         task_id: String,
+        cancellation: Option<Cancellation>,
     ) -> std::result::Result<oneshot::Receiver<Reply>, InvokeError> {
-        self.enqueue_call(request_id, action, input, Some(task_id))
+        self.enqueue_call(request_id, action, input, Some(task_id), cancellation)
     }
 
     fn enqueue_call(
@@ -463,6 +483,7 @@ impl Worker {
         action: String,
         input: Object,
         task_id: Option<String>,
+        cancellation: Option<Cancellation>,
     ) -> std::result::Result<oneshot::Receiver<Reply>, InvokeError> {
         if !self.is_alive() {
             return Err(InvokeError::Unavailable);
@@ -474,6 +495,7 @@ impl Worker {
                 action,
                 input,
                 task_id,
+                cancellation,
                 reply,
             })
             .map_err(|error| match error {
@@ -751,7 +773,20 @@ impl Actor {
                 self.log.debug(format!("{} worker drained", self.source));
                 return Ok(());
             }
+            let waiting = self.pending.iter().find_map(|(&sequence, entry)| {
+                (!entry.cancel_sent)
+                    .then_some(entry.cancellation.as_ref())
+                    .flatten()
+                    .map(|cancel| (sequence, cancel.clone()))
+            });
             tokio::select! {
+                cancel = wait_for_cancellation(waiting) => {
+                    let (sequence, cancel) = cancel;
+                    timeout(WRITE_LIMIT, write_frame(&mut self.writer, &HostFrame::TaskCancel {
+                        sequence, task_id: cancel.task_id, generation: cancel.generation,
+                    })).await.context("发送任务取消信号超时")??;
+                    self.pending.get_mut(&sequence).expect("pending cancellation target").cancel_sent = true;
+                }
                 status = self.child.wait() => bail!("worker exited before shutdown ({})", status?),
                 frame = self.frames.recv() => {
                     let result = frame.context("worker response stream closed")??;
@@ -841,21 +876,27 @@ impl Actor {
                     }
                 },
                 command = self.commands.recv(), if !queue_empty => match command {
-                    Some(CommandToWorker { request_id, action, input, task_id, reply }) => {
+                    Some(CommandToWorker { request_id, action, input, task_id, cancellation, reply }) => {
                         if reply.is_closed() { continue; }
+                        if cancellation.as_ref().is_some_and(Cancellation::requested) {
+                            // 尚未写出调用，确认无需 Worker 清理；存储线程负责原子结束。
+                            let _ = reply.send(Err(InvokeError::Unavailable));
+                            continue;
+                        }
                         if self.pending.len() >= MAX_ACTIVE_CALLS {
                             let _ = reply.send(Err(InvokeError::Busy));
                             continue;
                         }
                         sequence = sequence.checked_add(1).context("worker sequence exhausted")?;
                         let progress = task_id.as_deref().filter(|_| self.progress_enabled).and_then(|id| self.tasks.track_progress(id));
-                        let frame = HostFrame::Call {sequence, request_id: request_id.clone(), action, input, task_id};
+                        let task_generation = cancellation.as_ref().map(|cancel| cancel.generation);
+                        let frame = HostFrame::Call {sequence, request_id: request_id.clone(), action, input, task_id, task_generation};
                         let Ok(frame) = EncodedFrame::new(&frame) else {
                             let _ = reply.send(Err(InvokeError::Worker(CallCode::ResourceExhausted, "input exceeds IPC frame limit; call not dispatched".into())));
                             continue;
                         };
                         self.log.debug(format!("{} request_id={request_id} dispatch", self.source));
-                        self.pending.insert(sequence, Pending {request_id, reply, _progress: progress});
+                        self.pending.insert(sequence, Pending {request_id, reply, _progress: progress, cancellation, cancel_sent: false});
                         timeout(WRITE_LIMIT, frame.write(&mut self.writer)).await.context("worker IPC write timed out")??;
                     }
                     None => {
@@ -873,6 +914,14 @@ async fn wait_until(deadline: Option<Instant>) {
     if let Some(deadline) = deadline {
         tokio::time::sleep_until(deadline).await;
     }
+}
+
+async fn wait_for_cancellation(waiting: Option<(u64, Cancellation)>) -> (u64, Cancellation) {
+    let Some((sequence, cancel)) = waiting else {
+        return std::future::pending().await;
+    };
+    cancel.wait().await;
+    (sequence, cancel)
 }
 
 fn resolve(pending: &mut BTreeMap<u64, Pending>, frame: WorkerFrame) -> bool {
@@ -912,6 +961,13 @@ fn resolve(pending: &mut BTreeMap<u64, Pending>, frame: WorkerFrame) -> bool {
     let entry = pending
         .remove(&sequence)
         .expect("validated worker sequence");
+    let result = match result {
+        Err(InvokeError::Worker(CallCode::Cancelled, _)) if entry.cancel_sent => {
+            Err(InvokeError::Cancelled)
+        }
+        Err(InvokeError::Worker(CallCode::Cancelled, _)) => Err(InvokeError::Unknown),
+        other => other,
+    };
     let _ = entry.reply.send(result);
     true
 }
@@ -980,6 +1036,8 @@ mod tests {
                 request_id: "call".into(),
                 reply,
                 _progress: None,
+                cancellation: None,
+                cancel_sent: false,
             },
         )]);
         assert!(!resolve(
@@ -1006,6 +1064,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_confirmation_requires_the_pending_call_and_sent_signal() {
+        for sent in [false, true] {
+            let (reply, receiver) = oneshot::channel();
+            let cancellation = Cancellation::new("task".into(), 42);
+            cancellation.request();
+            let mut calls = BTreeMap::from([(
+                9,
+                Pending {
+                    request_id: "request".into(),
+                    reply,
+                    _progress: None,
+                    cancellation: Some(cancellation),
+                    cancel_sent: sent,
+                },
+            )]);
+            let cancelled = |sequence, request: &str| WorkerFrame::Error {
+                sequence,
+                request_id: request.into(),
+                code: CallCode::Cancelled,
+                message: String::new(),
+            };
+            assert!(!resolve(&mut calls, cancelled(8, "request")));
+            assert!(!resolve(&mut calls, cancelled(9, "another")));
+            assert!(resolve(&mut calls, cancelled(9, "request")));
+            assert!(!resolve(&mut calls, cancelled(9, "request")));
+            assert!(match receiver.await.unwrap() {
+                Err(InvokeError::Cancelled) => sent,
+                Err(InvokeError::Unknown) => !sent,
+                _ => false,
+            });
+        }
+    }
+
+    #[tokio::test]
     async fn wrong_request_id_does_not_complete_another_call_and_duplicates_are_ignored() {
         let (reply, mut receiver) = oneshot::channel();
         let mut pending = BTreeMap::from([(
@@ -1014,6 +1106,8 @@ mod tests {
                 request_id: "new".into(),
                 reply,
                 _progress: None,
+                cancellation: None,
+                cancel_sent: false,
             },
         )]);
         let response = |request_id: &str| WorkerFrame::Result {

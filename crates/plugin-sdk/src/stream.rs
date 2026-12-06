@@ -15,12 +15,14 @@ const INPUT_CAPACITY: usize = 16;
 #[serde(rename_all = "camelCase")]
 pub enum StreamMethod {
     TerminalAttach,
+    FileTransfer,
 }
 
 impl StreamMethod {
     pub const fn path(self) -> &'static str {
         match self {
             Self::TerminalAttach => "/gsm.agent.v1.TerminalService/Attach",
+            Self::FileTransfer => crate::file_transfer::METHOD,
         }
     }
 }

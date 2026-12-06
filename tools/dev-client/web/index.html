@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/vendor/xterm.css">
   <link rel="stylesheet" href="/terminal.css">
+  <link rel="stylesheet" href="/files.css">
   <script defer src="/vendor/xterm.js"></script>
   <script defer src="/vendor/addon-fit.js"></script>
   <script type="module" src="/app.js"></script>
@@ -77,6 +78,40 @@
         <h2>已装插件</h2><div data-plugin-installed></div>
         <h2>离线安装候选</h2><div data-plugin-candidates></div>
       </fieldset>
+    </details>
+    <details class="file-panel" data-files hidden>
+      <summary>文件管理</summary>
+      <p data-file-notice role="status" class="file-notice" hidden></p>
+      <fieldset class="file-controls" aria-label="文件操作" data-file-controls disabled>
+        <form data-file-browse autocomplete="off" class="file-toolbar">
+          <button type="button" data-file-action="parent" title="上一级目录" aria-label="上一级目录">↑</button>
+          <input aria-label="节点目录" data-file-directory placeholder="节点目录" spellcheck="false">
+          <button type="submit" class="primary">打开目录</button>
+        </form>
+        <div class="file-toolbar file-commands">
+          <button type="button" data-file-action="refresh">刷新</button>
+          <button type="button" data-file-action="create">新建</button>
+          <button type="button" data-file-action="upload">上传</button>
+          <button type="button" data-file-action="offline">离线下载</button>
+          <button type="button" data-file-action="inspect" disabled>查看原始请求</button>
+          <button type="button" data-file-action="next" hidden>下一页</button>
+        </div>
+        <div class="file-table-scroll">
+          <table class="file-table" aria-label="目录内容">
+            <thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">大小</th><th scope="col">操作</th></tr></thead>
+            <tbody data-file-rows></tbody>
+          </table>
+        </div>
+        <section data-file-operation class="file-operation" hidden aria-label="操作参数"></section>
+      </fieldset>
+      <section class="file-task-section" aria-label="文件任务">
+        <h2>文件任务与传输</h2>
+        <form data-file-task-query class="file-toolbar" autocomplete="off">
+          <input data-file-task-id aria-label="原任务 ID" placeholder="原任务 ID" spellcheck="false">
+          <button type="submit">查询任务</button>
+        </form>
+        <ul data-file-jobs class="file-jobs"></ul>
+      </section>
     </details>
     <div class="workbench">
       <section class="request" aria-labelledby="request-title">

@@ -311,7 +311,7 @@ async fn serve(
         boot_id: boot_id.clone(),
         agent_version: VERSION.into(),
         api_major: 1,
-        api_minor: 5,
+        api_minor: 6,
     };
     let build = store::sha256_file(&std::env::current_exe()?)?;
     let runtime = lifecycle::Runtime::open(state, log.clone()).await?;
@@ -325,6 +325,7 @@ async fn serve(
         node::AgentApi {
             info,
             runtime: runtime.clone(),
+            https_endpoint: (!plaintext).then_some(endpoint),
             management: plugin_management::PluginAdmin::new(
                 runtime.clone(),
                 catalog,

@@ -27,6 +27,7 @@ message Action {
   google.protobuf.Struct input_schema = 2;
   google.protobuf.Struct output_schema = 3;
   bool asynchronous = 4;
+  bool cooperative_cancel = 5;
 }
 message Capability {
   string plugin_id = 1;
@@ -67,7 +68,7 @@ message TaskSubmissionKey {
   string action = 2;
   string request_id = 3;
 }
-// 只有尚未领取的任务可取消；断开 RPC 不取消任务。
+// 排队任务可直接取消；运行中仅支持已协商的动作。断开 RPC 不取消任务。
 message CancelTaskRequest { string task_id = 1; }
 enum TaskState {
   TASK_STATE_UNSPECIFIED = 0;
@@ -92,6 +93,8 @@ message TaskStatus {
   optional string error = 11;
   // 仅运行中任务可能带进度；进度不持久化。
   TaskProgress progress = 12;
+  // 仅支持协作取消的运行中任务携带；true 是请求，不是终态。
+  optional bool cancellation_requested = 13;
 }
 message TaskProgress {
   string phase = 1;
@@ -241,6 +244,10 @@ message CreateTransferRequest {
   string request_id = 1;
   TransferDirection direction = 2;
   string path = 3;
+  // 仅下载可指定；省略或 0 表示不限速。
+  optional uint64 max_bytes_per_second = 4;
+  // 仅上传可指定；缺省不覆盖现有文件。
+  bool overwrite = 5;
 }
 message TransferAccess {
   string transfer_id = 1;
@@ -255,6 +262,7 @@ enum TransferState {
   TRANSFER_STATE_COMPLETE = 3;
   TRANSFER_STATE_FAILED = 4;
   TRANSFER_STATE_EXPIRED = 5;
+  TRANSFER_STATE_OUTCOME_UNKNOWN = 6;
 }
 message TransferStatus {
   string transfer_id = 1;

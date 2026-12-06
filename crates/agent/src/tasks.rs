@@ -1,4 +1,6 @@
+mod cancellation;
 mod progress;
+pub(crate) use cancellation::Cancellation;
 mod store;
 
 pub(crate) use progress::{Owner as ProgressOwner, Progress};
@@ -201,6 +203,7 @@ async fn dispatch(runtime: Arc<Runtime>, mut stop: watch::Receiver<bool>) {
                     Ok((plugin, task_id, result)) => {
                         let (state, output, message) = match result {
                             Ok(output) => (TaskState::Succeeded, Some(output), None),
+                            Err(InvokeError::Cancelled) => (TaskState::Cancelled, None, None),
                             Err(InvokeError::Worker(gsm_plugin_sdk::CallCode::OutcomeUnknown, message)) => {
                                 (TaskState::OutcomeUnknown, None, Some(message))
                             }

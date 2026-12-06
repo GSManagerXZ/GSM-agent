@@ -1,0 +1,738 @@
+use crate::{
+    Entry, EntryKind, WriteMode, changed, denied, invalid, relative_components, unsupported,
+};
+use std::{
+    collections::BTreeMap,
+    ffi::{CStr, CString},
+    fs::{File, Metadata},
+    io::{self, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::MetadataExt,
+    },
+};
+
+const RESOLVE_DATA: u64 = 0x01 | 0x02 | 0x04 | 0x08;
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+fn c(s: &str) -> io::Result<CString> {
+    CString::new(s).map_err(|_| invalid("invalid file name"))
+}
+fn os(rc: libc::c_int) -> io::Result<()> {
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+pub(super) fn open(dir: &File, path: &str, flags: i32) -> io::Result<File> {
+    let path = c(path)?;
+    let how = OpenHow {
+        flags: (flags | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_DATA,
+    };
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir.as_raw_fd(),
+            path.as_ptr(),
+            &how,
+            size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return Err(match error.raw_os_error() {
+            Some(libc::ELOOP | libc::EXDEV) => denied("links and child mounts are not accessible"),
+            Some(libc::ENOSYS) => unsupported("openat2 is required"),
+            _ => error,
+        });
+    }
+    Ok(unsafe { File::from_raw_fd(fd as i32) })
+}
+const DIR: i32 = libc::O_DIRECTORY | libc::O_RDONLY | libc::O_NONBLOCK;
+const READ: i32 = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY;
+fn allowed(meta: &Metadata) -> io::Result<EntryKind> {
+    if meta.is_dir() {
+        Ok(EntryKind::Directory)
+    } else if meta.is_file() && meta.nlink() == 1 {
+        Ok(EntryKind::File)
+    } else {
+        Err(denied("special or multiply-linked file is not accessible"))
+    }
+}
+fn entry(meta: &Metadata, name: String) -> io::Result<Entry> {
+    let identity = format!("{}:{}", meta.dev(), meta.ino());
+    let revision = format!(
+        "{identity}:{}:{}:{}:{}:{}",
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    );
+    let modified_ms = meta
+        .mtime()
+        .checked_mul(1000)
+        .and_then(|v| v.checked_add(meta.mtime_nsec() / 1_000_000));
+    Ok(Entry {
+        name,
+        kind: allowed(meta)?,
+        size: meta.len(),
+        modified_ms,
+        revision,
+        identity,
+    })
+}
+fn raw_entry(dir: &File, name: &str) -> io::Result<Entry> {
+    entry(
+        &open(dir, name, libc::O_PATH)?.metadata()?,
+        name.to_string(),
+    )
+}
+fn file(dir: &File, path: &str) -> io::Result<(File, Entry)> {
+    // nodev prevents device opens; O_NONBLOCK prevents a raced-in FIFO from waiting.
+    let f = open(dir, path, READ)?;
+    let e = entry(
+        &f.metadata()?,
+        path.rsplit('/').next().unwrap_or_default().into(),
+    )?;
+    if e.kind != EntryKind::File {
+        return Err(invalid("not a regular file"));
+    }
+    Ok((f, e))
+}
+fn remove(dir: &File, name: &str, is_dir: bool) -> io::Result<()> {
+    let name = c(name)?;
+    os(unsafe {
+        libc::unlinkat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            if is_dir { libc::AT_REMOVEDIR } else { 0 },
+        )
+    })
+}
+fn mkdir(dir: &File, name: &str, mode: u32) -> io::Result<()> {
+    let name = c(name)?;
+    os(unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), mode) })
+}
+fn move_at(src: &File, a: &str, dst: &File, b: &str, replace: bool) -> io::Result<()> {
+    let a = c(a)?;
+    let b = c(b)?;
+    os(unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            src.as_raw_fd(),
+            a.as_ptr(),
+            dst.as_raw_fd(),
+            b.as_ptr(),
+            if replace { 0 } else { libc::RENAME_NOREPLACE },
+        )
+    } as i32)
+}
+fn sync(dir: &File) -> io::Result<()> {
+    dir.sync_all()
+        .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))
+}
+fn same(a: &Metadata, b: &Metadata) -> bool {
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+fn list_names(dir: &File, mut visit: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+    struct Directory(*mut libc::DIR);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let dup = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let ptr = unsafe { libc::fdopendir(dup) };
+    if ptr.is_null() {
+        let e = io::Error::last_os_error();
+        unsafe {
+            libc::close(dup);
+        }
+        return Err(e);
+    }
+    let ptr = Directory(ptr);
+    loop {
+        let item = unsafe {
+            *libc::__errno_location() = 0;
+            libc::readdir(ptr.0)
+        };
+        if item.is_null() {
+            let e = unsafe { *libc::__errno_location() };
+            return if e == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(e))
+            };
+        }
+        let name = unsafe { CStr::from_ptr((*item).d_name.as_ptr()) }
+            .to_str()
+            .map_err(|_| invalid("directory entry is not valid Unicode"))?;
+        if name != "." && name != ".." {
+            visit(name)?;
+        }
+    }
+}
+
+fn recover(staging: &File, uid: u32) -> io::Result<()> {
+    let scan = open(staging, ".", DIR)?;
+    list_names(&scan, |name| {
+        if uuid::Uuid::parse_str(name)
+            .ok()
+            .is_none_or(|id| id.get_version_num() != 4 || id.simple().to_string() != name)
+        {
+            return Ok(());
+        }
+        let mut budget = 100_000;
+        if let Err(error) = recover_entry(staging, name, uid, 0, &mut budget, false) {
+            eprintln!("保留无法确认的暂存项 {name}：{error}");
+            return Ok(());
+        }
+        recover_entry(staging, name, uid, 0, &mut 100_000, true)
+    })
+}
+
+fn recover_entry(
+    dir: &File,
+    name: &str,
+    uid: u32,
+    depth: usize,
+    budget: &mut usize,
+    clean: bool,
+) -> io::Result<()> {
+    if depth > 128 || *budget == 0 {
+        return Err(invalid("staging recovery traversal limit exceeded"));
+    }
+    *budget -= 1;
+    let object = open(dir, name, libc::O_PATH)?;
+    let meta = object.metadata()?;
+    if meta.uid() != uid || (depth == 0 && meta.is_dir() && meta.mode() & 0o7777 != 0o700) {
+        return Err(denied("staging entry ownership is not confirmed"));
+    }
+    let kind = allowed(&meta)?;
+    if kind == EntryKind::Directory {
+        let scan = open(dir, name, DIR)?;
+        if !same(&meta, &scan.metadata()?) {
+            return Err(changed());
+        }
+        list_names(&scan, |child| {
+            recover_entry(&scan, child, uid, depth + 1, budget, clean)
+        })?;
+    }
+    if clean {
+        if !same(&meta, &open(dir, name, libc::O_PATH)?.metadata()?) {
+            return Err(changed());
+        }
+        remove(dir, name, kind == EntryKind::Directory)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn recovery_keeps_unconfirmed_trees() -> io::Result<()> {
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir(&base)?;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let dir = File::open(&base)?;
+        let valid = uuid::Uuid::new_v4().simple().to_string();
+        let invalid = uuid::Uuid::new_v4().simple().to_string();
+        mkdir(&dir, &valid, 0o700)?;
+        mkdir(&dir, &invalid, 0o700)?;
+        std::fs::write(base.join(&valid).join("owned"), b"staged")?;
+        std::fs::write(base.join("keep"), b"outside")?;
+        std::os::unix::fs::symlink("../keep", base.join(&invalid).join("link"))?;
+        recover(&dir, unsafe { libc::geteuid() })?;
+        assert!(!base.join(valid).exists());
+        assert!(std::fs::symlink_metadata(base.join(invalid).join("link"))?.is_symlink());
+        assert_eq!(std::fs::read(base.join("keep"))?, b"outside");
+        Ok(())
+    }
+}
+
+pub(super) struct Root {
+    pub dir: File,
+    pub staging: File,
+    hidden: String,
+}
+impl Root {
+    pub(super) fn new(dir: File, hidden: String, uid: u32) -> io::Result<Self> {
+        if relative_components(&hidden)?.len() != 1 {
+            return Err(invalid("invalid staging name"));
+        }
+        let staging = open(&dir, &hidden, DIR)?;
+        let m = staging.metadata()?;
+        if m.uid() != uid || m.mode() & 0o7777 != 0o700 {
+            return Err(denied(
+                "staging directory must be owned exclusively by executor",
+            ));
+        }
+        os(unsafe { libc::flock(staging.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })?;
+        recover(&staging, uid)?;
+        Ok(Self {
+            dir,
+            staging,
+            hidden,
+        })
+    }
+    fn path<'a>(&self, path: &'a str) -> io::Result<&'a str> {
+        let path = path.strip_prefix('/').unwrap_or(path);
+        if path.is_empty() {
+            return Ok(".");
+        }
+        let parts = relative_components(path)?;
+        if parts[0].starts_with(".gsm-file-staging-") || parts[0] == self.hidden {
+            return Err(denied("reserved staging directory"));
+        }
+        Ok(path)
+    }
+    pub(super) fn stat(&self, path: &str) -> io::Result<Entry> {
+        let path = self.path(path)?;
+        entry(
+            &open(&self.dir, path, libc::O_PATH)?.metadata()?,
+            path.rsplit('/').next().unwrap().to_string(),
+        )
+    }
+    pub(super) fn read(&self, path: &str) -> io::Result<(File, Entry)> {
+        file(&self.dir, self.path(path)?)
+    }
+    pub(super) fn list(
+        &self,
+        path: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<Vec<Entry>> {
+        if !(1..=crate::MAX_PAGE_SIZE).contains(&limit) {
+            return Err(invalid("invalid page size"));
+        }
+        let path = self.path(path)?;
+        let dir = open(&self.dir, path, DIR)?;
+        let mut page = BTreeMap::new();
+        list_names(&dir, |name| {
+            if (path == "." && (name == self.hidden || name.starts_with(".gsm-file-staging-")))
+                || after.is_some_and(|after| name <= after)
+            {
+                return Ok(());
+            }
+            if page.len() == limit
+                && page
+                    .last_key_value()
+                    .is_some_and(|(last, _): (&String, &Entry)| name >= last.as_str())
+            {
+                return Ok(());
+            }
+            let item = match raw_entry(&dir, name) {
+                Ok(item) => item,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Entry {
+                    name: name.into(),
+                    kind: EntryKind::Other,
+                    size: 0,
+                    modified_ms: None,
+                    revision: String::new(),
+                    identity: String::new(),
+                },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            page.insert(name.into(), item);
+            if page.len() > limit {
+                page.pop_last();
+            }
+            Ok(())
+        })?;
+        Ok(page.into_values().collect())
+    }
+    fn target(&self, path: &str) -> io::Result<Target> {
+        Target::new(&self.dir, self.path(path)?)
+    }
+    pub(super) fn mkdir(&self, path: &str) -> io::Result<()> {
+        let t = self.target(path)?;
+        t.check()?;
+        mkdir(&t.parent, &t.name, 0o777)?;
+        sync(&t.parent)
+    }
+    pub(super) fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        let a = self.target(from)?;
+        let b = self.target(to)?;
+        let original = raw_entry(&a.parent, &a.name)?;
+        a.check()?;
+        b.check()?;
+        if original.identity != raw_entry(&a.parent, &a.name)?.identity {
+            return Err(changed());
+        }
+        move_at(&a.parent, &a.name, &b.parent, &b.name, false)?;
+        sync(&a.parent)?;
+        sync(&b.parent)
+    }
+    pub(super) fn delete(
+        &self,
+        path: &str,
+        directory: bool,
+        expected: Option<&str>,
+    ) -> io::Result<()> {
+        let t = self.target(path)?;
+        t.check()?;
+        let actual = raw_entry(&t.parent, &t.name)?;
+        if expected.is_some_and(|id| id != actual.identity) {
+            return Err(changed());
+        }
+        if (actual.kind == EntryKind::Directory) != directory {
+            return Err(invalid("file/directory mismatch"));
+        }
+        remove(&t.parent, &t.name, directory)?;
+        sync(&t.parent)
+    }
+    pub(super) fn writer(&self, path: &str, mode: WriteMode) -> io::Result<StagedFile> {
+        StagedFile::new(&self.staging, self.target(path)?, mode)
+    }
+    pub(super) fn directory(&self, path: &str) -> io::Result<StagedDirectory> {
+        let target = if self.path(path)? == "." {
+            Target {
+                root: self.dir.try_clone()?,
+                parent: self.dir.try_clone()?,
+                dirname: ".".into(),
+                name: ".".into(),
+            }
+        } else {
+            self.target(path)?
+        };
+        StagedDirectory::new(&self.staging, target)
+    }
+}
+
+struct Target {
+    root: File,
+    parent: File,
+    dirname: String,
+    name: String,
+}
+impl Target {
+    fn new(root: &File, path: &str) -> io::Result<Self> {
+        relative_components(path)?;
+        let (dirname, name) = path.rsplit_once('/').unwrap_or((".", path));
+        let parent = open(root, dirname, DIR)?;
+        Ok(Self {
+            root: root.try_clone()?,
+            parent,
+            dirname: dirname.into(),
+            name: name.into(),
+        })
+    }
+    fn check(&self) -> io::Result<()> {
+        if !same(
+            &open(&self.root, &self.dirname, DIR)?.metadata()?,
+            &self.parent.metadata()?,
+        ) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct StagedFile {
+    file: File,
+    dir: File,
+    name: String,
+    target: Target,
+    mode: WriteMode,
+    original: Option<Entry>,
+    live: bool,
+}
+impl StagedFile {
+    fn new(staging: &File, target: Target, mode: WriteMode) -> io::Result<Self> {
+        let current = match raw_entry(&target.parent, &target.name) {
+            Ok(e) => Some(e),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if matches!(mode, WriteMode::CreateNew) && current.is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if let WriteMode::IfRevision(expected) = &mode {
+            if current.as_ref().is_none_or(|e| &e.revision != expected) {
+                return Err(changed());
+            }
+        }
+        if current.as_ref().is_some_and(|e| e.kind != EntryKind::File) {
+            return Err(invalid("replacement target is not a regular file"));
+        }
+        let dir = staging.try_clone()?;
+        let name = uuid::Uuid::new_v4().simple().to_string();
+        let cname = c(&name)?;
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                cname.as_ptr(),
+                libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_EXCL | libc::O_CREAT,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            file: unsafe { File::from_raw_fd(fd) },
+            dir,
+            name,
+            target,
+            mode,
+            original: current,
+            live: true,
+        })
+    }
+    pub(super) fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.file.write_all(data)
+    }
+    pub(super) fn commit(mut self) -> io::Result<Entry> {
+        self.target.check()?;
+        if let Some(original) = &self.original {
+            let (source, current) = file(&self.target.parent, &self.target.name)?;
+            if current.revision != original.revision {
+                return Err(changed());
+            }
+            preserve(&source, &self.file)?;
+            self.target.check()?;
+            if raw_entry(&self.target.parent, &self.target.name)?.revision != original.revision {
+                return Err(changed());
+            }
+        }
+        self.file.sync_all()?;
+        let mut result = entry(&self.file.metadata()?, self.target.name.clone())?;
+        move_at(
+            &self.dir,
+            &self.name,
+            &self.target.parent,
+            &self.target.name,
+            self.original.is_some() && self.mode != WriteMode::CreateNew,
+        )?;
+        self.live = false;
+        sync(&self.target.parent)?;
+        sync(&self.dir)?;
+        result.revision = entry(
+            &self
+                .file
+                .metadata()
+                .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?,
+            result.name.clone(),
+        )?
+        .revision;
+        Ok(result)
+    }
+    pub(super) fn abort(mut self) -> io::Result<()> {
+        remove(&self.dir, &self.name, false)?;
+        self.live = false;
+        Ok(())
+    }
+}
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if self.live {
+            let _ = remove(&self.dir, &self.name, false);
+        }
+    }
+}
+
+fn preserve(source: &File, dest: &File) -> io::Result<()> {
+    let m = source.metadata()?;
+    if m.mode() & 0o7000 != 0 {
+        return Err(unsupported("cannot preserve special mode bits"));
+    }
+    let capability = c"security.capability";
+    let has_cap = unsafe {
+        libc::fgetxattr(
+            source.as_raw_fd(),
+            capability.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if has_cap >= 0 {
+        return Err(unsupported("cannot preserve file capabilities"));
+    }
+    let err = io::Error::last_os_error();
+    if !matches!(err.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
+        return Err(err);
+    }
+    os(unsafe { libc::fchown(dest.as_raw_fd(), m.uid(), m.gid()) })?;
+    os(unsafe { libc::fchmod(dest.as_raw_fd(), m.mode() & 0o777) })?;
+    let acl = c"system.posix_acl_access";
+    let n = unsafe { libc::fgetxattr(source.as_raw_fd(), acl.as_ptr(), std::ptr::null_mut(), 0) };
+    if n < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENODATA | libc::EOPNOTSUPP) => {
+                let result = unsafe { libc::fremovexattr(dest.as_raw_fd(), acl.as_ptr()) };
+                if result == 0
+                    || matches!(
+                        io::Error::last_os_error().raw_os_error(),
+                        Some(libc::ENODATA | libc::EOPNOTSUPP)
+                    )
+                {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            }
+            _ => Err(error),
+        };
+    }
+    if n > 64 * 1024 {
+        return Err(invalid("POSIX ACL is too large"));
+    }
+    let mut bytes = vec![0u8; n as usize];
+    let actual = unsafe {
+        libc::fgetxattr(
+            source.as_raw_fd(),
+            acl.as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+        )
+    };
+    if actual < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if actual != n {
+        return Err(changed());
+    }
+    os(unsafe {
+        libc::fsetxattr(
+            dest.as_raw_fd(),
+            acl.as_ptr(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            0,
+        )
+    })
+}
+
+pub(super) struct StagedDirectory {
+    staging: File,
+    dir: File,
+    name: String,
+    target: Target,
+    merge: Option<File>,
+    live: bool,
+}
+impl StagedDirectory {
+    fn new(staging: &File, target: Target) -> io::Result<Self> {
+        let merge = match open(&target.parent, &target.name, DIR) {
+            Ok(dir) => Some(dir),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let staging = staging.try_clone()?;
+        let name = uuid::Uuid::new_v4().simple().to_string();
+        mkdir(&staging, &name, 0o700)?;
+        let dir = match open(&staging, &name, DIR) {
+            Ok(dir) => dir,
+            Err(e) => {
+                let _ = remove(&staging, &name, true);
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            staging,
+            dir,
+            name,
+            target,
+            merge,
+            live: true,
+        })
+    }
+    pub(super) fn mkdir(&self, path: &str) -> io::Result<()> {
+        let t = Target::new(&self.dir, path)?;
+        mkdir(&t.parent, &t.name, 0o777)
+    }
+    pub(super) fn writer(&self, path: &str) -> io::Result<StagedFile> {
+        StagedFile::new(
+            &self.staging,
+            Target::new(&self.dir, path)?,
+            WriteMode::CreateNew,
+        )
+    }
+    pub(super) fn publish_child(&self, path: &str) -> io::Result<()> {
+        if relative_components(path)?.len() != 1 {
+            return Err(invalid("expected a top-level entry"));
+        }
+        let merge = self
+            .merge
+            .as_ref()
+            .ok_or_else(|| invalid("merge directory did not exist at staging"))?;
+        self.target.check()?;
+        if !same(
+            &open(&self.target.parent, &self.target.name, DIR)?.metadata()?,
+            &merge.metadata()?,
+        ) {
+            return Err(changed());
+        }
+        move_at(&self.dir, path, merge, path, false)?;
+        sync(merge)?;
+        sync(&self.dir)
+    }
+    pub(super) fn commit(mut self) -> io::Result<()> {
+        if self.target.name == "." {
+            return Err(invalid("cannot replace the authorization root"));
+        }
+        self.target.check()?;
+        self.dir.sync_all()?;
+        move_at(
+            &self.staging,
+            &self.name,
+            &self.target.parent,
+            &self.target.name,
+            false,
+        )?;
+        self.live = false;
+        sync(&self.target.parent)?;
+        sync(&self.staging)
+    }
+    pub(super) fn abort(mut self) -> io::Result<()> {
+        self.clean()?;
+        self.live = false;
+        Ok(())
+    }
+    fn clean(&self) -> io::Result<()> {
+        clean_tree(&self.dir, 0)?;
+        remove(&self.staging, &self.name, true)
+    }
+}
+impl Drop for StagedDirectory {
+    fn drop(&mut self) {
+        if self.live {
+            let _ = self.clean();
+        }
+    }
+}
+fn clean_tree(dir: &File, depth: usize) -> io::Result<()> {
+    if depth > 128 {
+        return Err(invalid("staging directory depth exceeded"));
+    }
+    let scan = open(dir, ".", DIR)?;
+    list_names(&scan, |name| {
+        let kind = raw_entry(dir, name)?.kind;
+        if kind == EntryKind::Directory {
+            clean_tree(&open(dir, name, DIR)?, depth + 1)?;
+        }
+        remove(dir, name, kind == EntryKind::Directory)
+    })
+}

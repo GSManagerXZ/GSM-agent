@@ -1,4 +1,5 @@
 mod terminal;
+mod transfer;
 
 use crate::lifecycle::{RouteError, Runtime};
 use crate::plugin_management::PluginAdmin;
@@ -15,6 +16,7 @@ pub struct AgentApi {
     pub info: proto::NodeInfo,
     pub runtime: Arc<Runtime>,
     pub management: PluginAdmin,
+    pub https_endpoint: Option<String>,
 }
 
 #[tonic::async_trait]
@@ -35,7 +37,18 @@ impl Backend for AgentApi {
         Some(self)
     }
 
+    fn file_transfer(&self) -> Option<&dyn gsm_node_api::FileTransfer> {
+        self.https_endpoint
+            .as_ref()
+            .map(|_| self as &dyn gsm_node_api::FileTransfer)
+    }
+
     async fn capabilities(&self) -> Result<proto::CapabilityList, Status> {
+        use gsm_plugin_sdk::StreamMethod;
+        let transfers = self.https_endpoint.is_some()
+            && self
+                .runtime
+                .has_unique_stream_provider(StreamMethod::FileTransfer);
         Ok(proto::CapabilityList {
             plugins: self
                 .runtime
@@ -52,6 +65,7 @@ impl Backend for AgentApi {
                             .into_iter()
                             .map(|action| proto::Action {
                                 asynchronous: item.async_actions.contains(&action.name),
+                                cooperative_cancel: item.cooperative_actions.contains(&action.name),
                                 name: action.name,
                                 input_schema: Some(to_struct(action.input_schema)),
                                 output_schema: Some(to_struct(action.output_schema)),
@@ -60,6 +74,7 @@ impl Backend for AgentApi {
                         streaming_methods: item
                             .streaming_methods
                             .into_iter()
+                            .filter(|method| *method != StreamMethod::FileTransfer || transfers)
                             .map(|method| method.path().to_string())
                             .collect(),
                     })
@@ -207,6 +222,7 @@ fn task_status(snapshot: TaskSnapshot) -> proto::TaskStatus {
         output: snapshot.output.map(to_struct),
         error: snapshot.error,
         progress: None,
+        cancellation_requested: snapshot.cancellation_requested,
     }
 }
 
@@ -231,6 +247,7 @@ fn to_status(error: RouteError) -> Status {
         RouteError::Invoke(InvokeError::Unknown) => {
             Status::aborted("worker disconnected after dispatch; result unknown, not retried")
         }
+        RouteError::Invoke(InvokeError::Cancelled) => Status::cancelled("任务已取消"),
         RouteError::Invoke(InvokeError::Busy) => {
             Status::resource_exhausted("worker call budget exhausted; call not dispatched")
         }
@@ -240,6 +257,7 @@ fn to_status(error: RouteError) -> Status {
             CallCode::ResourceExhausted => Status::resource_exhausted(message),
             CallCode::Unavailable => Status::unavailable(message),
             CallCode::OutcomeUnknown => Status::aborted(message),
+            CallCode::Cancelled => Status::internal("未请求取消的调用收到了取消回执"),
             CallCode::Internal => Status::internal(message),
         },
     }

@@ -577,6 +577,39 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
     for plugin in selected.plugins.iter().filter(|p| p.package.is_some()) {
         components.push(collect_plugin(&stage, &host, plugin)?);
     }
+    if OS == "linux" && selected.plugins.iter().any(|p| p.id == "file.manager") {
+        let triple = "x86_64-unknown-linux-musl";
+        let status = cargo(root)
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "--target",
+                triple,
+                "--target-dir",
+            ])
+            .arg(&target)
+            .args(["-p", "gsm-file-access", "--bin", "gsm-file-executor"])
+            .status()
+            .context("无法构建静态 Linux 文件执行器")?;
+        ensure!(
+            status.success(),
+            "构建静态 Linux 文件执行器失败；请检查 musl 工具链"
+        );
+        let path = "bin/gsm-file-executor";
+        let source = target.join(triple).join("release/gsm-file-executor");
+        components.push(Component {
+            id: "gsm-file-executor".into(),
+            kind: "fileExecutor".into(),
+            version: version(root, &root.join("Cargo.toml"), "gsm-file-access")?,
+            path: path.into(),
+            package_digest: None,
+            plugin_manifest: None,
+            default_selected: None,
+            dependencies: vec![],
+            files: vec![copy(&stage, &source, path)?],
+        });
+    }
     if !go_builds.is_empty() {
         let go_host = tempfile::tempdir_in(&target)?;
         fs::create_dir_all(stage.join("docs"))?;
@@ -630,7 +663,10 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
 }
 
 fn format_version(components: &[Component]) -> u32 {
-    if components.iter().any(|c| c.default_selected.is_some()) {
+    if components
+        .iter()
+        .any(|c| c.default_selected.is_some() || c.kind == "fileExecutor")
+    {
         2
     } else {
         1
@@ -684,8 +720,8 @@ mod tests {
                     assert_eq!(
                         plugin.target_issue(os, arch).is_none(),
                         match plugin.id.as_str() {
-                            "terminal.pty" | "process.native" | "network.egress" =>
-                                arch == "x86_64",
+                            "terminal.pty" | "process.native" | "network.egress"
+                            | "file.manager" => arch == "x86_64",
                             "process.docker" => os == "linux" && arch == "x86_64",
                             _ => true,
                         },
@@ -713,7 +749,7 @@ mod tests {
         }
         let old_components: Vec<_> = components
             .iter()
-            .filter(|c| c.id != "network.egress")
+            .filter(|c| !matches!(c.id.as_str(), "network.egress" | "file.manager"))
             .cloned()
             .collect();
         assert_eq!(format_version(&old_components), 1);
@@ -724,6 +760,22 @@ mod tests {
                 .iter()
                 .all(|c| c.get("defaultSelected").is_none())
         );
+        if OS == "linux" && ARCH == "x86_64" {
+            let entry = "bin/gsm-file-executor";
+            let source = host.join("gsm-file-executor");
+            fs::write(&source, b"not a real executor")?;
+            components.push(Component {
+                id: "gsm-file-executor".into(),
+                kind: "fileExecutor".into(),
+                version: "0.1.0".into(),
+                path: entry.into(),
+                package_digest: None,
+                plugin_manifest: None,
+                default_selected: None,
+                dependencies: vec![],
+                files: vec![copy(&stage, &source, entry)?],
+            });
+        }
         let root_manifest = "release-manifest.json";
         write_json(
             &stage.join(root_manifest),
@@ -777,6 +829,11 @@ mod tests {
             assert_eq!(egress.default_enabled, Some(false));
             assert!(egress.compatibility(OS, ARCH, "0.5.0", 1).is_err());
             egress.compatibility(OS, ARCH, "0.6.0", 1)?;
+            let files = package.plugin_manifest("file.manager")?;
+            assert_eq!(files.entry, executable("gsm-plugin-file-manager"));
+            assert_eq!(files.default_enabled, Some(false));
+            assert!(files.compatibility(OS, ARCH, "0.6.0", 1).is_err());
+            files.compatibility(OS, ARCH, "0.7.0", 1)?;
         }
         Ok(())
     }

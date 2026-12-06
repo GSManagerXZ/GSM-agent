@@ -192,7 +192,7 @@ impl UploadOptions {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResponseHead {
     pub status: u16,

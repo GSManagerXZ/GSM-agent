@@ -8,6 +8,7 @@ use tokio::task::JoinSet;
 
 mod bridge;
 mod config;
+pub mod file_transfer;
 pub use bridge::{
     BRIDGE_CREDIT, BRIDGE_PROTOCOL, BridgeCapability, BridgeClient, BridgeError, BridgeMessage,
     BridgePacket, BridgeReceiver, BridgeSender, BridgeSide, BridgeStream, MAX_BRIDGE_DATA,
@@ -24,8 +25,8 @@ pub use stream::{
     StreamOutput, StreamPeer,
 };
 pub use task::{
-    TASK_PROGRESS_PROTOCOL, TASK_PROTOCOL, TaskClient, TaskContext, TaskError, TaskErrorCode,
-    TaskProgress, TaskRequest, TaskSnapshot, TaskState,
+    TASK_CANCEL_PROTOCOL, TASK_PROGRESS_PROTOCOL, TASK_PROTOCOL, TaskClient, TaskContext,
+    TaskError, TaskErrorCode, TaskProgress, TaskRequest, TaskSnapshot, TaskState,
 };
 
 pub const IPC_MAJOR: u32 = 1;
@@ -60,6 +61,8 @@ pub enum HostFrame {
         bridge_protocol: u32,
         #[serde(default, skip_serializing_if = "is_zero")]
         task_progress_protocol: u32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        task_cancel_protocol: u32,
     },
     BridgeIncoming {
         stream_id: u64,
@@ -81,6 +84,13 @@ pub enum HostFrame {
         input: Object,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_generation: Option<u64>,
+    },
+    TaskCancel {
+        sequence: u64,
+        task_id: String,
+        generation: u64,
     },
     TaskReply {
         sequence: u64,
@@ -136,6 +146,8 @@ pub enum WorkerFrame {
         bridge_protocol: u32,
         #[serde(default, skip_serializing_if = "is_zero")]
         task_progress_protocol: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cooperative_actions: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         imports: Vec<BridgeCapability>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -207,6 +219,8 @@ pub enum CallCode {
     Unavailable,
     /// 有副作用的操作已派发，但执行结果未得到确认；不能盲目重试。
     OutcomeUnknown,
+    /// 已收到任务取消请求并确认安全收尾；普通调用不可使用。
+    Cancelled,
 }
 
 pub struct CallError {
@@ -313,9 +327,20 @@ pub struct Hooks {
     reload: Option<ReloadHook>,
     config: Option<config::ConfigSetup>,
     bridge: Option<bridge::Extension>,
+    cooperative_actions: Vec<String>,
 }
 
 impl Hooks {
+    /// 声明支持协作取消的异步动作；宿主未协商时仍可执行，但不能请求运行中取消。
+    pub fn with_cooperative_task_cancellation<I, S>(mut self, actions: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.cooperative_actions = actions.into_iter().map(Into::into).collect();
+        self
+    }
+
     pub fn with_bridge_imports(mut self, imports: Vec<BridgeCapability>) -> Self {
         self.bridge
             .get_or_insert_with(|| bridge::Extension {
@@ -545,24 +570,32 @@ where
     F: Fn(Call, TaskContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = std::result::Result<Object, CallError>> + Send + 'static,
 {
-    let (task_protocol, stream_protocol, host_reload_protocol, host_bridge, host_progress) =
-        match reader.recv().await.transpose()? {
-            Some(HostFrame::Hello {
-                ipc_major: IPC_MAJOR,
-                task_protocol,
-                stream_protocol,
-                reload_protocol,
-                bridge_protocol,
-                task_progress_protocol,
-            }) => (
-                task_protocol,
-                stream_protocol,
-                reload_protocol,
-                bridge_protocol,
-                task_progress_protocol,
-            ),
-            _ => bail!("missing or incompatible host hello"),
-        };
+    let (
+        task_protocol,
+        stream_protocol,
+        host_reload_protocol,
+        host_bridge,
+        host_progress,
+        host_cancel,
+    ) = match reader.recv().await.transpose()? {
+        Some(HostFrame::Hello {
+            ipc_major: IPC_MAJOR,
+            task_protocol,
+            stream_protocol,
+            reload_protocol,
+            bridge_protocol,
+            task_progress_protocol,
+            task_cancel_protocol,
+        }) => (
+            task_protocol,
+            stream_protocol,
+            reload_protocol,
+            bridge_protocol,
+            task_progress_protocol,
+            task_cancel_protocol,
+        ),
+        _ => bail!("missing or incompatible host hello"),
+    };
     let tasks_enabled = task_actions.is_some();
     let async_actions = task_actions.unwrap_or_default();
     let incompatibility = if tasks_enabled && task_protocol != TASK_PROTOCOL {
@@ -581,6 +614,17 @@ where
             }
         })
     };
+    let mut cooperative_actions = hooks.cooperative_actions;
+    let incompatibility = incompatibility.or_else(|| {
+        let mut seen = std::collections::HashSet::new();
+        cooperative_actions.iter().find_map(|name| {
+            (!async_actions.contains(name) || !seen.insert(name))
+                .then(|| format!("协作取消动作必须是不重复的异步动作：{name}"))
+        })
+    });
+    if host_cancel != TASK_CANCEL_PROTOCOL {
+        cooperative_actions.clear();
+    }
     let streaming_methods = stream_extension
         .as_ref()
         .map(|extension| extension.methods.clone())
@@ -673,6 +717,7 @@ where
             } else {
                 0
             },
+            cooperative_actions: cooperative_actions.clone(),
             imports: bridge_extension
                 .as_ref()
                 .map(|e| e.imports.clone())
@@ -688,14 +733,18 @@ where
     let (client, mut task_requests) = TaskClient::channel();
     let mut pending = task::Pending::default();
     let mut tasks = JoinSet::new();
+    let mut cancellations = task::Cancellations::default();
     let (mut streams, mut stream_events) = stream::Streams::new(stream_extension);
     let mut reloads = reload::Reloads::new(reload_hook);
     let shutdown: Result<bool> = async {
         loop {
             tokio::select! {
             incoming = reader.recv() => match incoming.transpose()? {
-                Some(HostFrame::Call { sequence, request_id, action, input, task_id }) => {
-                    if async_actions.contains(&action) != task_id.is_some() {
+                Some(HostFrame::Call { sequence, request_id, action, input, task_id, task_generation }) => {
+                    let cooperative = cooperative_actions.contains(&action);
+                    if async_actions.contains(&action) != task_id.is_some()
+                        || cooperative != task_generation.is_some() || task_generation == Some(0)
+                    {
                         write_frame(&mut writer, &WorkerFrame::Error {
                             sequence, request_id, code: CallCode::InvalidArgument,
                             message: "动作声明与宿主任务派发不匹配".into(),
@@ -709,15 +758,28 @@ where
                             Some(id) => client.clone().with_progress(progress_sender.clone(), id.clone()),
                             None => client.clone(),
                         };
-                        let context = TaskContext { tasks: call_client, running: task_id.is_some(), task_id, bridge: call_bridge };
+                        let cancellation = match (task_id.as_ref(), task_generation) {
+                            (Some(id), Some(generation)) => Some(cancellations.register(sequence, id.clone(), generation)?),
+                            _ => None,
+                        };
+                        let context = TaskContext { tasks: call_client, running: task_id.is_some(), task_id, bridge: call_bridge, cancellation };
                         tasks.spawn(async move {
                             let _bridge_scope = bridge_scope;
-                            match handle(Call {request_id: request_id.clone(), action, input}, context).await {
+                            let cancellation = context.clone();
+                            let reply = match handle(Call {request_id: request_id.clone(), action, input}, context).await {
                                 Ok(output) => WorkerFrame::Result {sequence, request_id, output},
+                                Err(CallError {code: CallCode::Cancelled, ..}) if !cancellation.is_cancellation_requested() => WorkerFrame::Error {
+                                    sequence, request_id, code: CallCode::OutcomeUnknown, message: "未收到有效的任务取消请求".into(),
+                                },
                                 Err(CallError {code, message}) => WorkerFrame::Error {sequence, request_id, code, message},
-                            }
+                            };
+                            (sequence, reply)
                         });
                     }
+                }
+                Some(HostFrame::TaskCancel { sequence, task_id, generation }) => {
+                    anyhow::ensure!(host_cancel == TASK_CANCEL_PROTOCOL, "收到未协商的任务取消帧");
+                    cancellations.request(sequence, &task_id, generation);
                 }
                 Some(HostFrame::Reload { sequence }) => {
                     if let Some(frame) = reloads.start(sequence)? {
@@ -768,7 +830,8 @@ where
                 }
             },
             done = tasks.join_next(), if !tasks.is_empty() => {
-                let frame = done.expect("nonempty task set").context("plugin action terminated unexpectedly")?;
+                let (sequence, frame) = done.expect("nonempty task set").context("plugin action terminated unexpectedly")?;
+                cancellations.remove(sequence);
                 encode_reply(frame)?.write(&mut writer).await?;
             }
             (frame, written) = streams.next_output(&mut stream_events) => {
@@ -917,6 +980,7 @@ mod tests {
             reload_protocol: 0,
             bridge_protocol: 0,
             task_progress_protocol: 0,
+            task_cancel_protocol: 0,
         }))
         .await?;
         assert!(matches!(
@@ -930,6 +994,7 @@ mod tests {
             action: "x".into(),
             input: Object::new(),
             task_id: None,
+            task_generation: None,
         }))
         .await?;
         assert!(matches!(
@@ -973,6 +1038,7 @@ mod tests {
                 reload_protocol: 0,
                 bridge_protocol: 0,
                 task_progress_protocol: 0,
+                task_cancel_protocol: 0,
             }))
             .await?;
             if start_failure {
@@ -1005,6 +1071,7 @@ mod tests {
             reload_protocol: 0,
             bridge_protocol: 0,
             task_progress_protocol: 0,
+            task_cancel_protocol: 0,
         }))
         .await?;
         let hooks = Hooks::default().on_start(|| async {
@@ -1040,6 +1107,7 @@ mod tests {
                 action: "echo".into(),
                 input: output.clone(),
                 task_id: None,
+                task_generation: None,
             })
             .is_err()
         );
@@ -1068,6 +1136,7 @@ mod tests {
                 reload_protocol: 0,
                 bridge_protocol: 0,
                 task_progress_protocol: 0,
+                task_cancel_protocol: 0,
             },
         )
         .await?;
@@ -1084,6 +1153,7 @@ mod tests {
                 reload_protocol: 0,
                 bridge_protocol: 0,
                 task_progress_protocol: 0,
+                task_cancel_protocol: 0,
             })
         ));
         assert!(matches!(

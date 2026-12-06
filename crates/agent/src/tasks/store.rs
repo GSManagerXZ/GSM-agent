@@ -1,5 +1,7 @@
+use super::Cancellation;
 use gsm_plugin_sdk::{Object, TaskError, TaskErrorCode, TaskSnapshot, TaskState};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use std::collections::HashMap;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -33,6 +35,7 @@ pub struct Target {
     pub version: String,
     pub generation: u64,
     pub actions: Vec<String>,
+    pub cooperative_actions: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -40,6 +43,7 @@ pub struct Claimed {
     pub snapshot: TaskSnapshot,
     pub target: Target,
     pub input: Object,
+    pub(crate) cancellation: Option<Cancellation>,
 }
 
 #[derive(Clone)]
@@ -49,7 +53,8 @@ pub struct TaskStore {
 }
 
 type StoreResult<T> = Result<T, TaskError>;
-type Operation = Box<dyn FnOnce(&mut Connection) + Send>;
+type Executions = HashMap<String, Cancellation>;
+type Operation = Box<dyn FnOnce(&mut Connection, &mut Executions) + Send>;
 
 enum Command {
     Run(Operation),
@@ -95,10 +100,11 @@ impl TaskStore {
                         return Ok(());
                     }
                 };
+                let mut executions = Executions::new();
                 if ready.send(Ok(())).is_ok() {
                     while let Some(command) = receiver.blocking_recv() {
                         match command {
-                            Command::Run(operation) => operation(&mut connection),
+                            Command::Run(operation) => operation(&mut connection, &mut executions),
                             Command::Close => break,
                         }
                     }
@@ -162,8 +168,10 @@ impl TaskStore {
     }
 
     pub async fn get(&self, task_id: String, owner: Option<String>) -> StoreResult<TaskSnapshot> {
-        self.call(move |db| get_owned(db, &task_id, owner.as_deref()))
-            .await
+        self.with_executions(move |db, active| {
+            get_owned(db, &task_id, owner.as_deref()).map(|snapshot| annotate(snapshot, active))
+        })
+        .await
     }
 
     pub async fn get_by_key(
@@ -172,9 +180,9 @@ impl TaskStore {
         action: String,
         request_id: String,
     ) -> StoreResult<TaskSnapshot> {
-        self.call(move |db| {
+        self.with_executions(move |db, active| {
             let rowid = key_rowid(db, &plugin_id, &action, &request_id)?.ok_or_else(not_found)?;
-            snapshot_by_rowid(db, rowid)
+            snapshot_by_rowid(db, rowid).map(|snapshot| annotate(snapshot, active))
         })
         .await
     }
@@ -193,14 +201,14 @@ impl TaskStore {
             request_id.to_owned(),
             input.clone(),
         );
-        self.call(move |db| {
+        self.with_executions(move |db, active| {
             let Some(rowid) = key_rowid(db, &plugin_id, &action, &request_id)? else {
                 return Ok(None);
             };
             if decode_input(&input_by_rowid(db, rowid)?)? != input {
                 return Err(input_conflict());
             }
-            snapshot_by_rowid(db, rowid).map(Some)
+            snapshot_by_rowid(db, rowid).map(|snapshot| Some(annotate(snapshot, active)))
         })
         .await
     }
@@ -210,17 +218,24 @@ impl TaskStore {
         task_id: String,
         owner: Option<String>,
     ) -> StoreResult<TaskSnapshot> {
-        self.call(move |db| cancel_queued(db, task_id, owner)).await
+        self.with_executions(move |db, active| cancel_task(db, active, task_id, owner))
+            .await
     }
 
     /// 调度器必须等待领取回执；成功领取后须持久化终态，不应丢弃在途回执。
     pub async fn claim(&self, targets: Vec<Target>) -> StoreResult<Option<Claimed>> {
-        self.dispatch(move |db, reply| {
+        self.dispatch(move |db, active, reply| {
             if reply.is_closed() {
                 return;
             }
             let result = claim_first(db, targets);
+            if let Ok(Some(claimed)) = &result
+                && let Some(cancellation) = &claimed.cancellation
+            {
+                active.insert(claimed.snapshot.task_id.clone(), cancellation.clone());
+            }
             if let Err(Ok(Some(claimed))) = reply.send(result) {
+                active.remove(&claimed.snapshot.task_id);
                 // 回执接收方已离开；保守记结果未知，不把已领取的任务重新入队。
                 let _ = finish_running(
                     db,
@@ -236,7 +251,12 @@ impl TaskStore {
 
     /// 仅当调用方确认从未派发给 Worker 时使用；结果不明必须写 OutcomeUnknown。
     pub async fn release(&self, task_id: String) -> StoreResult<()> {
-        self.call(move |db| {
+        self.with_executions(move |db, active| {
+            if let Some(cancel) = active.get(&task_id).filter(|cancel| cancel.requested()) {
+                finish_running(db, &task_id, TaskState::Cancelled, Some(cancelled_output(cancel)?), None)?;
+                active.remove(&task_id);
+                return Ok(());
+            }
             let changed = db.execute("UPDATE tasks SET state = 'queued', generation = NULL, execution_version = NULL,
                 updated_at_ms = MAX(updated_at_ms, ?1) WHERE task_id = ?2 AND state = 'running'", params![now_ms(), task_id])
                 .map_err(|error| sqlite("退回未派发的任务", error))?;
@@ -244,6 +264,7 @@ impl TaskStore {
                 get_owned(db, &task_id, None)?;
                 return Err(err(TaskErrorCode::FailedPrecondition, "只有运行中的未派发任务可退回排队"));
             }
+            active.remove(&task_id);
             Ok(())
         }).await
     }
@@ -258,7 +279,7 @@ impl TaskStore {
         if !is_finish_state(&state) {
             return Err(err(
                 TaskErrorCode::FailedPrecondition,
-                "任务只可从运行中进入成功、失败或结果未知",
+                "任务只可从运行中进入成功、失败、取消或结果未知",
             ));
         }
         let (state, output, error) = match output.as_ref().map(encode_payload).transpose() {
@@ -283,27 +304,56 @@ impl TaskStore {
                 Some("任务已派发，但输出无法序列化，无法记录结果；不要自动重放".into()),
             ),
         };
-        self.call(move |db| finish_running(db, &task_id, state, output, error))
-            .await
+        self.with_executions(move |db, active| {
+            let output = if state == TaskState::Cancelled {
+                let cancel = active
+                    .get(&task_id)
+                    .filter(|cancel| cancel.requested())
+                    .ok_or_else(|| {
+                        err(
+                            TaskErrorCode::FailedPrecondition,
+                            "没有匹配的协作取消请求，不能记录取消终态",
+                        )
+                    })?;
+                Some(cancelled_output(cancel)?)
+            } else {
+                output
+            };
+            finish_running(db, &task_id, state, output, error)?;
+            active.remove(&task_id);
+            Ok(())
+        })
+        .await
     }
 
     async fn call<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Connection) -> StoreResult<T> + Send + 'static,
     ) -> StoreResult<T> {
-        self.dispatch(move |db, reply| {
-            let _ = reply.send(operation(db));
+        self.with_executions(move |db, _| operation(db)).await
+    }
+
+    async fn with_executions<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Connection, &mut Executions) -> StoreResult<T> + Send + 'static,
+    ) -> StoreResult<T> {
+        self.dispatch(move |db, active, reply| {
+            let _ = reply.send(operation(db, active));
         })
         .await
     }
 
     async fn dispatch<T: Send + 'static>(
         &self,
-        operation: impl FnOnce(&mut Connection, oneshot::Sender<StoreResult<T>>) + Send + 'static,
+        operation: impl FnOnce(&mut Connection, &mut Executions, oneshot::Sender<StoreResult<T>>)
+        + Send
+        + 'static,
     ) -> StoreResult<T> {
         let (reply, result) = oneshot::channel();
         self.sender
-            .send(Command::Run(Box::new(move |db| operation(db, reply))))
+            .send(Command::Run(Box::new(move |db, active| {
+                operation(db, active, reply)
+            })))
             .await
             .map_err(|_| stopped())?;
         result.await.map_err(|_| stopped())?
@@ -439,8 +489,9 @@ fn get_owned(db: &Connection, task_id: &str, owner: Option<&str>) -> StoreResult
         .optional().map_err(|error| sqlite("查询任务", error))?.ok_or_else(not_found)
 }
 
-fn cancel_queued(
+fn cancel_task(
     db: &mut Connection,
+    active: &Executions,
     task_id: String,
     owner: Option<String>,
 ) -> StoreResult<TaskSnapshot> {
@@ -451,10 +502,20 @@ fn cancel_queued(
     match snapshot.state {
         TaskState::Cancelled => return Ok(snapshot),
         TaskState::Queued => {}
+        TaskState::Running => {
+            let cancel = matching_cancellation(&snapshot, active).ok_or_else(|| {
+                err(
+                    TaskErrorCode::FailedPrecondition,
+                    "该运行中的动作未协商协作取消，只能取消排队任务",
+                )
+            })?;
+            cancel.request();
+            return Ok(annotate(snapshot, active));
+        }
         _ => {
             return Err(err(
                 TaskErrorCode::FailedPrecondition,
-                "只能取消尚未领取的排队任务",
+                "任务已结束，无法取消；请按实际终态处理",
             ));
         }
     }
@@ -463,6 +524,28 @@ fn cancel_queued(
     let snapshot = get_owned(&tx, &task_id, owner.as_deref())?;
     tx.commit().map_err(|error| sqlite("提交任务取消", error))?;
     Ok(snapshot)
+}
+
+fn matching_cancellation<'a>(
+    snapshot: &TaskSnapshot,
+    active: &'a Executions,
+) -> Option<&'a Cancellation> {
+    active.get(&snapshot.task_id).filter(|cancel| {
+        snapshot.state == TaskState::Running && snapshot.generation == Some(cancel.generation)
+    })
+}
+
+fn annotate(mut snapshot: TaskSnapshot, active: &Executions) -> TaskSnapshot {
+    snapshot.cancellation_requested =
+        matching_cancellation(&snapshot, active).map(Cancellation::requested);
+    snapshot
+}
+
+fn cancelled_output(cancel: &Cancellation) -> StoreResult<Vec<u8>> {
+    encode_payload(&Object::from_iter([(
+        "executionGeneration".into(),
+        cancel.generation.to_string().into(),
+    )]))
 }
 
 fn claim_first(db: &mut Connection, targets: Vec<Target>) -> StoreResult<Option<Claimed>> {
@@ -506,12 +589,20 @@ fn claim_first(db: &mut Connection, targets: Vec<Target>) -> StoreResult<Option<
     tx.execute("UPDATE tasks SET state = 'running', updated_at_ms = MAX(updated_at_ms, ?1), execution_version = ?2, generation = ?3
                 WHERE rowid = ?4", params![now_ms(), target.version, target.generation.to_string(), rowid])
         .map_err(|error| sqlite("写入任务领取状态", error))?;
-    let snapshot = snapshot_by_rowid(&tx, rowid)?;
+    let mut snapshot = snapshot_by_rowid(&tx, rowid)?;
     tx.commit().map_err(|error| sqlite("提交任务领取", error))?;
+    let cancellation = target
+        .cooperative_actions
+        .contains(&snapshot.action)
+        .then(|| {
+            snapshot.cancellation_requested = Some(false);
+            Cancellation::new(snapshot.task_id.clone(), target.generation)
+        });
     Ok(Some(Claimed {
         snapshot,
         target,
         input,
+        cancellation,
     }))
 }
 
@@ -526,14 +617,17 @@ fn finish_running(
         TaskState::Succeeded => "succeeded",
         TaskState::Failed => "failed",
         TaskState::OutcomeUnknown => "outcome_unknown",
+        TaskState::Cancelled => "cancelled",
         _ => {
             return Err(err(
                 TaskErrorCode::FailedPrecondition,
-                "任务只可从运行中进入成功、失败或结果未知",
+                "任务只可从运行中进入成功、失败、取消或结果未知",
             ));
         }
     };
-    let changed = db.execute("UPDATE tasks SET state = ?1, updated_at_ms = MAX(updated_at_ms, ?2), output = ?3, error = ?4
+    let changed = db.execute("UPDATE tasks SET state = ?1, updated_at_ms = MAX(updated_at_ms, ?2), output = ?3, error = ?4,
+                                  generation = CASE WHEN ?1 = 'cancelled' THEN NULL ELSE generation END,
+                                  execution_version = CASE WHEN ?1 = 'cancelled' THEN NULL ELSE execution_version END
                               WHERE task_id = ?5 AND state = 'running'",
         params![state, now_ms(), output, error, task_id]).map_err(|error| sqlite("持久化任务终态", error))?;
     if changed == 0 {
@@ -549,7 +643,7 @@ fn finish_running(
 fn is_finish_state(state: &TaskState) -> bool {
     matches!(
         state,
-        TaskState::Succeeded | TaskState::Failed | TaskState::OutcomeUnknown
+        TaskState::Succeeded | TaskState::Failed | TaskState::OutcomeUnknown | TaskState::Cancelled
     )
 }
 
@@ -614,6 +708,7 @@ fn read_snapshot(row: &Row<'_>) -> rusqlite::Result<TaskSnapshot> {
         generation,
         output,
         error: row.get(10)?,
+        cancellation_requested: None,
     })
 }
 

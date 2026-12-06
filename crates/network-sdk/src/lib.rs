@@ -3,6 +3,7 @@ mod http;
 mod model;
 mod websocket;
 
+pub use files::{DownloadEvent, DownloadStream};
 use gsm_plugin_sdk::{
     BridgeCapability, BridgeClient, BridgeStream, Object, TaskClient, TaskContext, TaskProgress,
 };

@@ -17,6 +17,9 @@ use std::{
 };
 
 pub const DOCKER_PLUGIN: &str = "process.docker";
+pub const FILE_PLUGIN: &str = "file.manager";
+#[cfg(target_os = "linux")]
+use crate::platform::file_manager;
 const READY_TIMEOUT: Duration = Duration::from_secs(70);
 const IPC_MAJOR_V1: u32 = 1;
 const OWNED_STATE: &[&str] = &[
@@ -307,6 +310,14 @@ impl Installation {
                 "未找到所选的插件"
             );
             self.service.prepare_plugin_owner(id)?;
+            #[cfg(target_os = "linux")]
+            if id == FILE_PLUGIN {
+                let node = file_manager::node(&self.service.state())?;
+                ensure!(
+                    file_manager::root(&node)?.is_some(),
+                    "请先从菜单 9 设置文件管理授权"
+                );
+            }
         }
         let action = if enabled { "enable" } else { "disable" };
         self.agent(&record.agent, ["plugin", action, "--id", id])?;
@@ -418,6 +429,10 @@ impl Installation {
             check_reloaded(selected, found)?;
         } else {
             ensure!(!after.contains_key(id), "卸载后插件仍在安装表");
+            #[cfg(target_os = "linux")]
+            if id == FILE_PLUGIN {
+                file_manager::uninstall(&file_manager::node(&self.service.state())?)?;
+            }
             self.service
                 .remove_plugin_owner(id)
                 .context("插件已卸载，但独立 Runner 登记未清理；可从全部卸载流程收尾")?;
@@ -436,6 +451,49 @@ impl Installation {
             );
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn file_root(&self) -> Result<Option<PathBuf>> {
+        file_manager::root(&file_manager::node(&self.service.state())?)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn configure_files(&self, root: Option<&Path>) -> Result<()> {
+        let _lock = self.lock()?;
+        self.no_pending()?;
+        let record = self.need_record()?;
+        let plugin = self.plugins(&record.agent)?.remove(FILE_PLUGIN);
+        ensure!(
+            root.is_none() || plugin.is_some(),
+            "请先从发行包选装文件管理插件"
+        );
+        let node = file_manager::node(&self.service.state())?;
+        let previous = file_manager::root(&node)?;
+        let peer = file_manager::service_peer()?;
+        let enabled = plugin.is_some_and(|plugin| plugin.enabled);
+        if enabled && root != previous.as_deref() {
+            self.agent(&record.agent, ["plugin", "disable", "--id", FILE_PLUGIN])?;
+            let plugin = self
+                .plugins(&record.agent)?
+                .remove(FILE_PLUGIN)
+                .context("文件插件消失")?;
+            ensure!(
+                !plugin.enabled
+                    && plugin.worker_generation.is_none()
+                    && plugin.stopping_generations.is_empty(),
+                "旧文件 Worker 尚未排空，未修改授权"
+            );
+        }
+        let result = file_manager::configure(&node, root, peer, self.service.root());
+        if enabled
+            && (root.is_some() && result.is_ok()
+                || result.is_err() && previous.is_some() && file_manager::root(&node)?.is_some())
+        {
+            self.agent(&record.agent, ["plugin", "enable", "--id", FILE_PLUGIN])
+                .context("授权处理完成，但插件未能恢复启用")?;
+        }
+        result
     }
 
     #[cfg(target_os = "linux")]
@@ -525,6 +583,7 @@ impl Installation {
         package: &Package,
         ids: &BTreeSet<String>,
         enable_docker: bool,
+        file_root: Option<&Path>,
     ) -> Result<()> {
         let _lock = crate::platform::installation_lock()?;
         let registered = crate::platform::discover()?;
@@ -553,10 +612,32 @@ impl Installation {
         ensure!(!chosen.is_empty(), "没有选择组件");
         validate_dependencies(&chosen, before_record.as_ref())?;
         // 原始包首先校验并解到归档适配器的私有暂存，不触碰安装。
-        let id_list: Vec<&str> = chosen
+        ensure!(
+            file_root.is_none()
+                || (cfg!(target_os = "linux")
+                    && before_record.is_none()
+                    && ids.contains(FILE_PLUGIN)),
+            "仅 Linux 首装所选文件插件时可同时授权目录"
+        );
+        let mut id_list: Vec<&str> = chosen
             .iter()
             .map(|component| component.id.as_str())
             .collect();
+        #[cfg(target_os = "linux")]
+        let executor = if ids.contains(FILE_PLUGIN) {
+            let component = package
+                .manifest()
+                .components
+                .iter()
+                .find(|c| c.id == file_manager::EXECUTOR)
+                .context("Linux 文件管理包缺少可信执行器载荷")?;
+            id_list.push(file_manager::EXECUTOR);
+            Some(component)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = &mut id_list;
         let raw = package
             .stage(&id_list)
             .context("选定载荷未通过校验，未应用更新")?;
@@ -625,6 +706,8 @@ impl Installation {
                         .context("已核验的暂存包缺少插件清单")?;
                 let enabled = if before_record.is_none() && c.id == DOCKER_PLUGIN {
                     enable_docker
+                } else if before_record.is_none() && c.id == FILE_PLUGIN {
+                    file_root.is_some()
                 } else {
                     before
                         .get(&c.id)
@@ -712,6 +795,8 @@ impl Installation {
             node_id: before_health.as_ref().map(|h| h.node_id.clone()),
         };
         self.files.journal(&tx)?;
+        #[cfg(target_os = "linux")]
+        let mut first_file_node = None;
         let result = (|| -> Result<()> {
             self.backup(&tx)?;
             tx.applying = true;
@@ -773,6 +858,27 @@ impl Installation {
             if tx.old.is_none() || restarting {
                 self.service.start().context("无法启动候选 Agent")?;
             }
+            #[cfg(target_os = "linux")]
+            if let Some(component) = executor {
+                if tx.old.is_none() {
+                    self.wait_ready(&tx.next.agent)?;
+                }
+                let node = file_manager::node(&self.service.state())?;
+                if tx.old.is_none() {
+                    first_file_node = Some(node.clone());
+                }
+                let digest = &component.files[0].sha256;
+                file_manager::publish_executor(&node, &raw.path().join(&component.path), digest)?;
+                if let Some(root) = file_root {
+                    file_manager::configure(
+                        &node,
+                        Some(root),
+                        file_manager::service_peer()?,
+                        self.service.root(),
+                    )?;
+                    self.agent(&tx.next.agent, ["plugin", "enable", "--id", FILE_PLUGIN])?;
+                }
+            }
             if should_run {
                 let health = self.wait_ready(&tx.next.agent)?;
                 #[cfg(target_os = "linux")]
@@ -807,6 +913,15 @@ impl Installation {
             Ok(())
         })();
         if let Err(error) = result {
+            #[cfg(target_os = "linux")]
+            let error = if let Some(node) = first_file_node {
+                match file_manager::uninstall(&node) {
+                    Ok(()) => error,
+                    Err(cleanup) => error.context(format!("文件授权收尾失败：{cleanup:#}")),
+                }
+            } else {
+                error
+            };
             return match self.recover_locked() {
                 Ok(()) => Err(error).context("未应用所选更新；已恢复操作前的安装状态"),
                 Err(recovery) => Err(error).context(format!(
@@ -1082,6 +1197,12 @@ impl Installation {
                 }
             }
         } else {
+            #[cfg(target_os = "linux")]
+            if tx.new_plugins.iter().any(|id| id == FILE_PLUGIN)
+                && state::regular(&self.service.state().join("node-identity.json"))?
+            {
+                file_manager::uninstall(&file_manager::node(&self.service.state())?)?;
+            }
             if tx.plugin_change && state::regular(&self.files.binary(AGENT))? {
                 self.remove_all_plugins(&tx.next.agent)?;
                 self.remove_new_plugins(&tx.next.agent, &tx.new_plugins)?;
@@ -1214,6 +1335,10 @@ impl Installation {
             self.remove_binary(CLIENT, record.client.as_ref())?;
         }
         self.service.remove_plugin_owner("process.native")?;
+        #[cfg(target_os = "linux")]
+        if state::regular(&self.service.state().join("node-identity.json"))? {
+            file_manager::uninstall(&file_manager::node(&self.service.state())?)?;
+        }
         if !matches!(self.service.status()?, Status::Missing) {
             self.service.unregister()?;
         }

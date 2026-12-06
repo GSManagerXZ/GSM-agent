@@ -581,6 +581,21 @@ fn validate_inventory(manifest: &ReleaseManifest, catalog: &Catalog) -> Result<(
                     "系统组件 {id} 的编号、入口或载荷不符"
                 );
             }
+            "fileExecutor" => {
+                ensure!(
+                    manifest.format_version == 2
+                        && manifest.os == "linux"
+                        && manifest.arch == "x86_64"
+                        && id == "gsm-file-executor"
+                        && component.path == "bin/gsm-file-executor"
+                        && component.package_digest.is_none()
+                        && component.plugin_manifest.is_none()
+                        && component.dependencies.is_empty()
+                        && component.files.len() == 1
+                        && component.files[0].path == component.path,
+                    "文件执行器组件编号、平台或载荷不符"
+                );
+            }
             "plugin" => {
                 ensure!(
                     !id.eq_ignore_ascii_case("gsm-agent")
@@ -619,6 +634,12 @@ fn validate_inventory(manifest: &ReleaseManifest, catalog: &Catalog) -> Result<(
         for payload in &component.files {
             register(payload)?;
         }
+    }
+    if manifest.os == "linux" && ids.contains("file.manager") {
+        ensure!(
+            manifest.components.iter().any(|c| c.kind == "fileExecutor"),
+            "Linux 文件管理发行包缺少独立文件执行器载荷"
+        );
     }
     for payload in &manifest.files {
         ensure!(!payload.path.split('/').next().is_some_and(|p| p.eq_ignore_ascii_case("bin") || p.eq_ignore_ascii_case("plugins")),

@@ -4,12 +4,14 @@ import { startNodes } from './nodes.js';
 import { attachPluginManagement } from './plugin-management.js';
 import { attachTerminal } from './terminal.js';
 import { attachInstances } from './instances.js';
+import { attachFiles } from './files.js';
+import { safeDraft, CREATE, OFFLINE_SUBMIT } from './file-protocol.mjs';
 const pretty = (value) => JSON.stringify(value, null, 2);
 const invoke = '/gsm.agent.v1.PluginService/Invoke';
 const phases = { not_sent:'未发送', rpc:'gRPC', deadline:'等待回执超时', response:'响应解码失败', config:'接入信息错误', identity:'节点身份或协议不匹配', certificate:'证书指纹不匹配', tls:'TLS 失败', transport:'节点不可达', local:'本地界面连接中断' };
 
-async function api(path, data) {
-  const response = await fetch(`/api/${path}`, { method:'POST', mode:'same-origin', credentials:'omit', cache:'no-store', redirect:'error', headers:{'X-GSM-Dev-Client':'1', 'Content-Type':'application/json'}, body:JSON.stringify(data ?? {}) });
+async function api(path, data, headers) {
+  const response = await fetch(`/api/${path}`, { method:'POST', mode:'same-origin', credentials:'omit', cache:'no-store', redirect:'error', headers:{'X-GSM-Dev-Client':'1', 'Content-Type':'application/json', ...headers}, body:JSON.stringify(data ?? {}) });
   if (!response.ok) throw new Error('local request failed');
   return response.json();
 }
@@ -24,7 +26,8 @@ function createWorkbench(target, methods) {
 const root = document.getElementById('workbench-template').content.firstElementChild.cloneNode(true);
 const ui = Object.fromEntries(['state','node','version','boot','reconnect','refresh','connection-problem','standard-tab','advanced-tab','standard','advanced','action','action-detail','fields','form-problem','run','inspect','method','signature','message','metadata','deadline','send','use-standard','receipt','receipt-meta','result-problem','response','copy','copy-status','history'].map((id) => [id, root.querySelector(`#${id}`)]));
 const model = { snapshot: null, methods, actionKey:'', actionSignature:'', options:[], read:() => ({}), history:[], active: null, prepared: null, drafts: new Map(), sending:false, refreshing:false, revision:0 };
-const call = (path, data) => api(`nodes/${target.id}/${path}`, data);
+const call = (path, data, headers) => api(`nodes/${target.id}/${path}`, data, headers);
+const files = attachFiles(root, {call, explain, inspect:inspectFrame});
 const updatePluginManagement = attachPluginManagement(root, call, explain, () => refresh('refresh'));
 const terminal = attachTerminal(root, {targetId:target.id, call, explain});
 const instances = attachInstances(root, { call, explain, openTerminal:terminal.openInstance, inspect:inspectFrame });
@@ -36,6 +39,7 @@ function renderSnapshot(snapshot) {
   updatePluginManagement(snapshot);
   terminal.update(snapshot);
   instances.update(snapshot);
+  files.update(snapshot);
   const {connected, problem, node, capabilities, capabilityProblem} = snapshot;
   ui.state.dataset.state = connected ? 'connected' : problem ? 'offline' : 'waiting';
   ui.state.textContent = connected ? '节点已连接' : problem ? '节点未连接' : '正在查询节点';
@@ -49,7 +53,7 @@ function renderSnapshot(snapshot) {
     return;
   }
   const options = (Array.isArray(capabilities?.plugins) ? capabilities.plugins : []).flatMap((plugin) =>
-    (Array.isArray(plugin.actions) ? plugin.actions : []).map((action) => ({ key:JSON.stringify([plugin.pluginId, action.name]), plugin, action })));
+    (Array.isArray(plugin.actions) ? plugin.actions : []).filter((action) => action.name !== OFFLINE_SUBMIT).map((action) => ({ key:JSON.stringify([plugin.pluginId, action.name]), plugin, action })));
   const signature = JSON.stringify(options.map(({key,plugin,action}) => [key, plugin.pluginVersion, plugin.generation, action.inputSchema]));
   if (signature !== model.actionSignature || !options.length) {
     const prior = model.actionKey;
@@ -142,8 +146,14 @@ function fillDraft(draft) {
   ui.message.value = draft.message; ui.metadata.value = draft.metadata; ui.deadline.value = draft.deadlineMs;
 }
 
+function clearSensitiveDraft() {
+  const draft = currentDraft();
+  const safe = safeDraft({...draft, method:model.selectedMethod});
+  if (safe.message !== draft.message) fillDraft(safe);
+}
+
 function saveDraft() {
-  if (model.selectedMethod) model.drafts.set(model.selectedMethod, currentDraft());
+  if (model.selectedMethod) model.drafts.set(model.selectedMethod, safeDraft({...currentDraft(), method:model.selectedMethod}));
 }
 
 function loadStandard() {
@@ -160,6 +170,8 @@ function inspectFrame(frame) {
 }
 
 function showMode(mode) {
+  if (mode !== 'advanced') clearSensitiveDraft();
+  files.show(mode);
   ui.standard.hidden = mode !== 'standard';
   ui.advanced.hidden = mode !== 'advanced';
   ui['standard-tab'].setAttribute('aria-pressed', String(mode === 'standard'));
@@ -181,7 +193,7 @@ async function send(frame, source) {
   ui.history.disabled = true;
   let reply;
   try { reply = await call('send', frame); }
-  catch { reply = { phase:'local', reason:'本地连接中断，未取得回执', outcomeUnknown:frame.method === invoke || /\/PluginManagementService\/(?!ListPlugins$)/.test(frame.method) }; }
+  catch { reply = { phase:'local', reason:'本地连接中断，未取得回执', outcomeUnknown:frame.method === invoke || frame.method === CREATE || /\/PluginManagementService\/(?!ListPlugins$)/.test(frame.method) }; }
   finally { model.sending = false; renderControls(); }
   const entry = {reply, source, method:frame.method.split('/').at(-1)};
   model.history.unshift(entry); model.history.length = Math.min(model.history.length, 30);
@@ -247,7 +259,9 @@ ui.method.addEventListener('change', () => {
 });
 ui.advanced.addEventListener('submit', (event) => {
   event.preventDefault();
-  void send({...currentDraft(), method:ui.method.value, deadlineMs:Number(ui.deadline.value)}, '高级');
+  const frame = {...currentDraft(), method:ui.method.value, deadlineMs:Number(ui.deadline.value)};
+  clearSensitiveDraft();
+  void send(frame, '高级');
 });
 ui.refresh.addEventListener('click', () => void refresh('refresh'));
 ui.reconnect.addEventListener('click', () => void refresh('reconnect'));
@@ -266,7 +280,7 @@ ui.copy.addEventListener('click', async () => {
 renderMethods();
 return {
   root,
-  deactivate() { terminal.deactivate(); instances.deactivate(); },
+  deactivate() { terminal.deactivate(); instances.deactivate(); files.deactivate(); clearSensitiveDraft(); },
   revision: () => model.revision,
   applySnapshot(snapshot, revision) {
     if (!model.refreshing && model.revision === revision) renderSnapshot(snapshot);

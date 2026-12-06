@@ -25,6 +25,13 @@ use tonic::{
 pub const INFO: &str = "/gsm.agent.v1.NodeService/GetNodeInfo";
 pub const CAPABILITIES: &str = "/gsm.agent.v1.NodeService/ListCapabilities";
 pub const INVOKE: &str = "/gsm.agent.v1.PluginService/Invoke";
+pub const CREATE_TRANSFER: &str = "/gsm.agent.v1.FileTransferService/CreateTransfer";
+const FILE_TRANSFER_METHODS: [(&str, &str); 2] = [
+    ("gsm.agent.v1.FileTransferService", "CreateTransfer"),
+    ("gsm.agent.v1.FileTransferService", "GetTransferStatus"),
+];
+const OFFLINE_SUBMIT: &str = "file.offline.submit";
+const OFFLINE_TASK: &str = "file.offline.download";
 
 #[derive(Clone)]
 pub struct Methods {
@@ -89,10 +96,29 @@ impl Methods {
             .parse()
             .map_err(|_| Reply::local("描述符的方法路径无效"))?;
         let mut json = serde_json::Deserializer::from_str(&frame.message);
-        let message = DynamicMessage::deserialize(method.input(), &mut json)
-            .map_err(|error| Reply::local(format!("Protobuf JSON 无法编码：{error}")))?;
-        json.end()
-            .map_err(|error| Reply::local(format!("Protobuf JSON 无法编码：{error}")))?;
+        // 解析诊断可能引用用户刚填写的签名 URL；仅保留位置。
+        let encoding_error = |error: serde_json::Error| {
+            Reply::local(format!(
+                "Protobuf JSON 无法编码：请检查第 {} 行、第 {} 列附近的字段和类型",
+                error.line(),
+                error.column()
+            ))
+        };
+        let message =
+            DynamicMessage::deserialize(method.input(), &mut json).map_err(encoding_error)?;
+        json.end().map_err(encoding_error)?;
+        let secret_input = if frame.method == INVOKE {
+            serde_json::from_str::<Value>(&frame.message)
+                .ok()
+                .and_then(|body| {
+                    (body["pluginId"].as_str().or(body["plugin_id"].as_str())
+                        == Some("file.manager")
+                        && body["action"].as_str() == Some(OFFLINE_SUBMIT))
+                    .then(|| body["input"]["url"].as_str().unwrap_or_default().to_owned())
+                })
+        } else {
+            None
+        };
         let mutates = method.input().get_field_by_name("request_id").is_some()
             || (method.parent_service().full_name() == "gsm.agent.v1.TaskService"
                 && method.name() == "CancelTask");
@@ -146,6 +172,7 @@ impl Methods {
             output: method.output(),
             deadline,
             mutates,
+            secret_input,
         })
     }
 
@@ -165,7 +192,8 @@ fn implemented(method: &MethodDescriptor) -> bool {
         && !method.is_server_streaming()
         && (R1_METHODS.contains(&key)
             || PLUGIN_MANAGEMENT_METHODS.contains(&key)
-            || TASK_METHODS.contains(&key))
+            || TASK_METHODS.contains(&key)
+            || FILE_TRANSFER_METHODS.contains(&key))
 }
 
 fn reserved_metadata(key: &str) -> bool {
@@ -210,6 +238,7 @@ pub struct Prepared {
     output: MessageDescriptor,
     deadline: Duration,
     mutates: bool,
+    secret_input: Option<String>,
 }
 
 impl Prepared {
@@ -221,7 +250,11 @@ impl Prepared {
             output,
             deadline,
             mutates,
+            secret_input,
         } = self;
+        let file_transfer = path
+            .path()
+            .starts_with("/gsm.agent.v1.FileTransferService/");
         let started = Instant::now();
         let mut grpc = Grpc::new(connection.channel());
         let result = tokio::time::timeout(deadline, grpc.ready()).await;
@@ -288,6 +321,7 @@ impl Prepared {
             _ => Reply::failure("not_sent", None, "gRPC 通道尚未就绪；未提交本次请求", false),
         };
         reply.request_id = request_id;
+        reply.redact_file_details(secret_input.as_deref(), file_transfer);
         reply.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
         reply
     }
@@ -331,6 +365,25 @@ impl Reply {
         self.redact_using(|text| redact_text(text, token));
     }
 
+    fn redact_file_details(&mut self, secret_input: Option<&str>, transfer: bool) {
+        let offline_task = self.response.as_ref().is_some_and(|value| {
+            (value["pluginId"] == "file.manager" && value["action"] == OFFLINE_TASK)
+                || (value["task"]["pluginId"] == "file.manager"
+                    && value["task"]["action"] == OFFLINE_TASK)
+        });
+        if let Some(secret) = secret_input {
+            self.redact(secret);
+        }
+        if secret_input.is_some() || offline_task || transfer {
+            if let Some(reason) = &mut self.reason {
+                hide_url_diagnostic(reason);
+            }
+            if let Some(response) = &mut self.response {
+                redact_file_value(response, transfer);
+            }
+        }
+    }
+
     pub fn redact_ascii_case(&mut self, secret: &str) {
         let secret = secret.to_ascii_lowercase();
         self.redact_using(|text| {
@@ -361,6 +414,35 @@ impl Reply {
         if let Some(response) = &mut self.response {
             redact_value(response, &redact);
         }
+    }
+}
+
+fn hide_url_diagnostic(text: &mut String) {
+    if text.contains("://") || text.contains(":\\/\\/") {
+        *text = "诊断含非公开 URL，已隐藏；请依据状态码与任务状态排查".into();
+    }
+}
+
+fn redact_file_value(value: &mut Value, keep_ticket: bool) {
+    match value {
+        Value::String(text) => hide_url_diagnostic(text),
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| redact_file_value(value, false)),
+        Value::Object(values) => {
+            values.retain(|key, _| {
+                !matches!(
+                    key.to_ascii_lowercase().replace('_', "").as_str(),
+                    "url" | "httpsurl"
+                ) || (keep_ticket && key == "httpsUrl")
+            });
+            for (key, value) in values {
+                if !(keep_ticket && key == "httpsUrl") {
+                    redact_file_value(value, false);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -485,7 +567,10 @@ mod tests {
         let methods = Methods::new().unwrap();
         assert_eq!(
             methods.list().iter().filter(|m| m.implemented).count(),
-            R1_METHODS.len() + PLUGIN_MANAGEMENT_METHODS.len() + TASK_METHODS.len()
+            R1_METHODS.len()
+                + PLUGIN_MANAGEMENT_METHODS.len()
+                + TASK_METHODS.len()
+                + FILE_TRANSFER_METHODS.len()
         );
         let list = methods
             .read_only("/gsm.agent.v1.PluginManagementService/ListPlugins")
@@ -582,6 +667,50 @@ mod tests {
             .unwrap_or_else(|_| panic!("valid task cancellation rejected"));
         assert!(cancel.mutates);
         assert_eq!(cancel.output.full_name(), "gsm.agent.v1.TaskStatus");
+    }
+
+    #[test]
+    fn file_transfer_and_offline_privacy() {
+        let methods = Methods::new().unwrap();
+        let mut transfer = frame(
+            r#"{"requestId":"r-1","direction":"TRANSFER_DIRECTION_DOWNLOAD","path":"/file","maxBytesPerSecond":"18446744073709551615"}"#,
+            "{}",
+        );
+        transfer.method = CREATE_TRANSFER.to_owned();
+        let transfer = methods
+            .prepare(transfer)
+            .unwrap_or_else(|_| panic!("valid transfer rejected"));
+        assert!(transfer.mutates);
+        assert_eq!(
+            transfer
+                .request
+                .get_ref()
+                .get_field_by_name("max_bytes_per_second")
+                .as_deref(),
+            Some(&prost_reflect::Value::U64(u64::MAX))
+        );
+        let source = "https://source.invalid/file?signature=secret";
+        let offline = methods.prepare(frame(&json!({"requestId":"r-2","pluginId":"file.manager","action":OFFLINE_SUBMIT,"input":{"url":source,"path":"/file"}}).to_string(), "{}"))
+            .unwrap_or_else(|_| panic!("valid offline download rejected"));
+        assert_eq!(offline.secret_input.as_deref(), Some(source));
+        let mut result = Reply::local(format!("failed {source}"));
+        result.response = Some(
+            json!({"task":{"pluginId":"file.manager","action":OFFLINE_TASK,"output":{"url":source,"error":"https://redirect.invalid/private","path":"/file"}}}),
+        );
+        result.redact_file_details(Some(source), false);
+        let display = serde_json::to_string(&result).unwrap();
+        assert!(!display.contains("secret"));
+        assert!(!display.contains("redirect.invalid"));
+        assert!(display.contains("/file"));
+        let mut ticket = Reply::local("unreachable https://agent.invalid/private");
+        ticket.response =
+            Some(json!({"httpsUrl":"https://agent.invalid/ticket","transferId":"id"}));
+        ticket.redact_file_details(None, true);
+        assert_eq!(
+            ticket.response.unwrap()["httpsUrl"],
+            "https://agent.invalid/ticket"
+        );
+        assert!(!ticket.reason.unwrap().contains("agent.invalid"));
     }
 
     #[test]

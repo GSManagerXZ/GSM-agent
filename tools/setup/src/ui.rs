@@ -390,12 +390,21 @@ impl Menu {
         };
         #[cfg(not(target_os = "linux"))]
         let enable_docker = false;
+        #[cfg(target_os = "linux")]
+        let file_root = if first && ids.contains(install::FILE_PLUGIN) {
+            self.ask_file_root()?
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let file_root: Option<PathBuf> = None;
         println!("只确认你信任来源的离线包；摘要不是发行方签名。");
         if !confirmed("确认应用？[y/N]：")? {
             println!("已取消，未修改安装。");
             return Ok(());
         }
-        self.installation.apply(&package, &ids, enable_docker)?;
+        self.installation
+            .apply(&package, &ids, enable_docker, file_root.as_deref())?;
         if first {
             println!("接入信息含节点令牌，请勿公开分享。也可在高级设置 3 重新查看。");
             if self.terminal {
@@ -406,9 +415,61 @@ impl Menu {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    fn ask_file_root(&self) -> Result<Option<PathBuf>> {
+        let Some(input) = ask("文件管理授权：输入一个现有宿主绝对目录（回车不授权）：")?
+        else {
+            return Ok(None);
+        };
+        if input.is_empty() {
+            return Ok(None);
+        }
+        let root = crate::platform::file_manager::root_dir(
+            Path::new(&input),
+            self.installation.service.root(),
+        )?;
+        println!(
+            "授权根：{}。仅文件管理可列出、读写或删除此树中的文件，包括普通节点账户无权访问的文件。",
+            visible(&root.display().to_string())
+        );
+        Ok(confirmed("确认授权该目录？[y/N]：")?.then_some(root))
+    }
+
     fn update_runtime(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
+            println!("1. Docker 运行环境  2. 文件管理授权  0. 返回");
+            match ask("选择项目：")?.as_deref() {
+                Some("1") => (),
+                Some("2") => {
+                    let current = self.installation.file_root()?;
+                    println!(
+                        "当前授权：{}",
+                        current
+                            .as_deref()
+                            .map_or_else(|| "未授权".into(), |p| visible(&p.display().to_string()))
+                    );
+                    println!("1. 设置 / 换根  2. 撤销  0. 返回");
+                    return match ask("选择操作：")?.as_deref() {
+                        Some("1") => {
+                            if let Some(root) = self.ask_file_root()? {
+                                self.installation.configure_files(Some(&root))?;
+                                println!("授权已生效；尚未启用的插件可从菜单 5 启用。");
+                            }
+                            Ok(())
+                        }
+                        Some("2")
+                            if confirmed("撤销授权，停止文件 Worker 并保留业务数据？[y/N]：")? =>
+                        {
+                            self.installation.configure_files(None)?;
+                            println!("授权已撤销，保留业务数据。");
+                            Ok(())
+                        }
+                        _ => Ok(()),
+                    };
+                }
+                _ => return Ok(()),
+            }
             let plan = self.installation.runtime_plan()?;
             println!("{}", plan.note);
             if plan.grants_docker() {
@@ -792,7 +853,27 @@ impl Menu {
             input => Some(input),
         };
         let listen = SocketAddr::new(ip, port);
-        let next = service.with_network(listen, advertise, transport)?;
+        let mut next = service.with_network(listen, advertise, transport)?;
+        if transport.is_https() {
+            println!(
+                "浏览器直传必须信任实际 HTTPS 证书。Linux 需让专用 Agent 账户能读取证书与私钥；私钥不要公开，也不要为此放开整棵目录权限。"
+            );
+            let Some(cert) = ask("服务器证书 PEM 绝对路径（回车保持；- 恢复自签）：")?
+            else {
+                return Ok(());
+            };
+            if cert == "-" {
+                next = next.with_https_files(None)?;
+            } else if !cert.is_empty() {
+                let Some(key) = ask("对应私钥 PEM 绝对路径（回车取消）：")? else {
+                    return Ok(());
+                };
+                if key.is_empty() {
+                    return Ok(());
+                }
+                next = next.with_https_files(Some((cert.into(), key.into())))?;
+            }
+        }
         if &next == service {
             println!("设置未变化，不会重启 Agent。");
             return Ok(());

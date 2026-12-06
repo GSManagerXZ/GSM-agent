@@ -1,0 +1,556 @@
+use super::{
+    root::{Root, StagedDirectory, StagedFile},
+    wire::*,
+};
+use crate::{CHUNK_SIZE, changed, denied, invalid};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            fs::{FileExt, MetadataExt},
+            net::{UnixListener, UnixStream},
+        },
+    },
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+static STOPPING: AtomicBool = AtomicBool::new(false);
+extern "C" fn stop(_: libc::c_int) {
+    STOPPING.store(true, Ordering::Relaxed);
+}
+
+pub fn executor_main() -> io::Result<()> {
+    let mut args = std::env::args().skip(1);
+    let mut options = BTreeMap::new();
+    while let Some(key) = args.next() {
+        let value = args
+            .next()
+            .ok_or_else(|| invalid("missing startup argument value"))?;
+        if options.insert(key, value).is_some() {
+            return Err(invalid("duplicate startup argument"));
+        }
+    }
+    let arg = |key: &str| {
+        options
+            .get(key)
+            .map(String::as_str)
+            .ok_or_else(|| invalid("missing required startup argument"))
+    };
+    let number = |key| -> io::Result<u64> {
+        arg(key)?
+            .parse()
+            .map_err(|_| invalid("invalid numeric startup argument"))
+    };
+    let identity = |key| -> io::Result<u32> {
+        number(key)?
+            .try_into()
+            .map_err(|_| invalid("invalid account identity"))
+    };
+    if options.len() != 8 || arg("--root")? != "/data" {
+        return Err(invalid("executor requires the dedicated /data mount"));
+    }
+    let generation = arg("--generation")?.to_string();
+    let id = uuid::Uuid::parse_str(&generation).map_err(|_| invalid("invalid generation"))?;
+    let staging = arg("--staging")?.to_string();
+    if staging != format!(".gsm-file-staging-{}", id.simple()) {
+        return Err(invalid("invalid generation staging name"));
+    }
+    let uid = identity("--run-uid")?;
+    let gid = identity("--run-gid")?;
+    let peer = identity("--peer-uid")?;
+    if uid == 0 || gid == 0 || peer == uid {
+        return Err(denied("invalid executor and caller account separation"));
+    }
+    let listener = inherited_listener()?;
+    privatize_mounts()?;
+    let root = configure_mount(number("--root-dev")?, number("--root-ino")?)?;
+    seal_system_views()?;
+    drop_privileges(uid, gid)?;
+    super::root::open(&root, ".", libc::O_PATH)?;
+    let root = Arc::new(Root::new(root, staging, uid)?);
+    let status = unsafe { libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t) };
+    if status == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    serve(listener, root, generation, peer)
+}
+
+fn privatize_mounts() -> io::Result<()> {
+    rc(unsafe { libc::unshare(libc::CLONE_NEWNS) }).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("cannot isolate executor mount namespace: {e}"),
+        )
+    })?;
+    rc(unsafe {
+        libc::mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        )
+    })
+    .map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("cannot make executor mounts private: {e}"),
+        )
+    })
+}
+
+fn seal_system_views() -> io::Result<()> {
+    for (path, raw) in [("/proc", c"/proc"), ("/sys", c"/sys"), ("/dev", c"/dev")] {
+        let mut detached = 0;
+        loop {
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+                Ok(m) if !m.is_dir() => {
+                    return Err(denied("executor system view is not a real directory"));
+                }
+                Ok(_) => (),
+            }
+            if unsafe { libc::umount2(raw.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) } == 0
+            {
+                detached += 1;
+                if detached > 32 {
+                    return Err(denied("too many stacked executor system mounts"));
+                }
+                continue;
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINVAL) {
+                return Err(error);
+            }
+            if std::fs::read_dir(path)?.next().transpose()?.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("executor system view {path} is not empty after detach"),
+                ));
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn rc(result: i32) -> io::Result<()> {
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+fn inherited_listener() -> io::Result<UnixListener> {
+    if std::env::var("LISTEN_FDS").ok().as_deref() != Some("1")
+        || std::env::var("LISTEN_PID")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            != Some(std::process::id())
+    {
+        return Err(denied("systemd socket activation FD is required"));
+    }
+    let mut is_listener: libc::c_int = 0;
+    let mut size = size_of::<libc::c_int>() as libc::socklen_t;
+    rc(unsafe {
+        libc::getsockopt(
+            3,
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            (&mut is_listener as *mut libc::c_int).cast(),
+            &mut size,
+        )
+    })?;
+    if is_listener != 1 || unsafe { libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(denied("invalid systemd listening socket"));
+    }
+    let fd = unsafe { UnixListener::from_raw_fd(3) };
+    if fd.local_addr()?.as_pathname().is_none() {
+        return Err(denied("systemd must use a named Unix socket"));
+    }
+    fd.set_nonblocking(true)?;
+    Ok(fd)
+}
+
+fn configure_mount(dev: u64, ino: u64) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let root = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open("/data")?;
+    let meta = root.metadata()?;
+    if meta.dev() != dev || meta.ino() != ino {
+        return Err(changed());
+    }
+    // Bind remount only restricts the already pinned service mount; it never mounts a caller path.
+    let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
+    rc(unsafe { libc::fstatvfs(root.as_raw_fd(), &mut v) })?;
+    let mut flags =
+        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC;
+    for (st, ms) in [
+        (libc::ST_RDONLY, libc::MS_RDONLY),
+        (libc::ST_NOATIME, libc::MS_NOATIME),
+        (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
+        // Linux statvfs ST_RELATIME is 4096; musl does not export the constant.
+        (4096, libc::MS_RELATIME),
+    ] {
+        if v.f_flag & st != 0 {
+            flags |= ms;
+        }
+    }
+    rc(unsafe {
+        libc::mount(
+            std::ptr::null(),
+            c"/data".as_ptr(),
+            std::ptr::null(),
+            flags,
+            std::ptr::null(),
+        )
+    })?;
+    rc(unsafe { libc::fstatvfs(root.as_raw_fd(), &mut v) })?;
+    if v.f_flag & (libc::ST_NODEV | libc::ST_NOSUID | libc::ST_NOEXEC)
+        != (libc::ST_NODEV | libc::ST_NOSUID | libc::ST_NOEXEC)
+    {
+        return Err(denied("unsafe data mount flags"));
+    }
+    Ok(root)
+}
+
+fn drop_privileges(uid: u32, gid: u32) -> io::Result<()> {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    struct Caps {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let header = Header {
+        version: 0x20080522,
+        pid: 0,
+    };
+    let snapshot = || {
+        let mut caps = [
+            Caps {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+            },
+            Caps {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+            },
+        ];
+        let observed = unsafe { libc::syscall(libc::SYS_capget, &header, caps.as_mut_ptr()) } == 0;
+        observed.then_some((
+            u64::from(caps[0].effective) | (u64::from(caps[1].effective) << 32),
+            u64::from(caps[0].permitted) | (u64::from(caps[1].permitted) << 32),
+        ))
+    };
+    const MASK: u32 = (1 << 0) | (1 << 1) | (1 << 3); // CHOWN, DAC_OVERRIDE, FOWNER
+    const TEMPORARY: u32 = MASK | (1 << 8); // SETPCAP
+    let prctl = |op, arg: libc::c_ulong| unsafe {
+        libc::prctl(
+            op,
+            arg,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
+    rc(prctl(
+        libc::PR_CAP_AMBIENT,
+        libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+    ))?;
+    rc(prctl(libc::PR_SET_NO_NEW_PRIVS, 1))?;
+    rc(prctl(libc::PR_SET_KEEPCAPS, 1))?;
+    // 启动阶段尚未创建线程。直接修改当前线程的凭据。
+    rc(unsafe {
+        libc::syscall(
+            libc::SYS_setgroups,
+            0 as libc::c_ulong,
+            std::ptr::null::<libc::gid_t>(),
+        )
+    } as i32)?;
+    rc(unsafe {
+        libc::syscall(
+            libc::SYS_setresgid,
+            gid as libc::c_ulong,
+            gid as libc::c_ulong,
+            gid as libc::c_ulong,
+        )
+    } as i32)?;
+    let before_uid = snapshot();
+    if unsafe {
+        libc::syscall(
+            libc::SYS_setresuid,
+            uid as libc::c_ulong,
+            uid as libc::c_ulong,
+            uid as libc::c_ulong,
+        )
+    } != 0
+    {
+        let cause = io::Error::last_os_error();
+        return Err(io::Error::new(
+            cause.kind(),
+            format!(
+                "setresuid({uid}) failed (euid={}, egid={}, capabilities before UID transition={before_uid:x?}): {cause}",
+                unsafe { libc::geteuid() },
+                unsafe { libc::getegid() }
+            ),
+        ));
+    }
+    if snapshot()
+        .is_none_or(|(_, permitted)| permitted & u64::from(TEMPORARY) != u64::from(TEMPORARY))
+    {
+        return Err(denied(
+            "executor lacks permitted capabilities needed for final capability restriction",
+        ));
+    }
+    let set_capabilities = |mask| {
+        let data = [
+            Caps {
+                effective: mask,
+                permitted: mask,
+                inheritable: 0,
+            },
+            Caps {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+            },
+        ];
+        rc(unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) } as i32)
+    };
+    set_capabilities(TEMPORARY)?;
+    let limit = (0..64u32).try_fold(0u32, |last, cap| {
+        match prctl(libc::PR_CAPBSET_READ, cap as libc::c_ulong) {
+            0 => Ok(cap + 1),
+            1 if u64::from(MASK) & (1u64 << cap) != 0 => Ok(cap + 1),
+            1 => {
+                rc(prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong))?;
+                Ok(cap + 1)
+            }
+            _ if io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) => Ok(last),
+            _ => Err(io::Error::last_os_error()),
+        }
+    })?;
+    set_capabilities(MASK)?;
+    rc(prctl(libc::PR_SET_KEEPCAPS, 0))?;
+    rc(prctl(libc::PR_SET_DUMPABLE, 0))?;
+    let correct_bounding = limit > 3
+        && (0..limit).all(|cap| {
+            prctl(libc::PR_CAPBSET_READ, cap as libc::c_ulong)
+                == i32::from(u64::from(MASK) & (1u64 << cap) != 0)
+        });
+    if !correct_bounding
+        || snapshot() != Some((u64::from(MASK), u64::from(MASK)))
+        || prctl(libc::PR_GET_NO_NEW_PRIVS, 0) != 1
+    {
+        return Err(denied("executor final capability verification failed"));
+    }
+    if unsafe { libc::geteuid() } != uid
+        || unsafe { libc::getegid() } != gid
+        || unsafe { libc::getgroups(0, std::ptr::null_mut()) } != 0
+    {
+        return Err(denied("executor identity verification failed"));
+    }
+    Ok(())
+}
+
+fn serve(listener: UnixListener, root: Arc<Root>, generation: String, peer: u32) -> io::Result<()> {
+    const MAX_CONNECTIONS: usize = 64;
+    let mut workers: Vec<(Arc<Mutex<Option<UnixStream>>>, thread::JoinHandle<()>)> = vec![];
+    let generation: Arc<str> = generation.into();
+    let lock = Arc::new(Mutex::new(()));
+    while !STOPPING.load(Ordering::Relaxed) {
+        let mut i = 0;
+        while i < workers.len() {
+            if workers[i].1.is_finished() {
+                let (_, handle) = workers.swap_remove(i);
+                let _ = handle.join();
+            } else {
+                i += 1;
+            }
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if workers.len() >= MAX_CONNECTIONS
+                    || !matches!(peer_uid(&stream), Ok(actual) if actual == peer)
+                {
+                    continue;
+                }
+                stream.set_write_timeout(Some(TIMEOUT))?;
+                let tracked = Arc::new(Mutex::new(Some(stream.try_clone()?)));
+                let track = tracked.clone();
+                let root = root.clone();
+                let generation = generation.clone();
+                let lock = lock.clone();
+                let worker = thread::Builder::new().spawn(move || {
+                    let _ = session(stream, &root, &generation, &lock);
+                    if let Ok(mut tracked) = track.lock() {
+                        tracked.take();
+                    }
+                })?;
+                workers.push((tracked, worker));
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e) => return Err(e),
+        }
+    }
+    drop(listener);
+    for (stream, _) in &workers {
+        if let Ok(guard) = stream.lock() {
+            if let Some(stream) = guard.as_ref() {
+                let _ = stream.shutdown(std::net::Shutdown::Read);
+            }
+        }
+    }
+    for (_, worker) in workers {
+        let _ = worker.join();
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Session {
+    reader: Option<File>,
+    writer: Option<StagedFile>,
+    directory: Option<StagedDirectory>,
+}
+fn session(
+    mut stream: UnixStream,
+    root: &Root,
+    generation: &str,
+    lock: &Mutex<()>,
+) -> io::Result<()> {
+    let mut state = Session::default();
+    while !STOPPING.load(Ordering::Relaxed) {
+        let frame = receive(&mut stream)?;
+        let reply = match frame {
+            Call::Probe(Request::Generation {}) => Ok(Value::Text(generation.into())),
+            Call::Scoped(Scoped {
+                generation: supplied,
+                request,
+            }) if supplied == generation => {
+                if matches!(request, Request::Read { .. } | Request::Write { .. }) {
+                    state.apply(root, request)
+                } else {
+                    // 串行裁决执行器内操作；宿主进程仍可能移动已经打开的 inode。
+                    let _guard = lock
+                        .lock()
+                        .map_err(|_| io::Error::other("operation lock poisoned"))?;
+                    if STOPPING.load(Ordering::Relaxed) {
+                        Err(denied("authorization is stopping"))
+                    } else {
+                        state.apply(root, request)
+                    }
+                }
+            }
+            _ => Err(denied("invalid or stale authorization generation")),
+        };
+        let reply: Reply = reply.map_err(Failure::from);
+        send(&mut stream, &reply)?;
+    }
+    Ok(())
+}
+impl Session {
+    fn apply(&mut self, root: &Root, request: Request) -> io::Result<Value> {
+        if let Some(writer) = &mut self.writer {
+            return match request {
+                Request::Write { data } if data.len() <= CHUNK_SIZE => {
+                    writer.write(&data).map(|()| Value::Unit(()))
+                }
+                Request::Commit => self.writer.take().unwrap().commit().map(Value::Entry),
+                Request::Abort => self
+                    .writer
+                    .take()
+                    .unwrap()
+                    .abort()
+                    .map(|()| Value::Unit(())),
+                _ => Err(invalid("writer command or size invalid")),
+            };
+        }
+        if let Some(dir) = &self.directory {
+            return match request {
+                Request::StageMkdir { path } => dir.mkdir(&path).map(|()| Value::Unit(())),
+                Request::StageBeginWrite { path } => {
+                    self.writer = Some(dir.writer(&path)?);
+                    Ok(Value::Unit(()))
+                }
+                Request::StagePublishChild { path } => {
+                    dir.publish_child(&path).map(|()| Value::Unit(()))
+                }
+                Request::Commit => self
+                    .directory
+                    .take()
+                    .unwrap()
+                    .commit()
+                    .map(|()| Value::Unit(())),
+                Request::Abort => self
+                    .directory
+                    .take()
+                    .unwrap()
+                    .abort()
+                    .map(|()| Value::Unit(())),
+                _ => Err(invalid("invalid directory transaction command")),
+            };
+        }
+        if let Some(reader) = &self.reader {
+            return match request {
+                Request::Read { offset, size } if size <= CHUNK_SIZE => {
+                    let mut bytes = vec![0; size];
+                    let n = reader.read_at(&mut bytes, offset)?;
+                    bytes.truncate(n);
+                    Ok(Value::Bytes(bytes))
+                }
+                _ => Err(invalid("invalid reader command")),
+            };
+        }
+        match request {
+            Request::Stat { path } => root.stat(&path).map(Value::Entry),
+            Request::List { path, after, limit } => root
+                .list(&path, after.as_deref(), limit)
+                .map(Value::Entries),
+            Request::OpenRead { path } => {
+                let (reader, e) = root.read(&path)?;
+                self.reader = Some(reader);
+                Ok(Value::Entry(e))
+            }
+            Request::BeginWrite { path, mode } => {
+                self.writer = Some(root.writer(&path, mode)?);
+                Ok(Value::Unit(()))
+            }
+            Request::BeginDirectory { path } => {
+                self.directory = Some(root.directory(&path)?);
+                Ok(Value::Unit(()))
+            }
+            Request::Mkdir { path } => root.mkdir(&path).map(|()| Value::Unit(())),
+            Request::Rename { from, to } => root.rename(&from, &to).map(|()| Value::Unit(())),
+            Request::Delete {
+                path,
+                directory,
+                expected,
+            } => root
+                .delete(&path, directory, expected.as_deref())
+                .map(|()| Value::Unit(())),
+            _ => Err(invalid("invalid operation for fresh IPC connection")),
+        }
+    }
+}

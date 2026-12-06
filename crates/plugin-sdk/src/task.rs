@@ -1,10 +1,11 @@
 use crate::{EncodedFrame, MAX_ACTIVE_CALLS, Object, WorkerFrame};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub const TASK_PROTOCOL: u32 = 1;
 pub const TASK_PROGRESS_PROTOCOL: u32 = 1;
+pub const TASK_CANCEL_PROTOCOL: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +43,8 @@ pub struct TaskSnapshot {
     pub generation: Option<u64>,
     pub output: Option<Object>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation_requested: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -119,11 +122,78 @@ pub struct TaskContext {
     pub task_id: Option<String>,
     pub bridge: crate::BridgeClient,
     pub(crate) running: bool,
+    pub(crate) cancellation: Option<watch::Receiver<bool>>,
 }
 
 impl TaskContext {
+    /// 取消是一个请求，不代表临时产物已清除或业务尚未提交。
+    pub fn is_cancellation_requested(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(|signal| *signal.borrow())
+    }
+
+    /// 等待显式取消请求；未协商或非协作动作不会被唤醒。
+    pub async fn cancelled(&self) {
+        if let Some(mut signal) = self.cancellation.clone()
+            && signal.wait_for(|requested| *requested).await.is_ok()
+        {
+            return;
+        }
+        std::future::pending::<()>().await;
+    }
+
+    /// 已收到请求、确认没有发布并已完成清理后，返回此错误作为动作回执。
+    /// 不能确认是否提交时应报告 OutcomeUnknown，不得用本方法代替核对。
+    pub fn complete_cancelled(&self) -> crate::CallError {
+        if self.is_cancellation_requested() {
+            crate::CallError {
+                code: crate::CallCode::Cancelled,
+                message: String::new(),
+            }
+        } else {
+            crate::CallError {
+                code: crate::CallCode::OutcomeUnknown,
+                message: "没有收到可确认的任务取消请求".into(),
+            }
+        }
+    }
+
     pub fn is_running_task(&self) -> bool {
         self.running
+    }
+}
+
+/// 任务信号仅允许当前连接上正在执行且身份完全匹配的调用接收。
+#[derive(Default)]
+pub(crate) struct Cancellations(HashMap<u64, (String, u64, watch::Sender<bool>)>);
+
+impl Cancellations {
+    pub(crate) fn register(
+        &mut self,
+        sequence: u64,
+        task_id: String,
+        generation: u64,
+    ) -> anyhow::Result<watch::Receiver<bool>> {
+        let std::collections::hash_map::Entry::Vacant(entry) = self.0.entry(sequence) else {
+            anyhow::bail!("协作任务调用序号重复");
+        };
+        let (sender, receiver) = watch::channel(false);
+        entry.insert((task_id, generation, sender));
+        Ok(receiver)
+    }
+
+    pub(crate) fn request(&self, sequence: u64, task_id: &str, generation: u64) {
+        if let Some((id, expected, signal)) = self.0.get(&sequence)
+            && id == task_id
+            && *expected == generation
+        {
+            signal.send_if_modified(|requested| !std::mem::replace(requested, true));
+        }
+    }
+
+    pub(crate) fn remove(&mut self, sequence: u64) {
+        self.0.remove(&sequence);
     }
 }
 
@@ -192,7 +262,7 @@ impl TaskClient {
         .await
     }
 
-    /// 请求取消排队任务；放弃等待此方法的回复本身不会撤销已发送的请求。
+    /// 请求取消排队或支持协作取消的运行中任务；放弃等待此方法的回复本身不会撤销已发送的请求。
     pub async fn cancel(&self, task_id: impl Into<String>) -> Result<TaskSnapshot, TaskError> {
         self.request(TaskRequest::Cancel {
             task_id: task_id.into(),

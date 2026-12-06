@@ -11,6 +11,8 @@ use std::{
 #[cfg(target_os = "linux")]
 #[path = "platform/linux.rs"]
 mod os;
+#[cfg(target_os = "linux")]
+pub(crate) use os::file_manager;
 #[cfg(windows)]
 #[path = "platform/windows.rs"]
 mod os;
@@ -52,6 +54,8 @@ pub struct Service {
     // 省略默认值，使旧 systemd 单元的登记注释和逐字节校验保持不变。
     #[serde(default, skip_serializing_if = "Transport::is_https")]
     transport: Transport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    https_files: Option<(PathBuf, PathBuf)>,
 }
 
 impl Service {
@@ -87,6 +91,7 @@ impl Service {
             listen,
             advertise: advertise.map(str::to_owned),
             transport,
+            https_files: None,
         })
     }
 
@@ -96,7 +101,25 @@ impl Service {
             self.listen(),
             self.advertise(),
             self.transport(),
-        )
+        )?
+        .with_https_files(self.https_files.clone())
+    }
+
+    pub fn with_https_files(mut self, files: Option<(PathBuf, PathBuf)>) -> Result<Self> {
+        if let Some((cert, key)) = &files {
+            ensure!(self.transport == Transport::Https, "证书只能用于 HTTPS");
+            for path in [cert, key] {
+                ensure!(
+                    path.is_absolute()
+                        && path
+                            .to_str()
+                            .is_some_and(|s| !s.chars().any(char::is_control)),
+                    "证书路径必须是无控制字符的绝对路径"
+                );
+            }
+        }
+        self.https_files = files;
+        Ok(self)
     }
 
     pub fn root(&self) -> &Path {
@@ -135,6 +158,14 @@ impl Service {
         }
         if let Some(address) = self.advertise() {
             args.extend(["--advertise".into(), address.into()]);
+        }
+        if let Some((cert, key)) = &self.https_files {
+            args.extend([
+                "--tls-cert".into(),
+                cert.clone().into_os_string(),
+                "--tls-key".into(),
+                key.clone().into_os_string(),
+            ]);
         }
         args
     }
@@ -210,7 +241,13 @@ impl Service {
         transport: Transport,
     ) -> Result<Self> {
         transport.validate_network(listen, advertise)?;
-        Self::new(self.root(), listen, advertise, transport)
+        Self::new(self.root(), listen, advertise, transport)?.with_https_files(
+            if transport.is_https() {
+                self.https_files.clone()
+            } else {
+                None
+            },
+        )
     }
     pub fn reconfigure(&self, next: &Self) -> Result<()> {
         ensure!(self.root() == next.root(), "不能通过网络设置更改安装位置");

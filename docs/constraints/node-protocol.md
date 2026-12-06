@@ -8,8 +8,9 @@
 | 插件生命周期（API 1.1） | 面板后端或临时客户端 → Agent | `PluginManagementService` 的一元 gRPC 方法；仅交换节点本地离线包的元数据、摘要、管理请求和回执 |
 | 插件异步任务（API 1.2） | 面板后端或临时客户端 → Agent | `Invoke` 按动作声明入队；`TaskService/GetTask` 与 `CancelTask` 共用管理监听与认证 |
 | R3a 原生 PTY，R3b 原生实例与容器终端复用 | 面板后端或临时客户端 ↔ Agent | `TerminalService/Attach` 双向 gRPC 流。向指定运行代次发送输入字节和窗口尺寸，节点返回带序号输出、实际 resize 结果和退出事件。独立的 `LogService/FollowLogs` 留给日志订阅。 |
-| R4 文件管理与传输控制 | 面板后端或临时客户端 → Agent 文件插件 | 列目录、建目录、改名等作为插件动作；`FileTransferService/CreateTransfer`、`GetTransferStatus` 只交换传输任务、地址和状态 |
-| R4 文件内容 | 浏览器或其他下载/上传客户端 ↔ 节点文件插件 | 标准 HTTPS：下载 `GET`，上传 `PUT`。默认直达节点，不经面板转发字节，也不提供另一套 gRPC 文件上传/下载流 |
+| R4b 文件管理与传输控制 | 面板后端或临时客户端 → Agent 文件插件 | 列目录、建目录、改名等作为插件动作；`FileTransferService/CreateTransfer`、`GetTransferStatus` 只交换传输任务、地址和状态 |
+| R4b 文件内容 | 浏览器或其他下载/上传客户端 ↔ 节点文件插件 | 标准 HTTPS：下载 `GET`，上传 `PUT`。默认直达节点，不经面板转发字节，不另设 gRPC 文件字节流。节点发送正文可按次限速 |
+| R4b 离线下载 | 管理客户端 → Agent 文件插件；节点 → HTTP(S) 源站 | 控制通过 `Invoke` 与 `TaskService`；节点经 `network.egress` 拉取，文件插件写入宿主目标。与浏览器直传无关 |
 
 ## R1：开发者要接通什么
 
@@ -48,7 +49,8 @@
 `ListCapabilities` 的 `Action.asynchronous` 声明动作是否持久入队。异步 `Invoke` 的 `task` 是已受理的任务快照，`output` 同时保留 `{taskId,state}` 以供旧工具显示；普通同步动作仍按原契约返回，不包含 `task`。排队时没有执行代次；执行代次从首次领取后的 `TaskStatus.generation` 读取。
 
 - `TaskService/GetTask` 可按任务 ID 或 `submission_key = (plugin_id, action, request_id)` 获取持久快照。提交回执丢失时优先按原键查。相同异步键、相同输入返回原任务；不同输入为 `ALREADY_EXISTS`。普通同步 `Invoke` 不享有此幂等语义。
-- `TaskService/CancelTask` 只取消排队任务，取消与领取在宿主 SQLite 中原子互斥。已取消的任务可重复查询、取消；已进入执行或其他终态时返回 `FAILED_PRECONDITION`。请求断线不停止已受理工作；不能确认实际业务结果时返回 `OUTCOME_UNKNOWN`，不自动重跑。
+- `TaskService/CancelTask` 的基础行为是取消排队任务，取消与领取在宿主 SQLite 中原子互斥。已取消的任务可重复查询、取消；不支持执行中取消的动作在领取后保持 `FAILED_PRECONDITION`。请求断线不停止已受理工作；不能确认实际业务结果时返回 `OUTCOME_UNKNOWN`，不自动重跑。
+- R4b 规划按动作可选的执行中取消，复用 `CancelTask`。接受取消请求并不等于已经取消；只有执行方确认停止且未发布，宿主才持久化 `CANCELLED`。提交已不可撤回时不改写已有终态。没有声明或协商该能力的插件不改变语义。
 - 两个新增方法和旧 RPC 共用监听器与 Bearer 鉴权。插件进程不通过网络调用任务库；SDK 经本机任务 IPC 请求本插件的结构化操作。使用和升级说明见[统一使用文档：异步任务](../usage.md#async-tasks)。
 
 ## 现在定边界，以后做业务

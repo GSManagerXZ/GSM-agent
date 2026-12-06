@@ -63,6 +63,7 @@ impl Worker {
                 reload_protocol: protocol,
                 bridge_protocol: 0,
                 task_progress_protocol: 0,
+                task_cancel_protocol: 0,
             })
             .await?;
         Ok(worker)
@@ -86,6 +87,7 @@ impl Worker {
             action: "identity".into(),
             input: Object::new(),
             task_id: None,
+            task_generation: None,
         })
         .await?;
         assert!(

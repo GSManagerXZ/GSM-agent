@@ -21,6 +21,7 @@ run_manager() {
     PATH=/usr/sbin:/usr/bin:/sbin:/bin
     umask 077
     local script=$1 source_dir=$2 digest base status executable=0
+    shift 2
     setup_tmp=''
     setup_payload=''
     trap cleanup_payload EXIT
@@ -59,20 +60,22 @@ run_manager() {
         return 126
     fi
     status=0
-    "$setup_payload" --source-dir "$source_dir" || status=$?
+    "$setup_payload" --source-dir "$source_dir" "$@" || status=$?
     if (( status == 126 )); then
         printf '%s\n' '管理程序无法执行；请核对本机架构及暂存目录权限。' >&2
     fi
     return "$status"
 }
 if (( EUID == 0 )); then
-    run_manager "$script" "$source_dir"
+    run_manager "$script" "$source_dir" "$@"
 else
     command -v sudo >/dev/null || { printf '%s\n' '本机没有 sudo；请在受信任的管理员终端中使用 bash 运行本脚本。' >&2; exit 1; }
     printf '%s\n' '管理 systemd 节点需要管理员权限。只对你信任的安装入口授权。'
-    read -r -p '使用 sudo 继续？[y/N] ' consent || exit 0
-    [[ $consent == [yY] ]] || exit 0
+    if ! read -r -p '使用 sudo 继续？[y/N] ' consent || [[ $consent != [yY] ]]; then
+        (( $# == 0 )) && exit 0
+        exit 1
+    fi
     # 提权后使用固定脚本逻辑和预期摘要；不执行普通用户可替换的暂存 ELF。
-    sudo -- /bin/bash -p -c "$(declare -f cleanup_payload); $(declare -f run_manager); run_manager \"\$@\"" gsm-setup "$script" "$source_dir"
+    sudo -- /bin/bash -p -c "$(declare -f cleanup_payload); $(declare -f run_manager); run_manager \"\$@\"" gsm-setup "$script" "$source_dir" "$@"
 fi
 exit $?

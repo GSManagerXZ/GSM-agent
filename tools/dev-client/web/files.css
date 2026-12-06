@@ -1,0 +1,32 @@
+.file-panel{margin-top:1rem;border-block:1px solid var(--line);background:var(--surface)}
+.file-panel>summary{cursor:pointer;font-weight:650;padding:.7rem .85rem;background:var(--soft)}
+.file-notice,.file-controls,.file-task-section{padding:.7rem .85rem}
+.file-controls{display:grid;gap:.65rem;min-width:0;border:0;margin:0}
+.file-toolbar{display:flex;gap:.45rem;flex-wrap:wrap;align-items:center}
+.file-toolbar input{flex:1 1 16rem}
+.file-commands [data-file-action='next']{margin-inline-start:auto}
+.file-panel :is(select,textarea,input:not([type='checkbox'])){min-width:0;max-width:100%;padding:.45rem .55rem;border:1px solid var(--line);border-radius:4px;background:var(--surface)}
+.file-panel textarea,.file-panel [data-file-directory],.file-jobs code{font-family:var(--mono)}
+.file-table-scroll{overflow-x:auto;border:1px solid var(--line)}
+.file-table{width:100%;border-collapse:collapse;table-layout:fixed}
+.file-table :is(th,td){text-align:start;padding:.45rem .55rem;border-block-end:1px solid var(--line);overflow-wrap:anywhere}
+.file-table :is(th,td):nth-child(2){width:4.6rem}
+.file-table :is(th,td):nth-child(3){width:9rem}
+.file-table :is(th,td):nth-child(4){width:9rem}
+.file-table thead{background:var(--soft)}
+.file-table tbody tr:last-child>*{border-block-end:0}
+.file-table tbody th{font-weight:500}
+.file-table tbody th button{text-align:start;padding:0;min-height:2.1rem;border-color:transparent;color:var(--accent);overflow-wrap:anywhere}
+.file-table select{width:100%}
+.file-operation,.file-task-section{border-block-start:1px solid var(--line)}
+.file-operation{padding-top:.65rem}
+.file-operation form,.file-operation label,.file-task-section{display:grid;gap:.55rem}
+.file-operation form,.file-operation dl{margin:.55rem 0}
+.file-operation dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.3rem .8rem;overflow-wrap:anywhere}
+.file-operation input[type='checkbox']{justify-self:start}
+.file-jobs{padding:0;margin:0;list-style:none}
+.file-jobs li{display:flex;gap:.6rem;justify-content:space-between;flex-wrap:wrap;border-block-start:1px solid var(--line);padding:.6rem 0}
+.file-jobs li>div:first-child{display:grid;gap:.2rem;min-width:0;overflow-wrap:anywhere}
+.file-jobs code,.file-jobs span{font-size:.83rem;color:var(--muted)}
+.file-job-tools{display:flex;flex-wrap:wrap;align-content:start;gap:.45rem}
+@media(max-width:520px){.file-table{min-width:27rem}.file-panel :is(button,select){min-height:44px}}

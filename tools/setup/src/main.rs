@@ -8,7 +8,7 @@ mod ui;
 use anyhow::{Context, Result, ensure};
 use std::{ffi::OsStr, io::IsTerminal, path::PathBuf, process::ExitCode};
 
-fn source_dir() -> Result<Option<PathBuf>> {
+fn source_dir() -> Result<Option<(PathBuf, Vec<std::ffi::OsString>)>> {
     let mut args = std::env::args_os().skip(1);
     let directory = match args.next() {
         None => std::env::current_exe()?
@@ -26,14 +26,14 @@ fn source_dir() -> Result<Option<PathBuf>> {
         }
         Some(arg) => anyhow::bail!("未知参数：{}", arg.to_string_lossy()),
     };
-    ensure!(args.next().is_none(), "安装入口参数过多");
+    let rest = args.collect();
     let directory = directory.canonicalize().context("无法定位离线包目录")?;
     ensure!(directory.is_dir(), "离线包来源不是目录");
-    Ok(Some(directory))
+    Ok(Some((directory, rest)))
 }
 
 fn run() -> Result<()> {
-    let Some(source) = source_dir()? else {
+    let Some((source, args)) = source_dir()? else {
         return Ok(());
     };
     // Linux 只从发行脚本的受保护提取流程请求权限，不 sudo 执行普通用户可改写的 ELF。
@@ -49,6 +49,12 @@ fn run() -> Result<()> {
         ),
         Ok(false) => (),
         Err(error) => eprintln!("警告：无法确认当前 Windows 进程权限：{error:#}。可以继续操作。"),
+    }
+    if !args.is_empty() {
+        #[cfg(target_os = "linux")]
+        return platform::file_manager::development(&source, &args);
+        #[cfg(not(target_os = "linux"))]
+        anyhow::bail!("安装入口参数过多");
     }
     ui::run(&source)
 }

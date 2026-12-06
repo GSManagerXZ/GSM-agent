@@ -2,6 +2,7 @@
 
 mod access;
 mod connection;
+mod file_transfer;
 mod identity;
 mod server;
 mod state;
@@ -9,6 +10,9 @@ mod tls;
 
 pub use access::{AccessInfo, CONNECTION_INFO_FILE};
 pub use connection::{ConnectError, Connection};
+pub use file_transfer::{
+    FileTransfer, TransferBody, TransferBytes, TransferDownload, TransferGrant,
+};
 pub use identity::{ConfiguredTls, Identity};
 pub use server::{
     Backend, PluginManagement, ServeError, TaskManagement, Terminal, TerminalEvents, serve,

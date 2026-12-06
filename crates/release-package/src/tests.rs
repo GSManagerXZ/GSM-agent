@@ -93,6 +93,34 @@ fn bundle(path: &Path, format: Format, fixture: &Fixture) -> Result<()> {
 }
 
 #[test]
+fn file_executor_is_a_linux_v2_system_payload() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("file-executor.bundle");
+    let entry = "bin/gsm-file-executor";
+    for format in [Format::Zip, Format::TarGz] {
+        let mut fixture = fixture(format);
+        fixture.manifest["arch"] = json!("x86_64");
+        fixture.manifest["formatVersion"] = json!(2);
+        fixture.manifest["components"].as_array_mut().unwrap().push(json!({
+            "id": "gsm-file-executor", "kind": "fileExecutor", "version": "0.1.0", "path": entry,
+            "dependencies": [], "files": [{"path": entry, "sha256": sha(AGENT)}]
+        }));
+        fixture.payload.push((entry.into(), AGENT.to_vec()));
+        bundle(&path, format, &fixture)?;
+        if matches!(format, Format::TarGz) {
+            let package = Package::open_for(&path, "linux", "x86_64")?;
+            let stage = package.stage(&["gsm-file-executor"])?;
+            assert_eq!(fs::read(stage.path().join(entry))?, AGENT);
+            assert!(!stage.path().join(&fixture.agent_entry).exists());
+            fixture.manifest["formatVersion"] = json!(1);
+            bundle(&path, format, &fixture)?;
+        }
+        assert!(Package::open_for(&path, format.os(), "x86_64").is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn stages_only_selected_components_in_both_formats() -> Result<()> {
     let temp = tempfile::tempdir()?;
     for format in [Format::Zip, Format::TarGz] {

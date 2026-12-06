@@ -1,0 +1,600 @@
+use super::*;
+use std::{
+    ffi::{OsStr, OsString, c_void},
+    os::windows::io::FromRawHandle,
+    sync::Mutex,
+};
+
+const DIRECTORY: u32 = 1;
+const ATTR: u32 = 0x80;
+const SYNC: u32 = 0x100000;
+const DELETE: u32 = 0x10000;
+const NO_REPARSE: u32 = 0x1000;
+
+#[repr(C)]
+struct Unicode {
+    len: u16,
+    max: u16,
+    data: *mut u16,
+}
+#[repr(C)]
+struct Attributes {
+    len: u32,
+    root: *mut c_void,
+    name: *mut Unicode,
+    flags: u32,
+    security: *mut c_void,
+    qos: *mut c_void,
+}
+#[repr(C)]
+struct Status {
+    status: usize,
+    bytes: usize,
+}
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtCreateFile(
+        out: *mut *mut c_void,
+        access: u32,
+        attributes: *const Attributes,
+        status: *mut Status,
+        allocation: *const i64,
+        file_attributes: u32,
+        sharing: u32,
+        disposition: u32,
+        options: u32,
+        ea: *const c_void,
+        ea_len: u32,
+    ) -> i32;
+    fn NtQueryDirectoryFile(
+        dir: *mut c_void,
+        event: *mut c_void,
+        apc: *mut c_void,
+        apc_ctx: *mut c_void,
+        status: *mut Status,
+        data: *mut c_void,
+        len: u32,
+        class: u32,
+        single: u8,
+        filter: *const Unicode,
+        restart: u8,
+    ) -> i32;
+    fn NtSetInformationFile(
+        file: *mut c_void,
+        status: *mut Status,
+        data: *const c_void,
+        len: u32,
+        class: u32,
+    ) -> i32;
+    fn RtlNtStatusToDosError(status: i32) -> u32;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetFileInformationByHandle(
+        file: *mut c_void,
+        class: u32,
+        data: *const c_void,
+        len: u32,
+    ) -> i32;
+}
+fn nt(code: i32) -> io::Result<()> {
+    if code >= 0 {
+        return Ok(());
+    }
+    if code as u32 == 0xc000050b {
+        return Err(denied("recursive access does not follow reparse points"));
+    }
+    Err(io::Error::from_raw_os_error(
+        unsafe { RtlNtStatusToDosError(code) } as i32,
+    ))
+}
+fn ordinary(file: &File) -> io::Result<()> {
+    if file.metadata()?.file_attributes() & REPARSE != 0 {
+        return Err(denied("recursive access does not follow reparse points"));
+    }
+    Ok(())
+}
+fn child(
+    parent: &File,
+    name: &OsStr,
+    access: u32,
+    directory: bool,
+    disposition: u32,
+    allow_leaf_reparse: bool,
+) -> io::Result<File> {
+    let mut name: Vec<u16> = name.encode_wide().collect();
+    if name.is_empty()
+        || name.iter().any(|v| matches!(*v, 0 | 47 | 58 | 92))
+        || name == [46]
+        || name == [46, 46]
+    {
+        return Err(invalid("invalid recursive Windows path component"));
+    }
+    let len: u16 = (name.len() * 2)
+        .try_into()
+        .map_err(|_| invalid("Windows component too long"))?;
+    let mut unicode = Unicode {
+        len,
+        max: len,
+        data: name.as_mut_ptr(),
+    };
+    let attributes = Attributes {
+        len: size_of::<Attributes>() as u32,
+        root: parent.as_raw_handle(),
+        name: &mut unicode,
+        flags: 0x40 | if allow_leaf_reparse { 0 } else { NO_REPARSE },
+        security: std::ptr::null_mut(),
+        qos: std::ptr::null_mut(),
+    };
+    let mut status = Status {
+        status: 0,
+        bytes: 0,
+    };
+    let mut raw = std::ptr::null_mut();
+    let opts = 0x20
+        | if directory { DIRECTORY } else { 0 }
+        | if allow_leaf_reparse { NOFOLLOW } else { 0 };
+    nt(unsafe {
+        NtCreateFile(
+            &mut raw,
+            access | ATTR | SYNC,
+            &attributes,
+            &mut status,
+            std::ptr::null(),
+            0x80,
+            7,
+            disposition,
+            opts,
+            std::ptr::null(),
+            0,
+        )
+    })?;
+    let file = unsafe { File::from_raw_handle(raw) };
+    if !allow_leaf_reparse {
+        ordinary(&file)?;
+    }
+    Ok(file)
+}
+fn split(path: &Path) -> io::Result<(File, Vec<OsString>)> {
+    let mut components = path.components();
+    let prefix = components.next().ok_or_else(|| invalid("missing volume"))?;
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Err(invalid("missing absolute root"));
+    }
+    let mut root = PathBuf::from(prefix.as_os_str());
+    root.push("\\");
+    let file = fs::OpenOptions::new()
+        .access_mode(0x21 | ATTR)
+        .custom_flags(BACKUP | NOFOLLOW)
+        .open(root)?;
+    ordinary(&file)?;
+    let parts = components
+        .map(|part| match part {
+            Component::Normal(n) => Ok(n.to_os_string()),
+            _ => Err(invalid("non-normal recursive Windows component")),
+        })
+        .collect::<io::Result<_>>()?;
+    Ok((file, parts))
+}
+fn descend(mut file: File, parts: &[OsString]) -> io::Result<File> {
+    for part in parts {
+        file = child(&file, part, 0x21, true, 1, false)?;
+    }
+    Ok(file)
+}
+fn target(path: &Path) -> io::Result<(File, OsString)> {
+    let (root, mut parts) = split(path)?;
+    let name = parts
+        .pop()
+        .ok_or_else(|| invalid("cannot mutate a volume root"))?;
+    Ok((descend(root, &parts)?, name))
+}
+pub(super) fn stat(path: &Path) -> io::Result<Entry> {
+    let (root, mut parts) = split(path)?;
+    match parts.pop() {
+        Some(name) => entry(
+            path,
+            &child(&descend(root, &parts)?, &name, 0, false, 1, true)?,
+        ),
+        None => entry(path, &root),
+    }
+}
+pub(super) fn read(path: &Path) -> io::Result<Reader> {
+    let (parent, name) = target(path)?;
+    let file = child(&parent, &name, 1, false, 1, false)?;
+    let metadata = entry(path, &file)?;
+    if metadata.kind != EntryKind::File {
+        return Err(invalid("not a regular file"));
+    }
+    Ok(Reader { file, metadata })
+}
+pub(super) fn list(path: &Path, after: Option<&str>, limit: usize) -> io::Result<Vec<Entry>> {
+    let (root, parts) = split(path)?;
+    let dir = descend(root, &parts)?;
+    let mut page = std::collections::BTreeMap::new();
+    let mut buffer = [0u64; 512];
+    let mut restart = 1;
+    loop {
+        let mut status = Status {
+            status: 0,
+            bytes: 0,
+        };
+        let rc = unsafe {
+            NtQueryDirectoryFile(
+                dir.as_raw_handle(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut status,
+                buffer.as_mut_ptr().cast(),
+                size_of_val(&buffer) as u32,
+                12,
+                1,
+                std::ptr::null(),
+                restart,
+            )
+        };
+        restart = 0;
+        if rc as u32 == 0x80000006 {
+            break;
+        }
+        nt(rc)?;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size_of_val(&buffer))
+        };
+        if !(12..=bytes.len()).contains(&status.bytes) {
+            return Err(invalid("invalid directory record"));
+        }
+        let len = u32::from_ne_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        if len % 2 != 0 || len > status.bytes - 12 {
+            return Err(invalid("invalid directory name length"));
+        }
+        let name = String::from_utf16(
+            &bytes[12..12 + len]
+                .chunks_exact(2)
+                .map(|v| u16::from_ne_bytes([v[0], v[1]]))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|_| invalid("directory entry is not valid Unicode"))?;
+        if name == "." || name == ".." || after.is_some_and(|v| name.as_str() <= v) {
+            continue;
+        }
+        if page.len() == limit && page.last_key_value().is_some_and(|(last, _)| &name >= last) {
+            continue;
+        }
+        let file = match child(&dir, OsStr::new(&name), 0, false, 1, true) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        page.insert(name.clone(), entry(Path::new(&name), &file)?);
+        if page.len() > limit {
+            page.pop_last();
+        }
+    }
+    Ok(page.into_values().collect())
+}
+pub(super) fn mkdir(path: &Path) -> io::Result<()> {
+    let (parent, name) = target(path)?;
+    child(&parent, &name, 0, true, 2, false).map(drop)
+}
+pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    let (old, source) = target(from)?;
+    let (new, dest) = target(to)?;
+    let file = child(&old, &source, DELETE, false, 1, false)?;
+    rename_handle(&file, &new, &dest)
+}
+fn rename_handle(file: &File, parent: &File, name: &OsStr) -> io::Result<()> {
+    #[repr(C)]
+    struct Rename {
+        flags: u32,
+        root: *mut c_void,
+        length: u32,
+        name: [u16; 1],
+    }
+    let name: Vec<u16> = name.encode_wide().collect();
+    let start = std::mem::offset_of!(Rename, name);
+    let len = start + name.len() * 2;
+    let mut data = vec![
+        0usize;
+        len.div_ceil(size_of::<usize>())
+            .max(size_of::<Rename>().div_ceil(size_of::<usize>()))
+    ];
+    let raw = data.as_mut_ptr().cast::<Rename>();
+    // 按系统结构对齐，并在可变长字段中复制名称。
+    unsafe {
+        (*raw).root = parent.as_raw_handle();
+        (*raw).length = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            data.as_mut_ptr().cast::<u8>().add(start).cast::<u16>(),
+            name.len(),
+        );
+        let mut status = Status {
+            status: 0,
+            bytes: 0,
+        };
+        nt(NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut status,
+            data.as_ptr().cast(),
+            len.max(size_of::<Rename>()) as u32,
+            10,
+        ))?;
+    }
+    Ok(())
+}
+fn disposition(file: &File) -> io::Result<()> {
+    let yes: u8 = 1;
+    if unsafe { SetFileInformationByHandle(file.as_raw_handle(), 4, (&yes as *const u8).cast(), 1) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) struct Stage {
+    file: File,
+    parent: File,
+    name: OsString,
+    live: bool,
+    owner: Option<(Arc<Tree>, String)>,
+}
+impl Stage {
+    pub(super) fn create(path: &Path) -> io::Result<Self> {
+        let (parent, name) = target(path)?;
+        Self::new(parent, name)
+    }
+    fn new(parent: File, name: OsString) -> io::Result<Self> {
+        let temp = OsString::from(format!(".gsm-stage-{}", uuid::Uuid::new_v4().simple()));
+        let file = child(&parent, &temp, DELETE | 2, false, 2, false)?;
+        Ok(Self {
+            file,
+            parent,
+            name,
+            live: true,
+            owner: None,
+        })
+    }
+    pub(super) fn commit(mut self) -> io::Result<Entry> {
+        self.file.sync_all()?;
+        let _guard = PUBLISH
+            .lock()
+            .map_err(|_| io::Error::other("file publication lock poisoned"))?;
+        rename_handle(&self.file, &self.parent, &self.name)?;
+        self.live = false;
+        if let Some((tree, path)) = &self.owner {
+            tree.remember(path, &self.file)
+                .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?;
+        }
+        entry(Path::new(&self.name), &self.file)
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))
+    }
+    pub(super) fn abort(mut self) -> io::Result<()> {
+        disposition(&self.file)?;
+        self.live = false;
+        Ok(())
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if self.live {
+            let _ = disposition(&self.file);
+        }
+    }
+}
+impl Write for Stage {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+struct Tree {
+    dir: File,
+    children: Mutex<Vec<(String, String)>>,
+}
+pub(crate) struct TreeStage {
+    tree: Arc<Tree>,
+    parent: Option<(File, OsString)>,
+    merge: Option<File>,
+    live: bool,
+}
+impl TreeStage {
+    pub(super) fn create(path: &Path) -> io::Result<Self> {
+        let (root, parts) = split(path)?;
+        let (parent, merge) = if let Some((name, dirs)) = parts.split_last() {
+            let parent = descend(root, dirs)?;
+            let merge = match child(&parent, name, 0x21, true, 1, false) {
+                Ok(f) => Some(f),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            (Some((parent, name.clone())), merge)
+        } else {
+            (None, Some(root))
+        };
+        let base = parent.as_ref().map(|p| &p.0).or(merge.as_ref()).unwrap();
+        let temp = OsString::from(format!(".gsm-stage-{}", uuid::Uuid::new_v4().simple()));
+        let dir = child(base, &temp, DELETE | 0x21, true, 2, false)?;
+        Ok(Self {
+            tree: Arc::new(Tree {
+                dir,
+                children: Mutex::new(vec![]),
+            }),
+            parent,
+            merge,
+            live: true,
+        })
+    }
+    pub(super) fn mkdir(&self, rel: &str) -> io::Result<()> {
+        let (parent, name) = self.tree.target(rel)?;
+        let file = child(&parent, &name, DELETE, true, 2, false)?;
+        self.tree.remember(rel, &file)
+    }
+    pub(super) fn writer(&self, rel: &str) -> io::Result<Stage> {
+        let (parent, name) = self.tree.target(rel)?;
+        let mut writer = Stage::new(parent, name)?;
+        writer.owner = Some((self.tree.clone(), rel.into()));
+        Ok(writer)
+    }
+    pub(super) fn publish_child(&mut self, rel: &str) -> io::Result<()> {
+        self.idle()?;
+        if relative_components(rel)?.len() != 1 {
+            return Err(invalid("expected top-level staged child"));
+        }
+        let _lock = PUBLISH
+            .lock()
+            .map_err(|_| io::Error::other("file publication lock poisoned"))?;
+        let merge = self
+            .merge
+            .as_ref()
+            .ok_or_else(|| invalid("merge target does not exist"))?;
+        if let Some((p, n)) = &self.parent {
+            let current = child(p, n, 0, true, 1, false)?;
+            if entry(Path::new(""), &current)?.identity != entry(Path::new(""), merge)?.identity {
+                return Err(changed());
+            }
+        }
+        let file = self.tree.owned(rel)?;
+        rename_handle(&file, merge, OsStr::new(rel))?;
+        self.tree
+            .children
+            .lock()
+            .unwrap()
+            .retain(|(p, _)| p != rel && !p.strip_prefix(rel).is_some_and(|s| s.starts_with('/')));
+        Ok(())
+    }
+    fn idle(&self) -> io::Result<()> {
+        if Arc::strong_count(&self.tree) > 1 {
+            Err(invalid("active staged writer"))
+        } else {
+            Ok(())
+        }
+    }
+    pub(super) fn commit(mut self) -> io::Result<()> {
+        self.idle()?;
+        let _lock = PUBLISH
+            .lock()
+            .map_err(|_| io::Error::other("file publication lock poisoned"))?;
+        let (parent, name) = self
+            .parent
+            .as_ref()
+            .ok_or_else(|| invalid("cannot replace volume root"))?;
+        rename_handle(&self.tree.dir, parent, name)?;
+        self.live = false;
+        Ok(())
+    }
+    pub(super) fn abort(mut self) -> io::Result<()> {
+        self.idle()?;
+        self.tree.clean()?;
+        self.live = false;
+        Ok(())
+    }
+}
+impl Drop for TreeStage {
+    fn drop(&mut self) {
+        if self.live && Arc::strong_count(&self.tree) == 1 {
+            let _ = self.tree.clean();
+        }
+    }
+}
+fn stage_component(part: &str) -> bool {
+    if part.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+        || part.ends_with([' ', '.'])
+        || part.chars().any(|c| c < ' ')
+    {
+        return false;
+    }
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !["COM", "LPT"].iter().any(|p| {
+        stem.strip_prefix(p).is_some_and(|v| {
+            matches!(
+                v,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    })
+}
+impl Tree {
+    fn target(&self, path: &str) -> io::Result<(File, OsString)> {
+        let mut parts = relative_components(path)?;
+        if parts.iter().any(|part| !stage_component(part)) {
+            return Err(invalid("invalid staged Windows name"));
+        }
+        let name = parts.pop().unwrap();
+        let parts: Vec<_> = parts.into_iter().map(OsString::from).collect();
+        Ok((descend(self.dir.try_clone()?, &parts)?, name.into()))
+    }
+    fn remember(&self, path: &str, file: &File) -> io::Result<()> {
+        self.children
+            .lock()
+            .unwrap()
+            .push((path.into(), entry(Path::new(""), file)?.identity));
+        Ok(())
+    }
+    fn owned(&self, path: &str) -> io::Result<File> {
+        let id = self
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, id)| id.clone())
+            .ok_or_else(changed)?;
+        let (parent, name) = self.target(path)?;
+        let file = child(&parent, &name, DELETE, false, 1, false)?;
+        if entry(Path::new(""), &file)?.identity != id {
+            return Err(changed());
+        }
+        Ok(file)
+    }
+    fn clean(&self) -> io::Result<()> {
+        let paths: Vec<_> = self
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .map(|(p, _)| p.clone())
+            .collect();
+        for path in paths {
+            match self.owned(&path) {
+                Ok(f) => disposition(&f)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+        disposition(&self.dir)
+    }
+}
+
+pub(super) fn delete(path: &Path, directory: bool, expected: Option<&str>) -> io::Result<()> {
+    let (parent, name) = target(path)?;
+    let file = child(&parent, &name, DELETE, false, 1, false)?;
+    let actual = entry(path, &file)?;
+    if expected.is_some_and(|id| id != actual.identity) {
+        return Err(changed());
+    }
+    if (actual.kind == EntryKind::Directory) != directory {
+        return Err(invalid("file/directory mismatch"));
+    }
+    let yes: u8 = 1;
+    if unsafe { SetFileInformationByHandle(file.as_raw_handle(), 4, (&yes as *const u8).cast(), 1) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}

@@ -1,20 +1,20 @@
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use futures_util::StreamExt as _;
+use http::{StatusCode, Version};
 
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio_stream::{Stream, wrappers::TcpListenerStream};
-use tonic::{
-    Request, Response, Status,
-    service::Routes,
-    transport::{Server, ServerTlsConfig},
-};
+use tonic::{Request, Response, Status, service::Routes, transport::Server};
 
 use crate::{
-    Identity,
+    FileTransfer, Identity, file_transfer,
     proto::{
         self,
+        file_transfer_service_server::{FileTransferService, FileTransferServiceServer},
         node_service_server::{NodeService, NodeServiceServer},
         plugin_management_service_server::{
             PluginManagementService, PluginManagementServiceServer,
@@ -40,6 +40,10 @@ pub trait Backend: Send + Sync + 'static {
     }
 
     fn terminal(&self) -> Option<&dyn Terminal> {
+        None
+    }
+
+    fn file_transfer(&self) -> Option<&dyn FileTransfer> {
         None
     }
 }
@@ -102,26 +106,52 @@ pub async fn serve(
     backend: impl Backend,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServeError> {
-    let server = Server::builder();
-    let mut server = match identity.tonic_identity() {
-        Some(tls) => server
-            .tls_config(ServerTlsConfig::new().identity(tls))
-            .map_err(|_| ServeError::Tls)?,
-        None => server,
-    };
-    let grpc = management_routes(backend, identity.token_hash());
+    let mut tls = identity.server_config().map_err(|_| ServeError::Tls)?;
+    let mixed = tls.is_some() && backend.file_transfer().is_some();
+    let routes = management_routes(backend, identity.token_hash(), mixed);
     drop(identity);
-    server
-        .add_routes(grpc)
-        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
-        .await
-        .map_err(ServeError::Transport)
+    let mut server = Server::builder().accept_http1(mixed);
+    let server = server.add_routes(routes);
+    let incoming = TcpListenerStream::new(listener);
+    let result = if let Some(tls) = &mut tls {
+        tls.alpn_protocols.push(b"h2".to_vec());
+        if mixed {
+            tls.alpn_protocols.push(b"http/1.1".to_vec());
+        }
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls.clone()));
+        // 别让一条未完成的握手阻塞同一监听器上的管理和传输连接。
+        let secure = incoming
+            .map(move |socket| {
+                let acceptor = acceptor.clone();
+                async move {
+                    match socket {
+                        Ok(socket) => match tokio::time::timeout(
+                            Duration::from_secs(10),
+                            acceptor.accept(socket),
+                        )
+                        .await
+                        {
+                            Ok(Ok(tls)) => Some(Ok(tls)),
+                            _ => None,
+                        },
+                        Err(error) => Some(Err(error)),
+                    }
+                }
+            })
+            .buffer_unordered(64)
+            .filter_map(std::future::ready);
+        server.serve_with_incoming_shutdown(secure, shutdown).await
+    } else {
+        server
+            .serve_with_incoming_shutdown(incoming, shutdown)
+            .await
+    };
+    result.map_err(ServeError::Transport)
 }
 
 struct Rpc<B>(Arc<B>);
 
-// 文件插件可在同一 TLS 监听器装配；插件管理本身不注册文件传输入口。
-fn management_routes(backend: impl Backend, token_hash: [u8; 32]) -> Routes {
+fn management_routes(backend: impl Backend, token_hash: [u8; 32], mixed: bool) -> Routes {
     let backend = Arc::new(backend);
     let authenticate = move |request: Request<()>| authenticate(request, &token_hash);
     let routes = Routes::new(NodeServiceServer::with_interceptor(
@@ -148,13 +178,62 @@ fn management_routes(backend: impl Backend, token_hash: [u8; 32]) -> Routes {
     } else {
         routes
     };
-    if backend.terminal().is_some() {
+    let routes = if backend.terminal().is_some() {
         routes.add_service(TerminalServiceServer::with_interceptor(
-            Rpc(backend),
+            Rpc(Arc::clone(&backend)),
             authenticate,
         ))
     } else {
         routes
+    };
+    if !mixed {
+        return routes;
+    }
+    let routes = routes.add_service(FileTransferServiceServer::with_interceptor(
+        Rpc(Arc::clone(&backend)),
+        authenticate,
+    ));
+    let router = routes
+        .into_axum_router()
+        .route_layer(axum::middleware::from_fn(require_h2));
+    file_transfer::routes(router, backend).into()
+}
+
+async fn require_h2(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if request.version() != Version::HTTP_2 {
+        return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+    }
+    next.run(request).await
+}
+
+#[tonic::async_trait]
+impl<B: Backend> FileTransferService for Rpc<B> {
+    async fn create_transfer(
+        &self,
+        request: Request<proto::CreateTransferRequest>,
+    ) -> Result<Response<proto::TransferAccess>, Status> {
+        let provider = self
+            .0
+            .file_transfer()
+            .ok_or_else(|| Status::unimplemented("节点未提供 HTTPS 文件传输"))?;
+        let grant = provider.create(request.into_inner()).await?;
+        file_transfer::grant_reply(provider.endpoint(), grant).map(Response::new)
+    }
+
+    async fn get_transfer_status(
+        &self,
+        request: Request<proto::TransferQuery>,
+    ) -> Result<Response<proto::TransferStatus>, Status> {
+        self.0
+            .file_transfer()
+            .ok_or_else(|| Status::unimplemented("节点未提供 HTTPS 文件传输"))?
+            .status(request.into_inner())
+            .await
+            .map(Response::new)
     }
 }
 

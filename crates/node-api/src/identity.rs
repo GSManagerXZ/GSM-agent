@@ -177,10 +177,14 @@ impl Identity {
         Sha256::digest(self.token.as_bytes()).into()
     }
 
-    pub(crate) fn tonic_identity(&self) -> Option<tonic::transport::Identity> {
+    pub(crate) fn server_config(&self) -> Result<Option<rustls::ServerConfig>, StateError> {
         self.tls
             .as_ref()
-            .map(|tls| tonic::transport::Identity::from_pem(&*tls.certificate, &*tls.private_key))
+            .map(|material| {
+                tls::server_config(&material.certificate, &material.private_key)
+                    .map(|(config, _)| config)
+            })
+            .transpose()
     }
 }
 

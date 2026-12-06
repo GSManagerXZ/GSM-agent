@@ -82,6 +82,7 @@ impl Fixture {
             action: action.into(),
             input: Object::new(),
             task_id: None,
+            task_generation: None,
         })
         .await
     }
@@ -101,6 +102,7 @@ fn hello(stream_protocol: u32) -> HostFrame {
         reload_protocol: 0,
         bridge_protocol: 0,
         task_progress_protocol: 0,
+        task_cancel_protocol: 0,
     }
 }
 

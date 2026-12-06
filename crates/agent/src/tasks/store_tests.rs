@@ -9,6 +9,7 @@ fn target(plugin: &str, digest: &str, version: &str, generation: u64, actions: &
         version: version.into(),
         generation,
         actions: actions.iter().map(|action| (*action).into()).collect(),
+        cooperative_actions: vec![],
     }
 }
 
@@ -469,4 +470,115 @@ async fn rejects_unknown_versions_and_unmarked_nonempty_databases_without_rewrit
         TaskErrorCode::Internal,
     );
     assert!(error.message.contains("打开任务数据库"));
+}
+
+#[tokio::test]
+async fn cancellation_between_claim_and_dispatch_cannot_return_to_queue() {
+    let (_dir, _, store) = fixture().await;
+    let mut worker = target("echo", "pkg", "1.0", u64::MAX, &["work", "old"]);
+    worker.cooperative_actions.push("work".into());
+    let task = store
+        .submit(worker.clone(), "work".into(), "r".into(), Object::new())
+        .await
+        .unwrap();
+    let claim = store.claim(vec![worker.clone()]).await.unwrap().unwrap();
+    let id = task.task_id;
+    let signal = claim.cancellation.unwrap();
+    assert_eq!(claim.snapshot.cancellation_requested, Some(false));
+    assert_eq!(
+        store
+            .get(id.clone(), None)
+            .await
+            .unwrap()
+            .cancellation_requested,
+        Some(false)
+    );
+    expect_code(
+        store.cancel(id.clone(), Some("other".into())).await,
+        TaskErrorCode::NotFound,
+    );
+    assert!(!signal.requested());
+    let accepted = store.cancel(id.clone(), None).await.unwrap();
+    assert_eq!(accepted.state, TaskState::Running);
+    assert_eq!(accepted.cancellation_requested, Some(true));
+    assert_eq!(store.cancel(id.clone(), None).await.unwrap(), accepted);
+    assert!(signal.requested());
+    store.release(id.clone()).await.unwrap();
+    let done = store.cancel(id, None).await.unwrap();
+    assert_eq!(done.state, TaskState::Cancelled);
+    assert_eq!(done.generation, None);
+    assert_eq!(done.cancellation_requested, None);
+    assert_eq!(
+        done.output,
+        Some(object(json!({"executionGeneration": u64::MAX.to_string()})))
+    );
+    assert!(store.claim(vec![worker]).await.unwrap().is_none());
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn confirmed_cancel_late_success_and_crash_have_distinct_outcomes() {
+    let (_dir, path, store) = fixture().await;
+    let mut worker = target("echo", "pkg", "1.0", 42, &["work", "old"]);
+    worker.cooperative_actions.push("work".into());
+    for (key, final_state) in [
+        ("confirmed", Some(TaskState::Cancelled)),
+        ("published", Some(TaskState::Succeeded)),
+        ("crash", None),
+    ] {
+        let task = store
+            .submit(worker.clone(), "work".into(), key.into(), Object::new())
+            .await
+            .unwrap();
+        let claim = store.claim(vec![worker.clone()]).await.unwrap().unwrap();
+        assert_eq!(claim.snapshot.task_id, task.task_id);
+        expect_code(
+            store
+                .finish(task.task_id.clone(), TaskState::Cancelled, None, None)
+                .await,
+            TaskErrorCode::FailedPrecondition,
+        );
+        assert_eq!(
+            store
+                .cancel(task.task_id.clone(), None)
+                .await
+                .unwrap()
+                .cancellation_requested,
+            Some(true)
+        );
+        if let Some(state) = final_state {
+            store
+                .finish(task.task_id.clone(), state, None, None)
+                .await
+                .unwrap();
+            let done = store.get(task.task_id, None).await.unwrap();
+            assert_eq!(done.state, state);
+            assert_eq!(done.cancellation_requested, None);
+            assert_eq!(
+                done.generation,
+                (state == TaskState::Succeeded).then_some(42)
+            );
+        }
+    }
+    let old = store
+        .submit(worker.clone(), "old".into(), "r".into(), Object::new())
+        .await
+        .unwrap();
+    let claim = store.claim(vec![worker.clone()]).await.unwrap().unwrap();
+    assert!(claim.cancellation.is_none());
+    expect_code(
+        store.cancel(old.task_id, None).await,
+        TaskErrorCode::FailedPrecondition,
+    );
+    store.close().await.unwrap();
+    let store = TaskStore::open(path).await.unwrap();
+    let crash = store
+        .get_by_key("echo".into(), "work".into(), "crash".into())
+        .await
+        .unwrap();
+    assert_eq!(crash.state, TaskState::OutcomeUnknown);
+    assert_eq!(crash.generation, Some(42));
+    assert_eq!(crash.cancellation_requested, None);
+    assert!(store.claim(vec![worker]).await.unwrap().is_none());
+    store.close().await.unwrap();
 }

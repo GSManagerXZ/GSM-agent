@@ -50,6 +50,7 @@ impl Backend for BackendProbe {
                     }))),
                     output_schema: None,
                     asynchronous: false,
+                    cooperative_cancel: false,
                 }],
                 streaming_methods: vec![],
             }],

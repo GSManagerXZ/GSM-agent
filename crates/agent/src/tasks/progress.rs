@@ -86,6 +86,7 @@ mod tests {
             generation: Some(7),
             output: None,
             error: None,
+            cancellation_requested: None,
         };
         let sample = |bytes_transferred| TaskProgress {
             phase: "download".into(),

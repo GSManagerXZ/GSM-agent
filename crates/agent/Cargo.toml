@@ -1,11 +1,12 @@
 [package]
 name = "gsm-agent"
-version = "0.6.0"
+version = "0.7.0"
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-stream = "0.3"
 chrono.workspace = true
 clap.workspace = true
 fs2.workspace = true

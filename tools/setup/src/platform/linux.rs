@@ -1,6 +1,8 @@
 use super::*;
 use anyhow::bail;
 
+#[path = "linux/file_manager.rs"]
+pub(crate) mod file_manager;
 #[path = "linux/runner.rs"]
 mod runner;
 #[path = "linux/runtime.rs"]
@@ -129,15 +131,19 @@ fn controlled_file(path: &Path) -> Result<bool> {
 }
 
 fn account(create: bool) -> Result<(u32, u32)> {
-    fn local() -> Result<Option<(u32, u32)>> {
+    system_account(USER, HOME, create)
+}
+
+fn system_account(user: &str, home: &str, create: bool) -> Result<(u32, u32)> {
+    let local = || -> Result<Option<(u32, u32)>> {
         for line in fs::read_to_string("/etc/passwd")?.lines() {
             let fields: Vec<_> = line.split(':').collect();
-            if fields.first() != Some(&USER) {
+            if fields.first().copied() != Some(user) {
                 continue;
             }
             ensure!(
-                fields.len() == 7 && fields[5] == HOME && fields[6] == NOLOGIN,
-                "同名系统账号 {USER} 不是安装器的专用账号；拒绝接管"
+                fields.len() == 7 && fields[5] == home && fields[6] == NOLOGIN,
+                "同名系统账号 {user} 不是安装器的专用账号；拒绝接管"
             );
             let uid = fields[2].parse::<u32>()?;
             let gid = fields[3].parse::<u32>()?;
@@ -147,19 +153,19 @@ fn account(create: bool) -> Result<(u32, u32)> {
                 groups.lines().any(|line| {
                     let parts: Vec<_> = line.split(':').collect();
                     parts.len() == 4
-                        && parts[0] == USER
+                        && parts[0] == user
                         && parts[2].parse() == Ok(gid)
                         && parts[3].is_empty()
                 }) && !groups.lines().any(|line| line
                     .split(':')
                     .nth(3)
-                    .is_some_and(|members| members.split(',').any(|name| name == USER))),
+                    .is_some_and(|members| members.split(',').any(|name| name == user))),
                 "服务账号须使用独立主组且没有额外本地组"
             );
             ensure!(
                 fs::read_to_string("/etc/shadow")?.lines().any(|line| {
                     let mut parts = line.split(':');
-                    parts.next() == Some(USER)
+                    parts.next() == Some(user)
                         && parts
                             .next()
                             .is_some_and(|password| password.starts_with(['!', '*']))
@@ -169,11 +175,11 @@ fn account(create: bool) -> Result<(u32, u32)> {
             return Ok(Some((uid, gid)));
         }
         Ok(None)
-    }
+    };
     if let Some(ids) = local()? {
         return Ok(ids);
     }
-    ensure!(create, "专用系统账号 {USER} 不存在，请修复安装");
+    ensure!(create, "专用系统账号 {user} 不存在，请修复安装");
     ensure!(
         Path::new(NOLOGIN).is_file(),
         "缺少 {NOLOGIN}，不能安全配置专用服务账号"
@@ -185,10 +191,10 @@ fn account(create: bool) -> Result<(u32, u32)> {
             "--user-group",
             "--no-create-home",
             "--home-dir",
-            HOME,
+            home,
             "--shell",
             NOLOGIN,
-            USER,
+            user,
         ],
     )?;
     local()?.context("创建后仍无法验证专用系统账号")

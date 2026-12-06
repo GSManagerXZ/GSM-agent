@@ -101,6 +101,7 @@ impl Runtime {
                         version: package.manifest.version.clone(),
                         generation: entry.number,
                         actions: vec![action.into()],
+                        cooperative_actions: vec![],
                     }
                 })
         };
@@ -135,6 +136,7 @@ impl Runtime {
                     plugin_id: id,
                     generation: entry.number,
                     actions: entry.worker.async_actions.iter().cloned().collect(),
+                    cooperative_actions: entry.worker.cooperative_actions.iter().cloned().collect(),
                 })
             })
             .collect()
@@ -164,6 +166,7 @@ impl Runtime {
             task.snapshot.action,
             task.input,
             task.snapshot.task_id,
+            task.cancellation,
         )
     }
 }

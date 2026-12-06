@@ -86,7 +86,10 @@ pub(crate) fn client_config(pin: Option<[u8; 32]>) -> Result<ClientConfig, rustl
     Ok(config)
 }
 
-pub(crate) fn validate_identity(cert: &[u8], key: &[u8]) -> Result<[u8; 32], StateError> {
+pub(crate) fn server_config(
+    cert: &[u8],
+    key: &[u8],
+) -> Result<(ServerConfig, [u8; 32]), StateError> {
     let fail = |_| StateError::InvalidIdentity;
     let certificates = rustls_pemfile::certs(&mut Cursor::new(cert))
         .collect::<Result<Vec<_>, _>>()
@@ -108,13 +111,17 @@ pub(crate) fn validate_identity(cert: &[u8], key: &[u8]) -> Result<[u8; 32], Sta
     {
         return Err(StateError::InvalidIdentity);
     }
-    ServerConfig::builder_with_provider(tls_provider())
+    let config = ServerConfig::builder_with_provider(tls_provider())
         .with_safe_default_protocol_versions()
         .map_err(|_| StateError::InvalidIdentity)?
         .with_no_client_auth()
         .with_single_cert(certificates, private_key)
         .map_err(|_| StateError::InvalidIdentity)?;
-    Ok(digest)
+    Ok((config, digest))
+}
+
+pub(crate) fn validate_identity(cert: &[u8], key: &[u8]) -> Result<[u8; 32], StateError> {
+    server_config(cert, key).map(|(_, digest)| digest)
 }
 
 #[cfg(test)]

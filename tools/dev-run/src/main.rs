@@ -74,21 +74,50 @@ fn advanced(workspace: &session::Workspace) -> Result<()> {
     println!(
         "\n开发会话\n1. 查看实际状态、构建和插件代次\n2. 仅附着实时日志\n3. 停止本工作区开发会话\n4. 启用已安装的插件\n0. 返回"
     );
+    #[cfg(target_os = "linux")]
+    println!("5. 撤销本开发节点的文件管理授权");
     match read("选择：")?.as_deref() {
+        #[cfg(target_os = "linux")]
+        Some("5") => {
+            if confirm("停用本开发节点的文件插件并撤销授权？业务文件保留。[y/N] ")?
+            {
+                workspace.revoke_file_grant()?;
+            }
+            Ok(())
+        }
         Some("1") => workspace.status(),
         Some("2") => log_view::follow(&workspace.logs()),
         Some("3") if confirm("停止本开发会话（不影响其他节点）？[y/N] ")? => {
             workspace.stop()
         }
-        Some("4") => workspace.enable_plugin(|| {
-            let Some(id) = read("输入要启用的插件 ID（回车返回）：")? else {
-                return Ok(None);
-            };
-            if id.is_empty() || !confirm("确认启用所选插件？[y/N] ")? {
-                return Ok(None);
-            }
-            Ok(Some(id))
-        }),
+        Some("4") => workspace.enable_plugin(
+            || {
+                let Some(id) = read("输入要启用的插件 ID（回车返回）：")? else {
+                    return Ok(None);
+                };
+                if id.is_empty() || !confirm("确认启用所选插件？[y/N] ")? {
+                    return Ok(None);
+                }
+                Ok(Some(id))
+            },
+            || {
+                let Some(path) = read("Linux 文件管理：请输入现有宿主绝对目录（回车返回）：")?
+                else {
+                    return Ok(None);
+                };
+                if path.is_empty() {
+                    return Ok(None);
+                }
+                let path = std::path::PathBuf::from(path);
+                ensure!(path.is_absolute(), "请输入绝对目录");
+                let path = path.canonicalize()?;
+                println!(
+                    "仅文件管理可操作此目录树，包括其私有文件：{}",
+                    path.display()
+                );
+                Ok(confirm("确认授予此开发节点该目录？[y/N] ")?.then_some(path))
+            },
+        ),
         Some("3" | "0" | "") | None => Ok(()),
         _ => bail!("请输入菜单中的编号"),
     }

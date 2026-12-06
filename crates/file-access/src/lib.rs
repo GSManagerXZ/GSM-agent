@@ -1,0 +1,217 @@
+use serde::{Deserialize, Serialize};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as platform;
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use linux::executor_main;
+
+pub const CHUNK_SIZE: usize = 64 * 1024;
+pub const MAX_PAGE_SIZE: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EntryKind {
+    File,
+    Directory,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub name: String,
+    pub kind: EntryKind,
+    pub size: u64,
+    pub modified_ms: Option<i64>,
+    pub revision: String,
+    pub identity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WriteMode {
+    CreateNew,
+    Replace,
+    IfRevision(String),
+}
+
+#[derive(Clone)]
+pub struct Access(platform::Client);
+
+impl Access {
+    pub fn from_env() -> io::Result<Self> {
+        platform::Client::from_env().map(Self)
+    }
+    pub fn for_node(node_id: &str) -> io::Result<Self> {
+        platform::Client::for_node(node_id).map(Self)
+    }
+    pub fn recursive(&self) -> Self {
+        Self(self.0.recursive())
+    }
+    pub fn generation(&self) -> io::Result<String> {
+        self.0.generation()
+    }
+    pub fn stat(&self, path: &str, generation: &str) -> io::Result<Entry> {
+        self.0.stat(path, generation)
+    }
+    pub fn list(
+        &self,
+        path: &str,
+        generation: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<Vec<Entry>> {
+        if !(1..=MAX_PAGE_SIZE).contains(&limit) {
+            return Err(invalid("invalid page size"));
+        }
+        self.0.list(path, generation, after, limit)
+    }
+    pub fn open_read(&self, path: &str, generation: &str) -> io::Result<ReadHandle> {
+        self.0.open_read(path, generation).map(ReadHandle)
+    }
+    pub fn begin_write(
+        &self,
+        path: &str,
+        generation: &str,
+        mode: WriteMode,
+    ) -> io::Result<WriteHandle> {
+        self.0
+            .begin_write(path, generation, mode)
+            .map(|inner| WriteHandle(Some(inner)))
+    }
+    pub fn mkdir(&self, path: &str, generation: &str) -> io::Result<()> {
+        self.0.mkdir(path, generation)
+    }
+    pub fn rename(&self, from: &str, to: &str, generation: &str) -> io::Result<()> {
+        self.0.rename(from, to, generation)
+    }
+    pub fn delete(&self, path: &str, generation: &str, directory: bool) -> io::Result<()> {
+        self.0.delete(path, generation, directory, None)
+    }
+    /// 标识复核仅用于检测可见变化，不是与外部进程原子比较并删除。
+    pub fn delete_if(
+        &self,
+        path: &str,
+        generation: &str,
+        directory: bool,
+        expected_identity: &str,
+    ) -> io::Result<()> {
+        self.0
+            .delete(path, generation, directory, Some(expected_identity))
+    }
+    pub fn begin_directory(&self, path: &str, generation: &str) -> io::Result<DirectoryStage> {
+        self.0
+            .begin_directory(path, generation)
+            .map(|inner| DirectoryStage(Some(inner)))
+    }
+}
+
+pub struct ReadHandle(platform::Reader);
+impl ReadHandle {
+    pub fn metadata(&self) -> &Entry {
+        self.0.metadata()
+    }
+}
+impl Read for ReadHandle {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+impl Seek for ReadHandle {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
+/// Drop 不是确认取消；需要确定结果时显式调用 abort。
+pub struct WriteHandle(Option<platform::Writer>);
+impl WriteHandle {
+    pub fn commit(mut self) -> io::Result<Entry> {
+        self.0.take().unwrap().commit()
+    }
+    pub fn abort(mut self) -> io::Result<()> {
+        self.0.take().unwrap().abort()
+    }
+}
+impl Write for WriteHandle {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.as_mut().unwrap().write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.as_mut().unwrap().flush()
+    }
+}
+
+pub struct DirectoryStage(Option<platform::Directory>);
+impl DirectoryStage {
+    pub fn mkdir(&self, relative: &str) -> io::Result<()> {
+        self.0.as_ref().unwrap().mkdir(relative)
+    }
+    pub fn begin_write(&self, relative: &str) -> io::Result<WriteHandle> {
+        self.0
+            .as_ref()
+            .unwrap()
+            .begin_write(relative)
+            .map(|inner| WriteHandle(Some(inner)))
+    }
+    pub fn publish_child(&mut self, relative_top: &str) -> io::Result<()> {
+        self.0.as_mut().unwrap().publish_child(relative_top)
+    }
+    pub fn commit(mut self) -> io::Result<()> {
+        self.0.take().unwrap().commit()
+    }
+    pub fn abort(mut self) -> io::Result<()> {
+        self.0.take().unwrap().abort()
+    }
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+fn denied(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+fn changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "file identity or revision changed",
+    )
+}
+fn unsupported(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, message)
+}
+fn relative_components(path: &str) -> io::Result<Vec<&str>> {
+    if path.is_empty() || path.len() > 4096 || path.as_bytes().contains(&0) {
+        return Err(invalid("invalid relative path"));
+    }
+    let parts: Vec<_> = path.split('/').collect();
+    if parts
+        .iter()
+        .any(|v| v.is_empty() || *v == "." || *v == "..")
+    {
+        return Err(invalid("invalid relative path component"));
+    }
+    Ok(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn relative_paths_preserve_names_and_reject_escapes() {
+        assert_eq!(
+            super::relative_components("中文 文件/Regular").unwrap(),
+            ["中文 文件", "Regular"]
+        );
+        for path in ["", "/a", "a//b", "a/../b", "a/./b", "a/", "a\0b"] {
+            assert!(super::relative_components(path).is_err(), "{path:?}");
+        }
+    }
+}

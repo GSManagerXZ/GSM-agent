@@ -1,0 +1,393 @@
+use super::wire::*;
+#[cfg(test)]
+mod tests;
+use crate::{Entry, WriteMode, changed, denied, invalid};
+use serde::{Deserialize, de::DeserializeOwned};
+use std::{
+    ffi::OsStr,
+    fs::OpenOptions,
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+            net::UnixStream,
+        },
+    },
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone)]
+pub(in crate::linux) struct Connection {
+    stream: Arc<Mutex<Option<UnixStream>>>,
+    generation: String,
+}
+impl Connection {
+    fn call<T: DeserializeOwned>(&self, req: Request, mutation: bool) -> io::Result<T> {
+        self.exchange(
+            &Call::Scoped(Scoped {
+                generation: self.generation.clone(),
+                request: req,
+            }),
+            mutation,
+        )
+    }
+    fn exchange<T: DeserializeOwned>(&self, call: &Call, mutation: bool) -> io::Result<T> {
+        let mut state = self
+            .stream
+            .lock()
+            .map_err(|_| io::Error::other("IPC lock poisoned"))?;
+        let stream = state.as_mut().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "file executor connection no longer usable",
+            )
+        })?;
+        match request(stream, call) {
+            Ok(reply) => reply.map_err(io::Error::from),
+            Err(error) => {
+                *state = None;
+                Err(if mutation {
+                    io::Error::new(io::ErrorKind::ConnectionAborted, error)
+                } else {
+                    error
+                })
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Client {
+    id: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Registration {
+    socket: String,
+    executor_uid: u32,
+    generation: String,
+}
+impl Client {
+    pub(crate) fn from_env() -> io::Result<Self> {
+        Self::for_node(
+            &std::env::var("GSM_FILE_NODE_ID")
+                .map_err(|_| invalid("GSM_FILE_NODE_ID is not set"))?,
+        )
+    }
+    pub(crate) fn for_node(node_id: &str) -> io::Result<Self> {
+        let id = uuid::Uuid::parse_str(node_id)
+            .map_err(|_| invalid("invalid node UUID"))?
+            .simple()
+            .to_string();
+        Ok(Self { id })
+    }
+    pub(crate) fn recursive(&self) -> Self {
+        self.clone()
+    }
+    fn connect(&self, expected: Option<&str>) -> io::Result<Connection> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(format!("/etc/gsm/file-manager/{}.json", self.id))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err(denied("untrusted file executor registration"));
+        }
+        let mut data = Vec::new();
+        (&mut file).take(8193).read_to_end(&mut data)?;
+        if data.len() > 8192 {
+            return Err(invalid("registration too large"));
+        }
+        let reg: Registration = serde_json::from_slice(&data).map_err(io::Error::other)?;
+        if reg.executor_uid != 0
+            || reg.socket != format!("/run/gsm-file-manager/{}.sock", self.id)
+            || uuid::Uuid::parse_str(&reg.generation).is_err()
+        {
+            return Err(denied("invalid file executor registration"));
+        }
+        if expected.is_some_and(|expected| expected != reg.generation) {
+            return Err(changed());
+        }
+        let stream = connect_local(&reg.socket)?;
+        options(&stream)?;
+        if peer_uid(&stream)? != reg.executor_uid {
+            return Err(denied("unexpected file executor UID"));
+        }
+        Ok(Connection {
+            stream: Arc::new(Mutex::new(Some(stream))),
+            generation: reg.generation,
+        })
+    }
+    pub(crate) fn generation(&self) -> io::Result<String> {
+        let conn = self.connect(None)?;
+        let result: String = conn.exchange(&Call::Probe(Request::Generation {}), false)?;
+        if result != conn.generation {
+            return Err(changed());
+        }
+        Ok(result)
+    }
+    fn perform<T: DeserializeOwned>(
+        &self,
+        generation: &str,
+        req: Request,
+        mutation: bool,
+    ) -> io::Result<T> {
+        self.connect(Some(generation))?.call(req, mutation)
+    }
+    pub(crate) fn stat(&self, path: &str, generation: &str) -> io::Result<Entry> {
+        self.perform(generation, Request::Stat { path: path.into() }, false)
+    }
+    pub(crate) fn list(
+        &self,
+        path: &str,
+        generation: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<Vec<Entry>> {
+        self.perform(
+            generation,
+            Request::List {
+                path: path.into(),
+                after: after.map(str::to_string),
+                limit,
+            },
+            false,
+        )
+    }
+    pub(crate) fn open_read(&self, path: &str, generation: &str) -> io::Result<Reader> {
+        let conn = self.connect(Some(generation))?;
+        let metadata = conn.call(Request::OpenRead { path: path.into() }, false)?;
+        Ok(Reader {
+            conn,
+            metadata,
+            pos: 0,
+        })
+    }
+    pub(crate) fn begin_write(
+        &self,
+        path: &str,
+        generation: &str,
+        mode: WriteMode,
+    ) -> io::Result<Writer> {
+        let conn = self.connect(Some(generation))?;
+        conn.call::<()>(
+            Request::BeginWrite {
+                path: path.into(),
+                mode,
+            },
+            false,
+        )?;
+        Ok(Writer { conn, done: false })
+    }
+    pub(crate) fn mkdir(&self, path: &str, generation: &str) -> io::Result<()> {
+        self.perform(generation, Request::Mkdir { path: path.into() }, true)
+    }
+    pub(crate) fn rename(&self, from: &str, to: &str, generation: &str) -> io::Result<()> {
+        self.perform(
+            generation,
+            Request::Rename {
+                from: from.into(),
+                to: to.into(),
+            },
+            true,
+        )
+    }
+    pub(crate) fn delete(
+        &self,
+        path: &str,
+        generation: &str,
+        directory: bool,
+        expected: Option<&str>,
+    ) -> io::Result<()> {
+        self.perform(
+            generation,
+            Request::Delete {
+                path: path.into(),
+                directory,
+                expected: expected.map(str::to_string),
+            },
+            true,
+        )
+    }
+    pub(crate) fn begin_directory(&self, path: &str, generation: &str) -> io::Result<Directory> {
+        let conn = self.connect(Some(generation))?;
+        conn.call::<()>(Request::BeginDirectory { path: path.into() }, false)?;
+        Ok(Directory { conn })
+    }
+}
+fn connect_local(path: &str) -> io::Result<UnixStream> {
+    let bytes = OsStr::new(path).as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(invalid("socket path is too long"));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (out, byte) in addr.sun_path.iter_mut().zip(bytes) {
+        *out = *byte as libc::c_char;
+    }
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+    if unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            len,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+pub(crate) struct Reader {
+    conn: Connection,
+    metadata: Entry,
+    pos: u64,
+}
+impl Reader {
+    pub(crate) fn metadata(&self) -> &Entry {
+        &self.metadata
+    }
+}
+impl Read for Reader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let size = chunk(buf.len());
+        let bytes: Vec<u8> = self.conn.call(
+            Request::Read {
+                offset: self.pos,
+                size,
+            },
+            false,
+        )?;
+        if bytes.len() > size {
+            *self
+                .conn
+                .stream
+                .lock()
+                .map_err(|_| io::Error::other("IPC lock poisoned"))? = None;
+            return Err(invalid("invalid IPC read size"));
+        }
+        buf[..bytes.len()].copy_from_slice(&bytes);
+        self.pos = self
+            .pos
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| invalid("read offset overflow"))?;
+        Ok(bytes.len())
+    }
+}
+impl Seek for Reader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.pos = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(n) => self.pos.checked_add_signed(n),
+            SeekFrom::End(n) => self.metadata.size.checked_add_signed(n),
+        }
+        .ok_or_else(|| invalid("invalid seek offset"))?;
+        Ok(self.pos)
+    }
+}
+
+pub(crate) struct Writer {
+    conn: Connection,
+    done: bool,
+}
+impl Writer {
+    pub(crate) fn commit(mut self) -> io::Result<Entry> {
+        self.done = true;
+        self.conn.call(Request::Commit, true)
+    }
+    pub(crate) fn abort(mut self) -> io::Result<()> {
+        self.done = true;
+        self.conn.call(Request::Abort, false)
+    }
+}
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if !self.done && Arc::strong_count(&self.conn.stream) > 1 {
+            let _ = self.conn.call::<()>(Request::Abort, false);
+        }
+    }
+}
+impl Write for Writer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = chunk(buf.len());
+        if n == 0 {
+            return Ok(0);
+        }
+        self.conn.call::<()>(
+            Request::Write {
+                data: buf[..n].to_vec(),
+            },
+            false,
+        )?;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) struct Directory {
+    conn: Connection,
+}
+impl Directory {
+    pub(crate) fn mkdir(&self, relative: &str) -> io::Result<()> {
+        self.conn.call(
+            Request::StageMkdir {
+                path: relative.into(),
+            },
+            false,
+        )
+    }
+    pub(crate) fn begin_write(&self, relative: &str) -> io::Result<Writer> {
+        self.conn.call::<()>(
+            Request::StageBeginWrite {
+                path: relative.into(),
+            },
+            false,
+        )?;
+        Ok(Writer {
+            conn: self.conn.clone(),
+            done: false,
+        })
+    }
+    pub(crate) fn publish_child(&mut self, relative: &str) -> io::Result<()> {
+        self.conn.call(
+            Request::StagePublishChild {
+                path: relative.into(),
+            },
+            true,
+        )
+    }
+    pub(crate) fn commit(self) -> io::Result<()> {
+        if Arc::strong_count(&self.conn.stream) != 1 {
+            return Err(invalid("active staged writer"));
+        }
+        self.conn.call(Request::Commit, true)
+    }
+    pub(crate) fn abort(self) -> io::Result<()> {
+        if Arc::strong_count(&self.conn.stream) != 1 {
+            return Err(invalid("active staged writer"));
+        }
+        self.conn.call(Request::Abort, false)
+    }
+}

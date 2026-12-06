@@ -292,7 +292,7 @@ fn stream_fault(error: Fault) -> StreamError {
         CallCode::InvalidArgument => StreamCode::InvalidArgument,
         CallCode::NotFound => StreamCode::NotFound,
         CallCode::ResourceExhausted => StreamCode::ResourceExhausted,
-        CallCode::Internal => StreamCode::Internal,
+        CallCode::Internal | CallCode::Cancelled => StreamCode::Internal,
         CallCode::Unavailable | CallCode::OutcomeUnknown => StreamCode::Unavailable,
     };
     StreamError {

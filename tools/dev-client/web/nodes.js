@@ -166,7 +166,10 @@ export function startNodes({ api, explain, createWorkbench }) {
   get('add-node').addEventListener('toggle', (event) => {
     if (!event.target.open) tokenInput.value = '';
   });
-  window.addEventListener('pagehide', () => { tokenInput.value = ''; });
+  window.addEventListener('pagehide', () => {
+    tokenInput.value = '';
+    workbenches.get(selected)?.deactivate();
+  });
   get('file-import').addEventListener('toggle', (event) => {
     if (event.target.open) {
       tokenInput.value = '';

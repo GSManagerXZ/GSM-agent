@@ -57,6 +57,8 @@ pub struct PluginStatus {
     #[serde(default)]
     pub async_actions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cooperative_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub streaming_methods: Vec<StreamMethod>,
     pub manifest: Manifest,
     pub enabled: bool,
@@ -284,6 +286,30 @@ impl Runtime {
         } else {
             Err(StreamRouteError::Unsupported)
         }
+    }
+
+    pub fn has_unique_stream_provider(&self, method: StreamMethod) -> bool {
+        self.visible
+            .read()
+            .unwrap()
+            .unique_stream_provider(method)
+            .is_some()
+    }
+
+    pub fn open_unique_stream(
+        &self,
+        method: StreamMethod,
+        payload: Vec<u8>,
+    ) -> Result<stream::PendingOpen, StreamRouteError> {
+        // 选路、核对就绪和入队受同一把读锁保护，换代后不再发送给旧 Worker。
+        let shown = self.visible.read().unwrap();
+        let active = shown
+            .unique_stream_provider(method)
+            .ok_or(StreamRouteError::Unsupported)?;
+        active
+            .worker
+            .open_stream(method, payload)
+            .map_err(StreamRouteError::Worker)
     }
 
     pub async fn invoke(
@@ -646,6 +672,14 @@ impl Runtime {
 }
 
 impl Visible {
+    fn unique_stream_provider(&self, method: StreamMethod) -> Option<&Generation> {
+        let mut providers = self.current.iter().filter(|(id, entry)| {
+            entry.worker.streaming_methods.contains(&method) && self.is_ready(id)
+        });
+        let first = providers.next()?.1;
+        providers.next().is_none().then_some(first.as_ref())
+    }
+
     fn check_current_generation(&self, id: &str, number: u64) -> Result<()> {
         ensure!(
             self.current
@@ -784,6 +818,9 @@ impl Visible {
                             .unwrap_or_default(),
                         async_actions: ready
                             .map(|entry| entry.worker.async_actions.iter().cloned().collect())
+                            .unwrap_or_default(),
+                        cooperative_actions: ready
+                            .map(|entry| entry.worker.cooperative_actions.iter().cloned().collect())
                             .unwrap_or_default(),
                         streaming_methods: ready
                             .map(|entry| entry.worker.streaming_methods.as_ref().clone())

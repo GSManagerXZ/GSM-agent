@@ -1,10 +1,13 @@
-use crate::model::{CHUNK_BYTES, decode, encode, head, kind, params, progress};
+mod download;
+
+pub use download::{DownloadEvent, DownloadStream};
+
+use crate::model::{CHUNK_BYTES, decode, encode, kind, params, progress};
 use crate::{
     DownloadOptions, NetworkClient, NetworkError, ResponseHead, TransferResult, UploadOptions,
 };
 use gsm_plugin_sdk::{BridgeMessage, BridgeReceiver, BridgeSender, TaskProgress};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 #[cfg(not(windows))]
 use std::io;
 use std::path::Path;
@@ -23,21 +26,13 @@ impl NetworkClient {
         options: DownloadOptions,
         mut on_progress: impl FnMut(&TaskProgress) + Send,
     ) -> Result<TransferResult, NetworkError> {
-        self.require_task()?;
-        let has_range = options
-            .request
-            .headers
-            .iter()
-            .any(|field| field.name.eq_ignore_ascii_case("range"));
-        let mut fields = params(options.request)?;
-        if let Some(limit) = options.max_bytes_per_second {
-            fields.insert("maxBytesPerSecond".into(), json!(limit));
-        }
-        let mut stream = self.open("download", fields).await?;
-        let response = require_success(head(stream.recv().await?)?)?;
-        if response.status == 206 && !has_range {
-            return Err(NetworkError::Protocol("没有请求范围，但远端只返回部分文件"));
-        }
+        let mut stream = self
+            .open_download(
+                options.request,
+                options.sha256,
+                options.max_bytes_per_second,
+            )
+            .await?;
         let staged = stage(&options.destination)?;
         let mut target = File::from_std(
             staged
@@ -45,60 +40,19 @@ impl NetworkClient {
                 .try_clone()
                 .map_err(|e| NetworkError::io("打开下载暂存文件", e))?,
         );
-        let mut digest = Sha256::new();
-        let mut count = 0u64;
-        let mut eof = false;
-        let mut done = None;
-        while let Some(message) = stream.recv().await? {
-            match message {
-                BridgeMessage::Data(data) if !eof && done.is_none() => {
-                    count = count
-                        .checked_add(data.len() as u64)
-                        .ok_or(NetworkError::Limit)?;
-                    if response.content_length.is_some_and(|length| count > length) {
-                        return Err(NetworkError::Integrity("超过响应声明的长度"));
-                    }
-                    target
-                        .write_all(&data)
-                        .await
-                        .map_err(|e| NetworkError::io("写入下载暂存文件", e))?;
-                    digest.update(&data);
-                }
-                BridgeMessage::Event(event)
-                    if !eof && kind(&event) == Some("progress") && done.is_none() =>
-                {
-                    let mut update = progress(event)?;
-                    ensure_progress(&update, "downloading")?;
-                    // 文件下载的已写入量以实际本地消费为准。
-                    update.bytes_transferred = count;
-                    update.total_bytes = response.content_length;
+        while let Some(event) = stream.next().await? {
+            match event {
+                DownloadEvent::Data(data) => target
+                    .write_all(&data)
+                    .await
+                    .map_err(|e| NetworkError::io("写入下载暂存文件", e))?,
+                DownloadEvent::Progress(update) => {
                     self.forward_progress(&update, &mut on_progress).await;
                 }
-                BridgeMessage::Event(event)
-                    if !eof && kind(&event) == Some("transferComplete") && done.is_none() =>
-                {
-                    let update = progress(event)?;
-                    ensure_progress(&update, "downloading")?;
-                    done = Some(update);
-                }
-                BridgeMessage::Event(event) if !eof && kind(&event) == Some("trailers") => {}
-                BridgeMessage::Eof if !eof => eof = true,
-                _ => return Err(NetworkError::Protocol("下载帧顺序无效")),
             }
         }
-        let complete = done
-            .filter(|update| eof && update.bytes_transferred == count)
-            .ok_or(NetworkError::Integrity("缺少完整下载回执"))?;
-        if response
-            .content_length
-            .is_some_and(|length| count != length)
-        {
-            return Err(NetworkError::Integrity("没有收到完整响应正文"));
-        }
-        let received: [u8; 32] = digest.finalize().into();
-        if options.sha256.is_some_and(|expected| received != expected) {
-            return Err(NetworkError::Integrity("SHA-256 不匹配"));
-        }
+        let complete = stream.final_progress();
+        let receipt = stream.finish()?;
         target
             .flush()
             .await
@@ -109,14 +63,10 @@ impl NetworkClient {
             .map_err(|e| NetworkError::io("同步下载暂存文件", e))?;
         drop(target);
         publish(staged, &options.destination, options.overwrite)?;
-        let mut update = complete;
-        update.total_bytes = response.content_length;
-        self.forward_progress(&update, &mut on_progress).await;
-        Ok(TransferResult {
-            response,
-            bytes_transferred: count,
-            sha256: Some(hex::encode(received)),
-        })
+        if let Some(update) = complete {
+            self.forward_progress(&update, &mut on_progress).await;
+        }
+        Ok(receipt)
     }
 
     pub async fn upload(

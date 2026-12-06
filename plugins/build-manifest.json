@@ -89,6 +89,21 @@
         {"os": "windows", "arch": "x86_64"},
         {"os": "linux", "arch": "x86_64"}
       ]
+    },
+    {
+      "id": "file.manager",
+      "package": "gsm-plugin-file-manager",
+      "binary": "gsm-plugin-file-manager",
+      "version": "0.1.0",
+      "name": "节点文件管理",
+      "description": "管理节点文件；Linux 仅访问由安装入口授权的目录。",
+      "defaultSelected": false,
+      "defaultEnabled": false,
+      "agentVersionRequirement": ">=0.7.0",
+      "supportedTargets": [
+        {"os": "windows", "arch": "x86_64"},
+        {"os": "linux", "arch": "x86_64"}
+      ]
     }
   ]
 }

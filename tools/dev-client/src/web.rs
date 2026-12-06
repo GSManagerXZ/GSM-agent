@@ -24,6 +24,10 @@ const NODES_JS: &str = include_str!("../web/nodes.js");
 const SCHEMA: &str = include_str!("../web/schema.js");
 const PLUGIN_MANAGEMENT_JS: &str = include_str!("../web/plugin-management.js");
 const INSTANCES_JS: &str = include_str!("../web/instances.js");
+const FILES_JS: &str = include_str!("../web/files.js");
+const FILE_PROTOCOL_JS: &str = include_str!("../web/file-protocol.mjs");
+const FILES_CSS: &str = include_str!("../web/files.css");
+const DOWNLOAD_WORKER: &str = include_str!("../web/download-worker.js");
 const TERMINAL_JS: &str = include_str!("../web/terminal.js");
 const TERMINAL_CSS: &str = include_str!("../web/terminal.css");
 const XTERM_JS: &str = include_str!("../web/vendor/xterm/lib/xterm.js");
@@ -99,6 +103,26 @@ pub fn router(nodes: Nodes, host: String) -> Router {
             "/vendor/addon-fit.js",
             get(|| async { ([(header::CONTENT_TYPE, JAVASCRIPT)], FIT_JS) }),
         )
+        .route(
+            "/files.js",
+            get(|| async { ([(header::CONTENT_TYPE, JAVASCRIPT)], FILES_JS) }),
+        )
+        .route(
+            "/file-protocol.mjs",
+            get(|| async { ([(header::CONTENT_TYPE, JAVASCRIPT)], FILE_PROTOCOL_JS) }),
+        )
+        .route(
+            "/files.css",
+            get(|| async { ([(header::CONTENT_TYPE, STYLESHEET)], FILES_CSS) }),
+        )
+        .route(
+            "/download-worker.js",
+            get(|| async { ([(header::CONTENT_TYPE, JAVASCRIPT)], DOWNLOAD_WORKER) }),
+        )
+        .route(
+            "/direct-download/{ticket}",
+            get(|| async { StatusCode::NO_CONTENT }),
+        )
         .route("/api/nodes/{node}/terminal", get(crate::terminal::upgrade))
         .route("/health", get(|| async { "gsm-dev-client\n" }))
         .route("/api/view", post(view))
@@ -169,7 +193,7 @@ async fn local_only(State(expected): State<SameOrigin>, request: Request, next: 
         (
             "content-security-policy",
             // xterm 的 DOM 渲染器动态生成调色板和字符尺寸的 style 元素。
-            "default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; connect-src 'self' https:; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         ),
         ("x-content-type-options", "nosniff"),
         ("cross-origin-resource-policy", "same-origin"),
@@ -342,6 +366,7 @@ async fn refresh_target(
 async fn send(
     State(registry): State<Nodes>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Result<Json<Frame>, JsonRejection>,
 ) -> Json<Reply> {
     let Ok(Json(frame)) = body else {
@@ -352,7 +377,23 @@ async fn send(
     };
     match registry.session(id).await {
         // 查找完成即固定 Session；另一个标签页的选择或移除不改变这个目标。
-        Some(session) => Json(session.send(frame).await),
+        Some(session) => {
+            let hide_ticket = frame.method == crate::rpc::CREATE_TRANSFER
+                && !headers
+                    .get("x-gsm-direct-transfer")
+                    .is_some_and(|value| value == "1");
+            let mut reply = session.send(frame).await;
+            if hide_ticket {
+                if let Some(response) = reply
+                    .response
+                    .as_mut()
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    response.remove("httpsUrl");
+                }
+            }
+            Json(reply)
+        }
         None => Json(missing_node()),
     }
 }

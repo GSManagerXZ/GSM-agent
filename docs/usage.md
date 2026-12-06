@@ -1,8 +1,8 @@
 # GSM-agent 使用文档
 
-从这里安装节点、管理插件、连接调试客户端、使用实例和原生终端。Windows 与 Linux 使用相同的菜单编号。**R3b 进程实例的[实际验证范围](#process-verification)与旧版原生终端分开记录。** R4 节点浏览器直传和文件管理尚未实施或验收；[长期约束](constraints/file-management.md)独立保留，不由出站联网 SDK 替代。
+从这里安装节点、管理插件、连接调试客户端、使用实例、终端和文件管理。Windows 与 Linux 使用相同的菜单编号。各功能的可用范围以相应版本和实际验证为准，R4a 出站联网的验收不替代 R4b 文件管理或浏览器直传验收。
 
-[首次安装](#install) · [更新、启停和卸载](#update) · [插件管理](#manage-plugins) · [连接调试节点](#client) · [进程实例](#instances) · [原生终端](#terminal) · [异步任务](#async-tasks) · [出站联网与传输 SDK](#network-egress) · [底层 CLI](#manual-cli) · [开发菜单](#development-menu) · [验证范围](#verification)
+[首次安装](#install) · [更新、启停和卸载](#update) · [插件管理](#manage-plugins) · [连接调试节点](#client) · [进程实例](#instances) · [原生终端](#terminal) · [异步任务](#async-tasks) · [文件管理](#file-manager) · [出站联网与传输 SDK](#network-egress) · [底层 CLI](#manual-cli) · [开发菜单](#development-menu) · [验证范围](#verification)
 
 <a id="install"></a>
 
@@ -121,11 +121,54 @@
    ```
 
 2. 能力表的 `asynchronous` 为 `true` 时，返回 `task.taskId`（兼容输出 `output.taskId`）表示**已持久入队，不是业务成功**。在同一节点用 `TaskService/GetTask` 发送 `{"taskId":"…"}` 查询。提交回执丢失时按 `{"submissionKey":{"pluginId":"demo.echo","action":"echo.delayed","requestId":"demo-01"}}` 查；同键同输入返回原任务，不同输入报 `ALREADY_EXISTS`。普通同步 `Invoke` 没有此去重保证。
-3. `QUEUED` 可用 `TaskService/CancelTask` 取消；`RUNNING` 已领取，拒绝取消。`SUCCEEDED` / `FAILED` 是确定结果；`CANCELLED` 不派发；`OUTCOME_UNKNOWN` 表示无法确定业务结果，先核对实际情况，不自动重做。断开客户端不会取消已受理任务。
+3. `QUEUED` 可用 `TaskService/CancelTask` 取消。Agent 0.7.0 起，只有声明 `cooperativeCancel` 的动作可请求取消 `RUNNING` 任务；`cancellationRequested=true` 表示正在等执行方确认，不是终态。其他动作领取后仍拒绝取消。`SUCCEEDED` / `FAILED` 是确定结果，`CANCELLED` 表示未派发或执行方确认未提交并已清理，`OUTCOME_UNKNOWN` 时先核对实际情况，不自动重做。断开客户端不会取消已受理任务。
 
 **插件作者：** `gsm_plugin_sdk::serve_with_tasks(plugin_id, version, actions, async_actions, handler, hooks)` 中 `async_actions` 是声明动作的子集。处理器为 `Fn(Call, TaskContext) -> Future<Output = Result<Object, CallError>>`；异步派发时上下文有 `task_id`。通过 `context.tasks.submit(action, request_id, input)`、`get(task_id)`、`cancel(task_id)` 的异步结果操作本插件任务，`echo.submit` 是示例。不要在执行槽里等同插件排队的子任务。需要该协议的插件声明 `agentVersionRequirement` 至少为 `>=0.3.0`；旧同步 SDK 入口不变。不得给任务输入放凭据、大文件，或从 Worker 操作任务数据库。
 
 **节点维护：** 宿主独占节点状态目录内的任务 SQLite。0.3.0 未完成任务上限为 1,024，单份输入/输出上限 256 KiB，同插件同时至多一个任务，全节点至多八个。排队任务等待受理时相同的包摘要；不能自动转交新包，管理员可取消。节点重启后未获确定回执的运行记录为结果未知。目前不自动删除历史/幂等记录，需关注磁盘空间；先停节点再备份。降级前处理或记录未完任务并保留数据库，不要删除数据库触发重跑。
+
+<a id="file-manager"></a>
+
+## 文件管理（R4b）
+
+1. 使用 Agent `0.7.0` / API `1.6` 的同平台离线包，在 **4 安装 / 更新组件** 明确选装 `file.manager` `0.1.0`。Windows 从 **5 → 4** 启用，文件权限与节点当前运行账户一致，可使用安装目录外的绝对路径、其他盘符和正常 UNC。Linux 首装按提示确认一个已存在的宿主目录；已有节点从 **9 更新运行环境 → 文件管理授权** 管理授予、换根和撤销。授权只给文件插件使用，不降低业务文件权限，也不授予 Agent、联网插件或其他 Worker 额外宿主权限。详情见[长期约束](constraints/file-management.md#permissions)。
+2. 用调试客户端连接目标节点，刷新能力后进入 **节点 → 文件管理**。Windows 输入实际绝对路径；Linux 路径相对于授权根，例如授权宿主 `/srv/data` 后，客户端 `/` 对应该目录，`/saves/game.zip` 对应授权根内的文件。输入路径打开目录、翻页；在行操作查看属性、编辑 UTF-8 文本、复制、移动、改名或删除。文本保存检查读取时的版本；发现已变更时重读并合并。最后一次核对与原子替换之间仍可能有不受 Agent 协调的宿主写入，文件系统未提供原子的版本条件替换。目录复制、递归删除和归档返回任务 ID；按终态核对结果。同卷移动不转成跨卷复制再删除。递归不沿路径中的链接、重解析点或 Linux 子挂载；不可变、只读、文件系统权限不足按实际错误处理。
+3. 可创建 ZIP（默认）、7z、TAR、TAR.GZ；另可解压 TAR.XZ、TAR.BZ2、单文件 GZ 和普通单卷无密码 RAR。RAR4 固实归档及部分旧变体不受支持；不恢复档案所有者或特权位，不允许路径越界和覆盖冲突。新目录整体验证后发布；已有目录中若部分条目已提交后发生失败，请按回执核对已落地范围，不直接重做。
+4. **上传 / 下载**从浏览器直接连接节点的 HTTPS 地址，同管理端口，不经调试客户端传文件。需要浏览器信任实际证书、能访问公布地址；gRPC 指纹验证不能替代浏览器信任。安装器 **7 → 2 网络** 可配置受信证书与私钥的绝对路径；Linux 专用 Agent 账户须可读取，别给其他账户或浏览器分享私钥。明文 h2c 不签发票据。上传默认不覆盖，提交后才成功；下载完成表示节点发送完毕，不代表浏览器已写盘。
+5. 下载可为单次填写 KiB/s 或 MiB/s 上限。高级模式用 `FileTransferService/CreateTransfer`，`direction` 为 `TRANSFER_DIRECTION_DOWNLOAD`，可选 `maxBytesPerSecond` 为十进制整数字符串，例如 `"1048576"` 是 1 MiB/s；省略或 `"0"` 不限速。上传不能提供此字段。每次单独领取短期票据，不重复使用；速率不会影响其他传输或管理请求。连接断开后先查询 `GetTransferStatus`；Worker 或授权换代后旧票据可能已不可查，`NOT_FOUND` 不等于写入从未发生。无法确定上传是否已提交时先核对原目标，不直接重放。
+6. **离线下载**另需明确安装并启用 `network.egress`。填写 HTTP(S) 直链和节点侧目标路径，默认不覆盖，可选 SHA-256。离开网页不会取消。按原任务 ID 查询和取消；若提交回执丢失，按 `file.manager`、`file.offline.download`、原 `requestId` 查回。高级入口是 `PluginService/Invoke` 的 `file.offline.submit`，`input` 字段为 `url`、`path`、可选 `overwrite`、`sha256`。不要将含签名的源 URL 写入日志或共享截图。状态显示取消已请求并不表示已取消；发布已不可撤回时按实情结束，不反删目标。联网提供方不就绪不影响浏览、编辑、归档和浏览器直传。
+
+**维护离线任务。** 已绑定任务时，文件插件会在执行收尾或后续提交的有限扫描中，按原任务终态清除输入记录里的完整 URL。若提交回执无法确认、输入记录未能绑定任务，当前不会自动删除它；先按原提交键对账，不直接重发、手删输入记录或修改任务库。状态目录的备份仍按含凭据数据保护。
+
+**更新与回退。** 开发菜单 **2 → 2 指定插件**可以明确补装；再从 **3 → 4 启用已安装的插件**确认，Linux 需同样授权。已有开发节点保留原插件选择。停写并核对原任务结果后再切换授权或升级；旧代次的票据和排队任务不得在新根执行。回退旧 Agent 前收尾任务、禁用文件插件，Linux 用新版安装入口先撤销专用授权；若目标版本预检仍拒绝不兼容清单，从同一菜单卸载该插件后再重试，不手工覆盖可执行文件。卸载保留业务文件，不手工删除任务库。
+
+### R4b 双平台验收（2026-12-06）
+
+| 平台 | 同目录离线包 | 安装入口 |
+| --- | --- | --- |
+| Windows x86_64 | [gsm-agent-windows-x86_64.zip](../.gsm-dev/releases/r1-q7d3pN/gsm-agent-windows-x86_64.zip) | [gsm-setup.exe](../.gsm-dev/releases/r1-q7d3pN/gsm-setup.exe) |
+| Linux x86_64 | [gsm-agent-linux-x86_64.tar.gz](../.gsm-dev/delivery/r4b-linux-r1-7tWFvM/gsm-agent-linux-x86_64.tar.gz) | [gsm-setup.sh](../.gsm-dev/delivery/r4b-linux-r1-7tWFvM/gsm-setup.sh) |
+
+每个平台的两件文件须放在同一目录，无需手工解压。包内说明为构建时快照，包摘要与实测证据以本页为准。
+
+- **Windows 预验：** 普通账户使用同目录安装器首装 0.7.0 节点并显式启用文件插件，选择独立安装目录和回环端口。预验发现 gRPC `Struct` 分页整数接线错误，修复后只热更 `file.manager`，Agent 启动标识不变。[真实节点驱动](../crates/agent/tests/file_release.rs) 分别验证 `network.egress` 未安装、已装禁用和已启用，覆盖安装根外文件 CRUD、过期编辑版本、四类归档、离线未知长度/截断、等待头及正文中取消后源站断流，另核对既有目标及任务库脱敏。Chrome 验证默认自签未授信时明确提示且目标不存在；信任测试证书后直传上传 4,194,304 字节，SHA-256 `b8acb929a38e1c4f07ea6b0eb9988d3acb2a5336043ee1680e3fdf5a88df8ea4` 与源文件一致。
+- **Linux 正式候选：** 在指定机的独立 Ubuntu 24.04/systemd 255 客体，使用[离线包和同目录入口](../.gsm-dev/delivery/r4b-linux-r1-7tWFvM/) 完成首装、存量补装、授权、换根和撤销。包 SHA-256 `58e042c9be2b991926993c60f1b8a0847cfb491fdc9a0be2bf9820ca898ee942`，入口 SHA-256 `e5152e9e0d20f93258d69edc45d63d72b6355ed4338583116c810ce66c61de6b`。核验执行器非 root，`CapEff`、`CapPrm`、`CapBnd` 均为 `0xb`，`NoNewPrivs=1`。从进程的实际根视图确认 `/proc`、`/sys`、`/dev` 为空，授权数据挂载保留 `nosuid,nodev,noexec`。换根和撤销没有重启 Agent，也未修改授权外哨兵。
+- **Linux 同批业务与浏览器：** 真实 TLS gRPC 驱动通过文件管理、四种归档往返、离线下载与取消。Chrome 用受信短期测试证书，从 Agent 直连传输 4 MiB；不限速约 0.58 秒，1 MiB/s 约 4.51 秒，两份 SHA-256 与节点源文件一致。并行不限速请求仍正常完成；取消 1 B/s 请求后，原传输以发送 2 B、状态失败结束。上传的回执为节点已提交，并通过同一界面编辑授权后创建的私有文本。
+- **Linux 浏览器负例与关页：** 正式候选仍可经指纹验证的管理连接列目录，但默认自签证书不受 Chrome 信任时，独立 HTTPS 正文请求返回 `ERR_CERT_AUTHORITY_INVALID`；只断开正文转发、保留管理连接后返回 `ERR_CONNECTION_REFUSED`。两次都明确提示 HTTPS 文件入口不可用，未降级、未转发正文，也未创建上传目标。另从 Chrome 提交离线下载，在执行中关闭浏览器，确认目标尚未发布后才放行源站正文。重新打开后用高级 `GetTask` 按原 ID 查到 `TASK_STATE_SUCCEEDED`；实际落盘 1,200 B，回执和系统 SHA-256 均为 `655a3ef0465a9f30fddf25f4dde0c19a05c6f9069b83961800c1944165955273`，无暂存残留。
+- **Windows 浏览器与开发入口补验：** 同目录候选 `r1-q7d3pN`（ZIP SHA-256 `eceded4d6f164692a7d910b51e6b444c66b613a139d28c18240698a9658b103f`，安装入口 SHA-256 `26271411a5cab944500efa5b77401f18d0448142aae7b84bd0239349cb8a0d99`）更新隔离节点后重跑真实文件驱动。Chrome 流式落盘的 4 MiB 下载不限速约 1.12 秒，设为 1 MiB/s 后约 5.02 秒，两份 SHA-256 均与源文件一致。并行的 1 B/s 下载不拖慢新票据；对低速票据按本次 ID 查询，浏览器取消后节点以已发送 1 B、传输失败结束。另从独立的已有开发节点显式补装文件插件，确认先禁用、后单独启用，原 Agent 启动标识和其他插件选择不变；从开发客户端实际刷新能力并列出安装根外目录。
+- **Windows 浏览器文本编辑与地址不可达：** 正式候选用 Chrome 标准表单保存含中文与 emoji 的 UTF-8 文本，界面提示已保存，系统按原字节回读 28 B，SHA-256 `15720ba5c7db9ad4d46aa6b5c8a9e1ce81eab4dc8049c221a4881623722dea10`。公布地址指向隔离的无监听回环端口，浏览器的真实 HTTPS `PUT` 返回 `ERR_CONNECTION_REFUSED`，界面提示文件入口不可用，上传未落盘，管理连接仍可刷新目录。输入 `0.1 KiB/s` 时明确提示无法精确换算，没有发出创建票据或正文请求。此用例未修改 Chrome 证书信任；全卸后回读文件摘要一致，临时接入和监听均已清理。
+- **Windows 关页与旧票据退役补验：** 从上述同目录 ZIP 重建节点，用 Chrome 标准表单提交一条 2 MiB 离线下载。源站先写 64 KiB 并等待；在任务执行中关闭浏览器，核对目标尚未发布后才放行剩余正文。重新打开 Chrome 从高级 `GetTask` 按原 ID 查到 `TASK_STATE_SUCCEEDED`、实际写入 2,097,152 B；源站和落盘 SHA-256 均为 `723343d01a50762304fd32787c54af789bee82ba64de055a66eda21bf4e62cc2`。另一条真实 HTTPS 直连以 1 B/s 发送了首字节后热重载文件 Worker，旧流断开、旧票据 GET 返回 HTTP 404，跨代次查旧 ID 返回 `NOT_FOUND`（不视为持久传输终态）。新代次票据完整传回上述 2 MiB，摘要正确、状态完成，Agent 启动标识不变。此处的 HTTPS 探针仅对隔离回环端点跳过证书链验证，不代替前述 Chrome 证书测试。
+- **Linux 换根、空间不足与仅解压补验：** 同一正式候选在独立客体内对 4 MiB 的授权 tmpfs 发起覆盖式 12 MiB HTTP 下载，返回 `No space left on device (os error 28)`。原 13 B 目标 SHA-256 `76e39016e06a2ed8d2d8c14adff93369de3cdf9bdb1cbb44743268c5acab37bb` 未变，暂存目录为空，随后目录查询和 20 B 离线下载成功。真实 gRPC 提交 TAR.XZ、TAR.BZ2、单文件 GZ、单卷无密码 RAR4 存储样本四种解压，任务均成功且独立夹具与输出摘要一致；普通压缩 RAR5 的额外复验见下文。真实 HTTPS 流在 1 B/s 发送 1 B 后，从正式菜单 **9 → 2 → 1** 换根，旧流约 1.58 秒提前中断（不是客户端超时），重新 GET 为 HTTP 404，旧 ID 查询 `NOT_FOUND`；新根马上可列出，授权代次变更而 Agent PID 不变。独立客体、源站、挂载和凭据已清理。
+- **Windows 排队、冲突与联网换代补验：** 同一正式候选通过新版真实节点驱动：取消排队的离线任务不访问其源站且不生成文件；未同意覆盖的任务遇已有目标失败，旧文件不变、上游断开且无暂存残留。真实 `network.egress` 重载使在途任务以“联网插件连接中断，未发布目标”失败，上游只收到一次请求并观察到断开，原目标未变。新任务随后成功，Agent 启动标识不变。两次补验的正式节点、登记和临时运行均已清理。
+- **Windows 旧客户端与 RAR5：** R4a 调试客户端连接正式 0.7.0 节点，真实调用 `demo.echo` 成功。用同一旧客户端以 gRPC 提交普通单卷压缩 RAR5 解压，按原 ID 查询 `TASK_STATE_SUCCEEDED`；唯一输出 `test.bin` 为 1,200 B，SHA-256 `588870a2dade35c2650fbb7898c9a9c7f21fce7c281198604e8d0c9737f2c375`，和独立系统 `tar` 解包一致。
+- **Linux 压缩 RAR5、归档冲突与排队取消：** 同一正式候选解压上述 436 B RAR5 样本，唯一输出为 1,200 B，SHA-256 与 Windows 和独立工具一致。解到已有同名目标时明确失败，未发布任何内容，原文件摘要不变、暂存为空。另以首条真实离线任务占住执行槽，第二条按原 ID 查到 `QUEUED` 后取消，直接返回 `CANCELLED`，没有源站请求、目标或暂存。首条任务显式取消后源站看到断开，随后第三条下载成功；本组不是换根中的排队任务测试。
+- **Linux 旧离线任务不转投新根：** 让任务 A 等待真实 HTTP 响应头，任务 B 保持 `QUEUED`，从正式同目录入口 **9 → 2 → 1** 换根。A 以联网连接中断失败、源站看到 EOF；B 以授权已变失败，没有发出 HTTP GET。两根均无这两个任务的目标，两根哨兵摘要不变、暂存为空。换根后新提交 C 在新根成功写入 16 B，回执和落盘 SHA-256 一致。授权代次改变，Agent PID 和启动标识保持。隔离客体、源站、凭据与数据均已清理。
+- **自动化：** Windows `cargo test --workspace --locked --offline`、Go 联网插件离线测试、8 项浏览器协议与下载兼容测试、同端口 HTTPS 与管理 gRPC、拒绝 h2c 直传、Protobuf 向后兼容检查均通过。
+- **Linux 开发入口复验：** 在全新 Ubuntu 24.04/systemd 隔离客体以普通用户应用框架并启动新节点。通过 **2 → 2 指定插件** 补装 `file.manager`，确认先禁用；从 **3 → 4** 通过真实 `sudo` 授权并启用，真实 gRPC 文件管理、归档与缺少联网插件的场景通过。随后 **3 → 5** 撤权，执行器和 socket 停止，文件操作明确返回未启用，原接入信息仍可连接，业务数据不变；全过程节点身份、Agent PID 与启动标识保持。此前未完成的菜单输入不是产品超时。本轮开发节点、工具链及隔离客体均已清理。
+- **Windows 权限与有序回退：** 同目录入口对仍启用 `file.manager` 的节点尝试只装 0.6.0，离线预检以 `file.manager` 需要 `>=0.7.0` 拒绝；Agent PID、启动标识、插件代次和文件摘要未变。禁用并卸载文件插件后，按正常入口完成 `0.7.0 → 0.6.0 → 0.7.0`，保留节点身份、原任务、接入和业务文件。旧版 `demo.echo` 跨升级实测可用，升回后只补装并启用文件插件不重启 Agent 或回显 Worker。测试专用 NTFS 子目录的 ACL 拒绝了文件创建（Windows `os error 5`），没有目标或暂存残留；同父可写目录正常创建。测试 ACL 已恢复。
+- **归档与授权边界：** 正式 Windows 节点的 ZIP 父目录条目解压任务明确拒绝，目标未发布，目标旁的测试哨兵摘要不变，无暂存。正式 Linux 节点拒绝授权树内指向外部哨兵的符号链接及真实子 bind mount；挂载内容和被遮蔽的底层内容都不可读，同级普通目录正常列出并读回文本。两个哨兵摘要不变，暂存为空。Linux 父目录归档条目另有共用校验器的局部回归，本轮正式包实测该负例的平台为 Windows。
+- **验证边界：** 真实文件系统空间不足在 Linux 隔离卷实测；Windows 未单独制造磁盘耗尽。发布边缘与结果未知有局部状态机回归，本轮未在正式节点强制丢失原子发布回执。两套离线包未公开发布。
+- **清理：** Windows 通过同一菜单全卸，重试清理已退出的历史 Worker 代次后安装登记恢复到测试前状态；已清理本轮浏览器、客户端、回环转发、临时目录和两份测试 CA。Linux 正式节点已全卸，独立容器、测试 CA/私钥、诊断探针及临时构建目录已清理；宿主在役服务仍为 `active`，PID 与单元摘要未变。
 
 <a id="network-egress"></a>
 

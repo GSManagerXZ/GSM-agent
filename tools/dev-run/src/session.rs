@@ -42,6 +42,28 @@ struct PluginState {
     problem: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
+fn verify_file_worker_drained(bytes: &[u8]) -> Result<()> {
+    let reply: serde_json::Value = serde_json::from_slice(bytes)?;
+    let plugins = reply
+        .get("plugins")
+        .and_then(|p| p.as_array())
+        .context("缺少插件状态列表")?;
+    if let Some(plugin) = plugins.iter().find(|p| p["pluginId"] == "file.manager") {
+        ensure!(
+            plugin["enabled"] == false
+                && plugin["ready"] == false
+                && plugin["generation"].is_null()
+                && plugin["workerGeneration"].is_null()
+                && plugin["stoppingGenerations"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty),
+            "旧文件 Worker 尚未排空；未撤销授权，请刷新状态后重试"
+        );
+    }
+    Ok(())
+}
+
 fn legacy_enabled() -> bool {
     true
 }
@@ -522,7 +544,11 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn enable_plugin(&self, choose: impl FnOnce() -> Result<Option<String>>) -> Result<()> {
+    pub fn enable_plugin(
+        &self,
+        choose: impl FnOnce() -> Result<Option<String>>,
+        file_root: impl FnOnce() -> Result<Option<PathBuf>>,
+    ) -> Result<()> {
         let _lock = self.lock()?;
         let config = self.config()?;
         let agent = config.agent.as_ref().context("请先安装开发 Agent")?;
@@ -542,6 +568,18 @@ impl Workspace {
         let Some(id) = choose()? else { return Ok(()) };
         ensure!(before.contains_key(&id), "插件 {id} 未安装；请先明确补装");
         let running = self.running(&config)?;
+        #[cfg(target_os = "linux")]
+        if id == "file.manager" {
+            let Some(root) = file_root()? else {
+                return Ok(());
+            };
+            let (_, health) = running
+                .as_ref()
+                .context("请先启动开发节点，生成并核对节点身份")?;
+            self.grant_files(&health.node_id, &root)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = file_root;
         let selection = Selection::all(release::available(&self.root)?);
         self.local(agent, ["plugin", "enable", "--id", &id])?;
         let after = self.plugins(agent)?;
@@ -570,6 +608,82 @@ impl Workspace {
         } else {
             println!("{id} 启用已记录，将在下次启动时生效；未启动 Agent。");
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn revoke_file_grant(&self) -> Result<()> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Identity {
+            node_id: String,
+        }
+        let _lock = self.lock()?;
+        let config = self.config()?;
+        let agent = config.agent.as_ref().context("请先安装开发 Agent")?;
+        let identity: Identity = read_optional(&self.state.join("node-identity.json"))?
+            .context("开发节点尚未生成身份")?;
+        let running = self.running(&config)?;
+        if let Some((_, health)) = &running {
+            ensure!(
+                health.node_id == identity.node_id,
+                "当前开发节点身份与状态不一致"
+            );
+        } else {
+            self.ensure_agent_stopped_for_repair()?;
+        }
+        let script = self.file_setup_entry()?;
+        if self
+            .plugins(agent)?
+            .get("file.manager")
+            .is_some_and(|p| p.enabled)
+        {
+            self.local(agent, ["plugin", "disable", "--id", "file.manager"])?;
+        }
+        let bytes = self.local(agent, ["plugin", "status"])?;
+        verify_file_worker_drained(&bytes)?;
+        if let Some((owner, health)) = &running {
+            let actual = self.checked_health(agent, owner.pid)?;
+            ensure!(
+                actual.boot_id == health.boot_id && actual.node_id == health.node_id,
+                "排空期间开发节点发生切换"
+            );
+        }
+        let status = Command::new("/bin/bash")
+            .arg(script)
+            .arg("--dev-file-revoke")
+            .arg(&self.state)
+            .arg(&identity.node_id)
+            .status()?;
+        ensure!(
+            status.success(),
+            "未确认授权已撤销（{status}）；文件插件保持禁用，可重试撤销"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn file_setup_entry(&self) -> Result<PathBuf> {
+        let script: PathBuf = read_optional(&self.home.join("file-manager-setup.json"))?
+            .context("请先从编译打包菜单选装文件管理（必要时重建原包）")?;
+        ensure!(script.is_file(), "正式安装入口不存在；请恢复对应发布目录");
+        Ok(script)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn grant_files(&self, node_id: &str, root: &Path) -> Result<()> {
+        let script = self.file_setup_entry()?;
+        let status = Command::new("/bin/bash")
+            .arg(script)
+            .arg("--dev-file-grant")
+            .arg(&self.state)
+            .arg(node_id)
+            .arg(root)
+            .status()?;
+        ensure!(
+            status.success(),
+            "正式安装入口未能建立开发节点授权（{status}）"
+        );
         Ok(())
     }
 
@@ -720,7 +834,17 @@ impl Workspace {
         if repair_agent {
             self.ensure_agent_stopped_for_repair()?;
         }
+        #[cfg(target_os = "linux")]
+        let file_candidate = release.components.iter().find(|c| c.id == "file.manager");
         if !changed(&old.agent, &next.agent) && !client_changed && plan.targets.is_empty() {
+            #[cfg(target_os = "linux")]
+            if file_candidate.is_some_and(|candidate| {
+                before
+                    .get("file.manager")
+                    .is_some_and(|plugin| same_candidate(plugin, candidate))
+            }) {
+                self.save_file_setup_entry(release)?;
+            }
             println!("无变化；无需应用更新。");
             return Ok(());
         }
@@ -889,7 +1013,26 @@ impl Workspace {
                 }
             };
         }
+        #[cfg(target_os = "linux")]
+        if file_candidate.is_some_and(|candidate| {
+            self.plugins(agent).is_ok_and(|plugins| {
+                plugins
+                    .get("file.manager")
+                    .is_some_and(|plugin| same_candidate(plugin, candidate))
+            })
+        }) {
+            self.save_file_setup_entry(release)?;
+        }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn save_file_setup_entry(&self, release: &Release) -> Result<()> {
+        release::write_json(
+            &self.home.join("file-manager-setup.json"),
+            &release.setup_entry,
+        )
+        .context("插件已应用，但未能记录匹配的安装入口；重新应用同一构建可重试")
     }
 
     fn probes<'a>(

@@ -1,0 +1,118 @@
+mod offline;
+mod transfer;
+
+use gsm_plugin_file_manager::{management, run_decoder};
+
+use anyhow::Context;
+use gsm_file_access::Access;
+use gsm_plugin_sdk::{Hooks, StreamMethod, serve_with_streams};
+use serde_json::json;
+use std::{path::PathBuf, sync::Arc};
+
+const PLUGIN_ID: &str = "file.manager";
+
+#[cfg(target_os = "linux")]
+fn node_access(state: &std::path::Path) -> anyhow::Result<Access> {
+    use std::io::Read;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Node {
+        node_id: String,
+    }
+    // 只取节点 ID；注册记录与套接字身份仍由 file-access 独立验证。
+    let file = std::fs::File::open(state.join("node-identity.json")).context("无法读取节点身份")?;
+    let node: Node = serde_json::from_reader(std::io::BufReader::new(file.take(1 << 20)))
+        .map_err(|_| anyhow::anyhow!("节点身份格式无效"))?;
+    Ok(Access::for_node(&node.node_id)?)
+}
+
+#[cfg(windows)]
+fn node_access(_: &std::path::Path) -> anyhow::Result<Access> {
+    Ok(Access::from_env()?)
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let [mode, format, parent] = args.as_slice()
+        && mode == "--decode-archive"
+    {
+        return run_decoder(format, parent.parse()?);
+    }
+    anyhow::ensure!(args.is_empty(), "未知文件插件参数");
+    serve()
+}
+
+#[tokio::main]
+async fn serve() -> anyhow::Result<()> {
+    let state = std::env::var_os("GSM_NODE_STATE_DIRECTORY")
+        .map(PathBuf::from)
+        .context("缺少节点状态目录")?;
+    let access = node_access(&state).context("无法初始化文件访问")?;
+    let offline = Arc::new(offline::Offline::new(
+        access.clone(),
+        state.join("file-manager").join("offline-inputs"),
+    )?);
+    let transfers = Arc::new(transfer::Transfers::new(access.clone()));
+    let manager = Arc::new(management::Manager::new(access));
+    let mut actions = management::actions();
+    actions.push(management::action(
+        "file.offline.submit",
+        &[
+            ("url", "string"),
+            ("path", "string"),
+            ("overwrite", "boolean"),
+            ("sha256", "string"),
+        ],
+        &["url", "path"],
+        json!({"taskId":{"type":"string"}}),
+    ));
+    actions.push(management::action(
+        "file.offline.download",
+        &[
+            ("path", "string"),
+            ("overwrite", "boolean"),
+            ("generation", "string"),
+            ("inputRef", "string"),
+        ],
+        &["path", "generation", "inputRef"],
+        json!({}),
+    ));
+    let mut tasks = management::TASKS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<Vec<_>>();
+    tasks.push("file.offline.download".into());
+    serve_with_streams(
+        PLUGIN_ID,
+        env!("CARGO_PKG_VERSION"),
+        actions,
+        tasks,
+        vec![StreamMethod::FileTransfer],
+        move |call, context| {
+            let manager = Arc::clone(&manager);
+            let offline = Arc::clone(&offline);
+            async move {
+                match call.action.as_str() {
+                    "file.offline.submit" => {
+                        offline.submit(context, call.request_id, call.input).await
+                    }
+                    "file.offline.download" => {
+                        offline.download(context, call.request_id, call.input).await
+                    }
+                    _ => manager.handle(call, context).await,
+                }
+            }
+        },
+        move |method, payload, peer| {
+            let transfers = Arc::clone(&transfers);
+            async move { transfers.handle(method, payload, peer).await }
+        },
+        Hooks::default()
+            .with_bridge_imports(vec![gsm_plugin_sdk::BridgeCapability {
+                operations: vec!["download".into()],
+                ..gsm_network_sdk::import()
+            }])
+            .with_cooperative_task_cancellation(["file.offline.download"]),
+    )
+    .await
+}

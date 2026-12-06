@@ -236,6 +236,7 @@ impl Menu {
         let current_framework = record.as_ref().map(|r| r.agent.version.as_str());
         let platform_issue = package.check_target(OS, ARCH).err();
         let mut eligible = BTreeSet::new();
+        let mut defaults = BTreeSet::new();
         let mut plugin_manifests = BTreeMap::new();
         for component in &listed {
             let title = visible(&component.id);
@@ -289,6 +290,11 @@ impl Menu {
             }
             if selectable {
                 eligible.insert(component.id.clone());
+                if first && component.default_selected() {
+                    defaults.insert(component.id.clone());
+                } else if first {
+                    println!("  首装默认不选；可输入组件 ID 或 * 显式选装。");
+                }
             }
             let candidate = install::component_build(component)?;
             let old = install::installed_build(record.as_ref(), &plugins, &component.id);
@@ -329,14 +335,14 @@ impl Menu {
             return Ok(());
         }
         let Some(input) = ask(if first {
-            "选择组件 ID（逗号分隔；回车默认全选；- 返回）："
+            "选择组件 ID（逗号分隔；回车采用默认项；* 全选；- 返回）："
         } else {
             "选择组件 ID（逗号分隔；* 全选；回车或 - 返回）："
         })?
         else {
             return Ok(());
         };
-        let ids = parse_selection(&input, &eligible, first)?;
+        let ids = parse_selection(&input, &eligible, &defaults)?;
         if ids.is_empty() {
             println!("未选择组件，未作修改。");
             return Ok(());
@@ -890,12 +896,12 @@ fn select_transport(input: &str, current: Transport) -> Result<Option<Transport>
 fn parse_selection(
     input: &str,
     allowed: &BTreeSet<String>,
-    first: bool,
+    defaults: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
     match input {
         "*" => Ok(allowed.clone()),
-        "" if first => Ok(allowed.clone()),
-        "" | "-" => Ok(BTreeSet::new()),
+        "" => Ok(defaults.clone()),
+        "-" => Ok(BTreeSet::new()),
         _ => {
             let mut ids = BTreeSet::new();
             for raw in input.split(',') {
@@ -1043,14 +1049,24 @@ mod tests {
     }
 
     #[test]
-    fn install_default_selects_all_but_update_default_changes_nothing() -> Result<()> {
-        let allowed = [AGENT.into(), "future.plugin".into()].into_iter().collect();
-        assert_eq!(parse_selection("", &allowed, true)?, allowed);
-        assert!(parse_selection("", &allowed, false)?.is_empty());
-        assert!(parse_selection("-", &allowed, true)?.is_empty());
-        assert_eq!(parse_selection(AGENT, &allowed, true)?.len(), 1);
-        assert_eq!(parse_selection("future.plugin", &allowed, false)?.len(), 1);
-        assert!(parse_selection("unknown", &allowed, false).is_err());
+    fn install_defaults_allow_explicit_opt_in_but_update_default_changes_nothing() -> Result<()> {
+        let defaults = BTreeSet::from([AGENT.into(), "legacy.plugin".into()]);
+        let mut allowed = defaults.clone();
+        allowed.insert("network.egress".into());
+        let update_defaults = BTreeSet::new();
+        assert_eq!(parse_selection("", &allowed, &defaults)?, defaults);
+        assert_eq!(parse_selection("*", &allowed, &defaults)?, allowed);
+        assert_eq!(
+            parse_selection("gsm-agent,network.egress", &allowed, &defaults)?,
+            BTreeSet::from([AGENT.into(), "network.egress".into()])
+        );
+        assert!(parse_selection("", &allowed, &update_defaults)?.is_empty());
+        assert!(parse_selection("-", &allowed, &defaults)?.is_empty());
+        assert_eq!(
+            parse_selection("network.egress", &allowed, &update_defaults)?.len(),
+            1
+        );
+        assert!(parse_selection("unknown", &allowed, &update_defaults).is_err());
         Ok(())
     }
 }

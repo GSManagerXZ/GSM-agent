@@ -1,3 +1,5 @@
+mod go;
+
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, write::GzEncoder};
 use gsm_plugin_manifest::{Dependency as PluginDependency, Manifest, Target};
@@ -23,13 +25,15 @@ pub struct Probe {
 #[serde(rename_all = "camelCase")]
 pub struct Plugin {
     pub id: String,
-    package: String,
+    package: Option<String>,
+    go_module: Option<String>,
     binary: String,
     pub version: String,
     pub probe: Option<Probe>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub default_enabled: Option<bool>,
+    default_selected: Option<bool>,
     #[serde(default)]
     pub supported_targets: Vec<Target>,
     #[serde(default)]
@@ -38,6 +42,10 @@ pub struct Plugin {
 }
 
 impl Plugin {
+    pub fn default_selected(&self) -> bool {
+        self.default_selected.unwrap_or(true)
+    }
+
     fn manifest(&self, os: &str, arch: &str) -> Manifest {
         Manifest {
             plugin_id: self.id.clone(),
@@ -92,6 +100,8 @@ pub struct Component {
     pub package_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_manifest: Option<Manifest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_selected: Option<bool>,
     pub dependencies: Vec<Dependency>,
     pub files: Vec<Payload>,
 }
@@ -213,8 +223,17 @@ pub fn available(root: &Path) -> Result<Vec<Plugin>> {
     let mut ids = BTreeSet::new();
     for plugin in &manifest.plugins {
         ensure!(
-            segment(&plugin.id) && segment(&plugin.package) && segment(&plugin.binary),
-            "构建清单有无效插件 ID、包名或目标文件名：{}",
+            segment(&plugin.id) && segment(&plugin.binary),
+            "构建清单有无效插件 ID 或目标文件名：{}",
+            plugin.id
+        );
+        ensure!(
+            match (&plugin.package, &plugin.go_module) {
+                (Some(package), None) => segment(package),
+                (None, Some(module)) => segment(module),
+                _ => false,
+            },
+            "插件 {} 必须且只能声明一个有效的 Cargo 包名或 Go 模块目录名",
             plugin.id
         );
         let id = plugin.id.to_ascii_lowercase();
@@ -462,6 +481,14 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
             .validate_metadata()
             .with_context(|| format!("插件 {} 的构建元数据无效", plugin.id))?;
     }
+    let mut go_builds = Vec::new();
+    for plugin in &selected.plugins {
+        if let Some(module) = &plugin.go_module {
+            let build = go::Build::check(&root.join("plugins").join(module), OS, ARCH)
+                .with_context(|| format!("无法准备 Go 插件 {}", plugin.id))?;
+            go_builds.push((plugin, build));
+        }
+    }
     let agent_manifest = root.join("Cargo.toml");
     let client_manifest = root.join("tools/dev-client/Cargo.toml");
     let target = home.join("target");
@@ -469,12 +496,15 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
     let mut packages: Vec<&str> = selected
         .plugins
         .iter()
-        .map(|p| p.package.as_str())
+        .filter_map(|p| p.package.as_deref())
         .collect();
     if selected.agent {
         packages.push("gsm-agent");
     }
-    ensure!(!packages.is_empty() || selected.client, "没有选择构建组件");
+    ensure!(
+        !packages.is_empty() || !go_builds.is_empty() || selected.client,
+        "没有选择构建组件"
+    );
     // 安装入口在压缩包外；插件单包与仅框架包也必须能直接交付给用户。
     packages.push("gsm-setup");
     cargo_build(root, &agent_manifest, &target, &packages)?;
@@ -513,6 +543,7 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
             path: path.clone(),
             package_digest: None,
             plugin_manifest: None,
+            default_selected: None,
             dependencies: vec![],
             files: vec![file],
         });
@@ -543,8 +574,21 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
             }
         }
     }
-    for plugin in &selected.plugins {
+    for plugin in selected.plugins.iter().filter(|p| p.package.is_some()) {
         components.push(collect_plugin(&stage, &host, plugin)?);
+    }
+    if !go_builds.is_empty() {
+        let go_host = tempfile::tempdir_in(&target)?;
+        fs::create_dir_all(stage.join("docs"))?;
+        for (plugin, build) in go_builds {
+            let binary = go_host.path().join(executable(&plugin.binary));
+            let path = format!("docs/{}-go-notices.txt", plugin.id);
+            build
+                .compile(&binary, &stage.join(&path))
+                .with_context(|| format!("Go 插件 {} 构建失败；未应用更新", plugin.id))?;
+            components.push(collect_plugin(&stage, go_host.path(), plugin)?);
+            files.push(payload(&stage, &path)?);
+        }
     }
     fs::write(
         stage.join("README.md"),
@@ -554,7 +598,7 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
     write_json(
         &stage.join("release-manifest.json"),
         &ReleaseManifest {
-            format_version: 1,
+            format_version: format_version(&components),
             os: OS,
             arch: ARCH,
             components: &components,
@@ -585,6 +629,14 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
     })
 }
 
+fn format_version(components: &[Component]) -> u32 {
+    if components.iter().any(|c| c.default_selected.is_some()) {
+        2
+    } else {
+        1
+    }
+}
+
 fn collect_plugin(stage: &Path, host: &Path, plugin: &Plugin) -> Result<Component> {
     let manifest = plugin.manifest(OS, ARCH);
     let path = format!("plugins/{}", plugin.id);
@@ -607,6 +659,7 @@ fn collect_plugin(stage: &Path, host: &Path, plugin: &Plugin) -> Result<Componen
             ipc_major: Some(manifest.ipc_major),
         }],
         plugin_manifest: Some(manifest),
+        default_selected: (!plugin.default_selected()).then_some(false),
         files: vec![file, payload(stage, &manifest_path)?],
     })
 }
@@ -631,7 +684,8 @@ mod tests {
                     assert_eq!(
                         plugin.target_issue(os, arch).is_none(),
                         match plugin.id.as_str() {
-                            "terminal.pty" | "process.native" => arch == "x86_64",
+                            "terminal.pty" | "process.native" | "network.egress" =>
+                                arch == "x86_64",
                             "process.docker" => os == "linux" && arch == "x86_64",
                             _ => true,
                         },
@@ -657,11 +711,24 @@ mod tests {
             fs::write(host.join(executable(&plugin.binary)), b"not a real Worker")?;
             components.push(collect_plugin(&stage, &host, &plugin)?);
         }
+        let old_components: Vec<_> = components
+            .iter()
+            .filter(|c| c.id != "network.egress")
+            .cloned()
+            .collect();
+        assert_eq!(format_version(&old_components), 1);
+        assert!(
+            serde_json::to_value(&old_components)?
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c.get("defaultSelected").is_none())
+        );
         let root_manifest = "release-manifest.json";
         write_json(
             &stage.join(root_manifest),
             &ReleaseManifest {
-                format_version: 1,
+                format_version: format_version(&components),
                 os: OS,
                 arch: ARCH,
                 components: &components,
@@ -694,6 +761,22 @@ mod tests {
             assert_eq!(native.agent_version_requirement.as_deref(), Some(">=0.5.0"));
             assert!(native.compatibility(OS, ARCH, "0.4.0", 1).is_err());
             native.compatibility(OS, ARCH, "0.5.0", 1)?;
+            let egress = package.plugin_manifest("network.egress")?;
+            assert_eq!(package.manifest().format_version, 2);
+            assert!(
+                !package
+                    .manifest()
+                    .components
+                    .iter()
+                    .find(|c| c.id == "network.egress")
+                    .unwrap()
+                    .default_selected()
+            );
+            assert_eq!(egress.entry, executable("gsm-network-egress"));
+            assert_eq!(egress.version, "0.1.0");
+            assert_eq!(egress.default_enabled, Some(false));
+            assert!(egress.compatibility(OS, ARCH, "0.5.0", 1).is_err());
+            egress.compatibility(OS, ARCH, "0.6.0", 1)?;
         }
         Ok(())
     }

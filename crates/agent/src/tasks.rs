@@ -1,5 +1,7 @@
+mod progress;
 mod store;
 
+pub(crate) use progress::{Owner as ProgressOwner, Progress};
 pub(crate) use store::{Claimed, Target, TaskStore};
 
 use crate::lifecycle::Runtime;
@@ -35,6 +37,53 @@ impl WorkerTasks {
             runtime: Arc::downgrade(runtime),
             plugin,
             generation,
+        }
+    }
+
+    pub(crate) fn bridge_hub(&self) -> Option<crate::worker::bridge::Hub> {
+        Some(self.runtime.upgrade()?.bridge_hub())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_bridge(
+        &self,
+        endpoint: &crate::worker::bridge::Endpoint,
+        stream_id: u64,
+        provider: &str,
+        contract: &str,
+        version: u32,
+        operation: String,
+        params: gsm_plugin_sdk::Object,
+    ) -> Result<(), gsm_plugin_sdk::BridgeError> {
+        let runtime = self
+            .runtime
+            .upgrade()
+            .ok_or_else(crate::worker::bridge::unavailable)?;
+        runtime.open_bridge(
+            &self.plugin,
+            self.generation,
+            endpoint,
+            stream_id,
+            provider,
+            contract,
+            version,
+            operation,
+            params,
+        )
+    }
+
+    pub(crate) fn track_progress(&self, task_id: &str) -> Option<ProgressOwner> {
+        self.runtime
+            .upgrade()?
+            .task_progress
+            .track(self.generation, task_id)
+    }
+
+    pub(crate) fn report_progress(&self, task_id: &str, sample: gsm_plugin_sdk::TaskProgress) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime
+                .task_progress
+                .report(self.generation, task_id, sample);
         }
     }
 

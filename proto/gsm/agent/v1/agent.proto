@@ -90,6 +90,14 @@ message TaskStatus {
   optional uint64 generation = 9;
   google.protobuf.Struct output = 10;
   optional string error = 11;
+  // 仅运行中任务可能带进度；进度不持久化。
+  TaskProgress progress = 12;
+}
+message TaskProgress {
+  string phase = 1;
+  uint64 bytes_transferred = 2;
+  optional uint64 total_bytes = 3;
+  optional uint64 bytes_per_second = 4;
 }
 
 // 管理接口在空节点上也可用；候选由节点本地发现，不接受上传或路径。

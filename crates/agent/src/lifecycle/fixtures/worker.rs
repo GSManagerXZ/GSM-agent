@@ -18,10 +18,11 @@ fn write_frame(writer: &mut impl Write, frame: &str) -> io::Result<()> {
 fn main() -> io::Result<()> {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
-    assert_eq!(
-        get_frame(&mut stdin)?,
-        br#"{"type":"hello","ipcMajor":1,"taskProtocol":1,"streamProtocol":1,"reloadProtocol":1}"#
-    );
+    let hello = get_frame(&mut stdin)?;
+    let legacy =
+        br#"{"type":"hello","ipcMajor":1,"taskProtocol":1,"streamProtocol":1,"reloadProtocol":1"#;
+    let extra = hello.strip_prefix(legacy).expect("legacy Hello fields");
+    assert!(extra == b"}" || extra.starts_with(b","));
     let (id, live) = if cfg!(reload_config) {
         let config = std::path::PathBuf::from(std::env::var_os("GSM_PLUGIN_CONFIG_PATH").unwrap());
         if std::fs::read(&config)? != b"true" {

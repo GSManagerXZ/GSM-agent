@@ -1,4 +1,7 @@
+pub(crate) mod bridge;
 pub mod stream;
+
+use gsm_plugin_sdk::{BRIDGE_PROTOCOL, BridgeCapability, TASK_PROGRESS_PROTOCOL};
 
 use crate::store::{Package, Store, valid_identifier};
 use crate::tasks::WorkerTasks;
@@ -33,6 +36,10 @@ pub struct Worker {
     pub async_actions: Arc<BTreeSet<String>>,
     pub streaming_methods: Arc<Vec<StreamMethod>>,
     pub config_path: Option<std::path::PathBuf>,
+    pub(crate) bridge_endpoint: bridge::Endpoint,
+    pub(crate) bridge_imports: Arc<Vec<BridgeCapability>>,
+    pub(crate) bridge_exports: Arc<Vec<BridgeCapability>>,
+    bridge_hub: bridge::Hub,
     reload: Option<mpsc::Sender<ReloadRequest>>,
     sender: mpsc::Sender<CommandToWorker>,
     stream_queue: stream::Queue,
@@ -96,6 +103,7 @@ type Reply = std::result::Result<Object, InvokeError>;
 struct Pending {
     request_id: String,
     reply: oneshot::Sender<Reply>,
+    _progress: Option<crate::tasks::ProgressOwner>,
 }
 
 struct CommandToWorker {
@@ -189,6 +197,8 @@ impl Worker {
                     task_protocol: TASK_PROTOCOL,
                     stream_protocol: STREAM_PROTOCOL,
                     reload_protocol: RELOAD_PROTOCOL,
+                    bridge_protocol: BRIDGE_PROTOCOL,
+                    task_progress_protocol: TASK_PROGRESS_PROTOCOL,
                 },
             )
             .await?;
@@ -202,6 +212,10 @@ impl Worker {
                     streaming_methods,
                     reload_protocol,
                     has_config,
+                    bridge_protocol,
+                    task_progress_protocol,
+                    imports,
+                    exports,
                 }) => {
                     ensure!(
                         ipc_major == IPC_MAJOR
@@ -209,10 +223,25 @@ impl Worker {
                             && version == manifest.version,
                         "worker identity or IPC version does not match package"
                     );
+                    ensure!(
+                        bridge_protocol == 0 || bridge_protocol == BRIDGE_PROTOCOL,
+                        "不支持的 Worker 桥接协议"
+                    );
+                    ensure!(
+                        task_progress_protocol == 0
+                            || task_progress_protocol == TASK_PROGRESS_PROTOCOL,
+                        "不支持的 Worker 任务进度协议"
+                    );
+                    ensure!(
+                        bridge_protocol != 0 || (imports.is_empty() && exports.is_empty()),
+                        "Worker 未协商桥接协议却声明桥接能力"
+                    );
+                    bridge::validate_catalog(&imports, None)?;
+                    bridge::validate_catalog(&exports, Some(&manifest.plugin_id))?;
                     let names: BTreeSet<_> =
                         actions.iter().map(|action| action.name.as_str()).collect();
                     ensure!(
-                        !actions.is_empty()
+                        (!actions.is_empty() || !exports.is_empty())
                             && actions.len() <= 256
                             && names.len() == actions.len()
                             && names.iter().all(|name| valid_identifier(name)),
@@ -242,6 +271,10 @@ impl Worker {
                         streaming_methods,
                         reload_protocol,
                         has_config,
+                        bridge_protocol,
+                        task_progress_protocol,
+                        imports,
+                        exports,
                     ))
                 }
                 Some(WorkerFrame::StartupFailed { message }) => {
@@ -253,31 +286,44 @@ impl Worker {
         .await
         .context("worker handshake timed out")
         .and_then(|result| result);
-        let (actions, async_actions, streaming_methods, reload_protocol, has_config) =
-            match handshake {
-                Ok(actions) => actions,
-                Err(error) => {
-                    let killed = timeout(EXIT_LIMIT, child.kill()).await;
-                    stderr_task.abort();
-                    if killed.is_ok_and(|result| result.is_ok()) {
-                        log.warn(format!("{source} failed candidate reclaimed; graceful hook completion not confirmed"));
-                        if let Err(cleanup) = guard.confirm_exit() {
-                            log.warn(format!(
-                                "{source} could not clear launch guard: {cleanup:#}"
-                            ));
-                        }
-                    } else {
-                        return Err(error).with_context(|| {
-                            format!("handshake {source}; candidate exit not confirmed")
-                        });
+        let (
+            actions,
+            async_actions,
+            streaming_methods,
+            reload_protocol,
+            has_config,
+            bridge_protocol,
+            task_progress_protocol,
+            imports,
+            exports,
+        ) = match handshake {
+            Ok(actions) => actions,
+            Err(error) => {
+                let killed = timeout(EXIT_LIMIT, child.kill()).await;
+                stderr_task.abort();
+                if killed.is_ok_and(|result| result.is_ok()) {
+                    log.warn(format!("{source} failed candidate reclaimed; graceful hook completion not confirmed"));
+                    if let Err(cleanup) = guard.confirm_exit() {
+                        log.warn(format!(
+                            "{source} could not clear launch guard: {cleanup:#}"
+                        ));
                     }
-                    return Err(error).with_context(|| format!("handshake {source}"));
+                } else {
+                    return Err(error).with_context(|| {
+                        format!("handshake {source}; candidate exit not confirmed")
+                    });
                 }
-            };
+                return Err(error).with_context(|| format!("handshake {source}"));
+            }
+        };
         let (reload, reload_requests) = mpsc::channel(1);
         let (sender, commands) = mpsc::channel(MAX_ACTIVE_CALLS);
         let (stream_queue, stream_commands) = stream::Queue::channel();
         let (stream_retired, stream_retirement) = watch::channel(false);
+        let (bridge_endpoint, bridge_frames, bridge_fault) = bridge::Endpoint::new(generation);
+        let bridge_hub = tasks.bridge_hub().unwrap_or_default();
+        let actor_bridge = bridge_endpoint.clone();
+        let actor_hub = bridge_hub.clone();
         let (completion, stopped) = watch::channel(StopProgress::Running);
         let (force, forcing) = watch::channel(0);
         let (drain, draining) = watch::channel(None);
@@ -295,6 +341,12 @@ impl Worker {
                 frames,
                 streams: stream::Streams::default(),
                 stream_commands,
+                bridge_endpoint: actor_bridge,
+                bridge_hub: actor_hub,
+                bridge_frames,
+                bridge_fault,
+                bridge_enabled: bridge_protocol == BRIDGE_PROTOCOL,
+                progress_enabled: task_progress_protocol == TASK_PROGRESS_PROTOCOL,
                 log,
                 source,
                 pending: BTreeMap::new(),
@@ -328,6 +380,10 @@ impl Worker {
             async_actions: Arc::new(async_actions),
             streaming_methods: Arc::new(streaming_methods),
             config_path: has_config.then_some(config_path),
+            bridge_endpoint,
+            bridge_imports: Arc::new(imports),
+            bridge_exports: Arc::new(exports),
+            bridge_hub,
             reload: (reload_protocol == RELOAD_PROTOCOL).then_some(reload),
             stream_queue,
             stream_retired,
@@ -377,6 +433,7 @@ impl Worker {
     }
 
     pub fn retire_streams(&self) {
+        self.bridge_hub.retire(&self.bridge_endpoint);
         self.stream_retired
             .send_if_modified(|retired| !std::mem::replace(retired, true));
     }
@@ -507,6 +564,12 @@ struct Actor {
     frames: mpsc::Receiver<Result<WorkerFrame>>,
     streams: stream::Streams,
     stream_commands: mpsc::Receiver<stream::Command>,
+    bridge_endpoint: bridge::Endpoint,
+    bridge_hub: bridge::Hub,
+    bridge_frames: mpsc::Receiver<HostFrame>,
+    bridge_fault: watch::Receiver<bool>,
+    bridge_enabled: bool,
+    progress_enabled: bool,
     log: Log,
     source: String,
     pending: BTreeMap<u64, Pending>,
@@ -530,6 +593,8 @@ impl Actor {
             result = self.dispatch(draining, stream_retirement) => Some(result),
         };
         alive.store(false, Ordering::Release);
+        self.bridge_frames.close();
+        self.bridge_hub.retire(&self.bridge_endpoint);
         self.streams = stream::Streams::default();
         self.stream_commands.close();
         while self.stream_commands.try_recv().is_ok() {}
@@ -642,6 +707,7 @@ impl Actor {
     ) -> Result<()> {
         let mut sequence: u64 = 0;
         let mut last_task_request = 0;
+        let mut last_bridge_open = 0;
         let mut task_replies: JoinSet<(u64, std::result::Result<TaskSnapshot, TaskError>)> =
             JoinSet::new();
         let mut drain_until = None;
@@ -701,6 +767,22 @@ impl Actor {
                         WorkerFrame::StreamClosed { stream_id, error } => {
                             self.streams.finish(stream_id, error);
                         }
+                        WorkerFrame::BridgeOpen { stream_id, provider_id, contract, version, operation, params } => {
+                            ensure!(self.bridge_enabled, "收到未协商的 Worker 桥接帧");
+                            ensure!(stream_id > last_bridge_open, "Worker 桥接流 ID 重复或回退");
+                            last_bridge_open = stream_id;
+                            if let Err(error) = self.tasks.open_bridge(&self.bridge_endpoint, stream_id, &provider_id, &contract, version, operation, params) {
+                                self.bridge_endpoint.reject(stream_id, error);
+                            }
+                        }
+                        WorkerFrame::BridgePacket { stream_id, side, packet } => {
+                            ensure!(self.bridge_enabled, "收到未协商的 Worker 桥接帧");
+                            self.bridge_hub.packet(&self.bridge_endpoint, side, stream_id, packet)?;
+                        }
+                        WorkerFrame::TaskProgress { task_id, progress } => {
+                            ensure!(self.progress_enabled, "收到未协商的 Worker 任务进度帧");
+                            self.tasks.report_progress(&task_id, progress);
+                        }
                         WorkerFrame::TaskRequest { sequence, request } => {
                             ensure!(sequence > last_task_request, "插件任务 IPC 请求序号重复或回退");
                             last_task_request = sequence;
@@ -721,6 +803,12 @@ impl Actor {
                 finished = task_replies.join_next(), if !task_replies.is_empty() => {
                     let (sequence, result) = finished.context("missing task IPC result")??;
                     self.send_task_reply(sequence, result).await?;
+                }
+                _ = self.bridge_fault.changed(), if self.bridge_enabled => bail!("Worker 桥接发送队列超限"),
+                frame = self.bridge_frames.recv(), if self.bridge_enabled => {
+                    if let Some(frame) = frame && self.bridge_endpoint.may_deliver(&frame) {
+                        timeout(WRITE_LIMIT, write_frame(&mut self.writer, &frame)).await.context("Worker 桥接 IPC 写入超时")??;
+                    }
                 }
                 _ = draining.changed(), if drain_until.is_none() => (),
                 _ = stream_retirement.changed(), if !streams_closed => (),
@@ -760,13 +848,14 @@ impl Actor {
                             continue;
                         }
                         sequence = sequence.checked_add(1).context("worker sequence exhausted")?;
+                        let progress = task_id.as_deref().filter(|_| self.progress_enabled).and_then(|id| self.tasks.track_progress(id));
                         let frame = HostFrame::Call {sequence, request_id: request_id.clone(), action, input, task_id};
                         let Ok(frame) = EncodedFrame::new(&frame) else {
                             let _ = reply.send(Err(InvokeError::Worker(CallCode::ResourceExhausted, "input exceeds IPC frame limit; call not dispatched".into())));
                             continue;
                         };
                         self.log.debug(format!("{} request_id={request_id} dispatch", self.source));
-                        self.pending.insert(sequence, Pending {request_id, reply});
+                        self.pending.insert(sequence, Pending {request_id, reply, _progress: progress});
                         timeout(WRITE_LIMIT, frame.write(&mut self.writer)).await.context("worker IPC write timed out")??;
                     }
                     None => {
@@ -809,7 +898,10 @@ fn resolve(pending: &mut BTreeMap<u64, Pending>, frame: WorkerFrame) -> bool {
         | WorkerFrame::ShutdownFailed { .. }
         | WorkerFrame::StreamEvent { .. }
         | WorkerFrame::StreamClosed { .. }
-        | WorkerFrame::TaskRequest { .. } => return false,
+        | WorkerFrame::TaskRequest { .. }
+        | WorkerFrame::TaskProgress { .. }
+        | WorkerFrame::BridgeOpen { .. }
+        | WorkerFrame::BridgePacket { .. } => return false,
     };
     if pending
         .get(&sequence)
@@ -887,6 +979,7 @@ mod tests {
             Pending {
                 request_id: "call".into(),
                 reply,
+                _progress: None,
             },
         )]);
         assert!(!resolve(
@@ -920,6 +1013,7 @@ mod tests {
             Pending {
                 request_id: "new".into(),
                 reply,
+                _progress: None,
             },
         )]);
         let response = |request_id: &str| WorkerFrame::Result {

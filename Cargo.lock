@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-agent"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -864,6 +864,42 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "gsm-network-probe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures-util",
+ "gsm-network-sdk",
+ "gsm-plugin-sdk",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "gsm-network-sdk"
+version = "0.1.0"
+dependencies = [
+ "gsm-plugin-sdk",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -962,6 +998,7 @@ name = "gsm-plugin-sdk"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "libc",
  "serde",
  "serde_json",

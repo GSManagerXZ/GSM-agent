@@ -26,6 +26,8 @@ async fn task_entry_rejects_unsupported_host_before_start_hook() -> Result<()> {
             task_protocol,
             stream_protocol: 0,
             reload_protocol: 0,
+            bridge_protocol: 0,
+            task_progress_protocol: 0,
         }))
         .await?;
         let result = serve_frames(
@@ -45,6 +47,51 @@ async fn task_entry_rejects_unsupported_host_before_start_hook() -> Result<()> {
             matches!(read_frame(&mut replies).await?, Some(WorkerFrame::StartupFailed { message }) if message.contains("任务协议不兼容"))
         );
         assert!(read_frame::<_, WorkerFrame>(&mut replies).await?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_progress_is_optional_and_requires_actual_task_dispatch() -> Result<()> {
+    for protocol in [0, TASK_PROGRESS_PROTOCOL] {
+        timeout(Duration::from_secs(5), async {
+            let (host, reader) = tokio::sync::mpsc::channel(8);
+            let (writer, mut replies) = tokio::io::duplex(4096);
+            let report = TaskProgress { phase: "downloading".into(), bytes_transferred: 3, total_bytes: Some(8), bytes_per_second: None };
+            let serving = tokio::spawn(serve_frames(
+                reader, writer, "demo", "1.0.0", vec![action("read"), action("work")], Some(vec!["work".into()]), None,
+                move |call, ctx| {
+                    let report = report.clone();
+                    async move {
+                        assert_eq!(ctx.is_running_task(), call.action == "work");
+                        if ctx.is_running_task() && protocol == TASK_PROGRESS_PROTOCOL {
+                            assert_eq!(ctx.tasks.report_progress("other", report.clone()).await.unwrap_err().code, TaskErrorCode::InvalidArgument);
+                            ctx.tasks.report_progress("t", report).await.unwrap();
+                            // 保持任务在运行，直到夹具观察到报告并关闭连接。
+                            std::future::pending::<()>().await;
+                        } else {
+                            assert_eq!(ctx.tasks.report_progress("t", report).await.unwrap_err().code, TaskErrorCode::FailedPrecondition);
+                        }
+                        Ok(Object::new())
+                    }
+                }, Hooks::default(),
+            ));
+            host.send(Ok(HostFrame::Hello { ipc_major: IPC_MAJOR, task_protocol: TASK_PROTOCOL,
+                stream_protocol: 0, reload_protocol: 0, bridge_protocol: 0, task_progress_protocol: protocol })).await?;
+            assert!(matches!(read_frame(&mut replies).await?, Some(WorkerFrame::Ready { task_progress_protocol, .. }) if task_progress_protocol == protocol));
+            for (sequence, action, task_id) in [(1, "read", None), (2, "work", Some("t".into()))] {
+                host.send(Ok(HostFrame::Call { sequence, request_id: "req".into(), action: action.into(), input: Object::new(), task_id })).await?;
+                let frame: WorkerFrame = read_frame(&mut replies).await?.expect("reply or report");
+                if sequence == 2 && protocol == TASK_PROGRESS_PROTOCOL {
+                    assert_eq!(serde_json::to_value(frame)?, json!({"type":"taskProgress","taskId":"t","progress":{"phase":"downloading","bytesTransferred":3,"totalBytes":8}}));
+                } else {
+                    assert!(matches!(frame, WorkerFrame::Result { sequence: id, .. } if id == sequence));
+                }
+            }
+            host.send(Ok(HostFrame::Shutdown)).await?;
+            serving.await??;
+            Ok::<(), anyhow::Error>(())
+        }).await??;
     }
     Ok(())
 }
@@ -94,7 +141,7 @@ async fn tasks_roundtrip_from_sync_handler_and_dispatch_with_task_id() -> Result
             },
             Hooks::default(),
         ));
-        host.send(Ok(HostFrame::Hello { ipc_major: IPC_MAJOR, task_protocol: TASK_PROTOCOL, stream_protocol: STREAM_PROTOCOL + 1, reload_protocol: 0 })).await?;
+        host.send(Ok(HostFrame::Hello { ipc_major: IPC_MAJOR, task_protocol: TASK_PROTOCOL, stream_protocol: STREAM_PROTOCOL + 1, reload_protocol: 0, bridge_protocol: 0, task_progress_protocol: 0 })).await?;
         assert!(matches!(read_frame(&mut replies).await?, Some(WorkerFrame::Ready { async_actions, .. }) if async_actions == ["work"]));
         let call = |sequence, action: &str, task_id: Option<String>| HostFrame::Call {
             sequence, request_id: "outer".into(), action: action.into(), input: Object::new(), task_id,

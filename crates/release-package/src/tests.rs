@@ -131,6 +131,43 @@ fn stages_only_selected_components_in_both_formats() -> Result<()> {
 }
 
 #[test]
+fn opt_in_defaults_require_v2_and_do_not_change_staging() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("bundle");
+    for format in [Format::Zip, Format::TarGz] {
+        let mut data = fixture(format);
+        bundle(&path, format, &data)?;
+        assert!(Package::open(&path)?.manifest().components[1].default_selected());
+        for invalid in [json!(false), json!(true), Value::Null] {
+            data.manifest["components"][1]["defaultSelected"] = invalid;
+            bundle(&path, format, &data)?;
+            assert!(Package::open(&path).is_err());
+        }
+        data.manifest["formatVersion"] = json!(2);
+        bundle(&path, format, &data)?;
+        assert!(Package::open(&path).is_err());
+        data.manifest["components"][1]["defaultSelected"] = json!(false);
+        bundle(&path, format, &data)?;
+        let package = Package::open(&path)?;
+        assert!(package.manifest().components[0].default_selected());
+        assert!(!package.manifest().components[1].default_selected());
+        assert_eq!(
+            fs::read(
+                package
+                    .stage(&["demo.sample"])?
+                    .path()
+                    .join(&data.plugin_entry)
+            )?,
+            WORKER
+        );
+        data.manifest["components"][0]["defaultSelected"] = json!(false);
+        bundle(&path, format, &data)?;
+        assert!(Package::open(&path).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn discovers_by_contents_and_reports_invalid_candidates() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let native = if OS == "windows" {

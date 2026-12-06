@@ -61,6 +61,8 @@ impl Worker {
                 task_protocol: 0,
                 stream_protocol: 0,
                 reload_protocol: protocol,
+                bridge_protocol: 0,
+                task_progress_protocol: 0,
             })
             .await?;
         Ok(worker)

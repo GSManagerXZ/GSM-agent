@@ -42,8 +42,20 @@ pub struct Component {
     // 调用者只通过 Package::plugin_manifest 读取核验后的插件元数据。
     #[serde(default)]
     plugin_manifest: Option<Manifest>,
+    #[serde(default, deserialize_with = "present_boolean")]
+    default_selected: Option<bool>,
     pub dependencies: Vec<Dependency>,
     pub files: Vec<Payload>,
+}
+
+impl Component {
+    pub fn default_selected(&self) -> bool {
+        self.default_selected.unwrap_or(true)
+    }
+}
+
+fn present_boolean<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(value).map(Some)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -189,7 +201,7 @@ impl Package {
         let manifest: ReleaseManifest =
             serde_json::from_slice(&files).context("发行清单 JSON 无效")?;
         ensure!(
-            manifest.format_version == 1,
+            matches!(manifest.format_version, 1 | 2),
             "不支持的发行清单版本：{}",
             manifest.format_version
         );
@@ -545,6 +557,11 @@ fn validate_inventory(manifest: &ReleaseManifest, catalog: &Catalog) -> Result<(
             "组件 ID 无效或重复：{id:?}"
         );
         ensure!(valid_version(&component.version), "组件 {id} 的版本无效");
+        ensure!(
+            component.default_selected.is_none()
+                || (manifest.format_version == 2 && component.kind == "plugin"),
+            "只有 v2 的插件组件可声明 defaultSelected：{id}"
+        );
         match component.kind.as_str() {
             "agent" | "devClient" => {
                 let expected_id = if component.kind == "agent" {

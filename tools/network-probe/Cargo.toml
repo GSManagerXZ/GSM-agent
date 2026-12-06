@@ -1,0 +1,22 @@
+[package]
+name = "gsm-network-probe"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+bytes = "1"
+futures-util = "0.3"
+gsm-network-sdk = { path = "../../crates/network-sdk" }
+gsm-plugin-sdk = { path = "../../crates/plugin-sdk" }
+hex.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

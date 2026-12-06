@@ -352,6 +352,9 @@ impl Workspace {
                 client: config.client.is_none(),
                 plugins: if was_new {
                     release::available(&self.root)?
+                        .into_iter()
+                        .filter(release::Plugin::default_selected)
+                        .collect()
                 } else {
                     vec![]
                 },
@@ -996,6 +999,9 @@ fn select_plugins<'a>(
         let id = candidate.id.as_str();
         if let Some(c) = release.components.iter().find(|c| c.id == id) {
             let label = match before.get(id) {
+                None if !explicit_plugins && !candidate.default_selected() => {
+                    "默认不安装；可从指定插件明确补装"
+                }
                 Some(old) if same_candidate(old, c) => "载荷未变化",
                 Some(old) if !old.enabled => {
                     plan.targets.insert(id, c);
@@ -1148,7 +1154,7 @@ mod tests {
             {"id":"changed","package":"changed","binary":"changed","version":"1"},
             {"id":"identical","package":"identical","binary":"identical","version":"1"},
             {"id":"inactive","package":"inactive","binary":"inactive","version":"1"},
-            {"id":"absent","package":"absent","binary":"absent","version":"1"}
+            {"id":"absent","package":"absent","binary":"absent","version":"1","defaultSelected":false}
         ]"#,
         )?;
         let selection = Selection {
@@ -1170,6 +1176,7 @@ mod tests {
                     path: p.id.clone(),
                     package_digest: Some(if p.id == "identical" { "old" } else { "new" }.into()),
                     plugin_manifest: None,
+                    default_selected: None,
                     dependencies: vec![],
                     files: vec![],
                 })
@@ -1232,7 +1239,10 @@ mod tests {
         after.get_mut("absent").unwrap().enabled = true;
         assert!(verify_plugins(&before, &after, &explicit.targets, true, false).is_err());
         let fresh = select_plugins(&selection, &release, &Plugins::new(), false, true, false);
-        assert!(fresh.targets.contains_key("absent"));
+        assert!(!fresh.targets.contains_key("absent"));
+        let fresh_explicit =
+            select_plugins(&selection, &release, &Plugins::new(), false, true, true);
+        assert!(fresh_explicit.targets.contains_key("absent"));
         Ok(())
     }
 
@@ -1263,6 +1273,7 @@ mod tests {
                 path: "new".into(),
                 package_digest: None,
                 plugin_manifest: None,
+                default_selected: None,
                 dependencies: vec![],
                 files: vec![release::Payload {
                     path: "new".into(),

@@ -96,7 +96,7 @@ fn advanced(workspace: &session::Workspace) -> Result<()> {
 
 fn build_menu(workspace: &session::Workspace) -> Result<()> {
     println!(
-        "\n构建范围\n1. 全部（框架、调试客户端和全部插件）\n2. 指定插件（可多选）\n3. 仅框架\n0. 返回"
+        "\n构建范围\n1. 构建全部（框架、调试客户端和全部插件；安装保留默认及既有选择）\n2. 指定插件（可多选）\n3. 仅框架\n0. 返回"
     );
     let scope = read("选择：")?;
     let explicit_plugins = scope.as_deref() == Some("2");
@@ -109,7 +109,12 @@ fn build_menu(workspace: &session::Workspace) -> Result<()> {
                 return Ok(());
             }
             for (i, plugin) in plugins.iter().enumerate() {
-                println!("  {}. {} {}", i + 1, plugin.id, plugin.version);
+                let note = if plugin.default_selected() {
+                    ""
+                } else {
+                    "（默认不安装）"
+                };
+                println!("  {}. {} {}{note}", i + 1, plugin.id, plugin.version);
             }
             let Some(ids) = read("输入编号，用逗号或空格分隔；直接回车返回：")?
             else {

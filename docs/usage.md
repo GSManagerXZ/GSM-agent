@@ -1,8 +1,8 @@
 # GSM-agent 使用文档
 
-从这里安装节点、管理插件、连接调试客户端、使用实例和原生终端。Windows 与 Linux 使用相同的菜单编号。**R3b 进程实例是验收中的候选；[实际验证范围](#process-verification)与旧版原生终端分开记录。**
+从这里安装节点、管理插件、连接调试客户端、使用实例和原生终端。Windows 与 Linux 使用相同的菜单编号。**R3b 进程实例的[实际验证范围](#process-verification)与旧版原生终端分开记录。** R4 节点浏览器直传和文件管理尚未实施或验收；[长期约束](constraints/file-management.md)独立保留，不由出站联网 SDK 替代。
 
-[首次安装](#install) · [更新、启停和卸载](#update) · [插件管理](#manage-plugins) · [连接调试节点](#client) · [进程实例](#instances) · [原生终端](#terminal) · [异步任务](#async-tasks) · [底层 CLI](#manual-cli) · [开发菜单](#development-menu) · [验证范围](#verification)
+[首次安装](#install) · [更新、启停和卸载](#update) · [插件管理](#manage-plugins) · [连接调试节点](#client) · [进程实例](#instances) · [原生终端](#terminal) · [异步任务](#async-tasks) · [出站联网与传输 SDK](#network-egress) · [底层 CLI](#manual-cli) · [开发菜单](#development-menu) · [验证范围](#verification)
 
 <a id="install"></a>
 
@@ -127,6 +127,43 @@
 
 **节点维护：** 宿主独占节点状态目录内的任务 SQLite。0.3.0 未完成任务上限为 1,024，单份输入/输出上限 256 KiB，同插件同时至多一个任务，全节点至多八个。排队任务等待受理时相同的包摘要；不能自动转交新包，管理员可取消。节点重启后未获确定回执的运行记录为结果未知。目前不自动删除历史/幂等记录，需关注磁盘空间；先停节点再备份。降级前处理或记录未完任务并保留数据库，不要删除数据库触发重跑。
 
+<a id="network-egress"></a>
+
+## 插件出站联网与传输 SDK（R4a）
+
+`network.egress` 是节点内部的可选 Go Worker，供其他插件发送网络请求，不是公开代理，也不是浏览器直传文件入口。目标为 Windows、Linux x86_64；需要 Agent `0.6.0` 或兼容版本。已提供通过双平台验收的[离线候选包](#network-egress-verification)，尚未公开发布。
+
+1. 将同平台离线包和同版本安装入口放在一起，在 **4 安装 / 更新组件** 明确选中 `network.egress`。首装回车不选它；已装的其他组件不需要重选。装好后用 **5 管理插件 → 4 启用插件**。确认就绪后，从使用它的业务插件执行对应功能；没有单独的联网调试代理菜单。
+2. 开发节点可用 **2 编译打包 → 2 指定插件** 明确选它并应用补装，再用 **3 高级设置与会话管理 → 4 启用已安装的插件**。构建者需要满足模块的最低 Go 版本；运行节点不用安装 Go。构建仅框架不需要 Go。
+3. 普通短请求支持 HTTP/1.1 和 HTTPS 自动协商 HTTP/2；可显式指定 HTTP/2、明文 h2c（prior knowledge）或 HTTP/3。`ws/wss` 使用 RFC 6455 握手；也能以 HTTP 流订阅 SSE。WebSocket 不等同于 HTTP/2 或 HTTP/3 的扩展 CONNECT。不关闭 TLS 校验，不把失败静默降级为明文或其他协议。
+4. 既有 `TaskService/GetTask` 返回运行中的可选进度：已传文件字节、实测速率和已知总量。总量未知时只显示字节/速率而非百分比，任务仍可正常完成。进度快照不跨节点重启；终态仍持久。上传报告远端确定的 HTTP 结果，不代表对端应用已持久化到磁盘。结果未知时先查询原任务或核实目标，不自动再传。
+5. 正常禁用或换代会断开旧网络流，不影响无依赖的插件。回退旧 Agent 前，先收尾在途任务、禁用依赖方及联网提供方，再用匹配的同目录安装入口应用旧包；保留任务库、配置及用户文件。旧安装入口不读取 v2 包。
+
+### 给插件作者
+
+通过 `gsm_network_sdk::import()` 声明 `gsm.network` v1，在 `serve_with_tasks` 的 `Hooks::default().with_bridge_imports(vec![gsm_network_sdk::import()])` 中注册；随后用本次 `TaskContext` 建立 `NetworkClient`。只在整个插件确实离不开它时声明硬依赖 `network.egress`；否则处理未安装、已禁用、未就绪或不兼容报错，不能悄悄直连。配置、请求和回执的授权由消费插件定义，不将 SDK 本身变成远程可调用的通用代理。
+
+```rust
+use gsm_network_sdk::{DownloadOptions, NetworkClient, RequestOptions, UploadOptions};
+use std::num::NonZeroU64;
+
+// 在框架已领取的任务处理器中；URL、源文件和目标由具体业务生成。
+let network = NetworkClient::new(&context);
+let request = RequestOptions::new(download_url, "example-plugin/1.0");
+let mut download = DownloadOptions::new(request, destination);
+download.max_bytes_per_second = NonZeroU64::new(1_048_576); // 本次下载 1 MiB/s
+let downloaded = network.download(download, |_| {}).await?;
+
+let request = RequestOptions::new(upload_url, "example-plugin/1.0");
+let mut upload = UploadOptions::new(request, source);
+upload.max_bytes_per_second = NonZeroU64::new(524_288); // 本次上传 512 KiB/s
+let uploaded = network.upload(upload, |_| {}).await?;
+```
+
+默认 `None` 不限速；选项是本次文件正文的上限，不含 HTTP/TLS 或 multipart 边界，其他调用不受影响。外部配置如用数字接受上限，只允许正整数，缺字段才表示不限速。默认下载不覆盖，设置 `overwrite` 才允许替换；可用 `sha256` 比对。上传默认原始 `PUT`，也可选 `POST` 和 `Multipart`。回调可直接读取 `TaskProgress`，SDK 会尝试同时报告给已领取任务；业务回执只保存必要的非敏感字段。节点令牌、服务凭据、签名 URL 和原始正文不要写进任务输入、回执、日志或调试历史。
+
+短请求用 `request`，最长 5 秒、请求与响应缓冲各最多 1 MiB；大正文用 `request_stream`，同时收发以免对端提前回复时相互等待；无正文也应显式 `finish()`，提前丢弃未完成的流会取消。下载会创建新的私有文件；Linux 通常使用 `0600`，不复制旧 inode、属主或 ACL。Windows 覆盖时核对原所有者与 DACL，不复制 SACL；文件系统不能等效应用访问控制，或发现目标已变化时，明确失败。最后一次核对与提交不是文件系统条件写入，目录仍应由可信进程管理。`connect_ws` 提供双向消息，`subscribe_sse` 提供流式字节（调用插件按实际 SSE 事件格式解析）。实际响应状态应交由业务处理，不把 HTTP 错误状态当 gRPC 成功业务结果。
+
 <a id="manual-cli"></a>
 
 ## 排查用：手工 CLI 和日志
@@ -162,6 +199,24 @@ Windows 若在很深的源码目录遇到 MSVC `LNK1181`，先用较短的独立
 <a id="verification"></a>
 
 ## 已验证的范围
+
+<a id="network-egress-verification"></a>
+
+### R4a 出站联网候选（2026-12-06）
+
+Agent `0.6.0` / API `1.5`，`network.egress` `0.1.0`，同目录离线包使用清单 v2，Worker IPC 仍为 v1。包内使用说明是构建时的本页快照，整包摘要与构建后的验收记录以本页为准。候选未推送或对外部署。
+
+| 平台 | 压缩包 SHA-256 | 同目录入口 SHA-256 |
+| --- | --- | --- |
+| [Windows x86_64](../target/delivery/r4a-20261206/windows/) | `4aabd0cd884774ce17f6644d29cf9aa14dfa180971338a44660517f5858b89ea` | `e4520e848d6598c9a5ac03ae532ef8d65f2f60ef89179134d4fb4c34017aff55` |
+| [Linux x86_64](../target/delivery/r4a-20261206/linux/) | `3efaa7e2c47df70045286528b5f60817dddaf5dc90450b3aa04a542aec09f3f2` | `0f83be231111f50c8e43126614cace7e1ec301304a244d9b8adc6d5b430646e4` |
+
+- **复现方式。** 从上表同目录入口启用 TLS 节点，首装回车确认联网插件不出现，再按 **4 → 选 `network.egress`** 补装并按 **5 → 4** 启用。构建 [独立验收探针](../tools/network-probe/Cargo.toml)，在隔离节点本机配置其回环夹具与数据目录；该探针不在发行包中。标准模式提交 `probe.download`（`scenario=unknown`，`maxBytesPerSecond=131072`）和 `probe.upload`（`scenario=ok`，相同上限）。高级模式用 `GetTask` 查询原任务 ID，检查 `bytesTransferred`、`bytesPerSecond`、适用时 `totalBytes` 和终态；不重发 `Invoke`。有限的 512 KiB 样本、服务端摘要和存盘回读一致才算通过。开发入口用 **2 → 2** 补装并 **3 → 4** 启用，使用同一载荷与正常 SDK 接线。
+- **Windows 最终包。** 在当前账户专用隔离目录通过正式入口默认首装、明确补装、启用和同包重载。坏 Worker 的握手被拒，原联网代次 `3` 与回显代次 `2` 保持。安装后调试客户端真实下载/上传 `524288` 字节，设定 `131072 B/s` 时分别用时 `4037`、`4026 ms`，摘要一致；未知长度时总量缺省。不限速对照下载用时 `46 ms`。夹具收完上传正文但丢回执时，原任务为 `OUTCOME_UNKNOWN`。开发菜单补装启用后，以同一构建和开发状态启动隔离节点，探针返回 HTTP/1.1 `200`、`18` 字节。
+- **Linux 最终包。** 在约定测试机的隔离 Ubuntu 24.04/systemd 容器以同目录入口首装、补装保持禁用、启用；用已安装调试客户端的本机 API 发送真实 `Invoke` 和 `GetTask`。同样限速的 `524288` 字节下载/上传耗时 `4004`、`4006 ms`，各有 14 个进度样本并与对端摘要一致。热重载联网代次 `1 → 5`，Agent 启动标识、回显和探针代次不变；损坏档案副本的 SHA-256 校验失败，旧路由仍能请求。单插件卸载、全卸载均通过且外部哨兵保留。通过 `dev.sh` 菜单启动同一版开发节点并拿到真实 HTTP/1.1 `200`。未重复 Linux 浏览器表单点击；Linux 客户端通过实际安装后二进制调用，浏览器标准/高级模式的实点在 Windows 完成。
+- **Windows 局部回归。** Agent、插件 SDK、网络 SDK、探针、节点协议、安装器与发行器 104 项通过，4 项已有手工/子进程用例按约定忽略；最终修改再跑退役拒绝和契约冲突 3 项。用真实 ACL 与共享锁检查 Windows 原数据及权限保留。调试浏览器曾实点标准表单，随后高级模式查询同一任务，返回 `SUCCEEDED` 和真实文件摘要。
+- **协议测试。** Windows、Linux 原生 Go 回环验证 HTTP/1.1、TLS HTTP/2、h2c、HTTP/3、SSE、WS/WSS、multipart、限速等待取消及不重放；Linux 同时通过 Go 竞态检测。使用本机 TLS 夹具和业务探针，未访问真实第三方服务，也不宣称覆盖所有第三方的 HTTP 扩展、代理服务或浏览器直传。
+- **清理。** Windows 最终包单插件卸载及全卸载通过，测试监听、登记、进程和隔离目录已清理；Linux 全卸后移除本轮独立容器与测试目录，宿主原 Agent 仍为 `active`（PID `220442`）。仅保留上表四份发行文件，不附测试凭据或节点状态。
 
 <a id="process-verification"></a>
 

@@ -1,3 +1,4 @@
+mod bridge_routing;
 mod dependencies;
 mod owners;
 mod plan;
@@ -91,6 +92,8 @@ pub struct Runtime {
     mutation: Mutex<()>,
     routing_changed: Notify,
     task_store: TaskStore,
+    pub(crate) task_progress: crate::tasks::Progress,
+    bridge: crate::worker::bridge::Hub,
     task_wake: Notify,
     task_submit: Mutex<()>,
     store: Store,
@@ -129,6 +132,8 @@ impl Runtime {
             mutation: Mutex::new(()),
             routing_changed: Notify::new(),
             task_store,
+            task_progress: Default::default(),
+            bridge: Default::default(),
             task_wake: Notify::new(),
             task_submit: Mutex::new(()),
             store,

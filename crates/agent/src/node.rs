@@ -129,7 +129,24 @@ impl TaskManagement for AgentApi {
             }
             None => return Err(Status::invalid_argument("请指定任务 ID 或提交键")),
         };
-        snapshot.map(task_status).map_err(task_error_status)
+        snapshot
+            .map(|snapshot| {
+                let progress =
+                    self.runtime
+                        .task_progress
+                        .get(&snapshot)
+                        .map(|sample| proto::TaskProgress {
+                            phase: sample.phase,
+                            bytes_transferred: sample.bytes_transferred,
+                            total_bytes: sample.total_bytes,
+                            bytes_per_second: sample.bytes_per_second,
+                        });
+                proto::TaskStatus {
+                    progress,
+                    ..task_status(snapshot)
+                }
+            })
+            .map_err(task_error_status)
     }
 
     async fn cancel_task(
@@ -189,6 +206,7 @@ fn task_status(snapshot: TaskSnapshot) -> proto::TaskStatus {
         generation: snapshot.generation,
         output: snapshot.output.map(to_struct),
         error: snapshot.error,
+        progress: None,
     }
 }
 

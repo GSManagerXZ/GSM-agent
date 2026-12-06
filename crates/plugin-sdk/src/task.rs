@@ -4,6 +4,29 @@ use std::{collections::HashMap, fmt};
 use tokio::sync::{mpsc, oneshot};
 
 pub const TASK_PROTOCOL: u32 = 1;
+pub const TASK_PROGRESS_PROTOCOL: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskProgress {
+    pub phase: String,
+    pub bytes_transferred: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_second: Option<u64>,
+}
+
+impl TaskProgress {
+    pub fn is_valid(&self) -> bool {
+        !self.phase.trim().is_empty()
+            && self.phase.len() <= 96
+            && !self.phase.chars().any(char::is_control)
+            && self
+                .total_bytes
+                .is_none_or(|total| total >= self.bytes_transferred)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,6 +108,7 @@ type Reply = Result<TaskSnapshot, TaskError>;
 #[derive(Clone, Debug)]
 pub struct TaskClient {
     sender: mpsc::Sender<Command>,
+    progress: Option<(mpsc::Sender<WorkerFrame>, String)>,
 }
 
 /// 任务入口的同步和异步处理器都能访问此上下文。
@@ -93,12 +117,57 @@ pub struct TaskContext {
     pub tasks: TaskClient,
     /// 仅宿主执行已领取任务时有值；普通调用为 `None`。
     pub task_id: Option<String>,
+    pub bridge: crate::BridgeClient,
+    pub(crate) running: bool,
+}
+
+impl TaskContext {
+    pub fn is_running_task(&self) -> bool {
+        self.running
+    }
 }
 
 impl TaskClient {
+    pub(crate) fn with_progress(
+        mut self,
+        sender: mpsc::Sender<WorkerFrame>,
+        task_id: String,
+    ) -> Self {
+        self.progress = Some((sender, task_id));
+        self
+    }
+
+    /// 尽力汇报非持久进度；队列繁忙时合并为跳过本样本，不阻塞业务。
+    pub async fn report_progress(
+        &self,
+        task_id: impl Into<String>,
+        progress: TaskProgress,
+    ) -> Result<(), TaskError> {
+        let task_id = task_id.into();
+        let (sender, owner) = self.progress.as_ref().ok_or_else(|| TaskError {
+            code: TaskErrorCode::FailedPrecondition,
+            message: "任务进度协议未协商或当前调用不拥有任务".into(),
+        })?;
+        if owner != &task_id || !progress.is_valid() {
+            return Err(TaskError {
+                code: TaskErrorCode::InvalidArgument,
+                message: "任务进度格式或所属任务不匹配".into(),
+            });
+        }
+        match sender.try_send(WorkerFrame::TaskProgress { task_id, progress }) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(disconnected()),
+        }
+    }
     pub(crate) fn channel() -> (Self, mpsc::Receiver<Command>) {
         let (sender, receiver) = mpsc::channel(MAX_ACTIVE_CALLS);
-        (Self { sender }, receiver)
+        (
+            Self {
+                sender,
+                progress: None,
+            },
+            receiver,
+        )
     }
 
     /// 持久入队并返回快照，不等待任务执行完成。

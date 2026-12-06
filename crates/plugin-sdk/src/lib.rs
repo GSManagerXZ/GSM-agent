@@ -6,7 +6,13 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinSet;
 
+mod bridge;
 mod config;
+pub use bridge::{
+    BRIDGE_CREDIT, BRIDGE_PROTOCOL, BridgeCapability, BridgeClient, BridgeError, BridgeMessage,
+    BridgePacket, BridgeReceiver, BridgeSender, BridgeSide, BridgeStream, MAX_BRIDGE_DATA,
+    MAX_BRIDGE_STREAMS, bridge_object_fits,
+};
 mod reload;
 mod stream;
 mod task;
@@ -18,8 +24,8 @@ pub use stream::{
     StreamOutput, StreamPeer,
 };
 pub use task::{
-    TASK_PROTOCOL, TaskClient, TaskContext, TaskError, TaskErrorCode, TaskRequest, TaskSnapshot,
-    TaskState,
+    TASK_PROGRESS_PROTOCOL, TASK_PROTOCOL, TaskClient, TaskContext, TaskError, TaskErrorCode,
+    TaskProgress, TaskRequest, TaskSnapshot, TaskState,
 };
 
 pub const IPC_MAJOR: u32 = 1;
@@ -50,6 +56,20 @@ pub enum HostFrame {
         stream_protocol: u32,
         #[serde(default, skip_serializing_if = "is_zero")]
         reload_protocol: u32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        bridge_protocol: u32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        task_progress_protocol: u32,
+    },
+    BridgeIncoming {
+        stream_id: u64,
+        operation: String,
+        params: Object,
+    },
+    BridgePacket {
+        stream_id: u64,
+        side: BridgeSide,
+        packet: BridgePacket,
     },
     Reload {
         sequence: u64,
@@ -112,6 +132,31 @@ pub enum WorkerFrame {
         reload_protocol: u32,
         #[serde(default, skip_serializing_if = "is_false")]
         has_config: bool,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        bridge_protocol: u32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        task_progress_protocol: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        imports: Vec<BridgeCapability>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exports: Vec<BridgeCapability>,
+    },
+    BridgeOpen {
+        stream_id: u64,
+        provider_id: String,
+        contract: String,
+        version: u32,
+        operation: String,
+        params: Object,
+    },
+    BridgePacket {
+        stream_id: u64,
+        side: BridgeSide,
+        packet: BridgePacket,
+    },
+    TaskProgress {
+        task_id: String,
+        progress: TaskProgress,
     },
     Reloaded {
         sequence: u64,
@@ -267,9 +312,37 @@ pub struct Hooks {
     stop: Option<Hook>,
     reload: Option<ReloadHook>,
     config: Option<config::ConfigSetup>,
+    bridge: Option<bridge::Extension>,
 }
 
 impl Hooks {
+    pub fn with_bridge_imports(mut self, imports: Vec<BridgeCapability>) -> Self {
+        self.bridge
+            .get_or_insert_with(|| bridge::Extension {
+                imports: vec![],
+                exports: vec![],
+                handler: None,
+            })
+            .imports = imports;
+        self
+    }
+
+    pub fn with_bridge_exports<F, Fut>(mut self, exports: Vec<BridgeCapability>, handler: F) -> Self
+    where
+        F: Fn(String, Object, BridgeStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), BridgeError>> + Send + 'static,
+    {
+        let extension = self.bridge.get_or_insert_with(|| bridge::Extension {
+            imports: vec![],
+            exports: vec![],
+            handler: None,
+        });
+        extension.exports = exports;
+        extension.handler = Some(Arc::new(move |operation, params, stream| {
+            Box::pin(handler(operation, params, stream))
+        }));
+        self
+    }
     /// 有效 Hello 后、Ready 前运行一次。返回错误时不会发布能力；部分初始化由插件自行回滚。
     pub fn on_start<F, Fut>(mut self, hook: F) -> Self
     where
@@ -472,14 +545,22 @@ where
     F: Fn(Call, TaskContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = std::result::Result<Object, CallError>> + Send + 'static,
 {
-    let (task_protocol, stream_protocol, host_reload_protocol) =
+    let (task_protocol, stream_protocol, host_reload_protocol, host_bridge, host_progress) =
         match reader.recv().await.transpose()? {
             Some(HostFrame::Hello {
                 ipc_major: IPC_MAJOR,
                 task_protocol,
                 stream_protocol,
                 reload_protocol,
-            }) => (task_protocol, stream_protocol, reload_protocol),
+                bridge_protocol,
+                task_progress_protocol,
+            }) => (
+                task_protocol,
+                stream_protocol,
+                reload_protocol,
+                bridge_protocol,
+                task_progress_protocol,
+            ),
             _ => bail!("missing or incompatible host hello"),
         };
     let tasks_enabled = task_actions.is_some();
@@ -530,6 +611,11 @@ where
         .await;
         return Err(error);
     }
+    let bridge_extension = hooks.bridge.filter(|_| host_bridge == BRIDGE_PROTOCOL);
+    let bridge = BridgeClient::new(bridge_extension.is_some());
+    let progress_enabled = tasks_enabled && host_progress == TASK_PROGRESS_PROTOCOL;
+    let (progress_sender, mut progress_reports) = tokio::sync::mpsc::channel(8);
+    let mut provider_tasks = JoinSet::new();
     let has_config = hooks.config.is_some();
     let reload_hook = if let Some(config) = hooks.config {
         match config(hooks.reload).await {
@@ -577,6 +663,24 @@ where
             streaming_methods,
             reload_protocol,
             has_config,
+            bridge_protocol: if bridge_extension.is_some() {
+                BRIDGE_PROTOCOL
+            } else {
+                0
+            },
+            task_progress_protocol: if progress_enabled {
+                TASK_PROGRESS_PROTOCOL
+            } else {
+                0
+            },
+            imports: bridge_extension
+                .as_ref()
+                .map(|e| e.imports.clone())
+                .unwrap_or_default(),
+            exports: bridge_extension
+                .as_ref()
+                .map(|e| e.exports.clone())
+                .unwrap_or_default(),
         },
     )
     .await?;
@@ -600,8 +704,14 @@ where
                         write_frame(&mut writer, &WorkerFrame::Error {sequence, request_id, code: CallCode::ResourceExhausted, message: "worker call limit reached".into()}).await?;
                     } else {
                         let handle = handler.clone();
-                        let context = TaskContext { tasks: client.clone(), task_id };
+                        let (call_bridge, bridge_scope) = bridge.scoped();
+                        let call_client = match task_id.as_ref().filter(|_| progress_enabled) {
+                            Some(id) => client.clone().with_progress(progress_sender.clone(), id.clone()),
+                            None => client.clone(),
+                        };
+                        let context = TaskContext { tasks: call_client, running: task_id.is_some(), task_id, bridge: call_bridge };
                         tasks.spawn(async move {
+                            let _bridge_scope = bridge_scope;
                             match handle(Call {request_id: request_id.clone(), action, input}, context).await {
                                 Ok(output) => WorkerFrame::Result {sequence, request_id, output},
                                 Err(CallError {code, message}) => WorkerFrame::Error {sequence, request_id, code, message},
@@ -615,6 +725,20 @@ where
                     }
                 }
                 Some(HostFrame::TaskReply { sequence, result }) => pending.resolve(sequence, result),
+                Some(HostFrame::BridgeIncoming { stream_id, operation, params }) => {
+                    let extension = bridge_extension.as_ref().context("收到未协商的桥接流")?;
+                    let handler = extension.handler.as_ref().context("Worker 未声明桥接提供方")?;
+                    anyhow::ensure!(extension.exports.iter().any(|cap| cap.operations.contains(&operation)) && bridge_object_fits(&params), "桥接调用超出声明");
+                    let Some(stream) = bridge.incoming(stream_id)? else { continue; };
+                    let handler = handler.clone();
+                    let completion = bridge.clone();
+                    let abort = provider_tasks.spawn(async move {
+                        let result = handler(operation, params, stream).await;
+                        completion.provider_finished(stream_id, result.err());
+                    });
+                    bridge.provider_task(stream_id, abort);
+                }
+                Some(HostFrame::BridgePacket { stream_id, side, packet }) => bridge.packet((side, stream_id), packet)?,
                 Some(HostFrame::StreamOpen { stream_id, method, payload }) => {
                     anyhow::ensure!(stream_protocol == STREAM_PROTOCOL, "收到未协商的流帧");
                     if let Some(frame) = streams.open(stream_id, method, payload)? {
@@ -628,6 +752,13 @@ where
                 None => return Ok(false),
                 Some(HostFrame::Hello { .. }) => bail!("unexpected hello after ready"),
             },
+            frame = bridge.next_output() => write_frame(&mut writer, &frame).await?,
+            report = progress_reports.recv(), if progress_enabled => {
+                if let Some(report) = report { write_frame(&mut writer, &report).await?; }
+            }
+            done = provider_tasks.join_next(), if !provider_tasks.is_empty() => {
+                if let Some(Err(error)) = done && !error.is_cancelled() { return Err(error.into()); }
+            }
             frame = reloads.next() => {
                 write_frame(&mut writer, &frame).await?;
             }
@@ -654,7 +785,13 @@ where
     drop(task_requests);
     drop(pending);
     drop(stream_events);
-    tokio::join!(tasks.shutdown(), streams.shutdown(), reloads.shutdown());
+    bridge.shutdown();
+    tokio::join!(
+        tasks.shutdown(),
+        streams.shutdown(),
+        reloads.shutdown(),
+        provider_tasks.shutdown()
+    );
     if shutdown?
         && let Some(stop) = hooks.stop
         && let Err(error) = stop().await
@@ -684,6 +821,9 @@ fn encode_reply(frame: WorkerFrame) -> Result<EncodedFrame> {
             | WorkerFrame::ShutdownFailed { .. }
             | WorkerFrame::Reloaded { .. }
             | WorkerFrame::TaskRequest { .. }
+            | WorkerFrame::TaskProgress { .. }
+            | WorkerFrame::BridgeOpen { .. }
+            | WorkerFrame::BridgePacket { .. }
             | WorkerFrame::StreamEvent { .. }
             | WorkerFrame::StreamClosed { .. } => Err(error),
             WorkerFrame::Result {
@@ -775,6 +915,8 @@ mod tests {
             task_protocol: 0,
             stream_protocol: 0,
             reload_protocol: 0,
+            bridge_protocol: 0,
+            task_progress_protocol: 0,
         }))
         .await?;
         assert!(matches!(
@@ -829,6 +971,8 @@ mod tests {
                 task_protocol: 0,
                 stream_protocol: 0,
                 reload_protocol: 0,
+                bridge_protocol: 0,
+                task_progress_protocol: 0,
             }))
             .await?;
             if start_failure {
@@ -859,6 +1003,8 @@ mod tests {
             task_protocol: 0,
             stream_protocol: 0,
             reload_protocol: 0,
+            bridge_protocol: 0,
+            task_progress_protocol: 0,
         }))
         .await?;
         let hooks = Hooks::default().on_start(|| async {
@@ -920,6 +1066,8 @@ mod tests {
                 task_protocol: 0,
                 stream_protocol: 0,
                 reload_protocol: 0,
+                bridge_protocol: 0,
+                task_progress_protocol: 0,
             },
         )
         .await?;
@@ -934,6 +1082,8 @@ mod tests {
                 task_protocol: 0,
                 stream_protocol: 0,
                 reload_protocol: 0,
+                bridge_protocol: 0,
+                task_progress_protocol: 0,
             })
         ));
         assert!(matches!(

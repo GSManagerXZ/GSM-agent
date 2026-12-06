@@ -1,6 +1,7 @@
 mod dependencies;
 mod owners;
 mod plan;
+mod reload;
 mod task_routing;
 #[cfg(test)]
 mod tests;
@@ -47,6 +48,10 @@ pub struct PluginStatus {
     #[serde(default)]
     pub worker_generation: Option<u64>,
     pub ready: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom_reload: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<PathBuf>,
     pub actions: Vec<gsm_plugin_sdk::Action>,
     #[serde(default)]
     pub async_actions: Vec<String>,
@@ -334,6 +339,14 @@ impl Runtime {
             ensure!(!visible.shutting_down, "Agent is stopping");
             visible.prune_stopping();
         }
+        if let Change::Reload { id } = &change {
+            return self.reload_plugin(id).await;
+        }
+        self.apply_change(change).await
+    }
+
+    // 调用者持有生命周期写锁，允许重载在同一操作中复用启用路径。
+    async fn apply_change(self: &Arc<Self>, change: Change) -> Result<Status> {
         let old = self.snapshot();
         let removed = uninstall_target(&change);
         let plan = plan::plan(&self.store, &old, change)?;
@@ -348,11 +361,9 @@ impl Runtime {
                 .copied()
                 .filter(|&id| {
                     graph[id].enabled
-                        && (plan.restart.contains(id)
-                            || old.plugins.get(id).is_none_or(|entry| {
-                                !entry.enabled || entry.active != next.plugins[id].active
-                            })
-                            || (plan.recover.contains(id) && !visible.is_ready(id)))
+                        && (old.plugins.get(id).is_none_or(|entry| {
+                            !entry.enabled || entry.active != next.plugins[id].active
+                        }) || (plan.recover.contains(id) && !visible.is_ready(id)))
                 })
                 .collect()
         };
@@ -360,10 +371,10 @@ impl Runtime {
         let staged: Result<()> = async {
             for id in order.iter().copied().filter(|id| needed.contains(id)) {
                 // 尚未完成的交互停机不能通过重新启用绕过。
-                if !old.plugins.get(id).is_some_and(|entry| entry.enabled) {
+                if !self.visible.read().unwrap().is_ready(id) {
                     ensure!(
                         self.stopping(id).is_empty(),
-                        "complete the old Worker stop before enabling {id}"
+                        "complete the old Worker stop before starting {id}"
                     );
                 }
                 let ready = self.prospective_ready(&graph, &order, &needed, &candidates);
@@ -761,6 +772,8 @@ impl Visible {
                             .filter(|entry| !entry.worker.exited())
                             .map(|entry| entry.number),
                         ready: ready.is_some(),
+                        custom_reload: ready.is_some_and(|entry| entry.worker.supports_reload()),
+                        config_path: current.and_then(|entry| entry.worker.config_path.clone()),
                         actions: ready
                             .map(|entry| entry.worker.actions.as_ref().clone())
                             .unwrap_or_default(),

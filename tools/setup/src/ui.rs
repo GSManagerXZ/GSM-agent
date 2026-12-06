@@ -87,7 +87,7 @@ impl Menu {
                 }
             } else {
                 println!(
-                    "1. 查看状态与版本        2. 启动 / 停止 / 重启\n3. 热重载插件            4. 从离线包安装 / 更新\n5. 管理插件              6. 卸载组件 / 全部卸载\n7. 高级设置              0. 退出"
+                    "1. 查看状态与版本        2. 启动 / 停止 / 重启\n3. 重载插件            4. 从离线包安装 / 更新\n5. 管理插件              6. 卸载组件 / 全部卸载\n7. 高级设置              0. 退出"
                 );
             }
             println!("Panel：未提供");
@@ -431,6 +431,9 @@ impl Menu {
             if let Some(manifest) = &plugin.manifest {
                 print_manifest(manifest);
             }
+            if let Some(path) = &plugin.config_path {
+                println!("  配置位置：{}", visible(&path.display().to_string()));
+            }
             if let Some(problem) = &plugin.problem {
                 println!("  原因：{}", visible(problem));
             }
@@ -472,7 +475,7 @@ impl Menu {
     fn plugin_menu(&mut self) -> Result<()> {
         self.status()?;
         println!(
-            "1. 查看离线包并安装 / 更新插件  2. 热重载一个插件  3. 卸载一个插件\n4. 启用插件  5. 禁用插件  6. 强停指定 Worker  0. 返回"
+            "1. 查看离线包并安装 / 更新插件  2. 重载一个插件  3. 卸载一个插件\n4. 启用插件  5. 禁用插件  6. 强停指定 Worker  0. 返回"
         );
         match ask("选择：")?.as_deref() {
             Some("1") => self.update(Some(())),
@@ -560,12 +563,28 @@ impl Menu {
             return Ok(());
         }
         let selected = plugins.get(&id).context("没有此已装插件")?;
+        if reload {
+            ensure!(
+                selected.enabled && !selected.uninstall_pending,
+                "只可重载已启用且未待卸载的插件"
+            );
+            if let Some(path) = &selected.config_path {
+                println!("配置位置：{}", visible(&path.display().to_string()));
+            }
+            if selected.custom_reload && selected.ready {
+                println!("将由原 Worker 应用配置。");
+            } else {
+                println!("需要停启 Worker 时，此插件将暂不可用；不会重启依赖插件。");
+            }
+        }
         if cfg!(windows) && !reload && selected.uninstall_pending {
-            println!("该插件上次未卸载完。若仍提示无法确认 Worker 退出，请从管理菜单停止 Agent，再回这里确认重试。重试不会强停旧 Worker，也不会跳过独立所有者检查。");
+            println!(
+                "该插件上次未卸载完。若仍提示无法确认 Worker 退出，请从管理菜单停止 Agent，再回这里确认重试。重试不会强停旧 Worker，也不会跳过独立所有者检查。"
+            );
         }
         if !reload
             && !confirmed(&format!(
-                "只卸载 {} 及其自有版本文件？[y/N]：",
+                "卸载 {} 及其自有版本文件，保留插件配置？[y/N]：",
                 visible(&id)
             ))?
         {
@@ -575,7 +594,7 @@ impl Menu {
         println!(
             "{} {}。",
             visible(&id),
-            if reload { "已热重载" } else { "已卸载" }
+            if reload { "已重载" } else { "已卸载" }
         );
         Ok(())
     }
@@ -602,7 +621,7 @@ impl Menu {
             }
             Some("3") => {
                 println!(
-                    "停止并取消后台登记，删除所管理的程序、插件和节点凭据；保留安装根、历史日志、调试客户端用户保存的连接资料、原始导入文件及其他无关文件。请先关闭调试客户端。\n目标：{}",
+                    "停止并取消后台登记，删除所管理的程序、插件和节点凭据；保留安装根、插件配置、历史日志、调试客户端用户保存的连接资料、原始导入文件及其他无关文件。请先关闭调试客户端。\n目标：{}",
                     visible(&self.installation.service.root().display().to_string())
                 );
                 if confirmed("确认全部卸载？[y/N]：")? {

@@ -98,6 +98,7 @@ fn hello(stream_protocol: u32) -> HostFrame {
         ipc_major: IPC_MAJOR,
         task_protocol: TASK_PROTOCOL,
         stream_protocol,
+        reload_protocol: 0,
     }
 }
 

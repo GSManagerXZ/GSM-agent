@@ -5,6 +5,8 @@
 - [统一使用文档与现有 PTY 验收](usage.md#pty-handoff)
 - [交付约束](constraints/delivery.md) · [节点协议](constraints/node-protocol.md) · [安装管理](constraints/installer.md) · [调试客户端](constraints/dev-client.md)
 
+**框架前置已验收：** Agent 0.5.0 / API 1.4 的[可选插件配置与手动重载](usage.md#plugin-config-verification)已通过 Windows、Linux x86_64 离线包验收。
+
 ## 1. 用户操作与范围
 
 | 启动方式 | 用户怎么用 | 实际运行所有者 |

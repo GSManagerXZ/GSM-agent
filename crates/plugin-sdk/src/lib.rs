@@ -6,8 +6,13 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinSet;
 
+mod config;
+mod reload;
 mod stream;
 mod task;
+pub use config::{CONFIG_PATH_ENV, MAX_CONFIG_BYTES, PluginConfig};
+pub use reload::RELOAD_PROTOCOL;
+use reload::ReloadHook;
 pub use stream::{
     MAX_STREAM_PAYLOAD, MAX_STREAMS, STREAM_PROTOCOL, StreamCode, StreamError, StreamMethod,
     StreamOutput, StreamPeer,
@@ -43,6 +48,11 @@ pub enum HostFrame {
         task_protocol: u32,
         #[serde(default, skip_serializing_if = "is_zero")]
         stream_protocol: u32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        reload_protocol: u32,
+    },
+    Reload {
+        sequence: u64,
     },
     Call {
         sequence: u64,
@@ -78,6 +88,10 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(
     tag = "type",
@@ -94,6 +108,15 @@ pub enum WorkerFrame {
         async_actions: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         streaming_methods: Vec<StreamMethod>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        reload_protocol: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        has_config: bool,
+    },
+    Reloaded {
+        sequence: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     StreamEvent {
         stream_id: u64,
@@ -242,6 +265,8 @@ type Hook = Box<dyn FnOnce() -> HookFuture + Send>;
 pub struct Hooks {
     start: Option<Hook>,
     stop: Option<Hook>,
+    reload: Option<ReloadHook>,
+    config: Option<config::ConfigSetup>,
 }
 
 impl Hooks {
@@ -252,6 +277,25 @@ impl Hooks {
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
         self.start = Some(Box::new(move || Box::pin(hook())));
+        self
+    }
+
+    /// 协商成功后可多次串行运行。钩子必须异步让出执行权、可取消，不得脱离框架启动后台工作。
+    /// 三秒内未完成则拒绝；插件要避免在成功前切换外部资源。
+    pub fn on_reload<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.reload = Some(Arc::new(move || {
+            let future = hook();
+            Box::pin(async move {
+                future
+                    .await
+                    .map_err(|_| anyhow::anyhow!("插件重载钩子失败"))?;
+                Ok(None)
+            })
+        }));
         self
     }
 
@@ -428,14 +472,16 @@ where
     F: Fn(Call, TaskContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = std::result::Result<Object, CallError>> + Send + 'static,
 {
-    let (task_protocol, stream_protocol) = match reader.recv().await.transpose()? {
-        Some(HostFrame::Hello {
-            ipc_major: IPC_MAJOR,
-            task_protocol,
-            stream_protocol,
-        }) => (task_protocol, stream_protocol),
-        _ => bail!("missing or incompatible host hello"),
-    };
+    let (task_protocol, stream_protocol, host_reload_protocol) =
+        match reader.recv().await.transpose()? {
+            Some(HostFrame::Hello {
+                ipc_major: IPC_MAJOR,
+                task_protocol,
+                stream_protocol,
+                reload_protocol,
+            }) => (task_protocol, stream_protocol, reload_protocol),
+            _ => bail!("missing or incompatible host hello"),
+        };
     let tasks_enabled = task_actions.is_some();
     let async_actions = task_actions.unwrap_or_default();
     let incompatibility = if tasks_enabled && task_protocol != TASK_PROTOCOL {
@@ -484,6 +530,30 @@ where
         .await;
         return Err(error);
     }
+    let has_config = hooks.config.is_some();
+    let reload_hook = if let Some(config) = hooks.config {
+        match config(hooks.reload).await {
+            Ok(reload) => reload,
+            Err(error) => {
+                let _ = write_frame(
+                    &mut writer,
+                    &WorkerFrame::StartupFailed {
+                        message: hook_error(&error),
+                    },
+                )
+                .await;
+                return Err(error);
+            }
+        }
+    } else {
+        hooks.reload
+    };
+    let reload_hook = reload_hook.filter(|_| host_reload_protocol == RELOAD_PROTOCOL);
+    let reload_protocol = if reload_hook.is_some() {
+        RELOAD_PROTOCOL
+    } else {
+        0
+    };
     if let Some(start) = hooks.start
         && let Err(error) = start().await
     {
@@ -505,6 +575,8 @@ where
             actions,
             async_actions: async_actions.clone(),
             streaming_methods,
+            reload_protocol,
+            has_config,
         },
     )
     .await?;
@@ -513,6 +585,7 @@ where
     let mut pending = task::Pending::default();
     let mut tasks = JoinSet::new();
     let (mut streams, mut stream_events) = stream::Streams::new(stream_extension);
+    let mut reloads = reload::Reloads::new(reload_hook);
     let shutdown: Result<bool> = async {
         loop {
             tokio::select! {
@@ -536,6 +609,11 @@ where
                         });
                     }
                 }
+                Some(HostFrame::Reload { sequence }) => {
+                    if let Some(frame) = reloads.start(sequence)? {
+                        write_frame(&mut writer, &frame).await?;
+                    }
+                }
                 Some(HostFrame::TaskReply { sequence, result }) => pending.resolve(sequence, result),
                 Some(HostFrame::StreamOpen { stream_id, method, payload }) => {
                     anyhow::ensure!(stream_protocol == STREAM_PROTOCOL, "收到未协商的流帧");
@@ -550,6 +628,9 @@ where
                 None => return Ok(false),
                 Some(HostFrame::Hello { .. }) => bail!("unexpected hello after ready"),
             },
+            frame = reloads.next() => {
+                write_frame(&mut writer, &frame).await?;
+            }
             command = task_requests.recv(), if tasks_enabled => {
                 if let Some(frame) = command.and_then(|command| pending.prepare(command)) {
                     frame.write(&mut writer).await?;
@@ -573,7 +654,7 @@ where
     drop(task_requests);
     drop(pending);
     drop(stream_events);
-    tokio::join!(tasks.shutdown(), streams.shutdown());
+    tokio::join!(tasks.shutdown(), streams.shutdown(), reloads.shutdown());
     if shutdown?
         && let Some(stop) = hooks.stop
         && let Err(error) = stop().await
@@ -601,6 +682,7 @@ fn encode_reply(frame: WorkerFrame) -> Result<EncodedFrame> {
             WorkerFrame::Ready { .. }
             | WorkerFrame::StartupFailed { .. }
             | WorkerFrame::ShutdownFailed { .. }
+            | WorkerFrame::Reloaded { .. }
             | WorkerFrame::TaskRequest { .. }
             | WorkerFrame::StreamEvent { .. }
             | WorkerFrame::StreamClosed { .. } => Err(error),
@@ -623,6 +705,8 @@ fn encode_reply(frame: WorkerFrame) -> Result<EncodedFrame> {
     }
 }
 
+#[cfg(test)]
+mod config_tests;
 #[cfg(test)]
 mod stream_tests;
 #[cfg(test)]
@@ -690,6 +774,7 @@ mod tests {
             ipc_major: IPC_MAJOR,
             task_protocol: 0,
             stream_protocol: 0,
+            reload_protocol: 0,
         }))
         .await?;
         assert!(matches!(
@@ -743,6 +828,7 @@ mod tests {
                 ipc_major: IPC_MAJOR,
                 task_protocol: 0,
                 stream_protocol: 0,
+                reload_protocol: 0,
             }))
             .await?;
             if start_failure {
@@ -772,6 +858,7 @@ mod tests {
             ipc_major: IPC_MAJOR + 1,
             task_protocol: 0,
             stream_protocol: 0,
+            reload_protocol: 0,
         }))
         .await?;
         let hooks = Hooks::default().on_start(|| async {
@@ -832,6 +919,7 @@ mod tests {
                 ipc_major: IPC_MAJOR,
                 task_protocol: 0,
                 stream_protocol: 0,
+                reload_protocol: 0,
             },
         )
         .await?;
@@ -845,6 +933,7 @@ mod tests {
                 ipc_major: IPC_MAJOR,
                 task_protocol: 0,
                 stream_protocol: 0,
+                reload_protocol: 0,
             })
         ));
         assert!(matches!(

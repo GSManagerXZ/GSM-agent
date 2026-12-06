@@ -8,7 +8,6 @@ use std::path::PathBuf;
 
 pub(super) struct Plan {
     pub next: Snapshot,
-    pub restart: BTreeSet<String>,
     pub recover: BTreeSet<String>,
     pub interactive_stop: Option<String>,
     pub uninstall: Option<String>,
@@ -96,7 +95,6 @@ pub fn preflight(store: &Store, snapshot: Snapshot, packages: &[PathBuf]) -> Res
 pub(super) fn plan(store: &Store, old: &Snapshot, change: Change) -> Result<Plan> {
     let mut plan = Plan {
         next: old.clone(),
-        restart: BTreeSet::new(),
         recover: BTreeSet::new(),
         interactive_stop: None,
         uninstall: None,
@@ -122,15 +120,7 @@ pub(super) fn plan(store: &Store, old: &Snapshot, change: Change) -> Result<Plan
                 plan.recover.insert(id);
             }
         }
-        Change::Reload { id } => {
-            let entry = installed(next, &id)?;
-            ensure!(
-                !entry.uninstall_pending,
-                "finish pending uninstall before reloading {id}"
-            );
-            check_compatibility(&entry.active.manifest)?;
-            plan.restart.insert(id);
-        }
+        Change::Reload { .. } => bail!("reload requires the running Agent lifecycle"),
         Change::SetEnabled { id, enabled } => {
             if !enabled {
                 deps::reject_reverse(&deps::graph(old), &id, false)?;

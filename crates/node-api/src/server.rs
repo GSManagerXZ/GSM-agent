@@ -82,6 +82,10 @@ pub trait PluginManagement: Send + Sync {
         &self,
         request: proto::UninstallPluginRequest,
     ) -> Result<proto::PluginMutationReply, Status>;
+    async fn reload_plugin(
+        &self,
+        request: proto::ReloadPluginRequest,
+    ) -> Result<proto::PluginMutationReply, Status>;
 }
 
 #[derive(Debug, Error)]
@@ -295,6 +299,16 @@ impl<B: Backend> PluginManagementService for Rpc<B> {
     ) -> Result<Response<proto::PluginMutationReply>, Status> {
         self.management()?
             .uninstall_plugin(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn reload_plugin(
+        &self,
+        request: Request<proto::ReloadPluginRequest>,
+    ) -> Result<Response<proto::PluginMutationReply>, Status> {
+        self.management()?
+            .reload_plugin(request.into_inner())
             .await
             .map(Response::new)
     }

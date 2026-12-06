@@ -99,6 +99,7 @@ service PluginManagementService {
   rpc SetPluginEnabled(SetPluginEnabledRequest) returns (PluginMutationReply);
   rpc ForceStopPlugin(ForceStopPluginRequest) returns (PluginMutationReply);
   rpc UninstallPlugin(UninstallPluginRequest) returns (PluginMutationReply);
+  rpc ReloadPlugin(ReloadPluginRequest) returns (PluginMutationReply);
 }
 
 message PluginTarget { string os = 1; string arch = 2; }
@@ -143,6 +144,7 @@ message InstalledPlugin {
   bool uninstall_pending = 6;
   PluginProblem problem = 7;
   optional uint64 worker_generation = 8;
+  bool custom_reload = 9;
 }
 message PluginCandidate {
   PluginMetadata metadata = 1;
@@ -158,6 +160,7 @@ message PluginInventory {
   repeated InstalledPlugin installed = 4;
   repeated PluginCandidate candidates = 5;
   repeated PluginProblem catalog_problems = 6;
+  bool supports_reload = 7;
 }
 message InstallPluginRequest {
   string request_id = 1;
@@ -177,6 +180,7 @@ message ForceStopPluginRequest {
   string boot_id = 4;
 }
 message UninstallPluginRequest { string request_id = 1; string plugin_id = 2; }
+message ReloadPluginRequest { string request_id = 1; string plugin_id = 2; }
 message PluginMutationReply {
   string request_id = 1;
   bool applied = 2;

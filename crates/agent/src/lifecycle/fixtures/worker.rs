@@ -9,25 +9,51 @@ fn get_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn write_frame(writer: &mut impl Write, frame: &str) -> io::Result<()> {
+    writer.write_all(&(frame.len() as u32).to_be_bytes())?;
+    writer.write_all(frame.as_bytes())?;
+    writer.flush()
+}
+
 fn main() -> io::Result<()> {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     assert_eq!(
         get_frame(&mut stdin)?,
-        br#"{"type":"hello","ipcMajor":1,"taskProtocol":1,"streamProtocol":1}"#
+        br#"{"type":"hello","ipcMajor":1,"taskProtocol":1,"streamProtocol":1,"reloadProtocol":1}"#
     );
-    let id = if cfg!(hang_stop) {
-        "target"
+    let (id, live) = if cfg!(reload_config) {
+        let config = std::path::PathBuf::from(std::env::var_os("GSM_PLUGIN_CONFIG_PATH").unwrap());
+        if std::fs::read(&config)? != b"true" {
+            return write_frame(
+                &mut stdout,
+                r#"{"type":"startupFailed","message":"test config rejected"}"#,
+            );
+        }
+        let live = config.with_extension("live");
+        std::fs::File::create_new(&live)?;
+        ("configured", Some(live))
+    } else if cfg!(hang_stop) {
+        ("target", None)
     } else {
-        "unrelated"
+        ("unrelated", None)
     };
-    let ready = format!(
-        r#"{{"type":"ready","ipcMajor":1,"pluginId":"{id}","version":"1.0.0","actions":[{{"name":"echo","inputSchema":{{}},"outputSchema":{{}}}}]}}"#
-    );
-    stdout.write_all(&(ready.len() as u32).to_be_bytes())?;
-    stdout.write_all(ready.as_bytes())?;
-    stdout.flush()?;
+    let config_flag = if live.is_some() {
+        ",\"hasConfig\":true"
+    } else {
+        ""
+    };
+    write_frame(
+        &mut stdout,
+        &format!(
+            r#"{{"type":"ready","ipcMajor":1,"pluginId":"{id}","version":"1.0.0","actions":[{{"name":"echo","inputSchema":{{}},"outputSchema":{{}}}}]{config_flag}}}"#
+        ),
+    )?;
     assert_eq!(get_frame(&mut stdin)?, br#"{"type":"shutdown"}"#);
+    if let Some(live) = live {
+        std::thread::sleep(Duration::from_millis(150));
+        std::fs::remove_file(live)?;
+    }
     if cfg!(hang_stop) {
         std::thread::sleep(Duration::from_secs(60));
     }

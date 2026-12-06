@@ -91,6 +91,29 @@ async fn force_stop_preempts_pending_uninstall_without_touching_unrelated_worker
     );
 
     let target_package = store.load()?.plugins["target"].active.clone();
+    let reload = runtime.change(Change::Reload {
+        id: "target".into(),
+    });
+    assert!(
+        format!(
+            "{:#}",
+            reload
+                .await
+                .err()
+                .context("reload overlapped a live Worker")?
+        )
+        .contains("timed out")
+    );
+    assert!(store.load()?.plugins["target"].enabled);
+    assert!(
+        runtime
+            .change(Change::SetEnabled {
+                id: "target".into(),
+                enabled: true
+            })
+            .await
+            .is_err()
+    );
     let failed_disable = runtime
         .change(Change::SetEnabled {
             id: "target".into(),
@@ -207,6 +230,79 @@ async fn force_stop_preempts_pending_uninstall_without_touching_unrelated_worker
     );
     assert!(reopened.status().plugins[0].ready);
     reopened.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_reload_waits_for_exit_and_can_recover_after_invalid_config() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let store = Store::new(home.path());
+    let mut fixture_manifest = manifest("configured", "1.0.0", &[]);
+    if cfg!(windows) {
+        fixture_manifest.entry = "worker.exe".into();
+    }
+    let fixture = package(&fixture_manifest)?;
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    ensure!(
+        std::process::Command::new(rustc)
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lifecycle/fixtures/worker.rs"))
+            .args(["--cfg", "reload_config", "-o"])
+            .arg(fixture.path().join(&fixture_manifest.entry))
+            .status()?
+            .success(),
+        "compile configuration Worker fixture"
+    );
+    let config = store.plugin_config_path("configured");
+    std::fs::create_dir(config.parent().unwrap())?;
+    std::fs::write(&config, "true")?;
+    offline_change(
+        &store,
+        Change::Apply {
+            packages: vec![fixture.path().to_owned()],
+        },
+    )
+    .await?;
+    let log = Log::open(home.path(), "agent", gsm_runtime_log::Level::Error, 1)?;
+    let runtime = Runtime::open(home.path(), log).await?;
+    let snapshot = runtime.snapshot();
+    let first = runtime.status().plugins.remove(0);
+    assert!(first.ready && !first.custom_reload);
+    assert_eq!(first.config_path.as_ref(), Some(&config));
+    let reload = || {
+        runtime.change(Change::Reload {
+            id: "configured".into(),
+        })
+    };
+
+    // 新 Worker 会以独占创建确认前一代已完成退出前的清理。
+    let next = reload().await?.plugins.remove(0);
+    assert!(next.ready && next.generation > first.generation);
+    assert_eq!(runtime.snapshot(), snapshot);
+    std::fs::write(&config, "false")?;
+    assert!(runtime.status().plugins[0].ready);
+    let error = reload().await.err().context("invalid config activated")?;
+    assert!(format!("{error:#}").contains("test config rejected"));
+    let failed = runtime.status().plugins.remove(0);
+    assert!(failed.enabled && !failed.ready && failed.stopping_generations.is_empty());
+    assert_eq!(runtime.snapshot(), snapshot);
+
+    std::fs::write(&config, "true")?;
+    assert!(reload().await?.plugins[0].generation > next.generation);
+    runtime
+        .change(Change::SetEnabled {
+            id: "configured".into(),
+            enabled: false,
+        })
+        .await?;
+    assert!(reload().await.is_err());
+    assert!(!runtime.status().plugins[0].enabled);
+    runtime
+        .change(Change::Uninstall {
+            id: "configured".into(),
+        })
+        .await?;
+    assert_eq!(std::fs::read_to_string(config)?, "true");
+    runtime.shutdown().await?;
     Ok(())
 }
 

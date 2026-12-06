@@ -54,11 +54,23 @@ pub struct Plugin {
     #[serde(default)]
     pub uninstall_pending: bool,
     #[serde(default)]
+    pub custom_reload: bool,
+    #[serde(default)]
+    pub config_path: Option<PathBuf>,
+    #[serde(default)]
     pub problem: Option<String>,
 }
 
 fn legacy_enabled() -> bool {
     true
+}
+
+fn check_reloaded(before: &Plugin, after: &Plugin) -> Result<()> {
+    ensure!(
+        after.ready && after.enabled && !after.uninstall_pending && after.digest == before.digest,
+        "重载后未确认同一插件包已就绪"
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -369,10 +381,13 @@ impl Installation {
         } else {
             None
         };
-        ensure!(
-            !reload || health.is_some(),
-            "停止状态没有可热重载的 Worker；启动后再试"
-        );
+        if reload {
+            ensure!(health.is_some(), "Agent 未运行；启动后再重载插件");
+            ensure!(
+                selected.enabled && !selected.uninstall_pending,
+                "只可重载已启用且未待卸载的插件"
+            );
+        }
         self.agent(
             &record.agent,
             [
@@ -385,12 +400,7 @@ impl Installation {
         let after = self.plugins(&record.agent)?;
         if reload {
             let found = after.get(id).context("重载后插件不在活动表")?;
-            ensure!(
-                found.ready
-                    && found.digest == selected.digest
-                    && found.generation != selected.generation,
-                "热重载未得到新就绪代次"
-            );
+            check_reloaded(selected, found)?;
         } else {
             ensure!(!after.contains_key(id), "卸载后插件仍在安装表");
         }
@@ -1035,7 +1045,8 @@ impl Installation {
         self.no_pending()?;
         let record = self.files.record()?;
         if state::directory(&self.files.root.join("state/plugin-owners"))? {
-            let build = &record.as_ref()
+            let build = &record
+                .as_ref()
                 .context("存在独立的插件所有者，但已没有可核验的 Agent；请修复安装后再卸载")?
                 .agent;
             self.agent(build, ["plugin", "removal-preflight"])?;
@@ -1096,7 +1107,7 @@ impl Installation {
         for file in OWNED_STATE {
             state::remove_file(&dir.join(file))?;
         }
-        // 保留运行日志供审计；不跟随服务账号可写的下级目录清理路径。
+        // 保留运行日志和插件配置；不跟随服务账号可写的下级目录清理路径。
         for child in [dir.join("plugins"), dir] {
             state::remove_empty_dir(&child)?;
         }
@@ -1395,6 +1406,26 @@ mod tests {
     }
 
     #[test]
+    fn reload_accepts_same_generation_and_requires_ready_same_package() -> Result<()> {
+        let before: Plugin = serde_json::from_value(serde_json::json!({
+            "pluginId": "demo", "pluginVersion": "1", "digest": "same-package",
+            "generation": 3, "ready": true, "enabled": true
+        }))?;
+        assert!(!before.custom_reload);
+        assert!(before.config_path.is_none());
+        let mut after = before.clone();
+        check_reloaded(&before, &after)?;
+        after.generation = Some(4);
+        check_reloaded(&before, &after)?;
+        after.ready = false;
+        assert!(check_reloaded(&before, &after).is_err());
+        after.ready = true;
+        after.digest = "different-package".into();
+        assert!(check_reloaded(&before, &after).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn validates_only_selected_plugin_generations_and_untouched_workers() -> Result<()> {
         let plugin = |id: &str, digest: String, generation| Plugin {
             plugin_id: id.into(),
@@ -1407,6 +1438,8 @@ mod tests {
             manifest: None,
             stopping_generations: Vec::new(),
             uninstall_pending: false,
+            custom_reload: false,
+            config_path: None,
             problem: None,
         };
         let original = "a".repeat(64);

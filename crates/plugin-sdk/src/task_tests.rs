@@ -25,6 +25,7 @@ async fn task_entry_rejects_unsupported_host_before_start_hook() -> Result<()> {
             ipc_major: IPC_MAJOR,
             task_protocol,
             stream_protocol: 0,
+            reload_protocol: 0,
         }))
         .await?;
         let result = serve_frames(
@@ -93,7 +94,7 @@ async fn tasks_roundtrip_from_sync_handler_and_dispatch_with_task_id() -> Result
             },
             Hooks::default(),
         ));
-        host.send(Ok(HostFrame::Hello { ipc_major: IPC_MAJOR, task_protocol: TASK_PROTOCOL, stream_protocol: STREAM_PROTOCOL + 1 })).await?;
+        host.send(Ok(HostFrame::Hello { ipc_major: IPC_MAJOR, task_protocol: TASK_PROTOCOL, stream_protocol: STREAM_PROTOCOL + 1, reload_protocol: 0 })).await?;
         assert!(matches!(read_frame(&mut replies).await?, Some(WorkerFrame::Ready { async_actions, .. }) if async_actions == ["work"]));
         let call = |sequence, action: &str, task_id: Option<String>| HostFrame::Call {
             sequence, request_id: "outer".into(), action: action.into(), input: Object::new(), task_id,

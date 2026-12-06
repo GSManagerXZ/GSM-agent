@@ -4,9 +4,9 @@ use crate::store::{Manifest, Store, valid_identifier};
 use crate::tasks::WorkerTasks;
 use anyhow::{Context, Result, bail, ensure};
 use gsm_plugin_sdk::{
-    Action, CallCode, EncodedFrame, HostFrame, IPC_MAJOR, MAX_ACTIVE_CALLS, Object,
-    STREAM_PROTOCOL, StreamError, StreamMethod, TASK_PROTOCOL, TaskError, TaskSnapshot,
-    WorkerFrame, read_frame, write_frame,
+    Action, CONFIG_PATH_ENV, CallCode, EncodedFrame, HostFrame, IPC_MAJOR, MAX_ACTIVE_CALLS,
+    Object, RELOAD_PROTOCOL, STREAM_PROTOCOL, StreamError, StreamMethod, TASK_PROTOCOL, TaskError,
+    TaskSnapshot, WorkerFrame, read_frame, write_frame,
 };
 use gsm_runtime_log::{Level, Log};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +32,8 @@ pub struct Worker {
     pub actions: Arc<Vec<Action>>,
     pub async_actions: Arc<BTreeSet<String>>,
     pub streaming_methods: Arc<Vec<StreamMethod>>,
+    pub config_path: Option<std::path::PathBuf>,
+    reload: Option<mpsc::Sender<ReloadRequest>>,
     sender: mpsc::Sender<CommandToWorker>,
     stream_queue: stream::Queue,
     stream_retired: watch::Sender<bool>,
@@ -62,6 +64,34 @@ pub enum InvokeError {
     Unknown,
 }
 
+const RELOAD_LIMIT: Duration = Duration::from_secs(8);
+
+type ReloadRequest = oneshot::Sender<Result<()>>;
+
+struct ReloadChannel {
+    requests: mpsc::Receiver<ReloadRequest>,
+    pending: Option<(u64, ReloadRequest)>,
+}
+
+impl ReloadChannel {
+    fn complete(&mut self, sequence: u64, error: Option<String>) -> bool {
+        if !self
+            .pending
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected == sequence)
+        {
+            return false;
+        }
+        let (_, reply) = self.pending.take().expect("matched reload sequence");
+        let result = match error {
+            Some(message) => Err(anyhow::anyhow!("插件重载失败：{message}")),
+            None => Ok(()),
+        };
+        let _ = reply.send(result);
+        true
+    }
+}
+
 type Reply = std::result::Result<Object, InvokeError>;
 struct Pending {
     request_id: String,
@@ -87,6 +117,7 @@ impl Worker {
     ) -> Result<Self> {
         let source = format!("plugin={} generation={generation}", manifest.plugin_id);
         let dir = binary.parent().context("worker directory missing")?;
+        let config_path = std::path::absolute(store.plugin_config_path(&manifest.plugin_id))?;
         let create = || {
             let mut command = Command::new(binary);
             // Worker 的三个标准流都走 IPC 管道，不需要交互控制台。无控制台的宿主启动
@@ -99,7 +130,8 @@ impl Worker {
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .env_clear()
-                .env("GSM_NODE_STATE_DIRECTORY", store.state_directory());
+                .env("GSM_NODE_STATE_DIRECTORY", store.state_directory())
+                .env(CONFIG_PATH_ENV, &config_path);
             for key in [
                 "SystemRoot",
                 "WINDIR",
@@ -150,6 +182,7 @@ impl Worker {
                     ipc_major: IPC_MAJOR,
                     task_protocol: TASK_PROTOCOL,
                     stream_protocol: STREAM_PROTOCOL,
+                    reload_protocol: RELOAD_PROTOCOL,
                 },
             )
             .await?;
@@ -161,6 +194,8 @@ impl Worker {
                     actions,
                     async_actions,
                     streaming_methods,
+                    reload_protocol,
+                    has_config,
                 }) => {
                     ensure!(
                         ipc_major == IPC_MAJOR
@@ -191,7 +226,17 @@ impl Worker {
                         stream_paths.len() == streaming_methods.len(),
                         "插件重复声明流方法"
                     );
-                    Ok((actions, async_names, streaming_methods))
+                    ensure!(
+                        reload_protocol == 0 || reload_protocol == RELOAD_PROTOCOL,
+                        "unsupported Worker reload protocol {reload_protocol}"
+                    );
+                    Ok((
+                        actions,
+                        async_names,
+                        streaming_methods,
+                        reload_protocol,
+                        has_config,
+                    ))
                 }
                 Some(WorkerFrame::StartupFailed { message }) => {
                     bail!("worker on_start failed: {message}")
@@ -202,26 +247,28 @@ impl Worker {
         .await
         .context("worker handshake timed out")
         .and_then(|result| result);
-        let (actions, async_actions, streaming_methods) = match handshake {
-            Ok(actions) => actions,
-            Err(error) => {
-                let killed = timeout(EXIT_LIMIT, child.kill()).await;
-                stderr_task.abort();
-                if killed.is_ok_and(|result| result.is_ok()) {
-                    log.warn(format!("{source} failed candidate reclaimed; graceful hook completion not confirmed"));
-                    if let Err(cleanup) = guard.confirm_exit() {
-                        log.warn(format!(
-                            "{source} could not clear launch guard: {cleanup:#}"
-                        ));
+        let (actions, async_actions, streaming_methods, reload_protocol, has_config) =
+            match handshake {
+                Ok(actions) => actions,
+                Err(error) => {
+                    let killed = timeout(EXIT_LIMIT, child.kill()).await;
+                    stderr_task.abort();
+                    if killed.is_ok_and(|result| result.is_ok()) {
+                        log.warn(format!("{source} failed candidate reclaimed; graceful hook completion not confirmed"));
+                        if let Err(cleanup) = guard.confirm_exit() {
+                            log.warn(format!(
+                                "{source} could not clear launch guard: {cleanup:#}"
+                            ));
+                        }
+                    } else {
+                        return Err(error).with_context(|| {
+                            format!("handshake {source}; candidate exit not confirmed")
+                        });
                     }
-                } else {
-                    return Err(error).with_context(|| {
-                        format!("handshake {source}; candidate exit not confirmed")
-                    });
+                    return Err(error).with_context(|| format!("handshake {source}"));
                 }
-                return Err(error).with_context(|| format!("handshake {source}"));
-            }
-        };
+            };
+        let (reload, reload_requests) = mpsc::channel(1);
         let (sender, commands) = mpsc::channel(MAX_ACTIVE_CALLS);
         let (stream_queue, stream_commands) = stream::Queue::channel();
         let (stream_retired, stream_retirement) = watch::channel(false);
@@ -245,6 +292,10 @@ impl Worker {
                 log,
                 source,
                 pending: BTreeMap::new(),
+                reload: ReloadChannel {
+                    requests: reload_requests,
+                    pending: None,
+                },
                 tasks,
             }
             .run(
@@ -270,6 +321,8 @@ impl Worker {
             actions: Arc::new(actions),
             async_actions: Arc::new(async_actions),
             streaming_methods: Arc::new(streaming_methods),
+            config_path: has_config.then_some(config_path),
+            reload: (reload_protocol == RELOAD_PROTOCOL).then_some(reload),
             stream_queue,
             stream_retired,
             sender,
@@ -282,6 +335,25 @@ impl Worker {
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire) && !self.sender.is_closed()
+    }
+
+    pub fn supports_reload(&self) -> bool {
+        self.reload.is_some()
+    }
+
+    pub async fn run_reload(&self) -> Result<()> {
+        let channel = self.reload.as_ref().context("Worker 未声明原位重载")?;
+        let (reply, result) = oneshot::channel();
+        channel.try_send(reply).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => anyhow::anyhow!("已有重载请求等待处理"),
+            mpsc::error::TrySendError::Closed(_) => anyhow::anyhow!("Worker 已不可用，未派发重载"),
+        })?;
+        timeout(RELOAD_LIMIT, result)
+            .await
+            .context("等待重载回执超时，结果未知；不要自动重试")?
+            .context("Worker 未返回重载回执，结果未知；请刷新插件状态")??;
+        ensure!(self.is_alive(), "重载已应答，但 Worker 已不可用");
+        Ok(())
     }
 
     pub fn open_stream(
@@ -432,6 +504,7 @@ struct Actor {
     log: Log,
     source: String,
     pending: BTreeMap<u64, Pending>,
+    reload: ReloadChannel,
     tasks: WorkerTasks,
 }
 
@@ -461,6 +534,11 @@ impl Actor {
         self.commands.close();
         while let Ok(CommandToWorker { reply, .. }) = self.commands.try_recv() {
             let _ = reply.send(Err(InvokeError::Unavailable));
+        }
+        drop(self.reload.pending.take());
+        self.reload.requests.close();
+        while let Ok(reply) = self.reload.requests.try_recv() {
+            let _ = reply.send(Err(anyhow::anyhow!("Worker 已不可用，未派发重载")));
         }
         let mut wants_force = result.is_none();
         let mut error = match result {
@@ -585,6 +663,7 @@ impl Actor {
             if drain_until.is_some()
                 && queue_empty
                 && self.pending.is_empty()
+                && self.reload.pending.is_none()
                 && task_replies.is_empty()
             {
                 timeout(
@@ -605,6 +684,11 @@ impl Actor {
                 frame = self.frames.recv() => {
                     let result = frame.context("worker response stream closed")??;
                     match result {
+                        WorkerFrame::Reloaded { sequence, error } => {
+                            if !self.reload.complete(sequence, error) {
+                                self.log.warn(format!("{} discarded mismatched or duplicate reload reply", self.source));
+                            }
+                        }
                         WorkerFrame::StreamEvent { stream_id, payload } => {
                             self.streams.output(&mut self.writer, stream_id, payload).await?;
                         }
@@ -645,6 +729,21 @@ impl Actor {
                     None => {
                         streams_closed = true;
                         self.streams.retire(&mut self.writer).await?;
+                    }
+                },
+                reload = self.reload.requests.recv(), if !self.reload.requests.is_closed() || !self.reload.requests.is_empty() => {
+                    if let Some(reply) = reload {
+                        if reply.is_closed() { continue; }
+                        if drain_until.is_some() {
+                            let _ = reply.send(Err(anyhow::anyhow!("Worker 正在停止，未派发重载")));
+                        } else if self.reload.pending.is_some() {
+                            let _ = reply.send(Err(anyhow::anyhow!("上一次重载尚未收到回执，未执行新重载")));
+                        } else {
+                            sequence = sequence.checked_add(1).context("worker sequence exhausted")?;
+                            self.reload.pending = Some((sequence, reply));
+                            timeout(WRITE_LIMIT, write_frame(&mut self.writer, &HostFrame::Reload { sequence }))
+                                .await.context("worker reload IPC write timed out")??;
+                        }
                     }
                 },
                 command = self.commands.recv(), if !queue_empty => match command {
@@ -699,6 +798,7 @@ fn resolve(pending: &mut BTreeMap<u64, Pending>, frame: WorkerFrame) -> bool {
             Err(InvokeError::Worker(code, message)),
         ),
         WorkerFrame::Ready { .. }
+        | WorkerFrame::Reloaded { .. }
         | WorkerFrame::StartupFailed { .. }
         | WorkerFrame::ShutdownFailed { .. }
         | WorkerFrame::StreamEvent { .. }
@@ -759,6 +859,52 @@ fn log_worker_line(log: &Log, source: &str, bytes: &[u8], truncated: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reload_replies_require_the_pending_sequence_and_do_not_join_call_replies() -> Result<()>
+    {
+        let (reply, mut receiver) = oneshot::channel();
+        let (_sender, requests) = mpsc::channel(1);
+        let mut reload = ReloadChannel {
+            requests,
+            pending: Some((7, reply)),
+        };
+        assert!(!reload.complete(6, None));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        let (reply, mut call_reply) = oneshot::channel();
+        let mut calls = BTreeMap::from([(
+            7,
+            Pending {
+                request_id: "call".into(),
+                reply,
+            },
+        )]);
+        assert!(!resolve(
+            &mut calls,
+            WorkerFrame::Reloaded {
+                sequence: 7,
+                error: None
+            }
+        ));
+        assert!(reload.complete(7, Some("rejected".into())));
+        assert!(!reload.complete(7, None));
+        assert!(
+            receiver
+                .await?
+                .expect_err("hook rejected")
+                .to_string()
+                .contains("rejected")
+        );
+        assert!(matches!(
+            call_reply.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn wrong_request_id_does_not_complete_another_call_and_duplicates_are_ignored() {

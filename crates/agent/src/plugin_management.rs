@@ -168,6 +168,7 @@ impl PluginManagement for PluginAdmin {
                 })
                 .collect(),
             catalog_problems,
+            supports_reload: true,
         })
     }
 
@@ -244,6 +245,20 @@ impl PluginManagement for PluginAdmin {
                 req.request_id,
                 req.plugin_id.clone(),
                 Change::Uninstall { id: req.plugin_id },
+            )
+            .await)
+    }
+
+    async fn reload_plugin(
+        &self,
+        req: p::ReloadPluginRequest,
+    ) -> Result<p::PluginMutationReply, Status> {
+        validate_ids(&req.request_id, &req.plugin_id)?;
+        Ok(self
+            .mutate(
+                req.request_id,
+                req.plugin_id.clone(),
+                Change::Reload { id: req.plugin_id },
             )
             .await)
     }
@@ -368,6 +383,7 @@ fn installed(plugin: PluginStatus) -> p::InstalledPlugin {
         worker_generation: plugin.worker_generation,
         stopping_generations: plugin.stopping_generations,
         uninstall_pending: plugin.uninstall_pending,
+        custom_reload: plugin.custom_reload,
         problem,
     }
 }

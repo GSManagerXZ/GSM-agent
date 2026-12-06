@@ -64,6 +64,12 @@ export function attachPluginManagement(root, call, explain, refreshCapabilities)
       if (item.problem) add(row, 'p', item.problem.message).className = 'problem';
       const actions = add(row, 'div', ''); actions.className = 'node-actions';
       action(actions, item.enabled ? '禁用' : '启用', () => void change('SetPluginEnabled', {pluginId, enabled:!item.enabled}), !item.enabled && Boolean(item.uninstallPending || item.stoppingGenerations?.length));
+      if (inventory.supportsReload === true && item.enabled && !item.uninstallPending) {
+        action(actions, '重载', () => {
+          const mode = item.customReload && item.generation ? '将由原 Worker 应用配置。' : '节点会确认旧 Worker 已退出，再启动同一插件；期间此插件可能暂不可用。';
+          if (window.confirm(`重载 ${pluginId}？${mode}`)) void change('ReloadPlugin', {pluginId});
+        });
+      }
       const generations = [...new Set([...(item.stoppingGenerations || []), item.workerGeneration].filter(Boolean))];
       for (const generation of generations) {
         const bootId = inventory.bootId;

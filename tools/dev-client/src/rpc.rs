@@ -539,6 +539,28 @@ mod tests {
     }
 
     #[test]
+    fn reload_uses_the_mutating_management_contract() {
+        let methods = Methods::new().unwrap();
+        let prepare = |message| {
+            let mut reload = frame(message, "{}");
+            reload.method = "/gsm.agent.v1.PluginManagementService/ReloadPlugin".into();
+            methods.prepare(reload)
+        };
+        let reload = prepare(r#"{"requestId":"reload-1","pluginId":"example"}"#)
+            .unwrap_or_else(|_| panic!("valid reload request rejected"));
+        assert!(reload.mutates);
+        assert_eq!(reload.request_id.as_deref(), Some("reload-1"));
+        assert_eq!(
+            reload.output.full_name(),
+            "gsm.agent.v1.PluginMutationReply"
+        );
+        assert!(
+            prepare(r#"{"requestId":"reload-1","pluginId":"example","configPath":"hidden.json"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn task_methods_accept_lookup_and_distinguish_cancel() {
         let methods = Methods::new().unwrap();
         for message in [

@@ -70,6 +70,12 @@ impl Store {
         &self.state
     }
 
+    pub fn plugin_config_path(&self, id: &str) -> PathBuf {
+        self.state
+            .join("plugin-config")
+            .join(format!("{}.json", hex::encode(Sha256::digest(id))))
+    }
+
     pub fn load(&self) -> Result<Snapshot> {
         let path = self.state.join("active-plugins.json");
         match fs::symlink_metadata(&path) {

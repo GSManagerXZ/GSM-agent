@@ -8,8 +8,8 @@ use std::{
 
 use gsm_node_api::{
     AccessInfo, Backend, ConfiguredTls, ConnectError, Connection, DESCRIPTOR_SET, Identity,
-    PLUGIN_MANAGEMENT_METHODS, R1_METHODS, TASK_METHODS, TaskManagement, Terminal, TerminalEvents,
-    proto, serve,
+    PLUGIN_MANAGEMENT_METHODS, PluginManagement, R1_METHODS, TASK_METHODS, TaskManagement,
+    Terminal, TerminalEvents, proto, serve,
 };
 use prost::Message;
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
@@ -37,6 +37,10 @@ impl Backend for TestBackend {
             output: req.input,
             ..Default::default()
         })
+    }
+
+    fn plugin_management(&self) -> Option<&dyn PluginManagement> {
+        Some(self)
     }
 
     fn task_management(&self) -> Option<&dyn TaskManagement> {
@@ -93,6 +97,62 @@ impl TaskManagement for TestBackend {
     }
 }
 
+#[tonic::async_trait]
+impl PluginManagement for TestBackend {
+    async fn list_plugins(&self) -> Result<proto::PluginInventory, Status> {
+        Ok(proto::PluginInventory {
+            supports_reload: true,
+            ..Default::default()
+        })
+    }
+
+    async fn install_plugin(
+        &self,
+        _: proto::InstallPluginRequest,
+    ) -> Result<proto::PluginMutationReply, Status> {
+        Err(Status::unimplemented("未提供安装"))
+    }
+
+    async fn set_plugin_enabled(
+        &self,
+        _: proto::SetPluginEnabledRequest,
+    ) -> Result<proto::PluginMutationReply, Status> {
+        Err(Status::unimplemented("未提供启停"))
+    }
+
+    async fn force_stop_plugin(
+        &self,
+        _: proto::ForceStopPluginRequest,
+    ) -> Result<proto::PluginMutationReply, Status> {
+        Err(Status::unimplemented("未提供强停"))
+    }
+
+    async fn uninstall_plugin(
+        &self,
+        _: proto::UninstallPluginRequest,
+    ) -> Result<proto::PluginMutationReply, Status> {
+        Err(Status::unimplemented("未提供卸载"))
+    }
+
+    async fn reload_plugin(
+        &self,
+        req: proto::ReloadPluginRequest,
+    ) -> Result<proto::PluginMutationReply, Status> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(req.plugin_id, "demo.plugin");
+        Ok(proto::PluginMutationReply {
+            request_id: req.request_id,
+            applied: true,
+            installed: Some(proto::InstalledPlugin {
+                custom_reload: true,
+                generation: Some(3),
+                ..Default::default()
+            }),
+            problem: None,
+        })
+    }
+}
+
 fn state_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]
@@ -121,6 +181,64 @@ fn descriptor_has_r1_and_future_contracts() {
         let method = desc.method.iter().find(|m| m.name() == *method).unwrap();
         assert!(!method.server_streaming() && !method.client_streaming());
     }
+    let management = gsm
+        .service
+        .iter()
+        .find(|s| s.name() == "PluginManagementService")
+        .unwrap();
+    let reload = management
+        .method
+        .iter()
+        .find(|m| m.name() == "ReloadPlugin")
+        .unwrap();
+    assert_eq!(reload.input_type(), ".gsm.agent.v1.ReloadPluginRequest");
+    assert_eq!(reload.output_type(), ".gsm.agent.v1.PluginMutationReply");
+    let fields = |name| {
+        &gsm.message_type
+            .iter()
+            .find(|m| m.name() == name)
+            .unwrap()
+            .field
+    };
+    assert_eq!(
+        fields("ReloadPluginRequest")
+            .iter()
+            .map(|f| (f.name(), f.number(), f.r#type()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "request_id",
+                1,
+                prost_types::field_descriptor_proto::Type::String
+            ),
+            (
+                "plugin_id",
+                2,
+                prost_types::field_descriptor_proto::Type::String
+            ),
+        ],
+    );
+    for (message, field, number) in [
+        ("PluginInventory", "supports_reload", 7),
+        ("InstalledPlugin", "custom_reload", 9),
+    ] {
+        let field = fields(message).iter().find(|f| f.name() == field).unwrap();
+        assert_eq!(field.number(), number);
+        assert_eq!(
+            field.r#type(),
+            prost_types::field_descriptor_proto::Type::Bool
+        );
+    }
+    assert!(
+        fields("InstalledPlugin")
+            .iter()
+            .all(|f| !f.name().starts_with("config_"))
+    );
+    assert!(
+        !proto::PluginInventory::decode(&[][..])
+            .unwrap()
+            .supports_reload
+    );
     assert!(
         gsm.service
             .iter()
@@ -366,7 +484,51 @@ async fn tls_and_r1_rpc_distinguish_failures_and_preserve_payload() {
     );
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 
+    use proto::plugin_management_service_client::PluginManagementServiceClient;
+    let reload = proto::ReloadPluginRequest {
+        request_id: "reload-1".into(),
+        plugin_id: "demo.plugin".into(),
+    };
+    let mut management = PluginManagementServiceClient::new(bad.channel());
+    assert_eq!(
+        management
+            .reload_plugin(reload.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unauthenticated
+    );
+    let mut req = Request::new(reload.clone());
+    bad.authorize(&mut req);
+    assert_eq!(
+        management.reload_plugin(req).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
     let good = Connection::connect(&access).await.unwrap();
+    let mut management = PluginManagementServiceClient::new(good.channel());
+    let mut req = Request::new(());
+    good.authorize(&mut req);
+    assert!(
+        management
+            .list_plugins(req)
+            .await
+            .unwrap()
+            .into_inner()
+            .supports_reload
+    );
+    let mut req = Request::new(reload);
+    good.authorize(&mut req);
+    let reply = management.reload_plugin(req).await.unwrap().into_inner();
+    assert!(reply.applied);
+    assert_eq!(reply.request_id, "reload-1");
+    let installed = reply.installed.unwrap();
+    assert!(installed.custom_reload);
+    assert_eq!(installed.generation, Some(3));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    drop(management);
+
     let mut node = proto::node_service_client::NodeServiceClient::new(good.channel());
     let mut req = Request::new(());
     good.authorize(&mut req);
@@ -465,7 +627,7 @@ async fn tls_and_r1_rpc_distinguish_failures_and_preserve_payload() {
         files.get_transfer_status(req).await.unwrap_err().code(),
         Code::Unimplemented
     );
-    assert_eq!(calls.load(Ordering::Relaxed), 6);
+    assert_eq!(calls.load(Ordering::Relaxed), 7);
     drop((node, plugin, tasks, tasks_good, files, good, bad));
     stop.send(()).unwrap();
     timeout(Duration::from_secs(5), server)

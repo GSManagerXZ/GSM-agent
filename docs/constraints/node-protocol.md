@@ -37,6 +37,12 @@
 
 管理写请求均携带 `request_id`。RPC 报文无效、未认证和强停请求的 `boot_id` 已过期分别返回对应的 gRPC 错误；已处理的管理请求返回 `PluginMutationReply`，必须检查 `applied`，不能只看 gRPC `OK`。`problem` 提供失败原因代码、说明和适用时的依赖 ID、要求与实际版本。部分完成的操作也如实返回当前 `installed`，完全卸载后该项不再存在。只读列表可重试；写请求断线后不自动重发，先刷新真实状态，`request_id` 不提供去重保证。
 
+### 手动重载（API 1.4）
+
+`PluginManagementService/ReloadPlugin` 复用本节的 Bearer 认证及 `PluginMutationReply`。一元请求仅含 `request_id` 与 `plugin_id`，节点从本地已有位置读取配置。`PluginInventory.supports_reload` 明确本节点支持该操作，旧节点缺省为 `false`。`InstalledPlugin.custom_reload` 表示已就绪 Worker 协商了原位重载；没有钩子时，重载等旧 Worker 退出后重新启用原包。管理回执和清单不传配置路径或内容。
+
+请求已受理后，调用方断线不会中止节点上的操作。回执丢失先查询实际状态，必要时用插件业务查询核对配置效果。原位重载不会改变代次，代次相同不能据此推断操作未执行；客户端不自动重发。旧节点对新 RPC 返回 `UNIMPLEMENTED`。
+
 ## 插件异步任务（API 1.2）
 
 `ListCapabilities` 的 `Action.asynchronous` 声明动作是否持久入队。异步 `Invoke` 的 `task` 是已受理的任务快照，`output` 同时保留 `{taskId,state}` 以供旧工具显示；普通同步动作仍按原契约返回，不包含 `task`。排队时没有执行代次；执行代次从首次领取后的 `TaskStatus.generation` 读取。

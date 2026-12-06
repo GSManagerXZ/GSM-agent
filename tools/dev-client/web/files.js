@@ -13,7 +13,7 @@ const actions = {
 const states = { QUEUED:'排队中', RUNNING:'执行中', SUCCEEDED:'已完成', FAILED:'失败', CANCELLED:'已取消', OUTCOME_UNKNOWN:'结果未知', READY:'等待传输', IN_PROGRESS:'正在传输', COMPLETE:'传输结束', EXPIRED:'票据已过期' };
 const formats = ['zip','7z','tar','tar.gz'];
 const extraction = ['', ...formats, 'tar.xz','tar.bz2','gz','rar'];
-const networkProblem = '浏览器无法连接 Agent 的 HTTPS 文件入口。请检查证书是否受浏览器信任、主机名是否匹配，以及地址可达性和跨域配置。调试客户端中的指纹不替浏览器授信；不会降级或中转。';
+const networkProblem = '浏览器无法连接 Agent 的文件直连入口。请检查当前 HTTP(S) 传输模式、证书信任、主机名、地址可达性和跨域配置。调试客户端中的指纹不替浏览器授信；不会自动降级或中转。';
 const removalLabel = '删除';
 
 function button(text, act, primary = false) {
@@ -43,8 +43,9 @@ export function attachFiles(root, {call, explain, inspect}) {
   const operation = find('operation');
   const jobs = find('jobs');
   const status = find('notice');
+  const transportWarning = find('transport-warning');
   const records = new Map();
-  let connected = false, ready = false, direct = false, busy = false, mode = 'standard';
+  let connected = false, ready = false, direct = false, allowHttp = false, busy = false, mode = 'standard';
   let available = new Map(), generation, displayed, cursor, latest, activeSecret, timer;
 
   function note(value, error = false) {
@@ -59,10 +60,12 @@ export function attachFiles(root, {call, explain, inspect}) {
     commands.parent.disabled = parent === undefined;
     commands.next.hidden = !cursor;
     commands.upload.disabled = !direct;
-    commands.upload.title = direct ? '' : '节点尚未发布 HTTPS 直传能力。明文节点不会签发票据。';
+    commands.upload.title = direct ? '' : '节点尚未发布文件直连能力。';
     commands.offline.disabled = !available.has(actions.offline);
     commands.create.disabled = !available.has(actions.create);
     commands.inspect.disabled = !latest;
+    transportWarning.hidden = !connected || !allowHttp;
+    transportWarning.textContent = allowHttp ? '当前节点使用明文 HTTP；管理请求和浏览器直传文件均未加密。' : '';
   }
   function remember(frame) { latest = safeDraft(frame); controls(); }
   async function rpc(frame, ticket = false) {
@@ -231,7 +234,7 @@ export function attachFiles(root, {call, explain, inspect}) {
     if (reply.code !== 'OK') { note(problem(reply), true); return; }
     const value = reply.response;
     if (!value?.transferId) throw new Error('节点未返回传输 ID。');
-    const url = ticketUrl(value.httpsUrl);
+    const url = ticketUrl(value.httpsUrl, allowHttp);
     delete value.httpsUrl;
     const item = {key:`transfer:${value.transferId}`, id:value.transferId, kind:'transfer', label:direction === 'UPLOAD' ? '上传' : '下载', direction, state:'READY'};
     records.set(item.key, item); renderJobs(); schedule();
@@ -253,7 +256,7 @@ export function attachFiles(root, {call, explain, inspect}) {
       // File 的字节从浏览器直达节点，不进入本地 RPC 请求。
       void fetch(created.url, {method:'PUT', body:file, credentials:'omit', redirect:'error', cache:'no-store', referrerPolicy:'no-referrer'}).then((response) => {
         void response.body?.cancel();
-        if (!response.ok) indicate(created.item, `HTTPS 上传返回 HTTP ${response.status}，请核对节点传输状态。`);
+        if (!response.ok) indicate(created.item, `HTTP(S) 上传返回 HTTP ${response.status}，请核对节点传输状态。`);
       }).catch(() => indicate(created.item, networkProblem));
     });
   }
@@ -273,7 +276,7 @@ export function attachFiles(root, {call, explain, inspect}) {
         if (!root.isConnected || !ready || !connected || mode !== 'standard') return;
         const created = await transfer('DOWNLOAD', {path:entry.path, ...(maxBytesPerSecond !== undefined && {maxBytesPerSecond})});
         if (!created) return;
-        openOperation(); void browserDownload(worker, created, baseName(entry.path));
+        openOperation(); void browserDownload(worker, created, baseName(entry.path), allowHttp);
       }
     });
   }
@@ -284,7 +287,7 @@ export function attachFiles(root, {call, explain, inspect}) {
       try { response = await fetch(url, {mode:'cors', signal:stop.signal, credentials:'omit', redirect:'error', cache:'no-store', referrerPolicy:'no-referrer'}); }
       catch { if (!stop.signal.aborted) indicate(item, networkProblem); return; }
       if (response.status !== 200 || !response.body) {
-        void response.body?.cancel(); indicate(item, `HTTPS 下载返回 HTTP ${response.status}，请核对节点传输状态。`); return;
+        void response.body?.cancel(); indicate(item, `HTTP(S) 下载返回 HTTP ${response.status}，请核对节点传输状态。`); return;
       }
       try {
         await response.body.pipeTo(await handle.createWritable(), {signal:stop.signal});
@@ -296,7 +299,7 @@ export function attachFiles(root, {call, explain, inspect}) {
     }
   }
   function indicate(item, message) { item.error = message; renderJobs(); }
-  async function browserDownload(worker, {url, item}, name) {
+  async function browserDownload(worker, {url, item}, name, allowHttp) {
     const channel = new MessageChannel();
     const timeout = setTimeout(() => { indicate(item, '未收到浏览器下载回执，请核对浏览器下载列表和节点状态。'); channel.port1.close(); }, 30000);
     channel.port1.onmessage = ({data}) => {
@@ -305,10 +308,10 @@ export function attachFiles(root, {call, explain, inspect}) {
         window.location.assign(`/direct-download/${encodeURIComponent(data.id)}`);
       } else {
         clearTimeout(timeout); channel.port1.close();
-        if (data.problem) indicate(item, data.problem === 'network' ? networkProblem : data.problem === 'http' ? `HTTPS 下载返回 HTTP ${data.status}。` : '浏览器拒绝了这个下载票据。');
+        if (data.problem) indicate(item, data.problem === 'network' ? networkProblem : data.problem === 'http' ? `HTTP(S) 下载返回 HTTP ${data.status}。` : '浏览器拒绝了这个下载票据。');
       }
     };
-    try { worker.postMessage({url, name}, [channel.port2]); }
+    try { worker.postMessage({url, name, allowHttp}, [channel.port2]); }
     catch { clearTimeout(timeout); channel.port1.close(); indicate(item, '浏览器无法启动直接下载。'); }
   }
 
@@ -410,6 +413,7 @@ export function attachFiles(root, {call, explain, inspect}) {
       const plugin = snapshot.capabilities?.plugins?.find((plugin) => plugin.pluginId === PLUGIN);
       const wasConnected = connected;
       connected = Boolean(snapshot.connected);
+      allowHttp = Boolean(connected && snapshot.fileTransferHttp);
       ready = Boolean(connected && plugin?.actions?.some((action) => action.name === actions.list));
       direct = ready && plugin.streamingMethods?.includes('/gsm.agent.v1.FileTransferService');
       available = new Map((plugin?.actions || []).map((action) => [action.name, action]));

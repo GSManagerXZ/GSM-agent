@@ -67,6 +67,9 @@ fn allowed(meta: &Metadata) -> io::Result<EntryKind> {
     }
 }
 fn entry(meta: &Metadata, name: String) -> io::Result<Entry> {
+    entry_kind(meta, name, allowed(meta)?)
+}
+fn entry_kind(meta: &Metadata, name: String, kind: EntryKind) -> io::Result<Entry> {
     let identity = format!("{}:{}", meta.dev(), meta.ino());
     let revision = format!(
         "{identity}:{}:{}:{}:{}:{}",
@@ -82,7 +85,7 @@ fn entry(meta: &Metadata, name: String) -> io::Result<Entry> {
         .and_then(|v| v.checked_add(meta.mtime_nsec() / 1_000_000));
     Ok(Entry {
         name,
-        kind: allowed(meta)?,
+        kind,
         size: meta.len(),
         modified_ms,
         revision,
@@ -95,6 +98,13 @@ fn raw_entry(dir: &File, name: &str) -> io::Result<Entry> {
         name.to_string(),
     )
 }
+fn raw_replace_entry(dir: &File, name: &str) -> io::Result<Entry> {
+    let metadata = open(dir, name, libc::O_PATH)?.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid("replacement target is not a regular file"));
+    }
+    entry_kind(&metadata, name.to_string(), EntryKind::File)
+}
 fn file(dir: &File, path: &str) -> io::Result<(File, Entry)> {
     // nodev prevents device opens; O_NONBLOCK prevents a raced-in FIFO from waiting.
     let f = open(dir, path, READ)?;
@@ -106,6 +116,16 @@ fn file(dir: &File, path: &str) -> io::Result<(File, Entry)> {
         return Err(invalid("not a regular file"));
     }
     Ok((f, e))
+}
+fn replacement_file(dir: &File, path: &str) -> io::Result<(File, Entry)> {
+    let file = open(dir, path, READ)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid("replacement target is not a regular file"));
+    }
+    let name = path.rsplit('/').next().unwrap_or_default().to_string();
+    let entry = entry_kind(&metadata, name, EntryKind::File)?;
+    Ok((file, entry))
 }
 fn remove(dir: &File, name: &str, is_dir: bool) -> io::Result<()> {
     let name = c(name)?;
@@ -243,6 +263,48 @@ fn recover_entry(
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+    #[test]
+    fn replace_hard_link_changes_only_the_requested_directory_entry() -> io::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir(&base)?;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let target = base.join("target.zip");
+        let linked = base.join("linked.zip");
+        std::fs::write(&target, b"original")?;
+        std::fs::hard_link(&target, &linked)?;
+        std::fs::create_dir(base.join("directory"))?;
+        symlink(&target, base.join("symbolic-link"))?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(base.join(".staging"))?;
+        let root = File::open(&base)?;
+        let staging = File::open(base.join(".staging"))?;
+        for path in ["directory", "symbolic-link"] {
+            assert!(
+                StagedFile::new(&staging, Target::new(&root, path)?, WriteMode::Replace,).is_err()
+            );
+        }
+        let mut writer = StagedFile::new(
+            &staging,
+            Target::new(&root, "target.zip")?,
+            WriteMode::Replace,
+        )?;
+        writer.write(b"replacement")?;
+        writer.commit()?;
+        assert_eq!(std::fs::read(&target)?, b"replacement");
+        assert_eq!(std::fs::read(&linked)?, b"original");
+        assert_eq!(raw_entry(&root, "linked.zip")?.kind, EntryKind::File);
+        Ok(())
+    }
+
     #[test]
     fn recovery_keeps_unconfirmed_trees() -> io::Result<()> {
         let base = std::env::temp_dir().join(uuid::Uuid::new_v4().simple().to_string());
@@ -460,7 +522,11 @@ pub(super) struct StagedFile {
 }
 impl StagedFile {
     fn new(staging: &File, target: Target, mode: WriteMode) -> io::Result<Self> {
-        let current = match raw_entry(&target.parent, &target.name) {
+        let current = match if mode == WriteMode::Replace {
+            raw_replace_entry(&target.parent, &target.name)
+        } else {
+            raw_entry(&target.parent, &target.name)
+        } {
             Ok(e) => Some(e),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -506,13 +572,22 @@ impl StagedFile {
     pub(super) fn commit(mut self) -> io::Result<Entry> {
         self.target.check()?;
         if let Some(original) = &self.original {
-            let (source, current) = file(&self.target.parent, &self.target.name)?;
+            let (source, current) = if self.mode == WriteMode::Replace {
+                replacement_file(&self.target.parent, &self.target.name)?
+            } else {
+                file(&self.target.parent, &self.target.name)?
+            };
             if current.revision != original.revision {
                 return Err(changed());
             }
             preserve(&source, &self.file)?;
             self.target.check()?;
-            if raw_entry(&self.target.parent, &self.target.name)?.revision != original.revision {
+            let actual = if self.mode == WriteMode::Replace {
+                raw_replace_entry(&self.target.parent, &self.target.name)?
+            } else {
+                raw_entry(&self.target.parent, &self.target.name)?
+            };
+            if actual.revision != original.revision {
                 return Err(changed());
             }
         }

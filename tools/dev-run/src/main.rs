@@ -72,13 +72,14 @@ fn confirm(prompt: &str) -> Result<bool> {
 
 fn advanced(workspace: &session::Workspace) -> Result<()> {
     println!(
-        "\n开发会话\n1. 查看实际状态、构建和插件代次\n2. 仅附着实时日志\n3. 停止本工作区开发会话\n4. 启用已安装的插件\n0. 返回"
+        "\n开发会话\n1. 查看实际状态、构建和插件代次\n2. 仅附着实时日志\n3. 停止本工作区开发会话\n4. 启用已安装的插件\n5. 设置 HTTP / HTTPS 管理与文件传输\n0. 返回"
     );
     #[cfg(target_os = "linux")]
-    println!("5. 撤销本开发节点的文件管理授权");
+    println!("6. 撤销本开发节点的文件管理授权");
     match read("选择：")?.as_deref() {
+        Some("5") => network_mode(workspace),
         #[cfg(target_os = "linux")]
-        Some("5") => {
+        Some("6") => {
             if confirm("停用本开发节点的文件插件并撤销授权？业务文件保留。[y/N] ")?
             {
                 workspace.revoke_file_grant()?;
@@ -121,6 +122,33 @@ fn advanced(workspace: &session::Workspace) -> Result<()> {
         Some("3" | "0" | "") | None => Ok(()),
         _ => bail!("请输入菜单中的编号"),
     }
+}
+
+fn network_mode(workspace: &session::Workspace) -> Result<()> {
+    let current = if workspace.plaintext_mode()? {
+        "HTTP（明文）"
+    } else {
+        "HTTPS"
+    };
+    println!("当前开发节点传输：{current}");
+    let Some(choice) = read("1. HTTPS（默认）  2. HTTP（明文）  0. 返回 [回车保持当前]：")?
+    else {
+        return Ok(());
+    };
+    let plaintext = match choice.as_str() {
+        "1" => false,
+        "2" => true,
+        "0" | "" => return Ok(()),
+        _ => bail!("请输入 1、2 或 0"),
+    };
+    if plaintext
+        && !confirm(
+            "HTTP 不加密令牌或文件，也不验证节点身份。仅用于可信内网或加密隧道；确认启用？[y/N] ",
+        )?
+    {
+        return Ok(());
+    }
+    workspace.set_plaintext(plaintext)
 }
 
 fn build_menu(workspace: &session::Workspace) -> Result<()> {

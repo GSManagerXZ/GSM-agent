@@ -14,14 +14,12 @@ const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 #[tonic::async_trait]
 impl FileTransfer for AgentApi {
     fn endpoint(&self) -> &str {
-        self.https_endpoint.as_deref().unwrap_or("")
+        &self.file_endpoint
     }
 
     fn ready(&self) -> bool {
-        self.https_endpoint.is_some()
-            && self
-                .runtime
-                .has_unique_stream_provider(StreamMethod::FileTransfer)
+        self.runtime
+            .has_unique_stream_provider(StreamMethod::FileTransfer)
     }
 
     async fn create(&self, request: proto::CreateTransferRequest) -> Result<TransferGrant, Status> {
@@ -169,7 +167,7 @@ impl AgentApi {
             .open_unique_stream(StreamMethod::FileTransfer, payload)
             .map_err(|error| match error {
                 StreamRouteError::Worker(error) => to_status(error),
-                _ => Status::unavailable("节点没有唯一就绪的 HTTPS 文件传输提供方"),
+                _ => Status::unavailable("节点没有唯一就绪的文件传输提供方"),
             })?;
         timeout(CONTROL_TIMEOUT, opening.split())
             .await

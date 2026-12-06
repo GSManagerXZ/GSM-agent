@@ -16,6 +16,8 @@ use std::{
 struct Config {
     agent: Option<Binary>,
     client: Option<Binary>,
+    #[serde(default)]
+    plaintext: bool,
 }
 
 #[derive(Deserialize)]
@@ -273,7 +275,7 @@ impl Workspace {
         release::write_json(&self.owner_path(name), owner)
     }
 
-    fn launch_agent(&self, agent: &Binary) -> Result<(Owner, Health)> {
+    fn launch_agent(&self, agent: &Binary, plaintext: bool) -> Result<(Owner, Health)> {
         ensure!(
             release::digest(&agent.path)? == agent.sha256,
             "Agent 载荷已变化：{}",
@@ -287,6 +289,9 @@ impl Workspace {
             "--log-level",
             "debug",
         ]);
+        if plaintext {
+            command.arg("--plaintext");
+        }
         let mut health = None;
         let owner = process::launch(&mut command, &agent.path, None, "Agent", |pid| {
             health = Some(self.checked_health(agent, pid)?);
@@ -418,7 +423,7 @@ impl Workspace {
         let new_agent = running.is_none();
         let (owner, health) = match running {
             Some(running) => running,
-            None => self.launch_agent(agent)?,
+            None => self.launch_agent(agent, config.plaintext)?,
         };
         let client = (|| -> Result<_> {
             let previous = config.client.as_ref().context("缺少调试客户端构建")?;
@@ -540,6 +545,91 @@ impl Workspace {
                     println!("    原因：{problem}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub fn plaintext_mode(&self) -> Result<bool> {
+        Ok(self.config()?.plaintext)
+    }
+
+    pub fn set_plaintext(&self, plaintext: bool) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut config = self.config()?;
+        if config.plaintext == plaintext {
+            println!(
+                "开发节点已使用 {}；设置未变化。",
+                if plaintext {
+                    "HTTP（明文）"
+                } else {
+                    "HTTPS"
+                }
+            );
+            return Ok(());
+        }
+        let agent = config.agent.clone().context("请先构建并应用开发 Agent")?;
+        let running = self.running(&config)?;
+        if plaintext {
+            println!(
+                "HTTP 明文会传输节点令牌、管理数据和文件内容，且不验证节点身份；仅用于可信内网或加密隧道。"
+            );
+        }
+        if let Some((owner, _)) = &running {
+            self.stop_agent(&agent, owner)?;
+        }
+        let previous = config.plaintext;
+        config.plaintext = plaintext;
+        if let Err(error) = self.save(&config) {
+            if running.is_some() {
+                let restored = self.launch_agent(&agent, previous);
+                return Err(error).context(format!(
+                    "保存开发传输模式失败；原模式恢复：{}",
+                    describe(&restored.map(|_| ()))
+                ));
+            }
+            return Err(error).context("保存开发传输模式失败");
+        }
+        if let Some((_, health)) = running {
+            match self.launch_agent(&agent, plaintext) {
+                Ok((_, actual)) if actual.node_id == health.node_id => {
+                    println!(
+                        "开发节点已切换为 {} 并重启；节点身份保持。调试客户端会重新连接。",
+                        if plaintext {
+                            "HTTP（明文）"
+                        } else {
+                            "HTTPS"
+                        }
+                    );
+                }
+                Ok((owner, _)) => {
+                    let _ = self.stop_agent(&agent, &owner);
+                    config.plaintext = previous;
+                    self.save(&config)?;
+                    let restored = self.launch_agent(&agent, previous);
+                    anyhow::bail!(
+                        "传输模式切换后节点身份变化；已回退原模式：{}",
+                        describe(&restored.map(|_| ()))
+                    );
+                }
+                Err(error) => {
+                    config.plaintext = previous;
+                    self.save(&config)?;
+                    let restored = self.launch_agent(&agent, previous);
+                    return Err(error).context(format!(
+                        "开发节点传输模式切换失败；原模式恢复：{}",
+                        describe(&restored.map(|_| ()))
+                    ));
+                }
+            }
+        } else {
+            println!(
+                "已设为 {}；下次从开发菜单启动时生效。",
+                if plaintext {
+                    "HTTP（明文）"
+                } else {
+                    "HTTPS"
+                }
+            );
         }
         Ok(())
     }
@@ -879,7 +969,9 @@ impl Workspace {
                 .context("插件候选应用失败")?;
             }
             let health = if restarting {
-                let (owner, health) = self.launch_agent(agent).context("候选框架未能就绪")?;
+                let (owner, health) = self
+                    .launch_agent(agent, next.plaintext)
+                    .context("候选框架未能就绪")?;
                 progress.new_agent = Some(owner);
                 Some(health)
             } else {
@@ -958,7 +1050,7 @@ impl Workspace {
                 }
                 if let Some((old_owner, health)) = &running {
                     let recovered = if progress.old_stopped {
-                        self.launch_agent(control)?.1
+                        self.launch_agent(control, old.plaintext)?.1
                     } else {
                         self.checked_health(control, old_owner.pid)?
                     };
@@ -1402,6 +1494,7 @@ mod tests {
                 sha256: sha256.clone(),
             }),
             client: None,
+            plaintext: false,
         };
         let candidate = tmp.path().join("new");
         fs::write(&candidate, b"binary")?;

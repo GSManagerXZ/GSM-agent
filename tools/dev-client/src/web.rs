@@ -192,8 +192,9 @@ async fn local_only(State(expected): State<SameOrigin>, request: Request, next: 
     for (key, value) in [
         (
             "content-security-policy",
-            // xterm 的 DOM 渲染器动态生成调色板和字符尺寸的 style 元素。
-            "default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; connect-src 'self' https:; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            // xterm 动态生成 style；页面与下载 Worker 均按已连接节点模式验证直连票据。
+            // 节点可在页面内切换，CSP 允许其配置的 HTTP(S) 连接，不替代票据校验。
+            "default-src 'none'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; connect-src 'self' https: http:; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         ),
         ("x-content-type-options", "nosniff"),
         ("cross-origin-resource-policy", "same-origin"),

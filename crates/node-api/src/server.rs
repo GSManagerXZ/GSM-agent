@@ -107,7 +107,7 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServeError> {
     let mut tls = identity.server_config().map_err(|_| ServeError::Tls)?;
-    let mixed = tls.is_some() && backend.file_transfer().is_some();
+    let mixed = backend.file_transfer().is_some();
     let routes = management_routes(backend, identity.token_hash(), mixed);
     drop(identity);
     let mut server = Server::builder().accept_http1(mixed);
@@ -219,7 +219,7 @@ impl<B: Backend> FileTransferService for Rpc<B> {
         let provider = self
             .0
             .file_transfer()
-            .ok_or_else(|| Status::unimplemented("节点未提供 HTTPS 文件传输"))?;
+            .ok_or_else(|| Status::unimplemented("节点未提供文件直传"))?;
         let grant = provider.create(request.into_inner()).await?;
         file_transfer::grant_reply(provider.endpoint(), grant).map(Response::new)
     }
@@ -230,7 +230,7 @@ impl<B: Backend> FileTransferService for Rpc<B> {
     ) -> Result<Response<proto::TransferStatus>, Status> {
         self.0
             .file_transfer()
-            .ok_or_else(|| Status::unimplemented("节点未提供 HTTPS 文件传输"))?
+            .ok_or_else(|| Status::unimplemented("节点未提供文件直传"))?
             .status(request.into_inner())
             .await
             .map(Response::new)

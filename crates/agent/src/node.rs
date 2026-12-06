@@ -16,7 +16,7 @@ pub struct AgentApi {
     pub info: proto::NodeInfo,
     pub runtime: Arc<Runtime>,
     pub management: PluginAdmin,
-    pub https_endpoint: Option<String>,
+    pub file_endpoint: String,
 }
 
 #[tonic::async_trait]
@@ -38,17 +38,14 @@ impl Backend for AgentApi {
     }
 
     fn file_transfer(&self) -> Option<&dyn gsm_node_api::FileTransfer> {
-        self.https_endpoint
-            .as_ref()
-            .map(|_| self as &dyn gsm_node_api::FileTransfer)
+        Some(self)
     }
 
     async fn capabilities(&self) -> Result<proto::CapabilityList, Status> {
         use gsm_plugin_sdk::StreamMethod;
-        let transfers = self.https_endpoint.is_some()
-            && self
-                .runtime
-                .has_unique_stream_provider(StreamMethod::FileTransfer);
+        let transfers = self
+            .file_transfer()
+            .is_some_and(|transfer| transfer.ready());
         Ok(proto::CapabilityList {
             plugins: self
                 .runtime

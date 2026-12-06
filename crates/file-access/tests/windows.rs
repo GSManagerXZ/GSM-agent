@@ -41,6 +41,24 @@ fn access_outside_install_and_atomic_staging() -> io::Result<()> {
 }
 
 #[test]
+fn replacing_hard_link_changes_only_the_requested_path() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let target = dir.path().join("target.zip");
+    let linked = dir.path().join("linked.zip");
+    std::fs::write(&target, b"original")?;
+    std::fs::hard_link(&target, &linked)?;
+    let access = Access::for_node("test")?;
+    let generation = access.generation()?;
+    let mut writer =
+        access.begin_write(target.to_str().unwrap(), &generation, WriteMode::Replace)?;
+    writer.write_all(b"replacement")?;
+    writer.commit()?;
+    assert_eq!(std::fs::read(&target)?, b"replacement");
+    assert_eq!(std::fs::read(&linked)?, b"original");
+    Ok(())
+}
+
+#[test]
 fn recursive_handles_and_version_guard() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let access = Access::for_node("test")?;

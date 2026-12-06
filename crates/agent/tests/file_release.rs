@@ -115,8 +115,9 @@ impl Test {
         let address: SocketAddr = access
             .endpoint
             .strip_prefix("https://")
+            .or_else(|| access.endpoint.strip_prefix("http://"))
             .and_then(|s| s.trim_end_matches('/').parse().ok())
-            .context("接入地址须为 HTTPS 数字环回地址和显式端口")?;
+            .context("接入地址须为 HTTP(S) 数字环回地址和显式端口")?;
         ensure!(
             address.ip().is_loopback() && !matches!(address.port(), 0 | 4941),
             "禁止连接非环回或产品默认端口"
@@ -143,8 +144,8 @@ impl Test {
     async fn connect(&self) -> Result<Connection> {
         let conn = timeout(WAIT, Connection::connect(&self.access))
             .await
-            .context("TLS 连接超时")?
-            .map_err(|_| anyhow::anyhow!("TLS 连接失败"))?;
+            .context("节点管理连接超时")?
+            .map_err(|_| anyhow::anyhow!("节点管理连接失败"))?;
         let mut client = p::node_service_client::NodeServiceClient::new(conn.channel());
         let unauth = timeout(WAIT, client.get_node_info(Request::new(()))).await?;
         expect_code(unauth, Code::Unauthenticated, "无 Bearer 节点查询")?;
@@ -1157,7 +1158,65 @@ async fn offline(test: &Test, conn: &Connection, root: &Path) -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "需要已配置的同机隔离 TLS 节点；见文件头"]
+#[ignore = "需要已配置的同机隔离 HTTP(S) 节点；见文件头"]
+async fn isolated_file_transfer_capability() -> Result<()> {
+    let test = Test::settings()?;
+    let conn = test.connect().await?;
+    let mut node = p::node_service_client::NodeServiceClient::new(conn.channel());
+    let capabilities = reply(
+        timeout(WAIT, node.list_capabilities(auth(&conn, ()))).await?,
+        "节点能力",
+    )?;
+    let providers: Vec<_> = capabilities
+        .plugins
+        .iter()
+        .filter(|plugin| {
+            plugin
+                .streaming_methods
+                .iter()
+                .any(|method| method == "/gsm.agent.v1.FileTransferService")
+        })
+        .map(|plugin| plugin.plugin_id.as_str())
+        .collect();
+    ensure!(providers == [PLUGIN], "未公布唯一文件传输提供方");
+
+    let directory = tempfile::tempdir_in(&test.root)?;
+    let source = directory.path().join("example.bin");
+    fs::write(&source, DATA)?;
+    let input = test.rpc_args(json!({"path": source}))?;
+    let mut client =
+        p::file_transfer_service_client::FileTransferServiceClient::new(conn.channel());
+    let ticket = reply(
+        timeout(
+            WAIT,
+            client.create_transfer(auth(
+                &conn,
+                p::CreateTransferRequest {
+                    request_id: format!("transfer-{}", Uuid::new_v4().simple()),
+                    direction: p::TransferDirection::Download as i32,
+                    path: string(&input, "path")?.to_owned(),
+                    ..Default::default()
+                },
+            )),
+        )
+        .await?,
+        "创建下载票据",
+    )?;
+    let prefix = format!(
+        "{}/gsm/file-transfer/{}/",
+        test.access.endpoint.trim_end_matches('/'),
+        ticket.transfer_id
+    );
+    ensure!(
+        ticket.https_url.starts_with(&prefix),
+        "票据未使用实际管理端点的协议与地址"
+    );
+    directory.close()?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "需要已配置的同机隔离 HTTP(S) 节点；见文件头"]
 async fn isolated_file_release() -> Result<()> {
     let test = Test::settings()?;
     let conn = test.connect().await?;

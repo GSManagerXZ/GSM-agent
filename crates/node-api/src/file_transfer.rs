@@ -58,19 +58,20 @@ pub(crate) fn grant_reply(
     grant: TransferGrant,
 ) -> Result<proto::TransferAccess, Status> {
     let uri = access::endpoint_uri(endpoint)
-        .filter(|uri| uri.scheme_str() == Some("https"))
-        .ok_or_else(|| Status::unavailable("节点未配置可发布的 HTTPS 端点"))?;
+        .ok_or_else(|| Status::unavailable("节点未配置可发布的 HTTP(S) 端点"))?;
     if !valid_key(&grant.id) || !valid_key(&grant.ticket) || grant.expires_at_unix_seconds <= 0 {
         return Err(Status::internal("文件传输提供方返回的票据格式无效"));
     }
     let authority = uri.authority().expect("validated HTTPS authority");
-    let https_url = format!(
-        "https://{authority}{ROUTE_PREFIX}/{}/{}",
-        grant.id, grant.ticket
+    let url = format!(
+        "{}://{authority}{ROUTE_PREFIX}/{}/{}",
+        uri.scheme_str().expect("validated HTTP scheme"),
+        grant.id,
+        grant.ticket
     );
     Ok(proto::TransferAccess {
         transfer_id: grant.id,
-        https_url,
+        https_url: url,
         expires_at_unix_seconds: grant.expires_at_unix_seconds,
     })
 }
@@ -219,23 +220,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn published_url_is_https_and_contains_only_two_opaque_values() {
+    fn published_url_uses_the_configured_scheme_and_contains_only_opaque_values() {
         let grant = |ticket: &str| TransferGrant {
             id: "a".repeat(32),
             ticket: ticket.to_string(),
             expires_at_unix_seconds: 10,
         };
-        assert!(grant_reply("http://localhost:1234", grant(&"b".repeat(32))).is_err());
         assert!(grant_reply("https://localhost:1234", grant("../../secret")).is_err());
-        let accepted = grant_reply("https://[::1]:4941/", grant(&"b".repeat(32))).unwrap();
-        assert_eq!(
-            accepted.https_url,
-            format!(
-                "https://[::1]:4941{ROUTE_PREFIX}/{}/{}",
-                "a".repeat(32),
-                "b".repeat(32)
-            )
-        );
+        for scheme in ["http", "https"] {
+            let accepted =
+                grant_reply(&format!("{scheme}://[::1]:4941/"), grant(&"b".repeat(32))).unwrap();
+            assert_eq!(
+                accepted.https_url,
+                format!(
+                    "{scheme}://[::1]:4941{ROUTE_PREFIX}/{}/{}",
+                    "a".repeat(32),
+                    "b".repeat(32)
+                )
+            );
+        }
     }
 
     #[test]

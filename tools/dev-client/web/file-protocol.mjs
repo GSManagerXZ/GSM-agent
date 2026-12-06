@@ -44,11 +44,12 @@ export function safeDraft(frame) {
   return {...frame, message:JSON.stringify(message, null, 2), metadata:'{}'};
 }
 
-export function ticketUrl(raw) {
-  if (typeof raw !== 'string' || raw.includes('[已隐藏]')) throw new Error('节点未返回有效 HTTPS 票据。');
+export function ticketUrl(raw, allowHttp = false) {
+  if (typeof raw !== 'string' || raw.includes('[已隐藏]')) throw new Error('节点未返回有效文件传输票据。');
   let url;
   try { url = new URL(raw); } catch { throw new Error('节点返回的传输地址无法解析。'); }
-  if (url.protocol !== 'https:' || url.username || url.password || url.hash || url.search || !/^\/gsm\/file-transfer\/[a-f0-9]{32}\/[a-f0-9]{32}$/.test(url.pathname)) throw new Error('节点没有提供有效的 HTTPS 传输票据；不会降级为 HTTP。');
+  const validScheme = url.protocol === 'https:' || (allowHttp && url.protocol === 'http:');
+  if (!validScheme || url.username || url.password || url.hash || url.search || !/^\/gsm\/file-transfer\/[a-f0-9]{32}\/[a-f0-9]{32}$/.test(url.pathname)) throw new Error('节点没有提供符合当前连接模式的文件传输票据；不会自动降级为 HTTP。');
   return url.href;
 }
 

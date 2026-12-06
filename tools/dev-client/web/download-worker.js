@@ -5,12 +5,13 @@ self.addEventListener('install', (event) => event.waitUntil(self.skipWaiting()))
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 
 self.addEventListener('message', (event) => {
-  const {url, name} = event.data || {};
+  const {url, name, allowHttp} = event.data || {};
   const port = event.ports[0];
   if (!port || !event.source || !event.source.url.startsWith(`${self.location.origin}/`) || typeof url !== 'string') return;
   try {
     const parsed = new URL(url);
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.hash || parsed.search || !/^\/gsm\/file-transfer\/[a-f0-9]{32}\/[a-f0-9]{32}$/.test(parsed.pathname)) throw new Error();
+    const validScheme = parsed.protocol === 'https:' || (allowHttp === true && parsed.protocol === 'http:');
+    if (!validScheme || parsed.username || parsed.password || parsed.hash || parsed.search || !/^\/gsm\/file-transfer\/[a-f0-9]{32}\/[a-f0-9]{32}$/.test(parsed.pathname)) throw new Error();
     const id = crypto.randomUUID();
     pending.set(id, {url:parsed.href, name:String(name || 'download'), port, expires:Date.now() + ttl});
     setTimeout(() => pending.delete(id), ttl);

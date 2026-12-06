@@ -325,7 +325,7 @@ async fn serve(
         node::AgentApi {
             info,
             runtime: runtime.clone(),
-            https_endpoint: (!plaintext).then_some(endpoint),
+            file_endpoint: endpoint,
             management: plugin_management::PluginAdmin::new(
                 runtime.clone(),
                 catalog,

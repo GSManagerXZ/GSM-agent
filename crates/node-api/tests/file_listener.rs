@@ -195,25 +195,60 @@ async fn mixed_transport() {
     identity.publish_access(plain_state.path(), &plain).unwrap();
     let access = AccessInfo::from_state(plain_state.path()).unwrap();
     let (stop, stopped) = oneshot::channel();
-    let server = tokio::spawn(serve(listener, identity, BackendFixture(plain), async {
-        let _ = stopped.await;
-    }));
+    let server = tokio::spawn(serve(
+        listener,
+        identity,
+        BackendFixture(plain.clone()),
+        async {
+            let _ = stopped.await;
+        },
+    ));
     let connection = Connection::connect(&access).await.unwrap();
-    let mut req = tonic::Request::new(proto::CreateTransferRequest::default());
+    let mut req = tonic::Request::new(proto::CreateTransferRequest {
+        request_id: "fixture-plain".into(),
+        direction: 2,
+        path: "/fixture-private-source".into(),
+        max_bytes_per_second: Some(u64::MAX),
+        overwrite: false,
+    });
     req.metadata_mut().insert(
         "authorization",
         format!("Bearer {}", access.token).parse().unwrap(),
     );
     let mut transfer =
         proto::file_transfer_service_client::FileTransferServiceClient::new(connection.channel());
-    assert_eq!(
-        transfer.create_transfer(req).await.unwrap_err().code(),
-        Code::Unimplemented
-    );
+    let grant = transfer.create_transfer(req).await.unwrap().into_inner();
+    let path = grant.https_url.strip_prefix(&plain).unwrap();
+    assert_eq!(path, format!("/gsm/file-transfer/{ID}/{KEY}"));
     drop(transfer);
+    let response = plain_http1(plain_addr, "GET", path).await;
+    assert!(response.starts_with("HTTP/1.1 200 ") && response.ends_with(BODY));
+    assert!(response.contains("access-control-allow-origin: *"));
+    assert!(
+        plain_http1(plain_addr, "OPTIONS", path)
+            .await
+            .contains("access-control-allow-methods: GET, PUT")
+    );
+    assert!(
+        plain_http1(
+            plain_addr,
+            "POST",
+            "/gsm.agent.v1.FileTransferService/CreateTransfer"
+        )
+        .await
+        .starts_with("HTTP/1.1 505 ")
+    );
     drop(connection);
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
+}
+
+async fn plain_http1(addr: SocketAddr, method: &str, path: &str) -> String {
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    socket.write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:43210\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+    let mut bytes = String::new();
+    socket.read_to_string(&mut bytes).await.unwrap();
+    bytes
 }
 
 async fn http1(

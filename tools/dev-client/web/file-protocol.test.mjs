@@ -23,11 +23,14 @@ test('离线签名 URL 只随实际调用发送，不进入原始请求草稿', 
   assert.equal(safeDraft({...frame, message:`{"action":"${OFFLINE_SUBMIT}","input":"${source}"`}).message, '{}');
 });
 
-test('仅接受节点无查询参数的一次性 HTTPS 票据路径', () => {
+test('仅接受符合节点传输模式的一次性票据路径', () => {
   const path = `/gsm/file-transfer/${'b'.repeat(32)}/${'a'.repeat(32)}`;
   const valid = `https://example.net:4941${path}`;
+  const plain = `http://example.net:4941${path}`;
   assert.equal(ticketUrl(valid), valid);
-  for (const candidate of [valid.replace('https:', 'http:'), `${valid}?secret=x`, `${valid}#secret`, 'javascript:alert(1)', `https://user@example.net${path}`, 'https://example.net/other']) assert.throws(() => ticketUrl(candidate));
+  assert.throws(() => ticketUrl(plain));
+  assert.equal(ticketUrl(plain, true), plain);
+  for (const candidate of [`${valid}?secret=x`, `${valid}#secret`, 'javascript:alert(1)', `https://user@example.net${path}`, 'https://example.net/other']) assert.throws(() => ticketUrl(candidate));
 });
 
 test('节点路径保留 Unix 文件名、Windows 盘符和 UNC 语义', () => {

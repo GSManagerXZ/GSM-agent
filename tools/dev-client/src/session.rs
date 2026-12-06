@@ -77,6 +77,7 @@ pub(crate) struct Peer {
     pub(crate) connection: Connection,
     token: Zeroizing<String>,
     manual_fingerprint: Option<String>,
+    file_transfer_http: bool,
 }
 
 impl Peer {
@@ -92,6 +93,7 @@ impl Peer {
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     connected: bool,
+    file_transfer_http: bool,
     node: Option<Value>,
     capabilities: Option<Value>,
     problem: Option<Reply>,
@@ -133,6 +135,7 @@ impl Session {
                 boot_id: None,
                 snapshot: Snapshot {
                     connected: false,
+                    file_transfer_http: false,
                     node: None,
                     capabilities: None,
                     problem: None,
@@ -218,6 +221,7 @@ impl Session {
             self.0.log.info("节点鉴权成功；已取得节点与启动标识");
         }
         let mut live = self.0.live.write().await;
+        live.snapshot.file_transfer_http = peer.file_transfer_http;
         live.peer = Some(peer);
         live.expected_node = Some(node_id);
         live.boot_id = Some(boot_id);
@@ -258,6 +262,7 @@ impl Session {
         }
         live.peer = None;
         live.snapshot.connected = false;
+        live.snapshot.file_transfer_http = false;
         live.snapshot.node = None;
         live.snapshot.capabilities = None;
         live.snapshot.problem = Some(reply);
@@ -281,10 +286,12 @@ impl Session {
             Source::Manual(..) => access.fingerprint.take(),
             _ => None,
         };
+        let file_transfer_http = access.endpoint.starts_with("http://");
         self.verified(Arc::new(Peer {
             connection,
             token: Zeroizing::new(std::mem::take(&mut access.token)),
             manual_fingerprint,
+            file_transfer_http,
         }))
         .await
     }

@@ -19,7 +19,7 @@ const DEFAULT_PORT: u16 = 4941;
 #[cfg(target_os = "linux")]
 const DOCKER_ACCESS_WARNING: &str =
     "访问 rootful Docker Engine 通常等同于宿主管理权限；仅在信任此节点所有管理客户端时授权。";
-const PLAINTEXT_WARNING: &str = "明文不加密节点令牌、请求或响应，也无法验证节点身份。仅建议在可信内网或加密隧道内使用；不建议用于公网或不可信网络。";
+const PLAINTEXT_WARNING: &str = "明文不加密节点令牌、管理请求、响应或浏览器文件传输，也无法验证节点身份。仅建议在可信内网或加密隧道内使用；不建议用于公网或不可信网络。";
 
 struct Menu {
     source: PathBuf,
@@ -812,7 +812,7 @@ impl Menu {
         let service = &self.installation.service;
         let current = service.listen();
         let Some(transport) = ask(&format!(
-            "管理 gRPC：1. HTTPS（默认）  2. HTTP（明文）  0. 返回 [回车保持 {}]：",
+            "管理与文件传输：1. HTTPS（默认）  2. HTTP（明文直连）  0. 返回 [回车保持 {}]：",
             service.transport().label()
         ))?
         else {

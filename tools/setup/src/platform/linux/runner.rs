@@ -205,7 +205,7 @@ fn write_unit(path: &Path, content: &str) -> Result<()> {
 
 type UnitProperties = std::collections::BTreeMap<String, String>;
 
-fn properties(name: &str) -> Result<UnitProperties> {
+pub(super) fn properties(name: &str) -> Result<UnitProperties> {
     let output = systemctl(&[
         "--no-pager",
         "show",
@@ -240,7 +240,7 @@ fn check_loaded_source(
     }
 }
 
-fn verify_loaded(name: &str, path: &Path) -> Result<UnitProperties> {
+pub(super) fn verify_loaded(name: &str, path: &Path) -> Result<UnitProperties> {
     let info = properties(name)?;
     ensure!(
         info.get("LoadState").is_some_and(|value| value == "loaded")
@@ -567,6 +567,45 @@ fn stop_unit(name: &str) -> Result<()> {
         inactive(&properties(name)?),
         "Runner 单元未确认停止，拒绝删除登记：{name}"
     );
+    Ok(())
+}
+
+pub(super) fn pause(service: &Service, runner: Runner) -> Result<()> {
+    let stem = runner.unit_stem(service);
+    let path_name = format!("{stem}.path");
+    let service_name = format!("{stem}.service");
+    let service_file = unit_path(&service_name)?;
+    let path_file = unit_path(&path_name)?;
+    let delegated = service_registration(service, runner, &service_file)?.unwrap_or(false);
+    let has_service = owned_unit(
+        &service_name,
+        &service_file,
+        &runner_service(service, runner, delegated)?,
+    )?;
+    let has_path = owned_unit(&path_name, &path_file, &runner_path(service, runner)?)?;
+    if has_path {
+        stop_unit(&path_name)?;
+    }
+    if has_service {
+        // 原 Runner 应由已核验的 IPC 自行退出，不能用 systemd 强停可能还有实例的进程树。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let info = properties(&service_name)?;
+            if inactive(&info)
+                && info.get("MainPID").is_some_and(|pid| pid == "0")
+                && info
+                    .get("Job")
+                    .is_none_or(|job| job.is_empty() || job == "0")
+            {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "未确认 {service_name} 退出；未强停其进程树"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     Ok(())
 }
 

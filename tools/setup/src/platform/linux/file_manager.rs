@@ -321,6 +321,51 @@ fn stop(id: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn set_running(id: &str, peer: (u32, u32), running: bool) -> Result<()> {
+    require_admin()?;
+    let Some(runtime) = installed(id)? else {
+        return Ok(());
+    };
+    ensure!(
+        (runtime.peer_uid, runtime.peer_gid) == peer && root(id)?.is_some(),
+        "文件执行器授权与当前节点不匹配或不完整"
+    );
+    let (socket, service) = service_names(id);
+    let (socket_unit, service_unit) = render(id, &runtime);
+    for (name, expected) in [(&socket, socket_unit), (&service, service_unit)] {
+        let path = Path::new(UNITS).join(name);
+        ensure!(
+            controlled_file(&path)? && fs::read_to_string(&path)? == expected,
+            "文件执行器单元缺失或被外部修改：{name}"
+        );
+        super::runner::verify_loaded(name, &path)?;
+    }
+    if running {
+        systemctl(&["start", "--", &socket])?;
+        let info = super::runner::properties(&socket)?;
+        ensure!(
+            info.get("ActiveState")
+                .is_some_and(|state| state == "active"),
+            "文件执行器 socket 未进入监听状态"
+        );
+    } else {
+        systemctl(&["stop", "--", &socket, &service])?;
+        for name in [&socket, &service] {
+            let info = super::runner::properties(name)?;
+            ensure!(
+                info.get("ActiveState")
+                    .is_some_and(|state| matches!(state.as_str(), "inactive" | "failed"))
+                    && info.get("MainPID").is_none_or(|pid| pid == "0")
+                    && info
+                        .get("Job")
+                        .is_none_or(|job| job.is_empty() || job == "0"),
+                "未确认文件执行器单元停止：{name}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn publish(id: &str, runtime: &Runtime) -> Result<()> {
     let (sock, svc) = service_names(id);
     let (socket_unit, service_unit) = render(id, runtime);
@@ -558,9 +603,16 @@ pub(crate) fn uninstall(id: &str) -> Result<()> {
 }
 
 pub(crate) fn development(source: &Path, args: &[std::ffi::OsString]) -> Result<()> {
-    let revoke = match args {
-        [action, _, _] if action == "--dev-file-revoke" => true,
-        [action, _, _, _] if action == "--dev-file-grant" => false,
+    let action = match args {
+        [action, _, _]
+            if matches!(
+                action.to_str(),
+                Some("--dev-file-revoke" | "--dev-file-pause" | "--dev-file-resume")
+            ) =>
+        {
+            action.to_str().unwrap()
+        }
+        [action, _, _, _] if action == "--dev-file-grant" => "--dev-file-grant",
         _ => bail!("未知开发授权参数"),
     };
     let state = Path::new(&args[1]);
@@ -593,10 +645,15 @@ pub(crate) fn development(source: &Path, args: &[std::ffi::OsString]) -> Result<
             "此节点授权由其他运行身份维护"
         );
     }
-    if revoke {
-        uninstall(&id)?;
-        println!("开发节点文件授权已撤销；业务数据保留。");
-        return Ok(());
+    match action {
+        "--dev-file-pause" => return set_running(&id, (uid, gid), false),
+        "--dev-file-resume" => return set_running(&id, (uid, gid), true),
+        "--dev-file-revoke" => {
+            uninstall(&id)?;
+            println!("开发节点文件授权已撤销；业务数据保留。");
+            return Ok(());
+        }
+        _ => (),
     }
     // 开发封包只使用同一次构建生成的固定文件，不从同目录多个候选中猜测。
     let archive = crate::archive::Package::open(&source.join("gsm-agent-linux-x86_64.tar.gz"))
@@ -687,8 +744,17 @@ mod tests {
             run_gid: 997,
         };
         let (_, service) = render(id, &config);
-        assert!(!service.lines().any(|line| line.starts_with("User=") || line.starts_with("Group=")));
-        assert!(service.lines().any(|line| line.starts_with("CapabilityBoundingSet=") && line.split_whitespace().any(|cap| cap == "CAP_SETUID")));
+        assert!(
+            !service
+                .lines()
+                .any(|line| line.starts_with("User=") || line.starts_with("Group="))
+        );
+        assert!(
+            service
+                .lines()
+                .any(|line| line.starts_with("CapabilityBoundingSet=")
+                    && line.split_whitespace().any(|cap| cap == "CAP_SETUID"))
+        );
         assert!(
             service
                 .lines()

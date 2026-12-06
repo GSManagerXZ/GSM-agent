@@ -297,6 +297,17 @@ fn cargo_build(root: &Path, manifest: &Path, target: &Path, packages: &[&str]) -
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub fn build_file_executor_manager(root: &Path, home: &Path, output: &Path) -> Result<PathBuf> {
+    let target = home.join("target");
+    let _lock = crate::session::exclusive(&home.join("build.lock"))?;
+    cargo_build(root, &root.join("Cargo.toml"), &target, &["gsm-setup"])?;
+    let binary = target
+        .join(env!("GSM_DEV_TARGET"))
+        .join("release/gsm-setup");
+    crate::setup_entry::publish(&binary, output)
+}
+
 #[derive(Deserialize)]
 struct Metadata {
     packages: Vec<PackageVersion>,

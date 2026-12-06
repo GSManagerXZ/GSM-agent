@@ -25,14 +25,34 @@ fn main() -> std::process::ExitCode {
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     ensure!(
-        args.len() == 2 && args[0] == "--workspace",
-        "用法：gsm-dev-run --workspace <Agent 源码目录>"
+        args.first().is_some_and(|arg| arg == "--workspace") && matches!(args.len(), 2 | 4),
+        "用法：gsm-dev-run --workspace <Agent 源码目录> [--package-only <输出目录>]"
     );
-    let workspace = session::Workspace::open(Path::new(&args[1]))?;
+    let root = Path::new(&args[1]);
+    if let [_, _, mode, output] = args.as_slice() {
+        ensure!(
+            mode == "--package-only",
+            "未知选项：{}",
+            mode.to_string_lossy()
+        );
+        let root = root.canonicalize()?;
+        let output = Path::new(output);
+        std::fs::create_dir_all(output)?;
+        let output = output.canonicalize()?;
+        let selection = Selection::all(release::available(&root)?);
+        let package = release::build(&root, &output, &selection)?;
+        println!(
+            "离线压缩包：{}\n同目录安装入口：{}",
+            package.archive.display(),
+            package.setup_entry.display()
+        );
+        return Ok(());
+    }
+    let workspace = session::Workspace::open(root)?;
     log_view::install_handler()?;
     loop {
         println!(
-            "\nGSManager Agent 开发菜单\n1. 启动 Agent 与调试客户端，实时查看日志\n2. 编译打包，可选择应用更新\n3. 高级设置与会话管理\n0. 退出（保留开发会话）"
+            "\nGSManager Agent 开发菜单\n1. 启动 Agent 与调试客户端，实时查看日志\n2. 编译打包，可选择应用更新\n3. 高级设置与会话管理\n4. 一键关闭所有 GSM 进程（本工作区）\n0. 退出（保留开发会话）"
         );
         let Some(answer) = read("选择：")? else {
             return Ok(());
@@ -44,6 +64,14 @@ fn run() -> Result<()> {
             }),
             "2" => build_menu(&workspace),
             "3" => advanced(&workspace),
+            "4" => (|| -> Result<()> {
+                if confirm(
+                    "确认停止本工作区的所有 GSM 进程？不影响正式安装、其他工作区、游戏和容器。[y/N] ",
+                )? {
+                    workspace.stop_all()?;
+                }
+                Ok(())
+            })(),
             "0" | "" => return Ok(()),
             _ => {
                 println!("请输入菜单中的编号。");

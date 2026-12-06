@@ -79,6 +79,30 @@ pub async fn check(store: &Store, snapshot: &Snapshot) -> Result<()> {
     Ok(())
 }
 
+pub async fn stop(store: &Store, snapshot: &Snapshot, ids: &[String], check: bool) -> Result<()> {
+    let ids: std::collections::BTreeSet<_> = ids.iter().map(String::as_str).collect();
+    for &id in &ids {
+        if let Some(item) = snapshot.plugins.get(id) {
+            control(store, &item.active, "check")
+                .await
+                .with_context(|| format!("无法确认 {id} 的独立进程可以停止"))?;
+        } else {
+            ensure!(
+                marker(store, id)?.is_none(),
+                "插件 {id} 缺少可核验载荷，不能停止独立进程"
+            );
+        }
+    }
+    if !check {
+        for id in ids {
+            retire(store, snapshot, id)
+                .await
+                .with_context(|| format!("未确认 {id} 的独立进程已经退出"))?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn retire(store: &Store, snapshot: &Snapshot, id: &str) -> Result<()> {
     if let Some(item) = snapshot.plugins.get(id) {
         control(store, &item.active, "retire").await?;

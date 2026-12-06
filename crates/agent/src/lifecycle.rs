@@ -982,6 +982,10 @@ pub async fn removal_preflight(store: &Store) -> Result<()> {
     owners::check(store, &store.load()?).await
 }
 
+pub async fn stop_owners(store: &Store, ids: &[String], check: bool) -> Result<()> {
+    owners::stop(store, &store.load()?, ids, check).await
+}
+
 pub async fn offline_change(lease: &crate::admin::OfflineLease, change: Change) -> Result<Status> {
     let store = Store::new(lease.state_directory());
     if matches!(change, Change::Reload { .. }) {

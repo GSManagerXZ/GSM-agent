@@ -1,5 +1,8 @@
 use super::*;
 use anyhow::bail;
+#[path = "windows/clients.rs"]
+mod clients;
+pub(super) use clients::stop_clients;
 use std::os::windows::io::AsRawHandle;
 use std::{
     ffi::{OsStr, OsString, c_void},

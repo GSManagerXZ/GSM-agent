@@ -262,6 +262,11 @@ impl Installation {
         {
             self.service.prepare_plugin_owner(&plugin.plugin_id, true)?;
         }
+        #[cfg(target_os = "linux")]
+        {
+            self.service.resume_pty()?;
+            self.file_executor_running(true)?;
+        }
         let starting = if was_running {
             Ok(())
         } else {
@@ -295,6 +300,64 @@ impl Installation {
         let _lock = self.lock()?;
         self.no_pending()?;
         self.stop_checked()
+    }
+
+    pub fn stop_all(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        self.no_pending()?;
+        let record = self.need_record()?;
+        // 先查活动 Runner，避免关闭管理入口后用户无法正常结束实例或会话。
+        let state = self.service.state();
+        let check_owners = state::directory(&state.join("plugin-owners"))?
+            || state::directory(&state.join("terminal-pty"))?
+            || state::directory(&state.join("process-native"))?;
+        if check_owners {
+            self.stop_owners(&record.agent, true)?;
+        }
+        self.stop_checked()?;
+        if check_owners {
+            self.stop_owners(&record.agent, false)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.service.pause_runners()?;
+            self.file_executor_running(false)?;
+        }
+        if let Some(client) = record.client {
+            self.files.verify_build(CLIENT, &client)?;
+            self.service.stop_clients(&self.files.binary(CLIENT))?;
+        }
+        Ok(())
+    }
+
+    fn stop_owners(&self, agent: &Build, check: bool) -> Result<()> {
+        let mut args = vec![
+            "plugin",
+            "stop-owners",
+            "--id",
+            "terminal.pty",
+            "--id",
+            "process.native",
+        ];
+        if check {
+            args.push("--check");
+        }
+        let reply: serde_json::Value = serde_json::from_slice(&self.agent(agent, args)?)?;
+        ensure!(
+            reply["checked"] == true && reply["stopped"] == !check,
+            "未收到独立 Runner 的有效确认"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn file_executor_running(&self, running: bool) -> Result<()> {
+        let state = self.service.state();
+        if state::regular(&state.join("node-identity.json"))? {
+            let node = file_manager::node(&state)?;
+            file_manager::set_running(&node, file_manager::service_peer()?, running)?;
+        }
+        Ok(())
     }
 
     fn stop_checked(&self) -> Result<()> {

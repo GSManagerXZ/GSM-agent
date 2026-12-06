@@ -420,6 +420,11 @@ impl Workspace {
             self.save(&config)?;
         }
         let agent = config.agent.as_ref().context("缺少 Agent 构建")?;
+        #[cfg(target_os = "linux")]
+        if running.is_none() && self.home.join("file-executor-paused").try_exists()? {
+            self.set_file_executor_running(true)?;
+            fs::remove_file(self.home.join("file-executor-paused"))?;
+        }
         let new_agent = running.is_none();
         let (owner, health) = match running {
             Some(running) => running,
@@ -508,6 +513,118 @@ impl Workspace {
             process::stop_client(&client)?;
         }
         println!("本开发会话已停止。");
+        Ok(())
+    }
+
+    pub fn stop_all(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        let config = self.config()?;
+        let running = self.running(&config)?;
+        let has_runners = [
+            "plugin-owners/terminal.pty",
+            "plugin-owners/process.native",
+            "terminal-pty",
+            "process-native",
+        ]
+        .iter()
+        .try_fold(false, |found, path| -> Result<bool> {
+            Ok(found || self.state.join(path).try_exists()?)
+        })?;
+        if running.is_none() {
+            self.ensure_agent_stopped_for_repair()?;
+        }
+        if has_runners {
+            let agent = config
+                .agent
+                .as_ref()
+                .context("缺少可核验的开发 Agent 构建")?;
+            self.stop_owners(agent, true)?;
+        }
+        if let Some((owner, _)) = running {
+            self.stop_agent(config.agent.as_ref().context("缺少 Agent 构建")?, &owner)?;
+        }
+        if has_runners {
+            self.stop_owners(config.agent.as_ref().context("缺少 Agent 构建")?, false)?;
+        }
+        if let Some(client) = self.owner("client")? {
+            process::stop_client(&client)?;
+        }
+        #[cfg(target_os = "linux")]
+        self.set_file_executor_running(false)?;
+        println!("本工作区的 GSM 进程已停止，配置和授权已保留。");
+        Ok(())
+    }
+
+    fn stop_owners(&self, agent: &Binary, check: bool) -> Result<()> {
+        ensure!(
+            release::digest(&agent.path)? == agent.sha256,
+            "所选 Agent 构建摘要不符"
+        );
+        let mut args = vec![
+            "plugin",
+            "stop-owners",
+            "--id",
+            "terminal.pty",
+            "--id",
+            "process.native",
+        ];
+        if check {
+            args.push("--check");
+        }
+        let output = self
+            .local(agent, args)
+            .context("无法确认独立 Runner；如当前选择的是旧框架，先应用新版框架")?;
+        let reply: serde_json::Value = serde_json::from_slice(&output)?;
+        ensure!(
+            reply["checked"] == true && reply["stopped"] == !check,
+            "未收到独立 Runner 的有效确认"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_file_executor_running(&self, running: bool) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Identity {
+            #[serde(alias = "nodeId")]
+            node_id: String,
+        }
+        let Some(identity) = read_optional::<Identity>(&self.state.join("node-identity.json"))?
+        else {
+            return Ok(());
+        };
+        let id = identity.node_id.replace('-', "").to_ascii_lowercase();
+        ensure!(
+            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "开发节点身份格式无效"
+        );
+        if !Path::new("/etc/gsm/file-manager")
+            .join(format!("{id}.json"))
+            .try_exists()?
+        {
+            return Ok(());
+        }
+        let helper = tempfile::tempdir_in(&self.home)?;
+        let script = release::build_file_executor_manager(&self.root, &self.home, helper.path())?;
+        if !running {
+            // 先记下恢复意图；即使管理员操作中途失败，下次启动也会尝试恢复。
+            release::write_json(&self.home.join("file-executor-paused"), &true)?;
+        }
+        let status = Command::new("/bin/bash")
+            .arg(script)
+            .arg(if running {
+                "--dev-file-resume"
+            } else {
+                "--dev-file-pause"
+            })
+            .arg(&self.state)
+            .arg(&identity.node_id)
+            .status()?;
+        ensure!(
+            status.success(),
+            "未确认开发节点文件执行器{}（{status}）；可重试",
+            if running { "恢复" } else { "停止" }
+        );
         Ok(())
     }
 

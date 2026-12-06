@@ -257,6 +257,17 @@ impl Service {
     pub fn stop(&self) -> Result<()> {
         os::stop(self)
     }
+    pub fn stop_clients(&self, executable: &Path) -> Result<()> {
+        os::stop_clients(executable)
+    }
+    #[cfg(target_os = "linux")]
+    pub fn pause_runners(&self) -> Result<()> {
+        os::pause_runners(self)
+    }
+    #[cfg(target_os = "linux")]
+    pub fn resume_pty(&self) -> Result<()> {
+        os::resume_pty(self)
+    }
     pub fn unregister(&self) -> Result<()> {
         os::unregister(self)
     }

@@ -126,6 +126,13 @@ enum Plugin {
     },
     #[command(hide = true)]
     RemovalPreflight,
+    #[command(hide = true)]
+    StopOwners {
+        #[arg(long)]
+        check: bool,
+        #[arg(long = "id", required = true)]
+        ids: Vec<String>,
+    },
     Rollback {
         #[arg(long)]
         id: String,
@@ -553,6 +560,14 @@ async fn plugin(state: &Path, command: Plugin) -> Result<()> {
         Plugin::RemovalPreflight => {
             lifecycle::removal_preflight(&store).await?;
             return print_json(json!({"removable":true}));
+        }
+        Plugin::StopOwners { check, ids } => {
+            ensure!(
+                check || matches!(&owner, admin::Owner::Offline(_)),
+                "须先停止 Agent，才能关停独立进程"
+            );
+            lifecycle::stop_owners(&store, &ids, check).await?;
+            return print_json(json!({"checked":true,"stopped":!check}));
         }
         Plugin::Snapshot { path } => {
             let snapshot: Snapshot = match owner {

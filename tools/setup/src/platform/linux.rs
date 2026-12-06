@@ -1,6 +1,9 @@
 use super::*;
 use anyhow::bail;
 
+#[path = "linux/clients.rs"]
+mod clients;
+pub(super) use clients::stop_clients;
 #[path = "linux/file_manager.rs"]
 pub(crate) mod file_manager;
 #[path = "linux/runner.rs"]
@@ -346,6 +349,16 @@ pub(super) fn configure_native_delegation(
 ) -> Result<NativeDelegationStatus> {
     check_native_owner_registration(service)?;
     runner::configure_delegation(service, delegate)
+}
+
+pub(super) fn pause_runners(service: &Service) -> Result<()> {
+    require_admin()?;
+    runner::pause(service, runner::Runner::Pty)?;
+    runner::pause(service, runner::Runner::Native)
+}
+
+pub(super) fn resume_pty(service: &Service) -> Result<()> {
+    runner::ensure_registered(service, runner::Runner::Pty, false)
 }
 
 pub(super) fn remove_plugin_owner(service: &Service, id: &str) -> Result<()> {

@@ -596,7 +596,7 @@ impl Menu {
     }
 
     fn power(&self) -> Result<()> {
-        println!("1. 启动  2. 停止  3. 重启  0. 返回");
+        println!("1. 启动 Agent  2. 停止所有 GSM 进程  3. 仅重启 Agent  0. 返回");
         match ask("选择：")?.as_deref() {
             Some("1") => {
                 let h = self.installation.start()?;
@@ -607,11 +607,14 @@ impl Menu {
                 );
             }
             Some("2") => {
-                self.installation.stop()?;
-                println!("Agent 已停止。");
+                if confirmed("确认停止本安装的所有 GSM 进程？不停止游戏、Docker 或容器。[y/N]：")?
+                {
+                    self.installation.stop_all()?;
+                    println!("本安装的 GSM 进程已停止，配置和授权已保留。");
+                }
             }
             Some("3") => {
-                if confirmed("确认停止后重新启动？[y/N]：")? {
+                if confirmed("确认仅重启 Agent？[y/N]：")? {
                     self.installation.stop()?;
                     let h = self.installation.start()?;
                     println!("Agent 已重启并就绪（启动标识 {}）。", visible(&h.boot_id));

@@ -1,4 +1,5 @@
 mod go;
+mod store;
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, write::GzEncoder};
@@ -274,21 +275,25 @@ pub fn executable(name: &str) -> String {
     format!("{name}{EXE_SUFFIX}")
 }
 
+fn launcher_package_env(key: &str) -> bool {
+    key == "OUT_DIR" || key.starts_with("CARGO_MANIFEST_") || key.starts_with("CARGO_PKG_")
+}
+
 fn cargo(root: &Path) -> Command {
     let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     command.current_dir(root).env_remove(SIGNING_KEY_ENV);
+    // cargo run 注入的是启动器的包元数据，不是子构建的输入；否则 ring 等构建脚本会反复失效。
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(launcher_package_env) {
+            command.env_remove(key);
+        }
+    }
     command
 }
 
-fn cargo_build(root: &Path, manifest: &Path, target: &Path, packages: &[&str]) -> Result<()> {
+fn cargo_build(root: &Path, target_triple: &str, packages: &[&str]) -> Result<()> {
     let mut command = cargo(root);
-    command
-        .args(["build", "--locked", "--release", "--manifest-path"])
-        .arg(manifest)
-        .arg("--target-dir")
-        .arg(target)
-        .arg("--target")
-        .arg(env!("GSM_DEV_TARGET"));
+    command.args(["build", "--locked", "--release", "--target", target_triple]);
     for package in packages {
         command.arg("--package").arg(package);
     }
@@ -297,19 +302,19 @@ fn cargo_build(root: &Path, manifest: &Path, target: &Path, packages: &[&str]) -
     Ok(())
 }
 
+const HOST_TARGET: &str = env!("GSM_DEV_TARGET");
+
 #[cfg(target_os = "linux")]
 pub fn build_file_executor_manager(root: &Path, home: &Path, output: &Path) -> Result<PathBuf> {
-    let target = home.join("target");
     let _lock = crate::session::exclusive(&home.join("build.lock"))?;
-    cargo_build(root, &root.join("Cargo.toml"), &target, &["gsm-setup"])?;
-    let binary = target
-        .join(env!("GSM_DEV_TARGET"))
-        .join("release/gsm-setup");
-    crate::setup_entry::publish(&binary, output)
+    let metadata = cargo_metadata(root)?;
+    cargo_build(root, HOST_TARGET, &["gsm-setup"])?;
+    crate::setup_entry::publish(&metadata.release_dir(HOST_TARGET).join("gsm-setup"), output)
 }
 
 #[derive(Deserialize)]
 struct Metadata {
+    target_directory: PathBuf,
     packages: Vec<PackageVersion>,
 }
 #[derive(Deserialize)]
@@ -318,31 +323,31 @@ struct PackageVersion {
     version: String,
 }
 
-fn version(root: &Path, manifest: &Path, name: &str) -> Result<String> {
+impl Metadata {
+    fn version(&self, name: &str) -> Result<String> {
+        self.packages
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.version.clone())
+            .with_context(|| format!("Cargo 清单缺少组件 {name}"))
+    }
+
+    fn release_dir(&self, target: &str) -> PathBuf {
+        self.target_directory.join(target).join("release")
+    }
+}
+
+fn cargo_metadata(root: &Path) -> Result<Metadata> {
     let output = cargo(root)
-        .args([
-            "metadata",
-            "--locked",
-            "--no-deps",
-            "--format-version",
-            "1",
-            "--manifest-path",
-        ])
-        .arg(manifest)
+        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
         .output()
-        .context("无法读取 Cargo 组件版本")?;
+        .context("无法读取 Cargo 工作区信息")?;
     ensure!(
         output.status.success(),
-        "读取 Cargo 组件版本失败：{}",
+        "读取 Cargo 工作区信息失败：{}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    let metadata: Metadata = serde_json::from_slice(&output.stdout)?;
-    metadata
-        .packages
-        .into_iter()
-        .find(|p| p.name == name)
-        .map(|p| p.version)
-        .with_context(|| format!("Cargo 清单缺少组件 {name}"))
+    serde_json::from_slice(&output.stdout).context("无法解析 Cargo 工作区信息")
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -369,49 +374,25 @@ impl Binary {
 
 // 菜单 1 仅构建需要的开发程序，不构建安装器，不产生发行包。
 pub fn current_client(root: &Path, home: &Path, selected: &Binary) -> Result<Binary> {
-    let manifest = if cfg!(windows) {
-        Path::new("Cargo.toml")
-    } else {
-        Path::new("tools/dev-client/Cargo.toml")
-    };
-    current_binary(
-        root,
-        home,
-        manifest,
-        "gsm-dev-client",
-        "clients",
-        Some(selected),
-    )
+    current_binary(root, home, "gsm-dev-client", "clients", Some(selected))
 }
 
 pub fn rebuild_agent(root: &Path, home: &Path) -> Result<Binary> {
-    current_binary(
-        root,
-        home,
-        Path::new("Cargo.toml"),
-        "gsm-agent",
-        "agents",
-        None,
-    )
+    current_binary(root, home, "gsm-agent", "agents", None)
 }
 
 fn current_binary(
     root: &Path,
     home: &Path,
-    manifest: &Path,
     id: &str,
     cache: &str,
     selected: Option<&Binary>,
 ) -> Result<Binary> {
     let _lock = crate::session::exclusive(&home.join("build.lock"))?;
-    let target = home.join("target");
-    // 工作目录已是工作区根。Windows 混用普通路径和扩展路径会使 Cargo 误判源码变化。
-    cargo_build(root, manifest, &target, &[id])?;
+    let metadata = cargo_metadata(root)?;
+    cargo_build(root, HOST_TARGET, &[id])?;
     let name = executable(id);
-    let source = target
-        .join(env!("GSM_DEV_TARGET"))
-        .join("release")
-        .join(&name);
+    let source = metadata.release_dir(HOST_TARGET).join(&name);
     let sha256 = digest(&source)?;
     if let Some(selected) = selected
         && selected.sha256 == sha256
@@ -424,7 +405,7 @@ fn current_binary(
         );
         return Ok(selected.clone());
     }
-    let version = version(root, manifest, id)?;
+    let version = metadata.version(id)?;
     let path = snapshot_binary(&home.join(cache), &source, &name, &sha256)?;
     Ok(Binary {
         path,
@@ -472,7 +453,8 @@ fn bundle(stage: &Path, output: &Path, paths: &[&str], os: &str) -> Result<()> {
     if os == "windows" {
         let mut zip = zip::ZipWriter::new(file);
         let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::default());
         for path in paths {
             zip.start_file(*path, options)?;
             io::copy(&mut File::open(stage.join(path))?, &mut zip)?;
@@ -480,6 +462,7 @@ fn bundle(stage: &Path, output: &Path, paths: &[&str], os: &str) -> Result<()> {
         zip.finish()?.sync_all()?;
     } else if os == "linux" {
         let mut tar = tar::Builder::new(GzEncoder::new(file, Compression::fast()));
+        tar.mode(tar::HeaderMode::Deterministic);
         for path in paths {
             tar.append_path_with_name(stage.join(path), path)?;
         }
@@ -550,6 +533,10 @@ fn bundle_release(
 }
 
 pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> {
+    build_to(root, home, home, selected)
+}
+
+pub fn build_to(root: &Path, home: &Path, output: &Path, selected: &Selection) -> Result<Release> {
     for plugin in &selected.plugins {
         if let Some(reason) = plugin.target_issue(OS, ARCH) {
             bail!("不能编译 {}：{reason}", plugin.id);
@@ -567,10 +554,8 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
             go_builds.push((plugin, build));
         }
     }
-    let agent_manifest = root.join("Cargo.toml");
-    let client_manifest = root.join("tools/dev-client/Cargo.toml");
-    let target = home.join("target");
     let _lock = crate::session::exclusive(&home.join("build.lock"))?;
+    let metadata = cargo_metadata(root)?;
     let mut packages: Vec<&str> = selected
         .plugins
         .iter()
@@ -585,28 +570,23 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
     );
     // 安装入口在压缩包外；插件单包与仅框架包也必须能直接交付给用户。
     packages.push("gsm-setup");
-    cargo_build(root, &agent_manifest, &target, &packages)?;
+    cargo_build(root, HOST_TARGET, &packages)?;
     if selected.client {
-        cargo_build(root, &client_manifest, &target, &["gsm-dev-client"])?;
+        cargo_build(root, HOST_TARGET, &["gsm-dev-client"])?;
     }
-    let host = target.join(env!("GSM_DEV_TARGET")).join("release");
-    let releases = home.join("releases");
+    let host = metadata.release_dir(HOST_TARGET);
+    let releases = output.join("releases");
     fs::create_dir_all(&releases)?;
     let candidate = tempfile::Builder::new()
-        .prefix("r1-")
-        .tempdir_in(releases)?;
+        .prefix(".pending-")
+        .tempdir_in(&releases)?;
     let stage = candidate.path().join("payload");
     fs::create_dir(&stage)?;
     let mut components = Vec::new();
     let mut files = Vec::new();
-    for (enabled, id, kind, manifest) in [
-        (selected.agent, "gsm-agent", "agent", agent_manifest),
-        (
-            selected.client,
-            "gsm-dev-client",
-            "devClient",
-            client_manifest,
-        ),
+    for (enabled, id, kind) in [
+        (selected.agent, "gsm-agent", "agent"),
+        (selected.client, "gsm-dev-client", "devClient"),
     ] {
         if !enabled {
             continue;
@@ -617,7 +597,7 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
         components.push(Component {
             id: id.to_owned(),
             kind: kind.to_owned(),
-            version: version(root, &manifest, id)?,
+            version: metadata.version(id)?,
             path: path.clone(),
             package_digest: None,
             plugin_manifest: None,
@@ -658,29 +638,14 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
     }
     if OS == "linux" && selected.plugins.iter().any(|p| p.id == "file.manager") {
         let triple = "x86_64-unknown-linux-musl";
-        let status = cargo(root)
-            .args([
-                "build",
-                "--locked",
-                "--release",
-                "--target",
-                triple,
-                "--target-dir",
-            ])
-            .arg(&target)
-            .args(["-p", "gsm-file-access", "--bin", "gsm-file-executor"])
-            .status()
-            .context("无法构建静态 Linux 文件执行器")?;
-        ensure!(
-            status.success(),
-            "构建静态 Linux 文件执行器失败；请检查 musl 工具链"
-        );
+        cargo_build(root, triple, &["gsm-file-access"])
+            .context("无法构建静态 Linux 文件执行器；请检查 musl 工具链")?;
         let path = "bin/gsm-file-executor";
-        let source = target.join(triple).join("release/gsm-file-executor");
+        let source = metadata.release_dir(triple).join("gsm-file-executor");
         components.push(Component {
             id: "gsm-file-executor".into(),
             kind: "fileExecutor".into(),
-            version: version(root, &root.join("Cargo.toml"), "gsm-file-access")?,
+            version: metadata.version("gsm-file-access")?,
             path: path.into(),
             package_digest: None,
             plugin_manifest: None,
@@ -690,7 +655,7 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
         });
     }
     if !go_builds.is_empty() {
-        let go_host = tempfile::tempdir_in(&target)?;
+        let go_host = tempfile::tempdir_in(candidate.path())?;
         fs::create_dir_all(stage.join("docs"))?;
         for (plugin, build) in go_builds {
             let binary = go_host.path().join(executable(&plugin.binary));
@@ -728,7 +693,7 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
     .context("离线压缩包生成失败；未应用更新")?;
     let entry = crate::setup_entry::publish(&host.join(executable("gsm-setup")), candidate.path())?;
     let entry_name = entry.file_name().context("安装入口缺少名称")?.to_owned();
-    let path = candidate.keep();
+    let path = store::publish(candidate, &releases, &archive_name, &entry_name)?;
     Ok(Release {
         stage: path.join("payload"),
         archive: path.join(archive_name),
@@ -778,6 +743,68 @@ fn collect_plugin(stage: &Path, host: &Path, plugin: &Plugin) -> Result<Componen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_cargo_drops_package_metadata_but_preserves_build_configuration() {
+        for key in [
+            "CARGO_MANIFEST_DIR",
+            "CARGO_MANIFEST_PATH",
+            "CARGO_PKG_NAME",
+            "CARGO_PKG_VERSION_PATCH",
+            "OUT_DIR",
+        ] {
+            assert!(launcher_package_env(key));
+        }
+        for key in [
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_BUILD_DIR",
+            "CARGO_INCREMENTAL",
+            "CARGO_HOME",
+        ] {
+            assert!(!launcher_package_env(key));
+        }
+        let command = cargo(Path::new("."));
+        for (key, _) in std::env::vars().filter(|(key, _)| launcher_package_env(key)) {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(name, value)| name == key.as_str() && value.is_none())
+            );
+        }
+    }
+
+    #[test]
+    fn archives_ignore_source_mtime_and_keep_executable_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let payload = root.join("program");
+        fs::write(&payload, b"binary")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&payload, fs::Permissions::from_mode(0o755))?;
+        }
+        for os in ["linux", "windows"] {
+            let before = root.join("before");
+            let after = root.join("after");
+            let file = File::options().write(true).open(&payload)?;
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))?;
+            bundle(root, &before, &["program"], os)?;
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(3600))?;
+            bundle(root, &after, &["program"], os)?;
+            assert_eq!(fs::read(&before)?, fs::read(&after)?);
+            #[cfg(unix)]
+            if os == "linux" {
+                let stream = flate2::read::GzDecoder::new(File::open(&after)?);
+                let mut tar = tar::Archive::new(stream);
+                assert_eq!(
+                    tar.entries()?.next().unwrap()?.header().mode()? & 0o111,
+                    0o111
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn plugin_packaging_round_trips_verified_metadata() -> Result<()> {

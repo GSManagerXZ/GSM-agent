@@ -61,26 +61,21 @@ function Get-LauncherSnapshot($artifact, $directory) {
 }
 
 $agentRoot = $PSScriptRoot
-$manifest = Join-Path $agentRoot 'Cargo.toml'
 $devHome = Join-Path $agentRoot '.gsm-dev'
-$targetDir = Join-Path $devHome 'launcher-target'
 $snapshotDir = Join-Path $devHome 'launchers'
 Initialize-LauncherDirectory $devHome
-Initialize-LauncherDirectory $targetDir
 Initialize-LauncherDirectory $snapshotDir
 
 $lock = Open-LauncherLock (Join-Path $devHome 'launcher-build.lock')
 try {
     Push-Location -LiteralPath $agentRoot
     $previousEncoding = [Console]::OutputEncoding
-    $previousBuildDir = $env:CARGO_BUILD_BUILD_DIR
     try {
         # Cargo 输出 UTF-8 JSON；诊断保留在标准错误流。
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-        $env:CARGO_BUILD_BUILD_DIR = $targetDir
         $artifact = $null
-        & cargo build --locked --manifest-path $manifest --package gsm-dev-run --bin gsm-dev-run `
-            --target-dir $targetDir --target host-tuple --message-format=json-render-diagnostics |
+        & cargo build --locked --release --package gsm-dev-run --bin gsm-dev-run `
+            --target host-tuple --message-format=json-render-diagnostics |
             ForEach-Object {
                 $message = $null
                 if ($_.StartsWith('{')) {
@@ -95,7 +90,6 @@ try {
             }
         $buildExit = $LASTEXITCODE
     } finally {
-        $env:CARGO_BUILD_BUILD_DIR = $previousBuildDir
         [Console]::OutputEncoding = $previousEncoding
         Pop-Location
     }

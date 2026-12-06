@@ -35,12 +35,12 @@ fn run() -> Result<()> {
             "未知选项：{}",
             mode.to_string_lossy()
         );
-        let root = root.canonicalize()?;
+        let workspace = session::Workspace::open(root)?;
         let output = Path::new(output);
         std::fs::create_dir_all(output)?;
         let output = output.canonicalize()?;
-        let selection = Selection::all(release::available(&root)?);
-        let package = release::build(&root, &output, &selection)?;
+        let selection = Selection::all(release::available(&workspace.root)?);
+        let package = release::build_to(&workspace.root, &workspace.home, &output, &selection)?;
         println!(
             "离线压缩包：{}\n同目录安装入口：{}",
             package.archive.display(),

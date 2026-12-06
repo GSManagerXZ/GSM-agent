@@ -1,0 +1,11 @@
+[package]
+name = "gsm-file-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gsm-plugin-sdk = { path = "../plugin-sdk" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

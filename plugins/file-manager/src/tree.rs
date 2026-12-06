@@ -47,6 +47,17 @@ pub fn snapshot(
     path: &str,
     count_bytes: bool,
 ) -> Result<Vec<Node>, CallError> {
+    snapshot_with_check(access, generation, path, count_bytes, &|| Ok(()))
+}
+
+fn snapshot_with_check(
+    access: &Access,
+    generation: &str,
+    path: &str,
+    count_bytes: bool,
+    check: &impl Fn() -> Result<(), CallError>,
+) -> Result<Vec<Node>, CallError> {
+    #[allow(clippy::too_many_arguments)]
     fn visit(
         access: &Access,
         generation: &str,
@@ -54,7 +65,9 @@ pub fn snapshot(
         depth: usize,
         out: &mut Vec<Node>,
         bytes: &mut Option<u64>,
+        check: &impl Fn() -> Result<(), CallError>,
     ) -> Result<(), CallError> {
+        check()?;
         if out.len() >= MAX_ITEMS
             || depth > MAX_DEPTH
             || node.path.len() > 4096
@@ -109,7 +122,7 @@ pub fn snapshot(
                     },
                     entry,
                 };
-                visit(access, generation, child, depth + 1, out, bytes)?;
+                visit(access, generation, child, depth + 1, out, bytes, check)?;
                 after = Some(name);
             }
             if !more {
@@ -132,6 +145,7 @@ pub fn snapshot(
         0,
         &mut list,
         &mut count_bytes.then_some(0),
+        check,
     )?;
     Ok(list)
 }
@@ -156,17 +170,42 @@ pub fn open(access: &Access, generation: &str, node: &Node) -> Result<ReadHandle
     Ok(source)
 }
 
-pub fn copy_exact(
+pub fn copy_exact(source: impl Read, destination: impl Write, len: u64) -> Result<(), CallError> {
+    copy_exact_with_check(source, destination, len, &|| Ok(()))
+}
+
+fn copy_exact_with_check(
     mut source: impl Read,
     mut destination: impl Write,
     len: u64,
+    check: &impl Fn() -> Result<(), CallError>,
 ) -> Result<(), CallError> {
-    let bytes =
-        io::copy((&mut source).take(len + 1).by_ref(), &mut destination).map_err(fs_error)?;
+    let mut buffer = vec![0; gsm_file_access::CHUNK_SIZE];
+    let mut bytes = 0;
+    let mut source = (&mut source).take(len.saturating_add(1));
+    loop {
+        check()?;
+        let count = source.read(&mut buffer).map_err(fs_error)?;
+        if count == 0 {
+            break;
+        }
+        bytes += count as u64;
+        if bytes > len {
+            break;
+        }
+        destination.write_all(&buffer[..count]).map_err(fs_error)?;
+    }
     if bytes != len {
         return Err(CallError::invalid("文件内容长度在处理期间发生变化"));
     }
     Ok(())
+}
+
+fn abort_stage(cleanup: io::Result<()>, cause: &CallError) -> Result<(), CallError> {
+    cleanup.map_err(|error| CallError {
+        code: CallCode::OutcomeUnknown,
+        message: format!("{}；无法确认暂存已清理：{error}", cause.message),
+    })
 }
 
 pub fn copy(
@@ -175,18 +214,30 @@ pub fn copy(
     source: &str,
     target: &str,
 ) -> Result<Object, CallError> {
-    let nodes = snapshot(access, generation, source, true)?;
+    copy_with_check(access, generation, source, target, &|| Ok(()))
+}
+
+pub(crate) fn copy_with_check(
+    access: &Access,
+    generation: &str,
+    source: &str,
+    target: &str,
+    check: &impl Fn() -> Result<(), CallError>,
+) -> Result<Object, CallError> {
+    let nodes = snapshot_with_check(access, generation, source, true, check)?;
     let root = &nodes[0];
+    check()?;
     match root.entry.kind {
         EntryKind::File => {
             let input = open(access, generation, root)?;
             let mut writer = access
                 .begin_write(target, generation, WriteMode::CreateNew)
                 .map_err(fs_error)?;
-            if let Err(error) = copy_exact(input, &mut writer, root.entry.size)
+            if let Err(error) = copy_exact_with_check(input, &mut writer, root.entry.size, check)
                 .and_then(|_| ensure_current(access, generation, root))
+                .and_then(|_| check())
             {
-                let _ = writer.abort();
+                abort_stage(writer.abort(), &error)?;
                 return Err(error);
             }
             writer.commit().map_err(fs_error)?;
@@ -214,25 +265,29 @@ pub fn copy(
                 .map_err(phase("创建目录暂存"))?;
             let result = (|| {
                 for node in &nodes[1..] {
+                    check()?;
                     if node.entry.kind == EntryKind::Directory {
                         stage.mkdir(&node.relative).map_err(fs_error)?;
                     } else {
                         let input = open(access, generation, node)?;
                         let mut writer = stage.begin_write(&node.relative).map_err(fs_error)?;
-                        if let Err(error) = copy_exact(input, &mut writer, node.entry.size) {
-                            let _ = writer.abort();
+                        if let Err(error) =
+                            copy_exact_with_check(input, &mut writer, node.entry.size, check)
+                        {
+                            abort_stage(writer.abort(), &error)?;
                             return Err(error);
                         }
                         writer.commit().map_err(fs_error)?;
                     }
                 }
                 for node in &nodes {
+                    check()?;
                     ensure_current(access, generation, node)?;
                 }
-                Ok(())
+                check()
             })();
             if let Err(error) = result {
-                let _ = stage.abort();
+                abort_stage(stage.abort(), &error)?;
                 return Err(error);
             }
             stage.commit().map_err(phase("发布复制结果"))?;
@@ -248,7 +303,17 @@ pub fn remove(
     path: &str,
     identity: &str,
 ) -> Result<Object, CallError> {
-    let nodes = snapshot(access, generation, path, false)?;
+    remove_with_check(access, generation, path, identity, &|| Ok(()))
+}
+
+pub(crate) fn remove_with_check(
+    access: &Access,
+    generation: &str,
+    path: &str,
+    identity: &str,
+    check: &impl Fn() -> Result<(), CallError>,
+) -> Result<Object, CallError> {
+    let nodes = snapshot_with_check(access, generation, path, false, check)?;
     if nodes[0].entry.identity != identity || nodes[0].entry.kind != EntryKind::Directory {
         return Err(CallError::invalid("等待执行期间删除目标已被替换"));
     }
@@ -256,6 +321,13 @@ pub fn remove(
         return Err(CallError::invalid("不能删除根目录"));
     }
     for (count, node) in nodes.iter().rev().enumerate() {
+        if let Err(mut error) = check() {
+            if count != 0 {
+                error.code = CallCode::Internal;
+                error.message = format!("删除已中止；确认删除 {count} 项，未回滚已删除内容");
+            }
+            return Err(error);
+        }
         access
             .delete_if(
                 &node.path,

@@ -954,6 +954,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "gsm-file-probe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gsm-file-sdk",
+ "gsm-plugin-sdk",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
+name = "gsm-file-sdk"
+version = "0.1.0"
+dependencies = [
+ "gsm-plugin-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "gsm-network-probe"
 version = "0.1.0"
 dependencies = [
@@ -1026,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-file-manager"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1034,6 +1058,7 @@ dependencies = [
  "chrono",
  "flate2",
  "gsm-file-access",
+ "gsm-file-sdk",
  "gsm-network-sdk",
  "gsm-plugin-sdk",
  "hex",

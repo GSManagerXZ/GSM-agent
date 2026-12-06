@@ -1,0 +1,11 @@
+{
+  "pluginId": "tools.file-probe",
+  "version": "0.1.0",
+  "os": "windows",
+  "arch": "x86_64",
+  "entry": "gsm-file-probe.exe",
+  "ipcMajor": 1,
+  "defaultEnabled": false,
+  "name": "文件桥接验收探针",
+  "description": "仅在隔离验收节点启用；不随正式发行安装。"
+}

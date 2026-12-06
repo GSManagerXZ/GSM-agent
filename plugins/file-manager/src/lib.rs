@@ -1,4 +1,6 @@
 mod archive;
+#[doc(hidden)]
+pub mod bridge;
 pub mod management;
 mod tree;
 

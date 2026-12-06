@@ -170,6 +170,24 @@
 - **验证边界：** 真实文件系统空间不足在 Linux 隔离卷实测；Windows 未单独制造磁盘耗尽。发布边缘与结果未知有局部状态机回归，本轮未在正式节点强制丢失原子发布回执。两套离线包未公开发布。
 - **清理：** Windows 通过同一菜单全卸，重试清理已退出的历史 Worker 代次后安装登记恢复到测试前状态；已清理本轮浏览器、客户端、回环转发、临时目录和两份测试 CA。Linux 正式节点已全卸，独立容器、测试 CA/私钥、诊断探针及临时构建目录已清理；宿主在役服务仍为 `active`，PID 与单元摘要未变。
 
+<a id="file-plugin-sdk"></a>
+
+### 供其他插件使用的文件能力（R4c）
+
+`file.manager` `0.2.0` 在 Agent `0.7.0` / API `1.6` 上额外提供内部 `file.manager.fs` v1。用同目录入口 **4 安装 / 更新组件** 只选 `file.manager`，按原方式启用；升级保留启用状态及 Linux 文件授权。它仍是可选插件，不影响没有文件依赖的 Worker。原有文件管理页面、公开 gRPC 和浏览器 HTTPS 直传不变。
+
+- 在 Rust 消费插件中依赖 [`gsm-file-sdk`](../crates/file-sdk/Cargo.toml)，用 `Hooks::with_bridge_imports(vec![gsm_file_sdk::import()])` 声明契约。只有整个插件都依赖文件管理时才在清单声明对 `file.manager` 的版本依赖（首个支持该契约的版本是 `0.2.0`）；否则只在需要文件的动作处理 `missing`、`disabled`、`notReady`、`incompatible` 等错误，不用 Shell 或本机文件 API 绕过。
+- 用 `FileClient::new(context.bridge.clone())` 查询授权代次、分页列目录、读元数据、建目录、移动或删除单项。Linux 路径按授权根解释，Windows 用实际绝对路径。Windows OS 拒绝、Linux 越界及版本冲突按实际原因返回。该 SDK 用于代用户操作节点宿主文件，不用于插件自己的日志和状态，不直接访问 Linux 文件执行器。
+- 在提交时绑定 `generation`；递归删除还需由消费方确认并绑定 `stat` 返回的 `identity`。在已领取的持久任务内调用 `FileClient::for_task(&context)`，再执行复制、递归删除或流式读写。`next_chunk()` 读到成功关闭才确认读取完整；`write_chunk` 每块最多 64 KiB，写入必须显式 `commit()` 或 `abort()`。默认选 `CreateNew`；只有明确允许覆盖时用 `Replace` 或 `IfRevision`。暂停供数时可监听 `FileWriter::interrupted()`，可参考[独立验收 Worker](../tools/file-probe/src/transfer.rs)。
+- 请求取消不等于已取消：已确认中止且未发布后再确认取消；递归删除若已删一部分会报告已删除的数量，不宣称回滚。文件 Worker 换代、授权变动或提交回执丢失时，先按原任务 ID 和目标核对，不自动重放。回退至 `file.manager` `0.1.0` 后，旧公开操作可继续用，新消费端会明确报告契约不兼容。
+
+真实节点验证可使用[隔离验收测试](../crates/agent/tests/file_bridge.rs)，它通过 TLS `Invoke` 和 `TaskService` 调用独立 Worker，并核对宿主文件。验收探针不在默认发行清单中。涉及重载的用例只运行在核对了节点标识的独立节点上；同一验收目录的用例应串行运行（`--test-threads=1`）。
+
+- **Windows 正式更新包：** [ZIP](../.gsm-dev/delivery/r4c-windows/gsm-agent-windows-x86_64.zip) 与 [安装入口](../.gsm-dev/delivery/r4c-windows/gsm-setup.exe) 放在同一目录。ZIP SHA-256 `fcc1086f10531ffbbeade77db7dae40729d90986d508fa262474653ebb9c1054`，入口 SHA-256 `3866e0ab21249f01aa86364f7f229202caf6be21e8328ba51c67956136c48a93`。正式入口首装隔离 Agent 后按需补装，缺失、禁用、回退旧版不兼容及恢复后就绪均通过；旧版的公开列目录仍可用。最终单插件包从正式入口热更后，真实文件操作和在途重载用例均通过（2/2）。写入 2 MiB + 17 B 的宿主摘要与读回一致，冲突和取消未覆盖原内容；重载时原任务状态为 `OUTCOME_UNKNOWN`，未发布目标或留下暂存，独立消费者和 Agent 未重启，新任务正常。正式测试节点从同一入口卸载，测试端口和安装登记已恢复。
+- **Linux 正式更新包：** [TAR.GZ](../.gsm-dev/delivery/r4c-linux/gsm-agent-linux-x86_64.tar.gz) 与 [安装入口](../.gsm-dev/delivery/r4c-linux/gsm-setup.sh) 放在同一目录。包 SHA-256 `5626821ef32eee4e6234a1bf390d64263aef0ae73727135076c622c781314cc6`，入口 SHA-256 `b679a281979af7d8aea74af12932007540a721333133043ea70c03ae3e3bad45`。指定测试机的隔离 Ubuntu 24.04/systemd 客体从同目录入口首装 Agent `0.7.0`、补装文件插件并完成实际授权。初轮缺失、禁用各 1/1；最终单插件包正常读写及在途取消 1/1、在途重载 1/1。授权根外链接被拒绝，旧写流未发布也无暂存，独立消费者继续运行，新写入成功。测试容器、授权和远端临时目录已清理。
+- **Windows 开发入口：** 在独立工作区用开发菜单 **2 → 2** 补装两个插件，确认初始禁用；用 **3 → 4** 分别启用，再启动开发 Agent 和调试客户端。真实 TLS 文件桥接和在途重载通过（2/2），过程未改变该次 Agent 启动标识。通过开发菜单停止，测试目录已清理，原开发节点仍在运行。
+- **验证边界：** Linux 开发菜单、主动换根及 R4b 旧包回退尚未在本轮复验；Windows、Linux 的在途重载发生在提交前，未强制丢失原子发布完成后的回执。Windows 工作区 `cargo test --workspace --locked --offline` 已通过。原浏览器入口未修改，本轮不重新签收 R4b 浏览器矩阵。
+
 <a id="network-egress"></a>
 
 ## 插件出站联网与传输 SDK（R4a）

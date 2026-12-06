@@ -25,6 +25,7 @@ pub struct Manager {
     access: Access,
     short: Arc<Semaphore>,
     bulk: Arc<Semaphore>,
+    bridge_io: Arc<Semaphore>,
 }
 
 impl Manager {
@@ -33,7 +34,37 @@ impl Manager {
             access,
             short: Arc::new(Semaphore::new(8)),
             bulk: Arc::new(Semaphore::new(1)),
+            bridge_io: Arc::new(Semaphore::new(8)),
         }
+    }
+
+    pub(crate) fn access(&self) -> &Access {
+        &self.access
+    }
+
+    pub(crate) async fn bridge_short<T: Send + 'static>(
+        &self,
+        run: impl FnOnce() -> Result<T, CallError> + Send + 'static,
+    ) -> Result<T, CallError> {
+        blocking(self.short.clone(), run).await
+    }
+
+    pub(crate) fn bridge_io(&self) -> Result<tokio::sync::OwnedSemaphorePermit, CallError> {
+        self.bridge_io
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CallError {
+                code: CallCode::ResourceExhausted,
+                message: "文件流并发已达上限".into(),
+            })
+    }
+
+    pub(crate) async fn bridge_bulk(&self) -> Result<tokio::sync::OwnedSemaphorePermit, CallError> {
+        self.bulk
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| unavailable("文件任务正在停止"))
     }
 
     pub async fn handle(&self, call: Call, context: TaskContext) -> Reply {
@@ -161,7 +192,23 @@ async fn join<T>(handle: tokio::task::JoinHandle<Result<T, CallError>>) -> Resul
 }
 
 fn invoke(access: &Access, action: &str, input: &Object) -> Reply {
-    let generation = access.generation().map_err(fs_error)?;
+    invoke_at(
+        access,
+        action,
+        input,
+        &access.generation().map_err(fs_error)?,
+        false,
+    )
+}
+
+pub(crate) fn invoke_at(
+    access: &Access,
+    action: &str,
+    input: &Object,
+    generation: &str,
+    internal: bool,
+) -> Reply {
+    let generation = generation.to_owned();
     if action == "file.list" {
         let req: List = parse(input)?;
         let path = match req.path {
@@ -197,7 +244,7 @@ fn invoke(access: &Access, action: &str, input: &Object) -> Reply {
             ));
         }
         let mut out = response(
-            json!({"entries": entries.iter().take(limit).map(|e| entry(e, &crate::tree::join(path, &e.name))).collect::<Vec<_>>(), "generation":generation}),
+            json!({"entries": entries.iter().take(limit).map(|e| output_entry(e, &crate::tree::join(path, &e.name), internal)).collect::<Vec<_>>(), "generation":generation}),
         );
         if entries.len() > limit {
             let cursor = Cursor {
@@ -229,9 +276,10 @@ fn invoke(access: &Access, action: &str, input: &Object) -> Reply {
     let path = required(input, "path", MAX_PATH)?;
     let path = valid_path(path)?;
     match action {
-        "file.stat" => Ok(response(entry(
+        "file.stat" => Ok(response(output_entry(
             &access.stat(path, &generation).map_err(fs_error)?,
             path,
+            internal,
         ))),
         "file.create" => {
             match required(input, "kind", 16)? {
@@ -361,7 +409,7 @@ fn decode_cursor(value: &str) -> Result<Cursor, CallError> {
     Ok(cursor)
 }
 
-fn valid_path(path: &str) -> Result<&str, CallError> {
+pub(crate) fn valid_path(path: &str) -> Result<&str, CallError> {
     if path.is_empty()
         || path.len() > MAX_PATH
         || path.contains('\0')
@@ -372,6 +420,14 @@ fn valid_path(path: &str) -> Result<&str, CallError> {
         ));
     }
     Ok(path)
+}
+
+fn output_entry(entry: &Entry, path: &str, internal: bool) -> Value {
+    if internal {
+        serde_json::to_value(crate::bridge::entry(entry, path)).expect("file entry is serializable")
+    } else {
+        self::entry(entry, path)
+    }
 }
 
 fn entry(entry: &Entry, path: &str) -> Value {

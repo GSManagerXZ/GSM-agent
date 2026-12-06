@@ -54,6 +54,7 @@ async fn serve() -> anyhow::Result<()> {
     )?);
     let transfers = Arc::new(transfer::Transfers::new(access.clone()));
     let manager = Arc::new(management::Manager::new(access));
+    let bridge_manager = Arc::clone(&manager);
     let mut actions = management::actions();
     actions.push(management::action(
         "file.offline.submit",
@@ -112,6 +113,16 @@ async fn serve() -> anyhow::Result<()> {
                 operations: vec!["download".into()],
                 ..gsm_network_sdk::import()
             }])
+            .with_bridge_exports(
+                vec![gsm_file_sdk::import()],
+                move |operation, params, stream| {
+                    let manager = Arc::clone(&bridge_manager);
+                    async move {
+                        gsm_plugin_file_manager::bridge::serve(&manager, &operation, params, stream)
+                            .await
+                    }
+                },
+            )
             .with_cooperative_task_cancellation(["file.offline.download"]),
     )
     .await

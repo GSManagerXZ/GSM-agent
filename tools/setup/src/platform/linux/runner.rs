@@ -1,9 +1,43 @@
 use super::*;
 
-const SERVICE_NAME: &str = "gsm-agent-pty-runner.service";
-const PATH_NAME: &str = "gsm-agent-pty-runner.path";
-const WANTS_PATH: &str = "/etc/systemd/system/multi-user.target.wants/gsm-agent-pty-runner.path";
-const WANT_TARGET: &str = "../gsm-agent-pty-runner.path";
+use sha2::{Digest, Sha256};
+
+const NATIVE_MODE_FILE: &str = "process-native-systemd";
+const NATIVE_MODE: &str = "gsm-process-native-systemd-v1\n";
+
+#[derive(Clone, Copy)]
+pub(super) enum Runner {
+    Pty,
+    Native,
+}
+
+impl Runner {
+    fn unit_stem(self, service: &Service) -> String {
+        match self {
+            Self::Pty => "gsm-agent-pty-runner".into(),
+            Self::Native => {
+                // 同一受保护的安装根跨网络重配和恢复保持相同登记；初装尚无节点 UUID。
+                let root: PathBuf = service.root().components().collect();
+                let digest = format!("{:x}", Sha256::digest(root.as_os_str().as_bytes()));
+                format!("gsm-process-native-runner-{}", &digest[..32])
+            }
+        }
+    }
+
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Pty => "terminal-pty",
+            Self::Native => "process-native",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Pty => "PTY Runner",
+            Self::Native => "Native Process Runner",
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct RunnerRegistration<'a> {
@@ -25,8 +59,8 @@ fn systemd_path(path: &Path) -> Result<String> {
     Ok(value.replace('%', "%%"))
 }
 
-fn runner_service(service: &Service) -> Result<String> {
-    let activate = service.state().join("terminal-pty/activate");
+fn runner_service(service: &Service, runner: Runner) -> Result<String> {
+    let activate = service.state().join(runner.directory()).join("activate");
     let state = service.state();
     let executable = std::ffi::OsString::from(format!(":{}", activate.display()));
     let mut command = quote_systemd(&executable);
@@ -40,18 +74,21 @@ fn runner_service(service: &Service) -> Result<String> {
         command.push_str(&quote_systemd(&arg));
     }
     Ok(format!(
-        "{}\n[Unit]\nDescription=GSManager PTY Runner\nAfter=local-fs.target\n\n[Service]\nType=exec\nUser={USER}\nGroup={USER}\nUMask=0077\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\nWorkingDirectory={}\nExecStart={command}\nTimeoutStopSec=30s\n",
+        "{}\n[Unit]\nDescription=GSManager {}\nAfter=local-fs.target\n\n[Service]\nType=exec\nUser={USER}\nGroup={USER}\nUMask=0077\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\nWorkingDirectory={}\nExecStart={command}\nTimeoutStopSec=30s\n",
         marker(service)?,
+        runner.title(),
         systemd_path(&service.state())?,
     ))
 }
 
-fn runner_path(service: &Service) -> Result<String> {
-    let activate = service.state().join("terminal-pty/activate");
+fn runner_path(service: &Service, runner: Runner) -> Result<String> {
+    let activate = service.state().join(runner.directory()).join("activate");
     Ok(format!(
-        "{}\n[Unit]\nDescription=GSManager PTY Runner activation\n\n[Path]\nPathExists={}\nUnit={SERVICE_NAME}\n\n[Install]\nWantedBy=multi-user.target\n",
+        "{}\n[Unit]\nDescription=GSManager {} activation\n\n[Path]\nPathExists={}\nUnit={}.service\n\n[Install]\nWantedBy=multi-user.target\n",
         marker(service)?,
+        runner.title(),
         systemd_path(&activate)?,
+        runner.unit_stem(service),
     ))
 }
 
@@ -144,8 +181,11 @@ fn verify_loaded(name: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn wants_link() -> Result<bool> {
-    let path = Path::new(WANTS_PATH);
+fn wants_path(path_name: &str) -> PathBuf {
+    Path::new("/etc/systemd/system/multi-user.target.wants").join(path_name)
+}
+
+fn wants_link(path: &Path, target: &Path) -> Result<bool> {
     let parent = path.parent().unwrap();
     if !parent.exists() {
         return Ok(false);
@@ -156,9 +196,7 @@ fn wants_link() -> Result<bool> {
         Err(error) => Err(error).context("不能核对 Runner path 开机启动链接"),
         Ok(meta) => {
             ensure!(
-                meta.file_type().is_symlink()
-                    && meta.uid() == 0
-                    && fs::read_link(path)? == Path::new(WANT_TARGET),
+                meta.file_type().is_symlink() && meta.uid() == 0 && fs::read_link(path)? == target,
                 "Runner path 开机启动项不属于本安装，拒绝接管"
             );
             Ok(true)
@@ -166,21 +204,26 @@ fn wants_link() -> Result<bool> {
     }
 }
 
-pub(super) fn ensure_registered(service: &Service) -> Result<()> {
+pub(super) fn ensure_registered(service: &Service, runner: Runner) -> Result<()> {
     require_admin()?;
     manager()?;
-    let expected_service = runner_service(service)?;
-    let expected_path = runner_path(service)?;
-    let service_file = unit_path("gsm-agent-pty-runner.service")?;
-    let path_file = unit_path("gsm-agent-pty-runner.path")?;
+    let stem = runner.unit_stem(service);
+    let service_name = &format!("{stem}.service");
+    let path_name = &format!("{stem}.path");
+    let wants = wants_path(path_name);
+    let target = PathBuf::from("..").join(path_name);
+    let expected_service = runner_service(service, runner)?;
+    let expected_path = runner_path(service, runner)?;
+    let service_file = unit_path(service_name)?;
+    let path_file = unit_path(path_name)?;
     let has_service = registration(&service_file, &expected_service)?;
     let has_path = registration(&path_file, &expected_path)?;
     ensure!(
         has_service == has_path,
         "Runner systemd 单元登记不完整；拒绝自动接管"
     );
-    let state = properties(SERVICE_NAME)?;
-    let path_state = properties(PATH_NAME)?;
+    let state = properties(service_name)?;
+    let path_state = properties(path_name)?;
     if !has_service {
         ensure!(
             state
@@ -191,29 +234,31 @@ pub(super) fn ensure_registered(service: &Service) -> Result<()> {
                     .is_some_and(|value| value == "not-found"),
             "同名 Runner systemd 单元已由其他来源加载，拒绝接管"
         );
-        ensure!(!wants_link()?, "存在非本安装的 Runner path 启动链接");
+        ensure!(
+            !wants_link(&wants, &target)?,
+            "存在非本安装的 Runner path 启动链接"
+        );
         write_unit(&service_file, &expected_service)?;
         if let Err(error) = write_unit(&path_file, &expected_path) {
             fs::remove_file(&service_file)?;
             return Err(error);
         }
     } else {
-        check_loaded_source(SERVICE_NAME, &service_file, &state)?;
-        check_loaded_source(PATH_NAME, &path_file, &path_state)?;
+        check_loaded_source(service_name, &service_file, &state)?;
+        check_loaded_source(path_name, &path_file, &path_state)?;
     }
     systemctl(&["daemon-reload"])?;
-    verify_loaded(SERVICE_NAME, &service_file)?;
-    verify_loaded(PATH_NAME, &path_file)?;
-    let wants_parent = Path::new(WANTS_PATH).parent().unwrap();
+    verify_loaded(service_name, &service_file)?;
+    verify_loaded(path_name, &path_file)?;
+    let wants_parent = wants.parent().unwrap();
     create_dir(wants_parent, 0o755)?;
-    if !wants_link()? {
-        std::os::unix::fs::symlink(WANT_TARGET, WANTS_PATH)
-            .context("无法登记 Runner path 开机启动链接")?;
+    if !wants_link(&wants, &target)? {
+        std::os::unix::fs::symlink(&target, &wants).context("无法登记 Runner path 开机启动链接")?;
         fs::File::open(wants_parent)?.sync_all()?;
         systemctl(&["daemon-reload"])?;
     }
-    systemctl(&["start", "--", PATH_NAME])?;
-    let active = properties(PATH_NAME)?;
+    systemctl(&["start", "--", path_name])?;
+    let active = properties(path_name)?;
     ensure!(
         active
             .get("ActiveState")
@@ -223,6 +268,12 @@ pub(super) fn ensure_registered(service: &Service) -> Result<()> {
                 .is_some_and(|value| { matches!(value.as_str(), "waiting" | "running") }),
         "Runner path 未进入等待激活状态"
     );
+    if matches!(runner, Runner::Native) {
+        let mode = service.management().join(NATIVE_MODE_FILE);
+        if !registration(&mode, NATIVE_MODE)? {
+            write_unit(&mode, NATIVE_MODE)?;
+        }
+    }
     Ok(())
 }
 
@@ -284,59 +335,133 @@ fn remove_activation(service: &Service) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn unregister(service: &Service) -> Result<()> {
+fn inactive(state: &std::collections::BTreeMap<String, String>) -> bool {
+    state
+        .get("ActiveState")
+        .is_some_and(|value| matches!(value.as_str(), "inactive" | "failed"))
+}
+
+fn stop_unit(name: &str) -> Result<()> {
+    if !inactive(&properties(name)?) {
+        systemctl(&["stop", "--", name])?;
+    }
+    ensure!(
+        inactive(&properties(name)?),
+        "Runner 单元未确认停止，拒绝删除登记：{name}"
+    );
+    Ok(())
+}
+
+fn quiesce_native(
+    service_name: Option<&str>,
+    path_name: Option<&str>,
+    mut wait_for_exit: impl FnMut(&str) -> Result<()>,
+    stop_path: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    // 不触动仍活跃的所有者。关闭 watcher 后再核对，覆盖其间恰好开始的激活。
+    if let Some(name) = service_name {
+        wait_for_exit(name)?;
+    }
+    if let Some(name) = path_name {
+        stop_path(name)?;
+    }
+    if let Some(name) = service_name {
+        wait_for_exit(name)?;
+    }
+    Ok(())
+}
+
+pub(super) fn unregister(service: &Service, runner: Runner) -> Result<()> {
     require_admin()?;
     manager()?;
-    let service_file = unit_path("gsm-agent-pty-runner.service")?;
-    let path_file = unit_path("gsm-agent-pty-runner.path")?;
-    let has_service = owned_unit(SERVICE_NAME, &service_file, &runner_service(service)?)?;
-    let has_path = owned_unit(PATH_NAME, &path_file, &runner_path(service)?)?;
+    let stem = runner.unit_stem(service);
+    let service_name = &format!("{stem}.service");
+    let path_name = &format!("{stem}.path");
+    let wants = wants_path(path_name);
+    let target = PathBuf::from("..").join(path_name);
+    let service_file = unit_path(service_name)?;
+    let path_file = unit_path(path_name)?;
+    let service_text = runner_service(service, runner)?;
+    let path_text = runner_path(service, runner)?;
+    let has_service = owned_unit(service_name, &service_file, &service_text)?;
+    let has_path = owned_unit(path_name, &path_file, &path_text)?;
+    let native = matches!(runner, Runner::Native);
+    let mode = service.management().join(NATIVE_MODE_FILE);
+    let has_mode =
+        native && service.management().try_exists()? && registration(&mode, NATIVE_MODE)?;
+    if !native && !has_service && !has_path {
+        return remove_activation(service);
+    }
     ensure!(
-        has_service == has_path,
+        native || has_service == has_path,
         "Runner systemd 单元登记不完整；拒绝卸载"
     );
-    if !has_service {
+    let has_wants = wants_link(&wants, &target)?;
+    ensure!(
+        !has_wants || has_path || has_mode || has_service,
+        "Runner path 启动链接没有匹配的安装登记"
+    );
+    let remove_wants = || -> Result<()> {
+        if has_wants {
+            fs::remove_file(&wants)?;
+            fs::File::open(wants.parent().unwrap())?.sync_all()?;
+        }
+        Ok(())
+    };
+    if native {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(10);
+        quiesce_native(
+            has_service.then_some(service_name.as_str()),
+            has_path.then_some(path_name.as_str()),
+            |name| {
+                while !inactive(&properties(name)?) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    ensure!(
+                        !remaining.is_zero(),
+                        "原生 Runner 尚未确认退出，保留单元及启动登记，可重试卸载：{name}"
+                    );
+                    std::thread::sleep(remaining.min(Duration::from_millis(100)));
+                }
+                Ok(())
+            },
+            stop_unit,
+        )?;
+        remove_wants()?;
+    } else {
+        remove_wants()?;
+        stop_unit(path_name)?;
+        stop_unit(service_name)?;
         remove_activation(service)?;
+    }
+    for (path, expected, present) in [
+        (&path_file, &path_text, has_path),
+        (&service_file, &service_text, has_service),
+    ] {
+        if present {
+            ensure!(
+                registration(path, expected)?,
+                "Runner 单元登记变化：{}",
+                path.display()
+            );
+            fs::remove_file(path)?;
+        }
+    }
+    if has_mode {
+        ensure!(
+            registration(&mode, NATIVE_MODE)?,
+            "原生 Runner 激活模式标记已变化"
+        );
+        fs::remove_file(&mode)?;
+        fs::File::open(service.management())?.sync_all()?;
+    }
+    if !has_path && !has_service {
         return Ok(());
     }
-    if wants_link()? {
-        fs::remove_file(WANTS_PATH)?;
-        fs::File::open(Path::new(WANTS_PATH).parent().unwrap())?.sync_all()?;
-    }
-    for name in [PATH_NAME, SERVICE_NAME] {
-        if properties(name)?
-            .get("LoadState")
-            .is_some_and(|state| state == "not-found")
-        {
-            continue;
-        }
-        systemctl(&["stop", "--", name])?;
-        let state = properties(name)?;
-        ensure!(
-            state
-                .get("LoadState")
-                .is_some_and(|value| value == "not-found")
-                || state
-                    .get("ActiveState")
-                    .is_some_and(|value| matches!(value.as_str(), "inactive" | "failed")),
-            "Runner 单元未确认停止，拒绝删除登记：{name}"
-        );
-    }
-    remove_activation(service)?;
-    ensure!(
-        registration(&path_file, &runner_path(service)?)?,
-        "Runner path 单元登记变化"
-    );
-    ensure!(
-        registration(&service_file, &runner_service(service)?)?,
-        "Runner service 单元登记变化"
-    );
-    fs::remove_file(&path_file)?;
-    fs::remove_file(&service_file)?;
-    let _ = systemctl(&["reset-failed", "--", PATH_NAME]);
-    let _ = systemctl(&["reset-failed", "--", SERVICE_NAME]);
+    let _ = systemctl(&["reset-failed", "--", path_name]);
+    let _ = systemctl(&["reset-failed", "--", service_name]);
     systemctl(&["daemon-reload"])?;
-    for name in [PATH_NAME, SERVICE_NAME] {
+    for name in [path_name, service_name] {
         ensure!(
             properties(name)?
                 .get("LoadState")
@@ -364,8 +489,8 @@ mod tests {
     #[test]
     fn units_watch_exact_activation_file_and_are_independent_of_agent() -> Result<()> {
         let service = sample();
-        let path = runner_path(&service)?;
-        let unit = runner_service(&service)?;
+        let path = runner_path(&service, Runner::Pty)?;
+        let unit = runner_service(&service, Runner::Pty)?;
         assert!(path.contains("PathExists=/opt/GSManager with spaces/state/terminal-pty/activate"));
         assert!(path.contains("Unit=gsm-agent-pty-runner.service"));
         assert!(unit.contains("/state/terminal-pty/activate\" \"runner\" \"--state\""));
@@ -377,6 +502,106 @@ mod tests {
     }
 
     #[test]
+    fn legacy_pty_units_match_the_head_registration_byte_for_byte() -> Result<()> {
+        // 固定 R3a 原模板的实际输出；不从当前渲染器拼接期望值。
+        let marker = "# GSM setup registration: {\"root\":\"/opt/GSManager with spaces\"}\n";
+        let service = concat!(
+            "[Unit]\nDescription=GSManager PTY Runner\nAfter=local-fs.target\n\n",
+            "[Service]\nType=exec\nUser=_gsm_agent\nGroup=_gsm_agent\nUMask=0077\n",
+            "NoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\n",
+            "WorkingDirectory=/opt/GSManager with spaces/state\n",
+            r#"ExecStart=":/opt/GSManager\x20with\x20spaces/state/terminal-pty/activate" "runner" "--state" "/opt/GSManager\x20with\x20spaces/state" "--activate""#,
+            "\nTimeoutStopSec=30s\n",
+        );
+        let path = concat!(
+            "[Unit]\nDescription=GSManager PTY Runner activation\n\n[Path]\n",
+            "PathExists=/opt/GSManager with spaces/state/terminal-pty/activate\n",
+            "Unit=gsm-agent-pty-runner.service\n\n[Install]\nWantedBy=multi-user.target\n",
+        );
+        assert_eq!(
+            runner_service(&sample(), Runner::Pty)?,
+            format!("{marker}{service}")
+        );
+        assert_eq!(
+            runner_path(&sample(), Runner::Pty)?,
+            format!("{marker}{path}")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_quiescence_never_passes_the_service_to_stop() -> Result<()> {
+        use std::cell::{Cell, RefCell};
+        let service = "gsm-process-native-runner-sample.service";
+        let path = "gsm-process-native-runner-sample.path";
+        for (failed_wait, expected) in [
+            (Some(1), vec![("wait", service)]),
+            (
+                Some(2),
+                vec![("wait", service), ("stop", path), ("wait", service)],
+            ),
+            (
+                None,
+                vec![("wait", service), ("stop", path), ("wait", service)],
+            ),
+        ] {
+            let calls = RefCell::new(Vec::<(&str, String)>::new());
+            let waits = Cell::new(0);
+            let result = quiesce_native(
+                Some(service),
+                Some(path),
+                |name| {
+                    calls.borrow_mut().push(("wait", name.into()));
+                    waits.set(waits.get() + 1);
+                    ensure!(failed_wait != Some(waits.get()), "模拟等待超时");
+                    Ok(())
+                },
+                |name| {
+                    assert_eq!(name, path);
+                    calls.borrow_mut().push(("stop", name.into()));
+                    Ok(())
+                },
+            );
+            assert_eq!(result.is_err(), failed_wait.is_some());
+            assert_eq!(
+                calls.into_inner(),
+                expected
+                    .into_iter()
+                    .map(|(cmd, name)| (cmd, name.to_owned()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_registration_is_separate_from_the_existing_pty_owner() -> Result<()> {
+        let service = sample();
+        let runner = Runner::Native;
+        let stem = runner.unit_stem(&service);
+        let suffix = stem.strip_prefix("gsm-process-native-runner-").unwrap();
+        assert_eq!(suffix.len(), 32);
+        assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        let text = runner_service(&service, runner)?;
+        assert!(text.contains("/state/process-native/activate\" \"runner\" \"--state\""));
+        assert!(text.contains("User=_gsm_agent\nGroup=_gsm_agent\n"));
+        assert!(!text.contains("PartOf="));
+        assert!(!text.contains("BindsTo="));
+        let path = runner_path(&service, runner)?;
+        assert!(path.contains(&format!("Unit={stem}.service")));
+        assert!(!path.contains("terminal-pty"));
+        let other = Service::new(
+            Path::new("/opt/other"),
+            service.listen(),
+            None,
+            Transport::Https,
+        )?;
+        assert_ne!(stem, runner.unit_stem(&other));
+        assert_eq!(Runner::Pty.unit_stem(&other), "gsm-agent-pty-runner");
+        Ok(())
+    }
+
+    #[test]
     fn generated_service_and_path_units_parse_escaped_activation_path() -> Result<()> {
         let executable = match tool("systemd-analyze") {
             Ok(path) => path,
@@ -384,38 +609,44 @@ mod tests {
         };
         let temp = tempfile::tempdir_in(std::env::current_dir()?)?;
         let root = temp.path().join("runner root %n $HOME ; 中文");
-        let activation = root.join("state/terminal-pty");
-        fs::create_dir_all(&activation)?;
-        fs::copy(tool("true")?, activation.join("activate"))?;
-        fs::set_permissions(
-            activation.join("activate"),
-            fs::Permissions::from_mode(0o755),
-        )?;
         let service = Service::new(&root, "127.0.0.1:36650".parse()?, None, Transport::Https)?;
-        let service_file = temp.path().join("gsm-agent-pty-runner.service");
-        let path_file = temp.path().join("gsm-agent-pty-runner.path");
-        let service_text = runner_service(&service)?;
-        let path_text = runner_path(&service)?;
-        assert!(service_text.lines().any(|line| {
-            line.starts_with("WorkingDirectory=/")
-                && line.ends_with("/runner root %%n $HOME ; 中文/state")
-        }));
-        assert!(path_text.lines().any(|line| {
-            line.starts_with("PathExists=/")
-                && line.ends_with("/runner root %%n $HOME ; 中文/state/terminal-pty/activate")
-        }));
-        fs::write(&service_file, service_text)?;
-        fs::write(&path_file, path_text)?;
-        let output = Command::new(executable)
-            .args(["verify", "--man=no"])
-            .arg(&service_file)
-            .arg(&path_file)
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "systemd 拒绝生成的 Runner 单元：{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for runner in [Runner::Pty, Runner::Native] {
+            let activation = root.join("state").join(runner.directory());
+            fs::create_dir_all(&activation)?;
+            let binary = activation.join("activate");
+            fs::copy(tool("true")?, &binary)?;
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+            let stem = runner.unit_stem(&service);
+            let service_file = temp.path().join(format!("{stem}.service"));
+            let path_file = temp.path().join(format!("{stem}.path"));
+            let service_text = runner_service(&service, runner)?;
+            let path_text = runner_path(&service, runner)?;
+            assert!(service_text.lines().any(|line| {
+                line.starts_with("WorkingDirectory=/")
+                    && line.ends_with("/runner root %%n $HOME ; 中文/state")
+            }));
+            let suffix = format!(
+                "/runner root %%n $HOME ; 中文/state/{}/activate",
+                runner.directory()
+            );
+            assert!(
+                path_text
+                    .lines()
+                    .any(|line| { line.starts_with("PathExists=/") && line.ends_with(&suffix) })
+            );
+            fs::write(&service_file, service_text)?;
+            fs::write(&path_file, path_text)?;
+            let output = Command::new(&executable)
+                .args(["verify", "--man=no"])
+                .arg(&service_file)
+                .arg(&path_file)
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "systemd 拒绝生成的 Runner 单元 {stem}：{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         Ok(())
     }
 

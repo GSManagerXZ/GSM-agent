@@ -2,11 +2,24 @@ use super::*;
 use crate::store::{Installed, Package, write_json};
 use gsm_plugin_manifest::Dependency;
 
+async fn offline_change(store: &Store, change: Change) -> Result<Status> {
+    let lease = crate::admin::OfflineLease::acquire(store.state_directory())?
+        .context("test node lease unavailable")?;
+    super::offline_change(&lease, change).await
+}
+
 #[tokio::test]
 async fn force_stop_preempts_pending_uninstall_without_touching_unrelated_worker() -> Result<()> {
     let state = tempfile::tempdir()?;
     let logs = tempfile::tempdir()?;
     let store = Store::new(state.path());
+    #[cfg(target_os = "linux")]
+    let node_id = uuid::Uuid::new_v4();
+    #[cfg(target_os = "linux")]
+    write_json(
+        &state.path().join("node-identity.json"),
+        &serde_json::json!({"nodeId": node_id.simple().to_string()}),
+    )?;
     let log = Log::open(logs.path(), "agent", gsm_runtime_log::Level::Error, 1)?;
     let mut target = manifest("target", "1.0.0", &[]);
     target.default_enabled = Some(false);
@@ -91,6 +104,22 @@ async fn force_stop_preempts_pending_uninstall_without_touching_unrelated_worker
     );
 
     let target_package = store.load()?.plugins["target"].active.clone();
+    #[cfg(target_os = "linux")]
+    {
+        let worker = store.verify(&target_package)?;
+        let marker = worker
+            .parent()
+            .and_then(Path::parent)
+            .context("Worker 守卫目录缺失")?
+            .join(format!("worker-{target_number}.running"));
+        let identity: serde_json::Value = crate::store::read_json(&marker)?;
+        assert_eq!(identity["nodeId"], node_id.to_string());
+        assert_eq!(identity["pluginId"], "target");
+        assert_eq!(identity["generation"], target_number);
+        assert_eq!(identity["packageDigest"], target_package.digest);
+        assert_eq!(identity["binarySha256"], target_package.binary_sha256);
+        assert!(identity["startTick"].as_u64().is_some_and(|tick| tick > 0));
+    }
     let reload = runtime.change(Change::Reload {
         id: "target".into(),
     });
@@ -462,7 +491,6 @@ async fn offline_pending_uninstall_checks_live_historical_image_and_preserves_ot
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     let state = tempfile::tempdir()?;
-    let _lease = crate::admin::take_lease(state.path())?.context("test node lease unavailable")?;
     let store = Store::new(state.path());
     let root = std::env::var_os("SystemRoot").context("SystemRoot missing")?;
     let cmd = Path::new(&root).join("System32/cmd.exe");

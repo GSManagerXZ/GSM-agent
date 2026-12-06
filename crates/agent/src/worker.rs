@@ -1,6 +1,6 @@
 pub mod stream;
 
-use crate::store::{Manifest, Store, valid_identifier};
+use crate::store::{Package, Store, valid_identifier};
 use crate::tasks::WorkerTasks;
 use anyhow::{Context, Result, bail, ensure};
 use gsm_plugin_sdk::{
@@ -109,12 +109,13 @@ struct CommandToWorker {
 impl Worker {
     pub async fn launch(
         binary: &Path,
-        manifest: &Manifest,
+        package: &Package,
         generation: u64,
         log: Log,
         store: &Store,
         tasks: WorkerTasks,
     ) -> Result<Self> {
+        let manifest = &package.manifest;
         let source = format!("plugin={} generation={generation}", manifest.plugin_id);
         let dir = binary.parent().context("worker directory missing")?;
         let config_path = std::path::absolute(store.plugin_config_path(&manifest.plugin_id))?;
@@ -171,6 +172,11 @@ impl Worker {
                 return Err(error).with_context(|| format!("start {source}"));
             }
         };
+        #[cfg(target_os = "linux")]
+        if let Err(error) = guard.record_identity(store, package, generation, binary, &child) {
+            // 保持旧版 Worker 的启动行为；未写入有效证据时，异常退出后的退役仍拒绝清理。
+            log.warn(format!("{source} 无法记录 Worker 进程身份：{error:#}"));
+        }
         let mut writer = child.stdin.take().context("missing worker stdin")?;
         let mut reader = child.stdout.take().context("missing worker stdout")?;
         let stderr = child.stderr.take().context("missing worker stderr")?;

@@ -3,6 +3,8 @@ use anyhow::bail;
 
 #[path = "linux/runner.rs"]
 mod runner;
+#[path = "linux/runtime.rs"]
+pub(super) mod runtime;
 use std::{
     os::unix::{
         ffi::OsStrExt,
@@ -239,7 +241,7 @@ pub(super) fn prepare_root(service: &Service) -> Result<()> {
     account_access(uid, gid, "-x", &service.management())?;
     remember(service)?;
     upgrade_agent_unit(service)?;
-    runner::ensure_registered(service)?;
+    runner::ensure_registered(service, runner::Runner::Pty)?;
     Ok(())
 }
 fn account_access(uid: u32, gid: u32, flag: &str, path: &Path) -> Result<()> {
@@ -306,9 +308,33 @@ pub(super) fn remember(service: &Service) -> Result<()> {
     fs::File::open(path.parent().unwrap())?.sync_all()?;
     Ok(())
 }
+pub(super) fn prepare_plugin_owner(service: &Service, id: &str) -> Result<()> {
+    if id == "process.native" {
+        require_admin()?;
+        ensure!(
+            anchor()?.is_some_and(|old| old.root() == service.root()),
+            "原生 Runner 没有匹配的安装登记"
+        );
+        runner::ensure_registered(service, runner::Runner::Native)?;
+    }
+    Ok(())
+}
+
+pub(super) fn remove_plugin_owner(service: &Service, id: &str) -> Result<()> {
+    if id == "process.native" {
+        require_admin()?;
+        ensure!(
+            anchor()?.is_some_and(|old| old.root() == service.root()),
+            "原生 Runner 没有匹配的安装登记"
+        );
+        runner::unregister(service, runner::Runner::Native)?;
+    }
+    Ok(())
+}
+
 pub(super) fn forget(service: &Service) -> Result<()> {
     require_admin()?;
-    runner::unregister(service)?;
+    runner::unregister(service, runner::Runner::Pty)?;
     if let Some(old) = anchor()? {
         ensure!(
             old.root() == service.root(),
@@ -350,12 +376,16 @@ fn quote_systemd(arg: &std::ffi::OsStr) -> String {
     out
 }
 fn unit(service: &Service) -> Result<String> {
-    render_agent_unit(service, true)
+    render_agent_unit(service, true, false)
 }
 fn legacy_unit(service: &Service) -> Result<String> {
-    render_agent_unit(service, false)
+    render_agent_unit(service, false, false)
 }
-fn render_agent_unit(service: &Service, terminal_activation: bool) -> Result<String> {
+fn render_agent_unit(
+    service: &Service,
+    terminal_activation: bool,
+    docker_access: bool,
+) -> Result<String> {
     let exe = std::ffi::OsString::from(format!(":{}", service.agent().display()));
     let mut command = quote_systemd(&exe);
     for arg in service.serve_arguments() {
@@ -367,8 +397,13 @@ fn render_agent_unit(service: &Service, terminal_activation: bool) -> Result<Str
     } else {
         ""
     };
+    let groups = if docker_access {
+        runtime::DOCKER_DIRECTIVE
+    } else {
+        ""
+    };
     Ok(format!(
-        "{MARKER}{}\n[Unit]\nDescription=GSManager Agent\nAfter=network.target\n\n[Service]\nType=exec\nUser={USER}\nGroup={USER}\nUMask=0077\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\n{environment}ExecStart={command}\nKillMode=mixed\nTimeoutStartSec=30s\nTimeoutStopSec=30s\n\n[Install]\nWantedBy=multi-user.target\n",
+        "{MARKER}{}\n[Unit]\nDescription=GSManager Agent\nAfter=network.target\n\n[Service]\nType=exec\nUser={USER}\nGroup={USER}\n{groups}UMask=0077\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\n{environment}ExecStart={command}\nKillMode=mixed\nTimeoutStartSec=30s\nTimeoutStopSec=30s\n\n[Install]\nWantedBy=multi-user.target\n",
         serde_json::to_string(service)?
     ))
 }
@@ -380,7 +415,8 @@ fn upgrade_agent_unit(service: &Service) -> Result<()> {
     }
     let previous = fs::read_to_string(path)?;
     parse_unit_registration(&previous, service)?;
-    if previous == unit(service)? {
+    let docker = has_docker_directive(&previous, service)?;
+    if previous == render_agent_unit(service, true, docker)? {
         return Ok(());
     }
     let info = properties()?;
@@ -410,6 +446,7 @@ fn replace_unit_content(content: &str) -> Result<()> {
         .set_permissions(fs::Permissions::from_mode(0o644))?;
     file.as_file().sync_all()?;
     file.persist(UNIT)?;
+    fs::File::open(Path::new(UNIT).parent().unwrap())?.sync_all()?;
     Ok(())
 }
 
@@ -432,10 +469,31 @@ fn parse_unit_registration(bytes: &str, old: &Service) -> Result<Service> {
     let record: Service = serde_json::from_str(line).context("systemd 服务登记损坏")?;
     let record = record.validated()?;
     ensure!(
-        old.root() == record.root() && (bytes == unit(&record)? || bytes == legacy_unit(&record)?),
+        old.root() == record.root(),
+        "systemd 服务的安装位置与登记不符"
+    );
+    has_docker_directive(bytes, &record)?;
+    Ok(record)
+}
+
+fn has_docker_directive(bytes: &str, service: &Service) -> Result<bool> {
+    if bytes == render_agent_unit(service, true, true)? {
+        return Ok(true);
+    }
+    ensure!(
+        bytes == unit(service)? || bytes == legacy_unit(service)?,
         "systemd 服务命令、账户或登记与安装器记录不符；拒绝接管"
     );
-    Ok(record)
+    Ok(false)
+}
+
+fn registered_docker(service: &Service) -> Result<bool> {
+    let bytes = fs::read_to_string(UNIT)?;
+    ensure!(
+        &parse_unit_registration(&bytes, service)? == service,
+        "systemd 服务登记已变化"
+    );
+    has_docker_directive(&bytes, service)
 }
 
 pub(super) fn discover() -> Result<Option<Service>> {
@@ -617,7 +675,7 @@ pub(super) fn register(service: &Service) -> Result<()> {
         "不存在匹配的系统安装锚点"
     );
     upgrade_agent_unit(service)?;
-    runner::ensure_registered(service)?;
+    runner::ensure_registered(service, runner::Runner::Pty)?;
     let registered = anchor()?;
     if let Some(existing) = unit_registration(registered.as_ref())? {
         ensure!(existing == *service, "systemd 服务磁盘登记已变化，拒绝覆盖");
@@ -689,7 +747,7 @@ pub(super) fn stop(service: &Service) -> Result<()> {
 pub(super) fn unregister(service: &Service) -> Result<()> {
     require_admin()?;
     let agent_owned = owned(service)?.is_some();
-    runner::unregister(service)?;
+    runner::unregister(service, runner::Runner::Pty)?;
     if !agent_owned {
         return if anchor()?.is_some() {
             remove_dangling_wants(service)
@@ -722,9 +780,10 @@ pub(super) fn reconfigure(old: &Service, next: &Service) -> Result<()> {
         matches!(owned(old)?, Some(Status::Stopped | Status::Failed(_))),
         "仅能修改已登记且停止的服务"
     );
-    replace_unit(next)?;
+    let docker = registered_docker(old)?;
+    replace_unit_content(&render_agent_unit(next, true, docker)?)?;
     if let Err(error) = systemctl(&["daemon-reload"]).and_then(|_| owned(next).map(|_| ())) {
-        replace_unit(old)
+        replace_unit_content(&render_agent_unit(old, true, docker)?)
             .and_then(|_| systemctl(&["daemon-reload"]).map(|_| ()))
             .context("写入新配置失败，且还原原 systemd 配置失败")?;
         return Err(error).context("新 systemd 配置无法加载，已还原原服务配置");
@@ -849,6 +908,14 @@ mod tests {
         assert_eq!(legacy_unit(&restored)?, legacy);
         assert!(unit(&restored)?.contains("Environment=GSM_TERMINAL_ACTIVATION=systemd\n"));
         assert!(unit(&restored)?.contains("KillMode=mixed\n"));
+        let with_docker = render_agent_unit(&restored, true, true)?;
+        assert!(has_docker_directive(&with_docker, &restored)?);
+        assert!(!has_docker_directive(&unit(&restored)?, &restored)?);
+        assert_eq!(parse_unit_registration(&with_docker, &https)?, restored);
+        assert!(
+            parse_unit_registration(&with_docker.replace("Groups=docker", "Groups=root"), &https)
+                .is_err()
+        );
         Ok(())
     }
 

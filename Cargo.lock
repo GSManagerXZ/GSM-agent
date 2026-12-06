@@ -911,6 +911,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "gsm-plugin-process-docker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "chrono",
+ "fs2",
+ "gsm-node-api",
+ "gsm-plugin-sdk",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "gsm-plugin-process-native"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "gsm-node-api",
+ "gsm-plugin-sdk",
+ "gsm-pty-runtime",
+ "hex",
+ "libc",
+ "prost",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "gsm-plugin-sdk"
 version = "0.1.0"
 dependencies = [
@@ -929,15 +976,30 @@ dependencies = [
  "anyhow",
  "gsm-node-api",
  "gsm-plugin-sdk",
+ "gsm-pty-runtime",
  "hex",
  "libc",
- "portable-pty",
  "prost",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "gsm-pty-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "uuid",
  "windows-sys 0.61.2",
 ]

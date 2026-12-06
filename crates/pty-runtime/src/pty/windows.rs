@@ -2,7 +2,7 @@ use super::{PlatformControl, PlatformSession};
 use crate::model::{CreateSpec, ExitInfo};
 use anyhow::{Context, Result, bail};
 use std::env;
-use std::ffi::{OsStr, c_void};
+use std::ffi::{CStr, OsStr, c_void};
 use std::fs::File;
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -14,14 +14,13 @@ use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, HANDLE, WAIT_FAILED, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::System::Console::{
-    COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
-};
+use windows_sys::Win32::System::Console::{COORD, HPCON};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
@@ -48,36 +47,39 @@ pub(super) fn spawn(spec: &CreateSpec) -> Result<PlatformSession> {
     let mut command = command_line(OsStr::new(&spec.program), &spec.args)?;
     let cwd = cwd.as_deref().map(|path| wide_nul(path.as_os_str()));
     let size = dimensions(spec.cols, spec.rows)?;
+    let conpty = ConPtyApi::load()?;
     let job = create_job()?;
     let (con_input, input) = pipe()?;
     let (output, con_output) = pipe()?;
     let mut hpc = 0;
     check_hresult(
-        unsafe { CreatePseudoConsole(size, raw(&con_input), raw(&con_output), 0, &mut hpc) },
+        unsafe { (conpty.create)(size, raw(&con_input), raw(&con_output), 0, &mut hpc) },
         "CreatePseudoConsole",
     )?;
-    let console = Console(hpc);
+    let console = Console(hpc, conpty);
     // ConPTY 已复制它的端点；Runner 不得保留会阻止 EOF 的多余端点。
     drop(con_input);
     drop(con_output);
 
-    let process = match start_process(&application, &mut command, cwd.as_deref(), &console, &job) {
-        Ok(process) => process,
-        Err(error) => {
-            // 未启动输出线程；先断开管道，避免旧版 ConHost 同步关闭时等读端。
-            drop(input);
-            drop(output);
-            drop(job);
-            drop(console);
-            return Err(error);
-        }
-    };
+    let (process, pid) =
+        match start_process(&application, &mut command, cwd.as_deref(), &console, &job) {
+            Ok(process) => process,
+            Err(error) => {
+                // 未启动输出线程；先断开管道，避免旧版 ConHost 同步关闭时等读端。
+                drop(input);
+                drop(output);
+                drop(job);
+                drop(console);
+                return Err(error);
+            }
+        };
     let control = Arc::new(Control(Mutex::new(State {
         job: Some(job),
         console: Some(console),
     })));
     let waiter = Arc::clone(&control);
     Ok(PlatformSession {
+        pid,
         reader: Box::new(File::from(output)),
         writer: Box::new(File::from(input)),
         control,
@@ -261,11 +263,61 @@ fn create_job() -> Result<OwnedHandle> {
     Ok(job)
 }
 
-struct Console(HPCON);
+type RawProc = unsafe extern "system" fn() -> isize;
+type CreateConsole = unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> i32;
+type ResizeConsole = unsafe extern "system" fn(HPCON, COORD) -> i32;
+type CloseConsole = unsafe extern "system" fn(HPCON);
+
+struct ConPtyApi {
+    create: CreateConsole,
+    resize: ResizeConsole,
+    close: CloseConsole,
+}
+
+impl ConPtyApi {
+    fn load() -> Result<Self> {
+        // 只在启动 PTY 时解析；否则普通模式在没有 ConPTY 的系统上会因导入缺失而无法启动。
+        let kernel32 = unsafe { GetModuleHandleA(c"kernel32.dll".as_ptr().cast()) };
+        if kernel32.is_null() {
+            return Err(last_error("GetModuleHandleA(kernel32.dll)"));
+        }
+        unsafe {
+            Self::resolve(|name| {
+                GetProcAddress(kernel32, name.as_ptr().cast()).ok_or_else(io::Error::last_os_error)
+            })
+        }
+    }
+
+    // lookup 返回的地址必须与名称对应的 Win32 签名匹配，并在使用期间有效。
+    unsafe fn resolve(mut lookup: impl FnMut(&CStr) -> io::Result<RawProc>) -> Result<Self> {
+        let mut symbol = |name: &CStr| {
+            lookup(name).with_context(|| {
+                format!(
+                    "当前 Windows 不支持 ConPTY：缺少 {}",
+                    name.to_string_lossy()
+                )
+            })
+        };
+        // kernel32 在进程生命周期内保持加载，函数签名与 Win32 声明一致。
+        Ok(Self {
+            create: unsafe {
+                std::mem::transmute::<RawProc, CreateConsole>(symbol(c"CreatePseudoConsole")?)
+            },
+            resize: unsafe {
+                std::mem::transmute::<RawProc, ResizeConsole>(symbol(c"ResizePseudoConsole")?)
+            },
+            close: unsafe {
+                std::mem::transmute::<RawProc, CloseConsole>(symbol(c"ClosePseudoConsole")?)
+            },
+        })
+    }
+}
+
+struct Console(HPCON, ConPtyApi);
 
 impl Drop for Console {
     fn drop(&mut self) {
-        unsafe { ClosePseudoConsole(self.0) };
+        unsafe { (self.1.close)(self.0) };
     }
 }
 
@@ -335,7 +387,7 @@ fn start_process(
     cwd: Option<&[u16]>,
     console: &Console,
     job: &OwnedHandle,
-) -> Result<OwnedHandle> {
+) -> Result<(OwnedHandle, u32)> {
     let attributes = Attributes::new(console)?;
     let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -368,7 +420,10 @@ fn start_process(
         "AssignProcessToJobObject",
     )?;
     match unsafe { ResumeThread(raw(&thread)) } {
-        1 => Ok(pending.0.take().expect("pending process owns handle")),
+        1 => Ok((
+            pending.0.take().expect("pending process owns handle"),
+            info.dwProcessId,
+        )),
         u32::MAX => Err(last_error("ResumeThread")),
         count => bail!("ResumeThread 返回异常的原挂起计数 {count}"),
     }
@@ -424,7 +479,7 @@ impl PlatformControl for Control {
         let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let console = state.console.as_ref().context("Windows 伪控制台已关闭")?;
         check_hresult(
-            unsafe { ResizePseudoConsole(console.0, size) },
+            unsafe { (console.1.resize)(console.0, size) },
             "ResizePseudoConsole",
         )?;
         Ok((cols, rows))
@@ -483,6 +538,56 @@ fn win32(success: i32, operation: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conpty_loader_names_each_missing_symbol() {
+        unsafe extern "system" fn create(
+            _: COORD,
+            _: HANDLE,
+            _: HANDLE,
+            _: u32,
+            _: *mut HPCON,
+        ) -> i32 {
+            0
+        }
+        unsafe extern "system" fn resize(_: HPCON, _: COORD) -> i32 {
+            0
+        }
+        unsafe extern "system" fn close(_: HPCON) {}
+
+        let symbols = unsafe {
+            [
+                (
+                    c"CreatePseudoConsole",
+                    std::mem::transmute::<CreateConsole, RawProc>(create),
+                ),
+                (
+                    c"ResizePseudoConsole",
+                    std::mem::transmute::<ResizeConsole, RawProc>(resize),
+                ),
+                (
+                    c"ClosePseudoConsole",
+                    std::mem::transmute::<CloseConsole, RawProc>(close),
+                ),
+            ]
+        };
+        for (missing, _) in symbols {
+            let result = unsafe {
+                ConPtyApi::resolve(|name| {
+                    symbols
+                        .iter()
+                        .find_map(|&(symbol, proc)| {
+                            (symbol == name && symbol != missing).then_some(proc)
+                        })
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+                })
+            };
+            let error = result
+                .err()
+                .expect("missing symbol must fail PTY initialization");
+            assert!(error.to_string().contains(missing.to_str().unwrap()));
+        }
+    }
 
     #[test]
     fn crt_command_line_keeps_arguments_and_metacharacters_separate() {

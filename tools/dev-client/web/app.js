@@ -3,6 +3,7 @@ import { buildFields, element } from './schema.js';
 import { startNodes } from './nodes.js';
 import { attachPluginManagement } from './plugin-management.js';
 import { attachTerminal } from './terminal.js';
+import { attachInstances } from './instances.js';
 const pretty = (value) => JSON.stringify(value, null, 2);
 const invoke = '/gsm.agent.v1.PluginService/Invoke';
 const phases = { not_sent:'未发送', rpc:'gRPC', deadline:'等待回执超时', response:'响应解码失败', config:'接入信息错误', identity:'节点身份或协议不匹配', certificate:'证书指纹不匹配', tls:'TLS 失败', transport:'节点不可达', local:'本地界面连接中断' };
@@ -26,12 +27,15 @@ const model = { snapshot: null, methods, actionKey:'', actionSignature:'', optio
 const call = (path, data) => api(`nodes/${target.id}/${path}`, data);
 const updatePluginManagement = attachPluginManagement(root, call, explain, () => refresh('refresh'));
 const terminal = attachTerminal(root, {targetId:target.id, call, explain});
+const instances = attachInstances(root, { call, explain, openTerminal:terminal.openInstance, inspect:inspectFrame });
+root.insertBefore(root.querySelector('.instance-panel'), root.querySelector('.pty-panel'));
 root.querySelector('#target-name').textContent = target.name;
 
 function renderSnapshot(snapshot) {
   model.snapshot = snapshot;
   updatePluginManagement(snapshot);
   terminal.update(snapshot);
+  instances.update(snapshot);
   const {connected, problem, node, capabilities, capabilityProblem} = snapshot;
   ui.state.dataset.state = connected ? 'connected' : problem ? 'offline' : 'waiting';
   ui.state.textContent = connected ? '节点已连接' : problem ? '节点未连接' : '正在查询节点';
@@ -143,12 +147,16 @@ function saveDraft() {
 }
 
 function loadStandard() {
-  if (!model.prepared) return;
+  if (model.prepared) inspectFrame(model.prepared);
+}
+
+function inspectFrame(frame) {
+  if (!model.methods.some((method) => method.path === frame.method && method.implemented)) return;
   saveDraft();
-  ui.method.value = invoke;
-  model.selectedMethod = invoke;
-  fillDraft(model.prepared);
-  showMethod();
+  ui.method.value = frame.method;
+  model.selectedMethod = frame.method;
+  fillDraft(frame);
+  showMode('advanced');
 }
 
 function showMode(mode) {
@@ -258,7 +266,7 @@ ui.copy.addEventListener('click', async () => {
 renderMethods();
 return {
   root,
-  deactivate: terminal.deactivate,
+  deactivate() { terminal.deactivate(); instances.deactivate(); },
   revision: () => model.revision,
   applySnapshot(snapshot, revision) {
     if (!model.refreshing && model.revision === revision) renderSnapshot(snapshot);

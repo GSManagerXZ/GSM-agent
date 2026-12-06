@@ -6,6 +6,8 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+mod worker_identity;
 #[cfg(windows)]
 mod worker_recovery;
 
@@ -228,7 +230,7 @@ impl Store {
                     let recovery = if cfg!(windows) {
                         "请从管理菜单停止 Agent 后，再确认卸载此插件；这不会强停旧 Worker"
                     } else {
-                        "缺少可核验旧代次的证据；未移除 Worker 载荷"
+                        "请先停止 Agent，再重试卸载；不可核验的旧代次不会移除 Worker 载荷"
                     };
                     bail!("插件 {id} 的 Worker 代次 {number} 未确认退出；{recovery}");
                 }

@@ -1,0 +1,259 @@
+use super::{Exit, Spawned, candidates, cwd};
+use crate::model::Config;
+use anyhow::{Context, Result, ensure};
+use std::{
+    fs, io,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            fs::PermissionsExt,
+            process::{CommandExt, ExitStatusExt},
+        },
+    },
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+pub struct Process {
+    child: Child,
+    leader: OwnedFd,
+    sid: i32,
+    stop_at: Option<Instant>,
+    empty_scans: u8,
+}
+
+pub fn spawn(config: &Config, default_dir: &Path) -> Result<Spawned> {
+    // 在创建进程前确认内核支持身份安全的信号，不能事后退回裸 PID。
+    let probe = pidfd(std::process::id() as i32)
+        .context("原生 Runner 需要 Linux pidfd_open（Linux 5.3+）")?;
+    signal(&probe, 0).context("无法核验 pidfd_send_signal")?;
+    let cwd = cwd(config, default_dir)?;
+    let mut denied = None;
+    let mut found = None;
+    for path in candidates(Path::new(&config.program), &cwd) {
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.permissions().mode() & 0o111 != 0 => {
+                found = Some(path);
+                break;
+            }
+            Ok(_) => denied = Some(io::Error::from(io::ErrorKind::PermissionDenied)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                ()
+            }
+            Err(error) => denied = Some(error),
+        }
+    }
+    let program = found
+        .ok_or_else(|| denied.unwrap_or_else(|| io::Error::from(io::ErrorKind::NotFound)))
+        .with_context(|| format!("无法定位程序 {:?}", config.program))?;
+    let mut command = Command::new(program);
+    command
+        .arg0(&config.program)
+        .args(&config.args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = command.spawn().context("原生程序启动失败")?;
+    let pid = child.id();
+    let leader = match pidfd(pid as i32) {
+        Ok(fd) => fd,
+        Err(error) => {
+            // 直属子进程尚未 wait，不可能发生 PID 回收。
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error).context("无法持有此运行的 pidfd");
+        }
+    };
+    let stdout = Box::new(child.stdout.take().expect("stdout pipe configured"));
+    let stderr = Box::new(child.stderr.take().expect("stderr pipe configured"));
+    Ok(Spawned {
+        process: Process {
+            child,
+            leader,
+            sid: pid as i32,
+            stop_at: None,
+            empty_scans: 0,
+        },
+        pid,
+        stdout,
+        stderr,
+    })
+}
+
+impl Process {
+    pub fn request_stop(&mut self) {
+        self.stop_at.get_or_insert_with(Instant::now);
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stop_at.is_some()
+    }
+
+    pub fn poll(&mut self) -> Result<Option<Exit>> {
+        if self.stop_at.is_none() && !leader_exited(&self.leader)? {
+            return Ok(None);
+        }
+        let signal_number = self.stop_at.map(|start| {
+            if start.elapsed() >= Duration::from_millis(750) {
+                libc::SIGKILL
+            } else {
+                libc::SIGTERM
+            }
+        });
+        let mut live = false;
+        for entry in fs::read_dir("/proc").context("无法核验 Linux 会话成员")? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|value| value.parse::<i32>().ok()) else {
+                continue;
+            };
+            let stat = entry.path().join("stat");
+            let Some(before) = load_stat(&stat)? else {
+                continue;
+            };
+            if before.session != self.sid || before.dead() {
+                continue;
+            }
+            let fd = match pidfd(pid) {
+                Ok(fd) => fd,
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+                Err(error) => return Err(error).context("无法打开 Linux 会话成员 pidfd"),
+            };
+            let Some(after) = load_stat(&stat)? else {
+                continue;
+            };
+            if before.start_time != after.start_time || after.session != self.sid || after.dead() {
+                continue;
+            }
+            // 未回收的直属会话首进程锚定 SID；信号只能发到两次核对之间打开的成员句柄。
+            live = true;
+            if let Some(number) = signal_number {
+                signal(&fd, number).context("向已核验的 Linux 会话成员发送信号失败")?;
+            }
+        }
+        if live || !leader_exited(&self.leader)? {
+            self.empty_scans = 0;
+            return Ok(None);
+        }
+        self.empty_scans = self.empty_scans.saturating_add(1);
+        if self.empty_scans < 2 {
+            return Ok(None);
+        }
+        let status = self.child.wait().context("无法读取直属子进程退出信息")?;
+        Ok(Some(Exit {
+            code: status.code().map(i64::from),
+            signal: status.signal(),
+        }))
+    }
+}
+
+fn pidfd(pid: i32) -> io::Result<OwnedFd> {
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+    if raw < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(raw as i32) })
+    }
+}
+
+fn signal(fd: &OwnedFd, number: i32) -> io::Result<()> {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            number,
+            std::ptr::null::<libc::siginfo_t>(),
+            0_u32,
+        )
+    };
+    if rc < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn leader_exited(fd: &OwnedFd) -> io::Result<bool> {
+    let mut descriptor = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut descriptor, 1, 0) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(descriptor.revents & libc::POLLIN != 0)
+}
+
+struct Stat {
+    state: u8,
+    session: i32,
+    start_time: u64,
+}
+impl Stat {
+    fn dead(&self) -> bool {
+        matches!(self.state, b'Z' | b'X' | b'x')
+    }
+}
+
+fn load_stat(path: &Path) -> Result<Option<Stat>> {
+    match fs::read(path) {
+        Ok(raw) => parse_stat(&raw)
+            .map(Some)
+            .with_context(|| format!("无效的进程信息 {}", path.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Err(error)
+            .with_context(|| format!("无法排除不可读进程 {} 属于此运行会话", path.display())),
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn parse_stat(raw: &[u8]) -> Result<Stat> {
+    let end = raw
+        .iter()
+        .rposition(|byte| *byte == b')')
+        .context("缺少进程名结束标记")?;
+    let fields = std::str::from_utf8(&raw[end + 1..])?
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>();
+    ensure!(fields.len() >= 20, "缺少会话或启动时间字段");
+    Ok(Stat {
+        state: *fields[0].as_bytes().first().context("缺少进程状态")?,
+        session: fields[3].parse()?,
+        start_time: fields[19].parse()?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_comm_with_brackets() {
+        let stat =
+            parse_stat(b"88 (has ) bracket) S 1 88 88 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 42").unwrap();
+        assert_eq!(stat.session, 88);
+        assert_eq!(stat.start_time, 42);
+        assert!(!stat.dead());
+    }
+}

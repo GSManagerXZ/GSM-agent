@@ -44,6 +44,10 @@ fn main() -> io::Result<()> {
     for line in io::stdin().lock().lines() {
         let line = line?;
         match line.trim() {
+            "fixture-info" => {
+                emit(&format!("READY:{nonce}"))?;
+                emit(&format!("ARGS:[{args}]"))?;
+            }
             "state" => emit(&format!("STATE:{nonce}:{}", COUNT.load(Ordering::Relaxed)))?,
             "size" => {
                 let (cols, rows) = size()?;

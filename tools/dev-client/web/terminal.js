@@ -150,13 +150,16 @@ export function attachTerminal(root, { targetId, call, explain }) {
   const ui = buildPanel(root);
   const runs = new Map();
   const history = [];
-  let capable = false, verified = false, connected = false, active = false, advanced = false;
+  let providers = new Set(), verified = false, connected = false, active = false, advanced = false;
   let selected = '', listBusy = false, pending = null, pollTimer = 0;
   let term, fitAddon, observer, viewportSize, fitTimer = 0, display = null;
   let session = null, wantStream = false, retryTimer = 0, retryDelay = 400, openTimer = 0;
   let seekToken = 0;
   let queued = [], queueSize = 0, draining = false;
-  const ready = () => active && root.isConnected && connected && capable && verified;
+  const provider = (run) => typeof run?.instanceId === 'string' ? run.instanceId.split(':', 1)[0] : '';
+  const available = (run) => providers.has(provider(run));
+  const standalone = () => providers.has(PLUGIN);
+  const ready = () => active && root.isConnected && connected && providers.size > 0 && verified;
   const selectedRun = () => runs.get(selected)?.run;
   const args = () => Array.from(ui.args.querySelectorAll('input'));
   const showIssue = (text) => { ui.issue.textContent = text || ''; };
@@ -164,19 +167,21 @@ export function attachTerminal(root, { targetId, call, explain }) {
   const explainReply = (reply) => explain?.(reply) || reply?.reason || reply?.code || '未取得有效回执';
 
   function render() {
-    ui.section.hidden = !capable;
+    ui.section.hidden = !providers.size;
     ui.standard.setAttribute('aria-pressed', String(!advanced));
     ui.advanced.setAttribute('aria-pressed', String(advanced));
-    ui.form.hidden = advanced;
+    ui.form.hidden = advanced || !standalone();
     ui.raw.hidden = !advanced;
     const online = ready();
     const open = session?.state === 'attached';
     const canInteract = open && !display?.ended;
+    ui.refresh.hidden = !standalone();
     ui.refresh.disabled = !online || listBusy;
     ui.create.disabled = !online || Boolean(pending);
     ui.picker.disabled = Boolean(session) || wantStream;
-    ui.attach.disabled = !online || !selected || Boolean(session) || wantStream;
+    ui.attach.disabled = !online || !available(selectedRun()) || Boolean(session) || wantStream;
     ui.leave.disabled = !session && !wantStream;
+    ui.stop.hidden = !standalone() || provider(selectedRun()) !== PLUGIN;
     ui.stop.disabled = !online || !selected || Boolean(pending) || ['exited','stopped'].includes(runs.get(selected)?.state);
     ui.fit.disabled = !online || !canInteract || !term;
     ui.check.hidden = !pending;
@@ -227,14 +232,14 @@ export function attachTerminal(root, { targetId, call, explain }) {
   }
 
   async function refreshList(report = true) {
-    if (!ready() || listBusy) return;
+    if (!ready() || !standalone() || listBusy) return;
     listBusy = true;
     render();
     try {
       const output = await readAction('list', {});
       if (!Array.isArray(output?.runs)) throw new Error('节点未返回有效会话列表。');
       const prior = runs.get(selected);
-      runs.clear();
+      for (const [key, item] of runs) if (provider(item.run) === PLUGIN) runs.delete(key);
       for (const info of output.runs) {
         const key = runKey(info?.run);
         if (key) runs.set(key, info);
@@ -338,7 +343,7 @@ export function attachTerminal(root, { targetId, call, explain }) {
   }
 
   async function mutate(action, input) {
-    if (!ready() || pending) return;
+    if (!ready() || !standalone() || pending || (action === 'stop' && provider(input.run) !== PLUGIN)) return;
     const requestId = crypto.randomUUID();
     const record = { requestId, action, run:input.run, submitting:true };
     if (action === 'create') input.operationKey = requestId;
@@ -444,7 +449,7 @@ export function attachTerminal(root, { targetId, call, explain }) {
     render();
   }
   function scheduleReconnect() {
-    if (session || retryTimer || !ready() || !wantStream || !display || display.ended || draining || queued.length) return;
+    if (session || retryTimer || !ready() || !wantStream || !available(display?.run) || display.ended || draining || queued.length) return;
     retryTimer = setTimeout(() => {
       retryTimer = 0;
       if (ready() && wantStream && !display.ended) startSocket({ open:makeOpen(display.run, display.last) });
@@ -480,7 +485,7 @@ export function attachTerminal(root, { targetId, call, explain }) {
     ui.receipt.textContent = '';
   }
   function startSocket(frame) {
-    if (!ready() || session) return false;
+    if (!ready() || !available(frame.open?.run) || session) return false;
     let ws;
     try {
       ensureTerminal();
@@ -659,6 +664,7 @@ export function attachTerminal(root, { targetId, call, explain }) {
     if (kind === 'open') {
       if (session || wantStream) throw new Error('当前已有 Open 或正在恢复；请先离开当前终端。未发送第二次 Open。');
       if (!runKey(payload.run)) throw new Error('Open 需要完整的 RunRef。');
+      if (!available(payload.run)) throw new Error('该运行的终端提供方当前未就绪。');
       if (payload.afterSeq != null) u64(payload.afterSeq);
       const key = runKey(payload.run);
       if (!runs.has(key)) rememberRun({ run:payload.run });
@@ -692,22 +698,35 @@ export function attachTerminal(root, { targetId, call, explain }) {
   });
   ui.refresh.addEventListener('click', () => void refreshList());
   ui.picker.addEventListener('change', () => { selected = ui.picker.value; render(); });
+  function attachRun(info) {
+    retryDelay = 400;
+    const { run } = info;
+    const last = runKey(display?.run) === runKey(run) ? display.last : null;
+    if (startSocket({ open:makeOpen(run, last) })) {
+      applySize(display, info.cols, info.rows);
+      if (!advanced) term.focus();
+    }
+  }
+  function openInstance(info) {
+    ui.section.scrollIntoView({block:'start'});
+    if (!ready() || !available(info?.run)) { showStreamIssue('所选实例的终端提供方未就绪。'); return; }
+    if (session || wantStream) { showStreamIssue('请先离开当前终端，再打开所选实例。'); return; }
+    if (!rememberRun(info, true)) return;
+    if (advanced) ui.frame.value = JSON.stringify({ open:makeOpen(info.run, runKey(display?.run) === selected ? display.last : null) }, null, 2);
+    else attachRun(info);
+  }
   ui.attach.addEventListener('click', async () => {
     if (!ready() || session || wantStream || !selected) return;
     const run = selectedRun();
-    if (!run) return;
+    if (!available(run)) return;
     const token = ++seekToken;
     try {
-      const info = (await readAction('get', { run }))?.run;
+      // 旧独立会话维持原查询；实例运行由提供方在 Attach 中重新核对完整运行标识。
+      const info = provider(run) === PLUGIN ? (await readAction('get', { run }))?.run : runs.get(selected);
       if (token !== seekToken || !ready() || session || runKey(run) !== selected) return;
       if (runKey(info?.run) !== runKey(run)) throw new Error('查询回执与所选运行不匹配。');
       rememberRun(info);
-      retryDelay = 400;
-      const last = runKey(display?.run) === runKey(run) ? display.last : null;
-      if (startSocket({ open:makeOpen(run, last) })) {
-        applySize(display, info.cols, info.rows);
-        if (!advanced) term.focus();
-      }
+      attachRun(info);
     } catch (error) { if (token === seekToken) showStreamIssue(error.message); }
   });
   ui.leave.addEventListener('click', () => { stopStream(); showStreamIssue(''); });
@@ -743,28 +762,31 @@ export function attachTerminal(root, { targetId, call, explain }) {
     window.addEventListener('pagehide', deactivate);
     connected = Boolean(snapshot?.connected);
     verified = Array.isArray(snapshot?.capabilities?.plugins);
+    const hadStandalone = standalone();
     if (verified) {
-      capable = snapshot.capabilities.plugins.some((plugin) =>
-        Array.isArray(plugin.streamingMethods) && plugin.streamingMethods.includes(ATTACH));
+      providers = new Set(snapshot.capabilities.plugins.filter((plugin) =>
+        Array.isArray(plugin.streamingMethods) && plugin.streamingMethods.includes(ATTACH)).map((plugin) => plugin.pluginId));
     }
-    if (!ready()) {
+    if (!ready() || (session && !available(session.view.run))) {
       clearTimers();
-      clearTimeout(pollTimer); pollTimer = 0;
+      if (!ready()) { clearTimeout(pollTimer); pollTimer = 0; }
       retire(session);
-      if (connected && !capable) {
+      if (connected && !providers.size) {
         observer?.disconnect();
         observer = null;
       }
     }
     render();
-    if (ready() && !wasReady) {
-      observeViewport();
-      if (pending) pending.manual = false;
-      void refreshList(false);
-      scheduleTask(0);
+    if (ready()) {
+      if (!wasReady) {
+        observeViewport();
+        if (pending) pending.manual = false;
+        scheduleTask(0);
+      }
+      if (!wasReady || (!hadStandalone && standalone())) void refreshList(false);
       scheduleReconnect();
     }
   }
   setMode(false);
-  return { update, deactivate, openAdvanced() { setMode(true); } };
+  return { update, deactivate, openInstance, openAdvanced() { setMode(true); } };
 }

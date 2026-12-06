@@ -630,11 +630,20 @@ mod tests {
                 for arch in ["x86_64", "aarch64"] {
                     assert_eq!(
                         plugin.target_issue(os, arch).is_none(),
-                        arch == "x86_64" || plugin.id != "terminal.pty",
+                        match plugin.id.as_str() {
+                            "terminal.pty" | "process.native" => arch == "x86_64",
+                            "process.docker" => os == "linux" && arch == "x86_64",
+                            _ => true,
+                        },
                         "{} on {os}/{arch}",
                         plugin.id,
                     );
                 }
+            }
+            if plugin.id == "process.native" {
+                let probe = plugin.probe.as_ref().context("原生进程缺少开发启用探针")?;
+                assert_eq!(probe.action, "instance.list");
+                assert_eq!(probe.input, serde_json::json!({}));
             }
             assert!(
                 plugin
@@ -679,6 +688,12 @@ mod tests {
             assert_eq!(terminal.default_enabled, Some(false));
             assert!(terminal.compatibility(OS, ARCH, "0.3.0", 1).is_err());
             terminal.compatibility(OS, ARCH, "0.4.0", 1)?;
+            let native = package.plugin_manifest("process.native")?;
+            assert_eq!(native.supported_targets.len(), 2);
+            assert_eq!(native.default_enabled, Some(false));
+            assert_eq!(native.agent_version_requirement.as_deref(), Some(">=0.5.0"));
+            assert!(native.compatibility(OS, ARCH, "0.4.0", 1).is_err());
+            native.compatibility(OS, ARCH, "0.5.0", 1)?;
         }
         Ok(())
     }

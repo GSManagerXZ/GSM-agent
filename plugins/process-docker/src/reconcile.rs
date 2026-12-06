@@ -1,0 +1,1078 @@
+use crate::{
+    PLUGIN_ID,
+    engine::{
+        BindMount, ContainerInspect, CreateConfig, CreateHostConfig, Engine, EngineError,
+        PortBinding,
+    },
+    model::*,
+    store::{Guard, Store},
+};
+use chrono::{DateTime, SecondsFormat};
+use gsm_plugin_sdk::{TaskClient, TaskSnapshot, TaskState};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+const NODE: &str = "io.gsm.node";
+const PLUGIN: &str = "io.gsm.provider";
+const INSTANCE: &str = "io.gsm.instance";
+const NONCE: &str = "io.gsm.create";
+const CONFIG: &str = "io.gsm.config";
+const STOP_SECS: u32 = 10;
+
+pub struct Service {
+    pub(crate) store: Store,
+    pub(crate) node: Uuid,
+    socket: PathBuf,
+}
+pub struct TerminalTarget {
+    pub engine: Engine,
+    pub container_id: String,
+    pub started_at: String,
+    pub active: bool,
+    pub exit_code: Option<i32>,
+}
+
+impl Service {
+    pub fn new(state: &Path, settings: &Settings) -> anyhow::Result<Self> {
+        settings.validate()?;
+        let store = Store::new(state)?;
+        let node = store.node_id()?;
+        Ok(Self {
+            store,
+            node,
+            socket: settings.socket_path.clone(),
+        })
+    }
+    pub async fn startup(&self) -> Result<(), Fault> {
+        let guard = self.store.lock()?;
+        let mut data = guard.read()?;
+        if data.retiring {
+            if self.store.has_marker().map_err(Fault::internal)? {
+                return Err(Fault::unavailable("Docker 插件尚在退役中"));
+            }
+            if data.engine.is_some()
+                || data.instances.values().any(|e| e.binding.is_some())
+                || data.operations.values().any(|o| o.phase.is_some())
+            {
+                return Err(Fault::unknown("退役标记缺失但仍有 Docker 所有者记录"));
+            }
+            data.retiring = false;
+            guard.write(&data)?;
+        }
+        if data.engine.is_some() {
+            self.engine(&data).await?;
+        }
+        Ok(())
+    }
+    pub(crate) fn maintenance_engine(data: &Data) -> Result<Engine, Fault> {
+        let binding = data
+            .engine
+            .as_ref()
+            .ok_or_else(|| Fault::unknown("没有已确认的 Engine 地址"))?;
+        Engine::new(&binding.socket_path).map_err(unavailable)
+    }
+    pub(crate) async fn verify_engine(engine: &Engine, data: &Data) -> Result<String, Fault> {
+        let info = engine.probe().await.map_err(unavailable)?;
+        if info.id.is_empty() || data.engine.as_ref().is_some_and(|e| e.id != info.id) {
+            return Err(Fault::unavailable(
+                "当前 socket 不是先前绑定的 Docker Engine",
+            ));
+        }
+        Ok(info.id)
+    }
+    async fn engine(&self, data: &Data) -> Result<(Engine, String), Fault> {
+        if data
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.socket_path != self.socket)
+        {
+            return Err(Fault::unavailable(
+                "配置的 socket 与已绑定所有者不一致；请恢复原 Engine 地址",
+            ));
+        }
+        let engine = Engine::new(&self.socket).map_err(unavailable)?;
+        let id = Self::verify_engine(&engine, data).await?;
+        Ok((engine, id))
+    }
+    pub async fn images(&self) -> Result<Value, Fault> {
+        let data = self.store.lock()?.read()?;
+        let (engine, _) = self.engine(&data).await?;
+        let images: Vec<_> = engine
+            .images()
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .map(|im| json!({"id":im.id,"tags":im.repo_tags}))
+            .collect();
+        Ok(json!({"images":images}))
+    }
+    pub fn save(&self, input: Save) -> Result<Value, Fault> {
+        input.config.validate()?;
+        if input.name.trim().is_empty() || input.name.len() > 512 {
+            return Err(Fault::invalid("实例名称不能为空且不能超过 512 字节"));
+        }
+        let guard = self.store.lock()?;
+        let mut data = guard.read()?;
+        writable(&data)?;
+        let id = if let Some(id) = input.instance_id {
+            let entry = get_mut(&mut data, id)?;
+            entry.instance.name = input.name;
+            entry.instance.config = input.config;
+            entry.instance.revision = entry
+                .instance
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| Fault::internal("实例配置版本耗尽"))?;
+            id
+        } else {
+            let id = Uuid::new_v4();
+            data.instances.insert(
+                id,
+                Entry {
+                    instance: Instance {
+                        instance_id: id,
+                        name: input.name,
+                        revision: 1,
+                        state: State::Stopped,
+                        config: input.config,
+                        run: None,
+                        error: None,
+                    },
+                    binding: None,
+                    history: BTreeMap::new(),
+                },
+            );
+            id
+        };
+        guard.write(&data)?;
+        value(&data.instances[&id].instance)
+    }
+    pub async fn query(&self, id: Option<Uuid>) -> Result<Value, Fault> {
+        let guard = match self.store.lock() {
+            Ok(guard) => guard,
+            Err(e) if e.is_unavailable() => return snapshot_view(self.store.snapshot()?, id),
+            Err(e) => return Err(e),
+        };
+        let mut data = guard.read()?;
+        let ids: Vec<Uuid> = match id {
+            Some(id) => {
+                get(&data, id)?;
+                vec![id]
+            }
+            None => data.instances.keys().copied().collect(),
+        };
+        let remote = if !data.retiring && ids.iter().any(|i| data.instances[i].binding.is_some()) {
+            Some(self.engine(&data).await)
+        } else {
+            None
+        };
+        let mut views = Vec::with_capacity(ids.len());
+        for id in ids {
+            let mut error = None;
+            if let Some(remote) = &remote
+                && data.instances[&id].binding.is_some()
+            {
+                let result = match remote {
+                    Ok((engine, _)) => self
+                        .refresh(engine, &guard, &mut data, id)
+                        .await
+                        .map(|_| ()),
+                    Err(e) => Err(e.clone()),
+                };
+                if let Err(e) = result {
+                    error = Some(e.message);
+                }
+            }
+            if let Some(entry) = data.instances.get(&id) {
+                let mut view = entry.instance.clone();
+                if data.pending_for(id).is_some() && error.is_none() {
+                    error = Some("在途操作结果尚未确认".into());
+                }
+                if let Some(error) = error {
+                    view.state = State::Unknown;
+                    view.error = Some(error.clone());
+                    if let Some(run) = view.run.as_mut() {
+                        run.state = State::Unknown;
+                        run.error = Some(error);
+                    }
+                }
+                views.push(view);
+            }
+        }
+        match id {
+            Some(_) => value(&views.pop().ok_or_else(|| Fault::missing("实例已删除"))?),
+            None => Ok(json!({"instances":views})),
+        }
+    }
+    pub async fn operation(&self, task: &str, tasks: &TaskClient) -> Result<Value, Fault> {
+        let guard = self.store.lock()?;
+        let mut data = guard.read()?;
+        let Some(op) = data.operations.get(task).cloned() else {
+            drop(guard);
+            let snapshot = tasks.get(task).await.map_err(|e| match e.code {
+                gsm_plugin_sdk::TaskErrorCode::NotFound => {
+                    Fault::missing("该任务没有 Docker 操作记录")
+                }
+                _ => Fault::unavailable(e.message),
+            })?;
+            return host_result(&snapshot)
+                .unwrap_or_else(|| Err(Fault::unknown("宿主尚无可确认的操作回执")));
+        };
+        if op.phase.is_some() {
+            let (engine, _) = self
+                .engine(&data)
+                .await
+                .map_err(|e| Fault::unknown(e.message))?;
+            self.refresh(&engine, &guard, &mut data, op.instance_id)
+                .await
+                .map_err(|e| Fault::unknown(e.message))?;
+        }
+        operation_result(&data.operations[task])
+    }
+    pub async fn lifecycle(
+        &self,
+        task: &str,
+        kind: Lifecycle,
+        target: Target,
+        tasks: &TaskClient,
+    ) -> Result<Value, Fault> {
+        if target.instance_id.is_nil()
+            || target.run_id.is_some_and(|id| id.is_nil())
+            || matches!(kind, Lifecycle::Stop | Lifecycle::Restart) != target.run_id.is_some()
+        {
+            return Err(Fault::invalid("实例及运行代次参数不匹配"));
+        }
+        let digest = digest(&(kind, &target))?;
+        let guard = self.store.lock()?;
+        let mut data = guard.read()?;
+        writable(&data)?;
+        if let Some(existing) = data.operations.get(task).cloned() {
+            if existing.digest != digest {
+                return Err(Fault::invalid("同一任务不能更换操作参数"));
+            }
+            if existing.phase.is_some() {
+                let (engine, _) = self
+                    .engine(&data)
+                    .await
+                    .map_err(|e| Fault::unknown(e.message))?;
+                self.refresh(&engine, &guard, &mut data, existing.instance_id)
+                    .await
+                    .map_err(|e| Fault::unknown(e.message))?;
+            }
+            return operation_result(&data.operations[task]);
+        }
+        let id = target.instance_id;
+        get(&data, id)?;
+        if !guard.has_result_room(&data)? {
+            // 只有宿主已保存同一终态时，才移除插件的副本。宿主不会再次调度终态任务。
+            let candidates: Vec<_> = data
+                .operations
+                .iter()
+                .filter(|(_, op)| op.phase.is_none() && op.result.is_some())
+                .take(64)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in candidates {
+                if let Ok(Ok(snapshot)) =
+                    tokio::time::timeout(std::time::Duration::from_millis(100), tasks.get(&key))
+                        .await
+                    && same_receipt(&data.operations[&key], &snapshot)
+                {
+                    data.operations.remove(&key);
+                    if guard.has_result_room(&data)? {
+                        break;
+                    }
+                }
+            }
+            if !guard.has_result_room(&data)? {
+                return Err(Fault::unavailable(
+                    "Docker 持久状态没有足够回执空间，未派发任务",
+                ));
+            }
+            guard.write(&data)?;
+        }
+        if kind == Lifecycle::Delete
+            && get(&data, id)?.binding.is_none()
+            && data.pending_for(id).is_none()
+        {
+            let result = deleted(id);
+            data.instances.remove(&id);
+            data.operations.insert(
+                task.into(),
+                Operation {
+                    instance_id: id,
+                    digest,
+                    phase: None,
+                    result: Some(Ok(result.clone())),
+                },
+            );
+            guard.write(&data)?;
+            return Ok(result);
+        }
+        let (engine, engine_id) = self.engine(&data).await?;
+        let before = self.refresh(&engine, &guard, &mut data, id).await?;
+        if data.pending_for(id).is_some() {
+            return Err(Fault::unknown("原操作尚未核实；请查询原任务，不要重新提交"));
+        }
+        get(&data, id)?;
+        self.store.ensure_marker().map_err(Fault::internal)?;
+        if data.engine.is_none() {
+            data.engine = Some(EngineBinding {
+                socket_path: self.socket.clone(),
+                id: engine_id,
+            });
+        }
+        data.operations.insert(
+            task.into(),
+            Operation {
+                instance_id: id,
+                digest,
+                phase: None,
+                result: None,
+            },
+        );
+        guard.write(&data)?;
+        let result = self
+            .execute(&guard, &mut data, &engine, task, kind, &target, before)
+            .await;
+        if data.operations[task].phase.is_some() {
+            return result;
+        }
+        data.operations.get_mut(task).expect("task exists").result = Some(result.clone());
+        guard
+            .write(&data)
+            .map_err(|e| Fault::unknown(format!("无法持久化原任务结果：{}", e.message)))?;
+        result
+    }
+
+    async fn execute(
+        &self,
+        guard: &Guard,
+        data: &mut Data,
+        engine: &Engine,
+        task: &str,
+        kind: Lifecycle,
+        target: &Target,
+        mut current: Option<ContainerInspect>,
+    ) -> Result<Value, Fault> {
+        let id = target.instance_id;
+        if let Some(run_id) = target.run_id {
+            let run = get(data, id)?
+                .instance
+                .run
+                .as_ref()
+                .filter(|run| run.run_id == run_id)
+                .ok_or_else(|| Fault::missing("目标运行代次不再是当前代次"))?;
+            let observed = current
+                .as_ref()
+                .ok_or_else(|| Fault::missing("目标容器已不存在"))?;
+            let stamp = start_time(&observed.state.started_at)?;
+            if stamp.as_deref() != Some(&run.started_at) {
+                return Err(Fault::unknown("目标运行代次在操作前已变化"));
+            }
+            if observed.state.restarting || observed.state.dead {
+                return Err(Fault::unavailable("容器正在切换状态，不能停止或重启该代次"));
+            }
+            if active(observed) {
+                let started_at = run.started_at.clone();
+                let container = observed.id.clone();
+                phase(
+                    guard,
+                    data,
+                    task,
+                    Some(Phase::Stopping {
+                        started_at: started_at.clone(),
+                    }),
+                )?;
+                let reply = engine.stop(&container, STOP_SECS).await;
+                Self::verify_engine(engine, data)
+                    .await
+                    .map_err(as_unknown)?;
+                current = self.observe(engine, data, id).await.map_err(as_unknown)?;
+                if let Some(next) = &current {
+                    observe_run(get_mut(data, id)?, Some(next)).map_err(as_unknown)?;
+                    if start_time(&next.state.started_at)
+                        .map_err(as_unknown)?
+                        .as_deref()
+                        != Some(&started_at)
+                    {
+                        phase(guard, data, task, None)?;
+                        return Err(Fault::unknown("停止期间容器已切换代次；未继续操作"));
+                    }
+                    if active(next) {
+                        if let Err(e) = reply {
+                            return rejection(guard, data, task, e);
+                        }
+                        return Err(Fault::unknown("Engine 未确认原代次退出"));
+                    }
+                } else {
+                    return Err(Fault::unknown("停止期间无法再找到原容器"));
+                }
+                if let Err(e) = reply {
+                    return Err(Fault::unknown(format!(
+                        "原代次已退出，但停止回执未确认：{e}"
+                    )));
+                }
+                phase(guard, data, task, None)?;
+            }
+            if kind == Lifecycle::Stop {
+                return value(&get(data, id)?.instance);
+            }
+        }
+        if kind == Lifecycle::Delete {
+            if let Some(observed) = current {
+                self.remove(guard, data, engine, task, id, observed, true)
+                    .await?;
+            }
+            data.instances.remove(&id);
+            return Ok(deleted(id));
+        }
+        if let Some(observed) = &current {
+            if active(observed) {
+                if observed.state.restarting {
+                    return Err(Fault::unavailable("容器正在重启，尚无可确认的新代次"));
+                }
+                return value(&get(data, id)?.instance);
+            }
+        }
+        let config = get(data, id)?.instance.config.clone();
+        let config_digest = digest(&config)?;
+        if let Some(observed) = current.as_ref() {
+            if get(data, id)?
+                .binding
+                .as_ref()
+                .is_none_or(|b| b.digest != config_digest)
+            {
+                self.remove(guard, data, engine, task, id, observed.clone(), false)
+                    .await?;
+                current = None;
+            }
+        }
+        let container_id = if let Some(observed) = &current {
+            observed.id.clone()
+        } else {
+            let binding = Binding {
+                nonce: Uuid::new_v4(),
+                digest: config_digest,
+                container_id: None,
+            };
+            let labels = labels(self.node, id, &binding);
+            let name = format!("gsm-{}-{}", self.node.simple(), id.simple());
+            get_mut(data, id)?.binding = Some(binding);
+            phase(guard, data, task, Some(Phase::Creating))?;
+            let created = match engine.create(&name, &create_config(config, labels)).await {
+                Ok(id) => id,
+                Err(e) => {
+                    if definitive(&e) {
+                        Self::verify_engine(engine, data)
+                            .await
+                            .map_err(as_unknown)?;
+                    }
+                    if definitive(&e)
+                        && self
+                            .observe(engine, data, id)
+                            .await
+                            .map_err(as_unknown)?
+                            .is_none()
+                    {
+                        get_mut(data, id)?.binding = None;
+                        return rejection(guard, data, task, e);
+                    }
+                    return Err(Fault::unknown(format!("创建结果未知：{e}")));
+                }
+            };
+            Self::verify_engine(engine, data)
+                .await
+                .map_err(as_unknown)?;
+            let observed = engine
+                .inspect(&created)
+                .await
+                .map_err(|e| Fault::unknown(format!("无法核验已创建容器：{e}")))?;
+            check_labels(
+                self.node,
+                id,
+                get(data, id)?.binding.as_ref().expect("created binding"),
+                &observed,
+            )?;
+            if observed.id != created {
+                return Err(Fault::unknown("创建回执与 Inspect 容器 ID 不一致"));
+            }
+            get_mut(data, id)?
+                .binding
+                .as_mut()
+                .expect("created binding")
+                .container_id = Some(created.clone());
+            current = Some(observed);
+            phase(guard, data, task, None)?;
+            created
+        };
+        let prior = current
+            .as_ref()
+            .map(|c| start_time(&c.state.started_at))
+            .transpose()?
+            .flatten();
+        if current.as_ref().is_some_and(active) {
+            return Err(Fault::unknown("启动前容器被其他操作者启动，未继续操作"));
+        }
+        phase(
+            guard,
+            data,
+            task,
+            Some(Phase::Starting {
+                before: prior.clone(),
+            }),
+        )?;
+        let reply = engine.start(&container_id).await;
+        Self::verify_engine(engine, data)
+            .await
+            .map_err(as_unknown)?;
+        if let Some(observed) = self.observe(engine, data, id).await.map_err(as_unknown)? {
+            let new = start_time(&observed.state.started_at).map_err(as_unknown)?;
+            observe_run(get_mut(data, id)?, Some(&observed)).map_err(as_unknown)?;
+            if let (Ok(()), Some(new)) = (&reply, &new) {
+                if Some(new) != prior.as_ref() && !observed.state.restarting {
+                    phase(guard, data, task, None)?;
+                    return value(&get(data, id)?.instance);
+                }
+            }
+            if new.is_some() && new != prior && !observed.state.restarting {
+                phase(guard, data, task, None)?;
+                return Err(Fault::unknown(
+                    "启动期间观察到新代次，但不能确认由原请求启动",
+                ));
+            }
+            if new == prior && stopped(&observed) {
+                if let Err(e) = reply {
+                    return rejection(guard, data, task, e);
+                }
+            }
+        }
+        Err(Fault::unknown(
+            "无法确认启动请求对应的新运行代次，请查询原任务",
+        ))
+    }
+
+    async fn remove(
+        &self,
+        guard: &Guard,
+        data: &mut Data,
+        engine: &Engine,
+        task: &str,
+        id: Uuid,
+        observed: ContainerInspect,
+        delete_instance: bool,
+    ) -> Result<(), Fault> {
+        if active(&observed)
+            || observed.state.dead
+            || !matches!(observed.state.status.as_str(), "created" | "exited")
+        {
+            return Err(Fault::invalid("只能删除已确认停止的自有容器"));
+        }
+        let container_id = observed.id;
+        phase(
+            guard,
+            data,
+            task,
+            Some(Phase::Removing {
+                delete_instance,
+                container_id: container_id.clone(),
+            }),
+        )?;
+        let reply = engine.delete(&container_id).await;
+        Self::verify_engine(engine, data)
+            .await
+            .map_err(as_unknown)?;
+        match self.observe(engine, data, id).await.map_err(as_unknown)? {
+            None if reply.as_ref().is_ok()
+                || reply.as_ref().is_err_and(EngineError::is_not_found) =>
+            {
+                get_mut(data, id)?.binding = None;
+                phase(guard, data, task, None)
+            }
+            None => Err(Fault::unknown("未取得确定删除回执，保留原容器归属，未重发")),
+            Some(_) => match reply {
+                Err(e) => rejection(guard, data, task, e),
+                Ok(()) => Err(Fault::unknown("删除回执成功，但原容器仍存在")),
+            },
+        }
+    }
+
+    pub(crate) async fn verify_inventory(&self, engine: &Engine, data: &Data) -> Result<(), Fault> {
+        for cid in engine
+            .find_by_label(NODE, &self.node.to_string())
+            .await
+            .map_err(unavailable)?
+        {
+            let container = engine.inspect(&cid).await.map_err(unavailable)?;
+            if container.labels.get(PLUGIN).map(String::as_str) != Some(PLUGIN_ID) {
+                continue;
+            }
+            let instance = container
+                .labels
+                .get(INSTANCE)
+                .and_then(|v| Uuid::parse_str(v).ok())
+                .ok_or_else(|| Fault::unknown("存在缺少实例归属的 Docker 容器"))?;
+            let binding = data
+                .instances
+                .get(&instance)
+                .and_then(|e| e.binding.as_ref())
+                .ok_or_else(|| Fault::unknown("存在无状态记录的 Docker 容器"))?;
+            if container.id != cid || binding.container_id.as_deref() != Some(cid.as_str()) {
+                return Err(Fault::unknown("发现未确认归属的 Docker 容器"));
+            }
+            check_labels(self.node, instance, binding, &container)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn observe(
+        &self,
+        engine: &Engine,
+        data: &Data,
+        id: Uuid,
+    ) -> Result<Option<ContainerInspect>, Fault> {
+        let Some(binding) = &get(data, id)?.binding else {
+            return Ok(None);
+        };
+        let candidates = engine
+            .find_by_label(NONCE, &binding.nonce.to_string())
+            .await
+            .map_err(unavailable)?;
+        if candidates.len() > 1
+            || candidates.first().is_some_and(|c| {
+                binding
+                    .container_id
+                    .as_ref()
+                    .is_some_and(|known| c != known)
+            })
+        {
+            return Err(Fault::unknown("出现重名所有者标记或原容器 ID 发生变化"));
+        }
+        let Some(container) = binding.container_id.as_ref().or_else(|| candidates.first()) else {
+            return Ok(None);
+        };
+        match engine.inspect(container).await {
+            Ok(observed) if observed.id == *container => {
+                check_labels(self.node, id, binding, &observed)?;
+                Ok(Some(observed))
+            }
+            Ok(_) => Err(Fault::unknown("Engine 回执与所请求的完整容器 ID 不一致")),
+            Err(e)
+                if e.is_not_found() && candidates.is_empty() && binding.container_id.is_some() =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(unavailable(e)),
+        }
+    }
+
+    async fn refresh(
+        &self,
+        engine: &Engine,
+        guard: &Guard,
+        data: &mut Data,
+        id: Uuid,
+    ) -> Result<Option<ContainerInspect>, Fault> {
+        if get(data, id)?.binding.is_none() {
+            return Ok(None);
+        }
+        let hit = self.observe(engine, data, id).await?;
+        let pending = data.pending_for(id).map(str::to_owned);
+        let phase = pending
+            .as_ref()
+            .and_then(|k| data.operations[k].phase.clone());
+        let entry = get_mut(data, id)?;
+        let changed = observe_run(entry, hit.as_ref())?;
+        let resolved = match (&phase, &hit) {
+            (Some(Phase::Creating), Some(observed)) => {
+                entry
+                    .binding
+                    .as_mut()
+                    .expect("in-flight binding")
+                    .container_id = Some(observed.id.clone());
+                Some(Err(Fault::unknown(
+                    "找到了原创建容器，但原启动任务未确认；未重发",
+                )))
+            }
+            (Some(Phase::Starting { before }), Some(observed))
+                if !observed.state.restarting
+                    && start_time(&observed.state.started_at)?
+                        .as_ref()
+                        .is_some_and(|stamp| Some(stamp) != before.as_ref()) =>
+            {
+                Some(Err(Fault::unknown(
+                    "已对账新的真实代次，不能确认它由原请求启动",
+                )))
+            }
+            (Some(Phase::Stopping { started_at }), Some(observed))
+                if !observed.state.restarting
+                    && start_time(&observed.state.started_at)?
+                        .as_ref()
+                        .is_some_and(|stamp| !active(observed) || stamp != started_at) =>
+            {
+                Some(Err(Fault::unknown(
+                    "旧代次已结束或切换，不能确认由原请求停止",
+                )))
+            }
+            _ => None,
+        };
+        if let (Some(key), Some(result)) = (pending, resolved) {
+            let op = data.operations.get_mut(&key).expect("pending operation");
+            op.phase = None;
+            op.result = Some(result);
+            guard.write(data)?;
+        } else if changed {
+            guard.write(data)?;
+        }
+        Ok(hit)
+    }
+
+    pub fn terminal_dir(&self) -> &Path {
+        self.store.terminal()
+    }
+    pub fn terminal_guard(&self) -> Result<Guard, Fault> {
+        self.store.lock()
+    }
+    pub async fn terminal_target(
+        &self,
+        instance_id: Uuid,
+        run_id: Uuid,
+    ) -> Result<TerminalTarget, Fault> {
+        let guard = self.terminal_guard()?;
+        self.terminal_target_locked(&guard, instance_id, run_id)
+            .await
+    }
+    pub async fn terminal_target_locked(
+        &self,
+        guard: &Guard,
+        instance_id: Uuid,
+        run_id: Uuid,
+    ) -> Result<TerminalTarget, Fault> {
+        let mut data = guard.read()?;
+        writable(&data)?;
+        let (engine, _) = self.engine(&data).await?;
+        self.refresh(&engine, guard, &mut data, instance_id).await?;
+        if data.pending_for(instance_id).is_some() {
+            return Err(Fault::unavailable("尚未核实当前容器代次"));
+        }
+        let entry = get(&data, instance_id)?;
+        let run = entry
+            .instance
+            .run
+            .as_ref()
+            .filter(|r| r.run_id == run_id)
+            .or_else(|| entry.history.get(&run_id))
+            .ok_or_else(|| Fault::missing("未知的运行代次"))?;
+        if run.state == State::Unknown || run.state == State::Starting {
+            return Err(Fault::unavailable("无法确认目标运行的终端状态"));
+        }
+        Ok(TerminalTarget {
+            engine,
+            container_id: run.container_id.clone(),
+            started_at: run.started_at.clone(),
+            active: run.state == State::Running,
+            exit_code: run.exit_code,
+        })
+    }
+}
+
+pub(crate) fn active(c: &ContainerInspect) -> bool {
+    c.state.running || c.state.restarting || c.state.paused
+}
+fn get(data: &Data, id: Uuid) -> Result<&Entry, Fault> {
+    data.instances
+        .get(&id)
+        .ok_or_else(|| Fault::missing("实例不存在"))
+}
+fn get_mut(data: &mut Data, id: Uuid) -> Result<&mut Entry, Fault> {
+    data.instances
+        .get_mut(&id)
+        .ok_or_else(|| Fault::missing("实例不存在"))
+}
+fn writable(data: &Data) -> Result<(), Fault> {
+    if data.retiring {
+        Err(Fault::unavailable("Docker 插件正在退役，不能修改实例"))
+    } else {
+        Ok(())
+    }
+}
+fn deleted(id: Uuid) -> Value {
+    json!({"instanceId":id,"deleted":true})
+}
+fn value(v: &impl serde::Serialize) -> Result<Value, Fault> {
+    serde_json::to_value(v).map_err(Fault::internal)
+}
+fn snapshot_view(data: Data, selected: Option<Uuid>) -> Result<Value, Fault> {
+    let view = |entry: &Entry| {
+        let mut instance = entry.instance.clone();
+        let pending = data
+            .pending_for(instance.instance_id)
+            .and_then(|task| data.operations[task].phase.as_ref());
+        let state = match pending {
+            Some(Phase::Creating | Phase::Starting { .. }) => State::Starting,
+            Some(Phase::Stopping { .. }) => State::Stopping,
+            Some(Phase::Removing { .. }) => State::Unknown,
+            None if entry.binding.is_some() => State::Unknown,
+            None => instance.state,
+        };
+        if instance.state != state {
+            instance.state = state;
+            instance.error = Some("Docker 操作持锁，当前仅提供持久快照".into());
+        }
+        if let Some(run) = &mut instance.run
+            && matches!(state, State::Unknown | State::Stopping)
+        {
+            run.state = state;
+        }
+        instance
+    };
+    match selected {
+        Some(id) => value(&view(get(&data, id)?)),
+        None => Ok(json!({"instances": data.instances.values().map(view).collect::<Vec<_>>()})),
+    }
+}
+fn digest(v: &impl serde::Serialize) -> Result<String, Fault> {
+    Ok(hex::encode(Sha256::digest(
+        serde_json::to_vec(v).map_err(Fault::internal)?,
+    )))
+}
+fn unavailable(e: EngineError) -> Fault {
+    Fault::unavailable(format!("Docker Engine：{e}"))
+}
+fn as_unknown(e: Fault) -> Fault {
+    Fault::unknown(e.message)
+}
+fn definitive(e: &EngineError) -> bool {
+    matches!(
+        e,
+        EngineError::Invalid(_)
+            | EngineError::Connect(_)
+            | EngineError::Http {
+                status: 400..=599,
+                ..
+            }
+    )
+}
+fn stopped(c: &ContainerInspect) -> bool {
+    !active(c) && !c.state.dead && matches!(c.state.status.as_str(), "created" | "exited")
+}
+fn rejection<T>(guard: &Guard, data: &mut Data, task: &str, e: EngineError) -> Result<T, Fault> {
+    if definitive(&e) {
+        let fault = unavailable(e);
+        let op = data.operations.get_mut(task).expect("operation exists");
+        op.phase = None;
+        op.result = Some(Err(fault.clone()));
+        guard.write(data).map_err(as_unknown)?;
+        Err(fault)
+    } else {
+        Err(Fault::unknown(format!("Engine 执行结果未确认：{e}")))
+    }
+}
+fn phase(guard: &Guard, data: &mut Data, task: &str, p: Option<Phase>) -> Result<(), Fault> {
+    data.operations
+        .get_mut(task)
+        .expect("operation exists")
+        .phase = p;
+    guard.write(data).map_err(as_unknown)
+}
+fn operation_result(op: &Operation) -> Result<Value, Fault> {
+    op.result
+        .clone()
+        .unwrap_or_else(|| Err(Fault::unknown("原任务结果尚未确认；没有重新派发")))
+}
+fn host_result(snapshot: &TaskSnapshot) -> Option<Result<Value, Fault>> {
+    if snapshot.plugin_id != PLUGIN_ID {
+        return None;
+    }
+    match snapshot.state {
+        TaskState::Succeeded => snapshot
+            .output
+            .clone()
+            .map(|output| Ok(Value::Object(output))),
+        TaskState::Failed => snapshot.error.as_ref().map(|e| Err(Fault::unavailable(e))),
+        _ => None,
+    }
+}
+fn same_receipt(op: &Operation, snapshot: &TaskSnapshot) -> bool {
+    if op.phase.is_some() {
+        return false;
+    }
+    match (&op.result, host_result(snapshot)) {
+        (Some(Ok(local)), Some(Ok(host))) => *local == host,
+        (Some(Err(local)), Some(Err(host))) => {
+            local.is_unavailable() && local.message == host.message
+        }
+        _ => false,
+    }
+}
+fn labels(node: Uuid, id: Uuid, binding: &Binding) -> BTreeMap<String, String> {
+    [
+        (PLUGIN, PLUGIN_ID.to_owned()),
+        (NODE, node.to_string()),
+        (INSTANCE, id.to_string()),
+        (NONCE, binding.nonce.to_string()),
+        (CONFIG, binding.digest.clone()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect()
+}
+fn check_labels(
+    node: Uuid,
+    id: Uuid,
+    binding: &Binding,
+    c: &ContainerInspect,
+) -> Result<(), Fault> {
+    if labels(node, id, binding)
+        .iter()
+        .any(|(k, v)| c.labels.get(k) != Some(v))
+        || !c.tty
+        || !c.open_stdin
+        || c.stdin_once
+        || c.auto_remove
+    {
+        return Err(Fault::unknown("目标容器的所有权或 TTY 配置与原记录不匹配"));
+    }
+    Ok(())
+}
+fn create_config(config: Config, labels: BTreeMap<String, String>) -> CreateConfig {
+    let mut port_bindings = BTreeMap::<_, Vec<_>>::new();
+    for port in config.ports {
+        port_bindings
+            .entry(format!("{}/tcp", port.container_port))
+            .or_default()
+            .push(PortBinding {
+                host_ip: port.host_ip.unwrap_or_default(),
+                host_port: port.host_port.to_string(),
+            });
+    }
+    let mounts = config
+        .mounts
+        .into_iter()
+        .map(|mount| BindMount {
+            source: mount.source,
+            target: mount.target,
+            read_only: mount.read_only,
+        })
+        .collect();
+    CreateConfig {
+        image: config.image,
+        cmd: config.args,
+        labels,
+        host_config: CreateHostConfig {
+            port_bindings,
+            mounts,
+        },
+    }
+}
+pub(crate) fn start_time(raw: &str) -> Result<Option<String>, Fault> {
+    if raw.is_empty() || raw == "0001-01-01T00:00:00Z" {
+        return Ok(None);
+    }
+    DateTime::parse_from_rfc3339(raw)
+        .map(|time| Some(time.to_utc().to_rfc3339_opts(SecondsFormat::Nanos, true)))
+        .map_err(|_| Fault::unknown("Engine 返回无效的启动时间"))
+}
+fn timestamp(raw: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|t| t.timestamp_millis())
+        .filter(|n| *n > 0)
+}
+pub(crate) fn observe_run(
+    entry: &mut Entry,
+    current: Option<&ContainerInspect>,
+) -> Result<bool, Fault> {
+    let old = entry
+        .instance
+        .run
+        .as_ref()
+        .map(|r| (r.run_id, r.state, r.exit_code, r.error.clone()));
+    let old_state = entry.instance.state;
+    let next = match current {
+        Some(c) if c.state.dead || c.state.restarting => {
+            entry.instance.state = State::Unknown;
+            None
+        }
+        Some(c) => match start_time(&c.state.started_at)? {
+            Some(started_at) => {
+                let run_id = entry
+                    .instance
+                    .run
+                    .as_ref()
+                    .filter(|r| r.container_id == c.id && r.started_at == started_at)
+                    .map_or_else(Uuid::new_v4, |r| r.run_id);
+                let is_active = active(c);
+                Some(Run {
+                    run_id,
+                    mode: Mode::Docker,
+                    state: if is_active {
+                        State::Running
+                    } else {
+                        State::Exited
+                    },
+                    container_id: c.id.clone(),
+                    started_at,
+                    started_at_ms: timestamp(&c.state.started_at),
+                    exited_at_ms: if is_active {
+                        None
+                    } else {
+                        timestamp(&c.state.finished_at)
+                    },
+                    exit_code: if is_active {
+                        None
+                    } else {
+                        i32::try_from(c.state.exit_code).ok()
+                    },
+                    error: (!c.state.error.is_empty()).then(|| c.state.error.clone()),
+                })
+            }
+            None if active(c) => return Err(Fault::unknown("运行中容器没有可核验的启动身份")),
+            None => {
+                entry.instance.state = State::Stopped;
+                None
+            }
+        },
+        None => {
+            entry.instance.state = State::Stopped;
+            None
+        }
+    };
+    if let Some(run) = next {
+        if let Some(mut previous) = entry.instance.run.take() {
+            if previous.run_id != run.run_id {
+                if previous.state != State::Exited {
+                    previous.state = State::Exited;
+                    previous.error = Some("旧代次退出事实不可恢复".into());
+                }
+                entry.history.insert(previous.run_id, previous);
+            }
+        }
+        entry.instance.state = run.state;
+        entry.instance.run = Some(run);
+    } else if let Some(run) = entry.instance.run.as_mut() {
+        if entry.instance.state == State::Unknown && run.state != State::Exited {
+            run.state = State::Unknown;
+        }
+        if entry.instance.state == State::Stopped && run.state != State::Exited {
+            run.state = State::Exited;
+            run.error = Some("原容器已不存在或未运行，退出码不可核实".into());
+        }
+    }
+    Ok(old_state != entry.instance.state
+        || old
+            != entry
+                .instance
+                .run
+                .as_ref()
+                .map(|r| (r.run_id, r.state, r.exit_code, r.error.clone())))
+}
+
+#[cfg(test)]
+#[path = "tests_reconcile.rs"]
+mod tests;

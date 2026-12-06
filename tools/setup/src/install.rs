@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const DOCKER_PLUGIN: &str = "process.docker";
 const READY_TIMEOUT: Duration = Duration::from_secs(70);
 const IPC_MAJOR_V1: u32 = 1;
 const OWNED_STATE: &[&str] = &[
@@ -237,6 +238,12 @@ impl Installation {
         );
         let was_running = running(&status);
         let before = self.plugins(&record.agent)?;
+        for plugin in before
+            .values()
+            .filter(|plugin| plugin.enabled && !plugin.uninstall_pending)
+        {
+            self.service.prepare_plugin_owner(&plugin.plugin_id)?;
+        }
         let starting = if was_running {
             Ok(())
         } else {
@@ -294,6 +301,13 @@ impl Installation {
         let before = was_running
             .then(|| self.health(&record.agent))
             .transpose()?;
+        if enabled {
+            ensure!(
+                self.plugins(&record.agent)?.contains_key(id),
+                "未找到所选的插件"
+            );
+            self.service.prepare_plugin_owner(id)?;
+        }
         let action = if enabled { "enable" } else { "disable" };
         self.agent(&record.agent, ["plugin", action, "--id", id])?;
         let current = self
@@ -387,6 +401,7 @@ impl Installation {
                 selected.enabled && !selected.uninstall_pending,
                 "只可重载已启用且未待卸载的插件"
             );
+            self.service.prepare_plugin_owner(id)?;
         }
         self.agent(
             &record.agent,
@@ -403,6 +418,9 @@ impl Installation {
             check_reloaded(selected, found)?;
         } else {
             ensure!(!after.contains_key(id), "卸载后插件仍在安装表");
+            self.service
+                .remove_plugin_owner(id)
+                .context("插件已卸载，但独立 Runner 登记未清理；可从全部卸载流程收尾")?;
         }
         for (other, old) in before.iter().filter(|(other, _)| other.as_str() != id) {
             let found = after.get(other).context("无关插件已消失")?;
@@ -420,7 +438,94 @@ impl Installation {
         Ok(())
     }
 
-    pub fn apply(&self, package: &Package, ids: &BTreeSet<String>) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    pub fn runtime_plan(&self) -> Result<crate::platform::RuntimePlan> {
+        let record = self.need_record()?;
+        let plugins = self.plugins(&record.agent)?;
+        self.service.plan_runtime(docker_enabled(&plugins))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn update_runtime(&self, approved: crate::platform::RuntimePlan) -> Result<()> {
+        let _lock = self.lock()?;
+        self.no_pending()?;
+        let record = self.need_record()?;
+        let plan = self.runtime_plan()?;
+        ensure!(plan == approved, "运行环境计划已变化，请重新确认");
+        let previous = self.service.resync_runtime()?;
+        let status = self.service.status()?;
+        ensure!(
+            !matches!(status, Status::Starting | Status::Stopping),
+            "Agent 正在切换运行状态；稍后重试"
+        );
+        let grant = plan.grants_docker();
+        let was_running = running(&status);
+        let credentials_match = !was_running || self.service.check_runtime(plan, grant)?;
+        if previous == grant && credentials_match {
+            println!("运行环境无变化，未重启 Agent。");
+            return Ok(());
+        }
+        let health = was_running
+            .then(|| self.health(&record.agent))
+            .transpose()?;
+        if was_running {
+            self.stop_checked()?;
+        }
+        let outcome = (|| -> Result<()> {
+            self.service.configure_runtime(grant)?;
+            if let Some(old) = &health {
+                self.service.start()?;
+                let new = self.wait_ready(&record.agent)?;
+                ensure!(
+                    new.node_id == old.node_id && new.boot_id != old.boot_id,
+                    "环境更新后的节点身份或启动标识不正确"
+                );
+                ensure!(
+                    self.service.check_runtime(plan, grant)?,
+                    "新进程的 Docker 组权限与计划不符"
+                );
+            }
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            let rollback = (|| -> Result<()> {
+                self.service.resync_runtime()?;
+                self.stop_checked()?;
+                self.service.configure_runtime(previous)?;
+                if let Some(old) = &health {
+                    self.service.start()?;
+                    ensure!(
+                        self.wait_ready(&record.agent)?.node_id == old.node_id,
+                        "环境回退后的节点身份不正确"
+                    );
+                    ensure!(
+                        self.service.check_runtime(plan, previous)?,
+                        "回退后的 Docker 组权限不符"
+                    );
+                }
+                Ok(())
+            })();
+            return match rollback {
+                Ok(()) => Err(error).context("运行环境未更新，已恢复原服务配置和运行状态"),
+                Err(rollback) => {
+                    Err(error).context(format!("运行环境更新失败，恢复未完成：{rollback:#}"))
+                }
+            };
+        }
+        if was_running {
+            println!("已更新运行环境并验证 Agent 仍使用原节点身份；未重启 Docker Engine。");
+        } else {
+            println!("已更新运行环境；Agent 保持停止，下次启动时应用权限。");
+        }
+        Ok(())
+    }
+
+    pub fn apply(
+        &self,
+        package: &Package,
+        ids: &BTreeSet<String>,
+        enable_docker: bool,
+    ) -> Result<()> {
         let _lock = crate::platform::installation_lock()?;
         let registered = crate::platform::discover()?;
         if let Some(service) = &registered {
@@ -436,6 +541,13 @@ impl Installation {
         } else {
             None
         };
+        ensure!(
+            !enable_docker
+                || (cfg!(target_os = "linux")
+                    && before_record.is_none()
+                    && ids.contains(DOCKER_PLUGIN)),
+            "仅 Linux 首装可同时启用所选 Docker 插件"
+        );
         package.check_target(std::env::consts::OS, std::env::consts::ARCH)?;
         let mut chosen = select(package, ids)?;
         ensure!(!chosen.is_empty(), "没有选择组件");
@@ -511,9 +623,13 @@ impl Installation {
                 let manifest: Manifest =
                     state::read(&raw.path().join(&c.path).join("plugin.json"))?
                         .context("已核验的暂存包缺少插件清单")?;
-                let enabled = before
-                    .get(&c.id)
-                    .map_or(manifest.default_enabled.unwrap_or(true), |p| p.enabled);
+                let enabled = if before_record.is_none() && c.id == DOCKER_PLUGIN {
+                    enable_docker
+                } else {
+                    before
+                        .get(&c.id)
+                        .map_or(manifest.default_enabled.unwrap_or(true), |p| p.enabled)
+                };
                 manifests.insert(c.id.clone(), manifest);
                 Ok((c.id.clone(), (component_build(c)?, enabled)))
             })
@@ -625,15 +741,33 @@ impl Installation {
                 let staging = self.stage_plugins(raw.path(), &plugins)?;
                 let mut args = vec![OsString::from("plugin"), OsString::from("apply")];
                 for component in &plugins {
+                    self.service.prepare_plugin_owner(&component.id)?;
                     args.push(OsString::from("--package"));
                     args.push(staging.join(&component.path).into_os_string());
                 }
                 self.agent(&tx.next.agent, args)
                     .context("未能应用选定的插件")?;
+                if tx.old.is_none()
+                    && targets.get(DOCKER_PLUGIN).is_some_and(|(_, enabled)| {
+                        *enabled != manifests[DOCKER_PLUGIN].default_enabled.unwrap_or(true)
+                    })
+                {
+                    let action = if enable_docker { "enable" } else { "disable" };
+                    self.agent(&tx.next.agent, ["plugin", action, "--id", DOCKER_PLUGIN])?;
+                }
             }
             if matches!(self.service.status()?, Status::Missing) {
                 self.service.register().context("无法登记 Agent 后台托管")?;
             }
+            #[cfg(target_os = "linux")]
+            let first_runtime = if tx.old.is_none() && enable_docker {
+                let plan = self.service.plan_runtime(true)?;
+                println!("{}", plan.note);
+                self.service.configure_runtime(plan.grants_docker())?;
+                Some(plan)
+            } else {
+                None
+            };
             let should_run = tx.old.is_none() || tx.was_running;
             let restarting = tx.agent_change && tx.was_running;
             if tx.old.is_none() || restarting {
@@ -641,6 +775,13 @@ impl Installation {
             }
             if should_run {
                 let health = self.wait_ready(&tx.next.agent)?;
+                #[cfg(target_os = "linux")]
+                if let Some(plan) = first_runtime.filter(|p| p.grants_docker()) {
+                    ensure!(
+                        self.service.check_runtime(plan, true)?,
+                        "首装服务进程未取得计划中的 Docker 组权限"
+                    );
+                }
                 if let Some(before) = &before_health {
                     ensure!(health.node_id == before.node_id, "更新后节点身份改变");
                     ensure!(
@@ -1002,6 +1143,7 @@ impl Installation {
                 "候选 {id} 仍在活动表，拒绝清理可能在用的版本目录"
             );
             self.agent(build, ["plugin", "uninstall", "--id", id])?;
+            self.service.remove_plugin_owner(id)?;
         }
         Ok(())
     }
@@ -1021,6 +1163,7 @@ impl Installation {
                 .context("已装插件存在循环依赖，不能安全计算卸载顺序")?
                 .clone();
             self.agent(build, ["plugin", "uninstall", "--id", &id])?;
+            self.service.remove_plugin_owner(&id)?;
             remaining.remove(&id);
         }
         ensure!(self.plugins(build)?.is_empty(), "卸载后仍有活动插件");
@@ -1070,6 +1213,7 @@ impl Installation {
             }
             self.remove_binary(CLIENT, record.client.as_ref())?;
         }
+        self.service.remove_plugin_owner("process.native")?;
         if !matches!(self.service.status()?, Status::Missing) {
             self.service.unregister()?;
         }
@@ -1363,6 +1507,13 @@ fn check_plugins(
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn docker_enabled(plugins: &Plugins) -> bool {
+    plugins
+        .get(DOCKER_PLUGIN)
+        .is_some_and(|plugin| plugin.enabled && !plugin.uninstall_pending)
 }
 
 pub fn running(status: &Status) -> bool {

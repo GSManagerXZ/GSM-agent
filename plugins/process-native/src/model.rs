@@ -1,0 +1,204 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Native,
+    Pty,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    pub mode: Mode,
+    pub program: String,
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default = "record_default")]
+    pub record_logs: bool,
+    #[serde(
+        default,
+        deserialize_with = "dimension",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cols: Option<u16>,
+    #[serde(
+        default,
+        deserialize_with = "dimension",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rows: Option<u16>,
+}
+
+fn dimension<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<u16>, D::Error> {
+    let value = f64::deserialize(decoder)?;
+    if value.fract() == 0.0 && (1.0..=f64::from(u16::MAX)).contains(&value) {
+        Ok(Some(value as u16))
+    } else {
+        Err(serde::de::Error::custom("PTY 尺寸必须是正整数"))
+    }
+}
+
+impl Config {
+    pub fn validate_dimensions(&self) -> Result<(), &'static str> {
+        if self.mode == Mode::Native && (self.cols.is_some() || self.rows.is_some()) {
+            return Err("普通原生进程不能指定 PTY 尺寸");
+        }
+        if self
+            .cols
+            .is_some_and(|value| !(1..=gsm_pty_runtime::MAX_COLS).contains(&value))
+            || self
+                .rows
+                .is_some_and(|value| !(1..=gsm_pty_runtime::MAX_ROWS).contains(&value))
+        {
+            return Err("PTY 尺寸超出支持范围");
+        }
+        Ok(())
+    }
+}
+
+fn record_default() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    #[default]
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Exited,
+    Unknown,
+}
+
+impl State {
+    pub fn busy(self) -> bool {
+        matches!(
+            self,
+            Self::Starting | Self::Running | Self::Stopping | Self::Unknown
+        )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Run {
+    pub run_id: Uuid,
+    pub mode: Mode,
+    pub state: State,
+    pub record_logs: bool,
+    pub started_at_ms: Option<u64>,
+    pub exited_at_ms: Option<u64>,
+    pub exit_code: Option<i64>,
+    pub signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_name: Option<String>,
+    #[serde(default)]
+    pub terminal_capable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    pub pid: Option<u32>,
+    pub error: Option<String>,
+}
+
+impl Run {
+    pub fn starting(config: &Config) -> Self {
+        Self {
+            run_id: Uuid::new_v4(),
+            mode: config.mode,
+            state: State::Starting,
+            record_logs: config.mode == Mode::Native && config.record_logs,
+            started_at_ms: None,
+            exited_at_ms: None,
+            exit_code: None,
+            signal: None,
+            signal_name: None,
+            terminal_capable: false,
+            cols: None,
+            rows: None,
+            pid: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Instance {
+    pub instance_id: Uuid,
+    pub name: String,
+    pub config: Config,
+    pub revision: u64,
+    pub state: State,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<Run>,
+}
+
+impl Instance {
+    pub fn set_run(&mut self, run: Run) {
+        self.state = run.state;
+        self.run = Some(run);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Lifecycle {
+    Start,
+    Stop,
+    Restart,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LifecycleInput {
+    pub instance_id: Uuid,
+    pub run_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Save {
+    pub instance_id: Option<Uuid>,
+    pub name: String,
+    pub config: Config,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_pty_accepts_supported_integer_dimensions() {
+        let config = |mode, cols| {
+            serde_json::from_value::<Config>(
+                json!({"mode":mode,"program":"test","args":[],"cols":cols,"rows":27.0}),
+            )
+        };
+        let pty = config("pty", 86.0).unwrap();
+        assert_eq!((pty.cols, pty.rows), (Some(86), Some(27)));
+        assert!(pty.validate_dimensions().is_ok());
+        assert!(
+            config("native", 86.0)
+                .unwrap()
+                .validate_dimensions()
+                .is_err()
+        );
+        assert!(config("pty", 0.0).is_err());
+        assert!(config("pty", 86.5).is_err());
+        assert!(config("pty", 501.0).unwrap().validate_dimensions().is_err());
+    }
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as u64)
+}

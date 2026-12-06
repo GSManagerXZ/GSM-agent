@@ -1,0 +1,342 @@
+use gsm_plugin_sdk::{CallCode, CallError, StreamCode, StreamError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Settings {
+    pub socket_path: PathBuf,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            socket_path: "/var/run/docker.sock".into(),
+        }
+    }
+}
+impl Settings {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            clean_absolute(&self.socket_path) && self.socket_path.file_name().is_some(),
+            "Engine socketPath 必须是绝对 Unix 文件路径"
+        );
+        Ok(())
+    }
+}
+
+fn clean_absolute(path: &Path) -> bool {
+    path.is_absolute() && !path.as_os_str().as_encoded_bytes().contains(&0)
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Docker,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    pub mode: Mode,
+    pub image: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub ports: Vec<Port>,
+    #[serde(default)]
+    pub mounts: Vec<Mount>,
+}
+impl Config {
+    pub fn validate(&self) -> Result<(), Fault> {
+        if self.image.trim().is_empty()
+            || self.image.contains('\0')
+            || self.args.iter().any(|v| v.contains('\0'))
+        {
+            return Err(Fault::invalid("镜像不能为空，镜像和参数不能包含空字符"));
+        }
+        if self.ports.iter().any(|port| {
+            port.host_port == 0
+                || port.container_port == 0
+                || port
+                    .host_ip
+                    .as_ref()
+                    .is_some_and(|ip| ip.parse::<IpAddr>().is_err())
+        }) {
+            return Err(Fault::invalid(
+                "端口必须在 1 到 65535 之间，hostIp 必须是 IP 地址",
+            ));
+        }
+        if self.mounts.iter().any(|mount| {
+            !clean_absolute(Path::new(&mount.source)) || !clean_absolute(Path::new(&mount.target))
+        }) {
+            return Err(Fault::invalid(
+                "挂载源和目标须为绝对 Unix 路径，不能包含空字符",
+            ));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Port {
+    #[serde(deserialize_with = "deserialize_port")]
+    pub host_port: u16,
+    #[serde(deserialize_with = "deserialize_port")]
+    pub container_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_ip: Option<String>,
+}
+
+fn deserialize_port<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    struct PortVisitor;
+    impl serde::de::Visitor<'_> for PortVisitor {
+        type Value = u16;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("1 到 65535 之间的整数端口")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<u16, E> {
+            u16::try_from(value)
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Unsigned(value), &self))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<u16, E> {
+            u16::try_from(value)
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| E::invalid_value(serde::de::Unexpected::Signed(value), &self))
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<u16, E> {
+            if (1.0..=f64::from(u16::MAX)).contains(&value) && value.fract() == 0.0 {
+                Ok(value as u16)
+            } else {
+                Err(E::invalid_value(serde::de::Unexpected::Float(value), &self))
+            }
+        }
+    }
+    deserializer.deserialize_any(PortVisitor)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Mount {
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    #[default]
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Exited,
+    Unknown,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Run {
+    pub run_id: Uuid,
+    pub mode: Mode,
+    pub state: State,
+    pub container_id: String,
+    pub started_at: String,
+    pub started_at_ms: Option<i64>,
+    pub exited_at_ms: Option<i64>,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Instance {
+    pub instance_id: Uuid,
+    pub name: String,
+    pub revision: u64,
+    pub state: State,
+    pub config: Config,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<Run>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Binding {
+    pub nonce: Uuid,
+    pub digest: String,
+    pub container_id: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct EngineBinding {
+    pub socket_path: PathBuf,
+    pub id: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Entry {
+    pub instance: Instance,
+    pub binding: Option<Binding>,
+    pub history: BTreeMap<Uuid, Run>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Data {
+    pub version: u32,
+    pub engine: Option<EngineBinding>,
+    pub retiring: bool,
+    pub instances: BTreeMap<Uuid, Entry>,
+    pub operations: BTreeMap<String, Operation>,
+}
+impl Default for Data {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            engine: None,
+            retiring: false,
+            instances: BTreeMap::new(),
+            operations: BTreeMap::new(),
+        }
+    }
+}
+impl Data {
+    pub fn pending_for(&self, instance_id: Uuid) -> Option<&str> {
+        self.operations.iter().find_map(|(id, op)| {
+            (op.instance_id == instance_id && op.phase.is_some()).then_some(id.as_str())
+        })
+    }
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Operation {
+    pub instance_id: Uuid,
+    pub digest: String,
+    pub phase: Option<Phase>,
+    pub result: Option<Result<Value, Fault>>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub enum Phase {
+    Creating,
+    Starting {
+        before: Option<String>,
+    },
+    Stopping {
+        started_at: String,
+    },
+    Removing {
+        delete_instance: bool,
+        container_id: String,
+    },
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum Lifecycle {
+    Start,
+    Stop,
+    Restart,
+    Delete,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Target {
+    pub instance_id: Uuid,
+    pub run_id: Option<Uuid>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Save {
+    pub instance_id: Option<Uuid>,
+    pub name: String,
+    pub config: Config,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+enum FaultCode {
+    Invalid,
+    Missing,
+    Unavailable,
+    Unknown,
+    Internal,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Fault {
+    code: FaultCode,
+    pub message: String,
+}
+impl Fault {
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            code: FaultCode::Invalid,
+            message: message.into(),
+        }
+    }
+    pub fn missing(message: impl Into<String>) -> Self {
+        Self {
+            code: FaultCode::Missing,
+            message: message.into(),
+        }
+    }
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            code: FaultCode::Unavailable,
+            message: message.into(),
+        }
+    }
+    pub fn unknown(message: impl Into<String>) -> Self {
+        Self {
+            code: FaultCode::Unknown,
+            message: message.into(),
+        }
+    }
+    pub fn internal(error: impl std::fmt::Display) -> Self {
+        Self {
+            code: FaultCode::Internal,
+            message: error.to_string(),
+        }
+    }
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self.code, FaultCode::Unavailable)
+    }
+    pub fn into_stream(self) -> StreamError {
+        let code = match self.code {
+            FaultCode::Invalid => StreamCode::InvalidArgument,
+            FaultCode::Missing => StreamCode::NotFound,
+            FaultCode::Unavailable | FaultCode::Unknown => StreamCode::Unavailable,
+            FaultCode::Internal => StreamCode::Internal,
+        };
+        StreamError {
+            code,
+            message: self.message,
+        }
+    }
+}
+impl From<Fault> for CallError {
+    fn from(value: Fault) -> Self {
+        let code = match value.code {
+            FaultCode::Invalid => CallCode::InvalidArgument,
+            FaultCode::Missing => CallCode::NotFound,
+            FaultCode::Unavailable => CallCode::Unavailable,
+            FaultCode::Unknown => CallCode::OutcomeUnknown,
+            FaultCode::Internal => CallCode::Internal,
+        };
+        Self {
+            code,
+            message: value.message,
+        }
+    }
+}
+impl std::fmt::Display for Fault {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str(&self.message)
+    }
+}
+impl std::error::Error for Fault {}

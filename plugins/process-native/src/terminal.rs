@@ -1,0 +1,246 @@
+mod stream;
+
+use crate::{
+    PLUGIN_ID, model,
+    wire::{Answer, Fault},
+};
+use gsm_pty_runtime::{CreateSpec, ExitInfo, OutputChunk, RunRef, RunState, Session};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+use uuid::Uuid;
+
+pub(crate) use stream::serve;
+
+pub(crate) const DEFAULT_COLS: u16 = 80;
+pub(crate) const DEFAULT_ROWS: u16 = 24;
+const COMPLETED_TO_KEEP: usize = 16;
+const READ_LIMIT: usize = 32 * 1024;
+
+pub(crate) struct Terminals(Mutex<BTreeMap<Uuid, Arc<Session>>>);
+
+impl Default for Terminals {
+    fn default() -> Self {
+        Self(Mutex::new(BTreeMap::new()))
+    }
+}
+
+impl Terminals {
+    pub(crate) fn start(
+        &self,
+        instance: Uuid,
+        run: Uuid,
+        operation_key: Uuid,
+        config: &model::Config,
+        default_dir: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> anyhow::Result<Arc<Session>> {
+        let cwd = crate::platform::cwd(config, default_dir)?;
+        let cwd = cwd
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("PTY 工作目录不能表示为 UTF-8"))?;
+        let session = Session::spawn_bound(
+            &CreateSpec {
+                operation_key,
+                program: config.program.clone(),
+                args: config.args.clone(),
+                cwd: Some(cwd.to_string()),
+                cols,
+                rows,
+            },
+            reference(instance, run),
+        )?;
+        let mut entries = self.0.lock().unwrap();
+        entries.insert(run, session.clone());
+        let mut dead: Vec<_> = entries
+            .iter()
+            .filter_map(|(id, session)| {
+                (!session.is_live()).then(|| (session.info().started_at_unix_ms, *id))
+            })
+            .collect();
+        dead.sort();
+        let reclaim = dead.len().saturating_sub(COMPLETED_TO_KEEP);
+        for (_, id) in dead.into_iter().take(reclaim) {
+            entries.remove(&id);
+        }
+        Ok(session)
+    }
+
+    pub(crate) fn session(&self, target: &RunRef) -> Result<Arc<Session>, Fault> {
+        validate_reference(target)?;
+        self.0
+            .lock()
+            .unwrap()
+            .get(&target.run_id)
+            .filter(|value| value.info().run == *target)
+            .cloned()
+            .ok_or_else(|| Fault::missing("未找到该实例的精确 PTY 运行代次"))
+    }
+
+    pub(crate) fn dispatch(&self, operation: Operation) -> Answer {
+        let session = self.session(&operation.target)?;
+        let sub = operation.subscription_id;
+        if sub.is_nil() {
+            return Err(Fault::invalid("终端订阅 ID 不能为空"));
+        }
+        let reply = match operation.call {
+            Call::Subscribe { after_seq } => {
+                let (first, next, gap) = session
+                    .subscribe(sub, after_seq)
+                    .map_err(application_error)?;
+                Reply::Window { first, next, gap }
+            }
+            Call::Read { after_seq } => {
+                if !session.has_subscription(sub) {
+                    return Err(Fault::unavailable("终端订阅已过期"));
+                }
+                let (first, next, gap, chunks) = session.output_after(after_seq, READ_LIMIT);
+                let sent = chunks
+                    .last()
+                    .map_or(after_seq.max(first.saturating_sub(1)), |chunk| chunk.seq);
+                if session.output_drain_unavailable() && sent.saturating_add(1) >= next {
+                    return Err(Fault::unavailable("PTY 尾部输出无法确认完整"));
+                }
+                let info = session.info();
+                if !info.state.is_live()
+                    && sent.saturating_add(1) >= next
+                    && let Some(error) = session.wait_error()
+                {
+                    return Err(Fault::unknown(format!("无法确认 PTY 退出：{error}")));
+                }
+                let exited = (!info.state.is_live()
+                    && session.output_drained()
+                    && sent.saturating_add(1) >= next)
+                    .then_some(info.exit)
+                    .flatten();
+                Reply::Output {
+                    first,
+                    next,
+                    gap,
+                    chunks,
+                    exited,
+                }
+            }
+            Call::KeepAlive => {
+                session.keep_alive(sub).map_err(application_error)?;
+                Reply::Done
+            }
+            Call::Detach => {
+                session.detach(sub).map_err(application_error)?;
+                Reply::Done
+            }
+            Call::Input { input_id, bytes } => {
+                if input_id.is_nil() || !(1..=READ_LIMIT).contains(&bytes.len()) {
+                    return Err(Fault::invalid("终端输入标识或字节数无效"));
+                }
+                let count = session
+                    .write_input(sub, input_id, &bytes)
+                    .map_err(application_error)?;
+                Reply::Input { input_id, count }
+            }
+            Call::Resize { cols, rows } => {
+                let resize = if (1..=gsm_pty_runtime::MAX_COLS).contains(&cols)
+                    && (1..=gsm_pty_runtime::MAX_ROWS).contains(&rows)
+                {
+                    session.resize_for_subscription(sub, cols, rows)
+                } else {
+                    Err(anyhow::anyhow!("终端尺寸超出支持范围"))
+                };
+                let (applied, cols, rows, error) = match resize {
+                    Ok((cols, rows)) => (true, cols, rows, None),
+                    Err(error) => {
+                        let info = session.info();
+                        (false, info.cols, info.rows, Some(error.to_string()))
+                    }
+                };
+                Reply::Size {
+                    applied,
+                    cols,
+                    rows,
+                    error,
+                }
+            }
+        };
+        serde_json::to_value(reply).map_err(Fault::internal)
+    }
+}
+
+pub(crate) fn reference(instance: Uuid, run: Uuid) -> RunRef {
+    RunRef {
+        instance_id: format!("{PLUGIN_ID}:{instance}"),
+        run_id: run,
+    }
+}
+
+fn validate_reference(target: &RunRef) -> Result<(), Fault> {
+    let Some((provider, instance)) = target.instance_id.split_once(':') else {
+        return Err(Fault::invalid("终端运行标识缺少提供方"));
+    };
+    if provider != PLUGIN_ID || target.run_id.is_nil() || Uuid::parse_str(instance).is_err() {
+        return Err(Fault::invalid("终端运行标识不是本插件的实例/代次"));
+    }
+    Ok(())
+}
+
+fn application_error(error: anyhow::Error) -> Fault {
+    Fault::unavailable(format!("终端操作未完成：{error:#}"))
+}
+
+pub(crate) fn state(state: RunState) -> model::State {
+    match state {
+        RunState::Running => model::State::Running,
+        RunState::Stopping => model::State::Stopping,
+        RunState::Exited => model::State::Exited,
+        RunState::Stopped => model::State::Stopped,
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Operation {
+    pub target: RunRef,
+    pub subscription_id: Uuid,
+    pub call: Call,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Call {
+    Subscribe { after_seq: u64 },
+    Read { after_seq: u64 },
+    KeepAlive,
+    Detach,
+    Input { input_id: Uuid, bytes: Vec<u8> },
+    Resize { cols: u16, rows: u16 },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Reply {
+    Window {
+        first: u64,
+        next: u64,
+        gap: bool,
+    },
+    Output {
+        first: u64,
+        next: u64,
+        gap: bool,
+        chunks: Vec<OutputChunk>,
+        exited: Option<ExitInfo>,
+    },
+    Done,
+    Input {
+        input_id: Uuid,
+        count: usize,
+    },
+    Size {
+        applied: bool,
+        cols: u16,
+        rows: u16,
+        error: Option<String>,
+    },
+}

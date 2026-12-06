@@ -364,7 +364,7 @@ impl Workspace {
                 let path = snapshot.path().join("plugins.json");
                 self.snapshot(agent, &path)?;
                 let before = self.plugins(agent)?;
-                let plan = select_plugins(&selection, &release, &before, false, true);
+                let plan = select_plugins(&selection, &release, &before, false, true, false);
                 self.package_command(agent, "preflight", &release, plan.targets.keys().copied())?;
                 let result = self
                     .apply_packages(agent, &release, plan.targets.keys().copied())
@@ -519,6 +519,57 @@ impl Workspace {
         Ok(())
     }
 
+    pub fn enable_plugin(&self, choose: impl FnOnce() -> Result<Option<String>>) -> Result<()> {
+        let _lock = self.lock()?;
+        let config = self.config()?;
+        let agent = config.agent.as_ref().context("请先安装开发 Agent")?;
+        let before = self.plugins(agent)?;
+        if before.is_empty() {
+            println!("没有已安装的插件；请在编译打包菜单选择指定插件并确认补装。");
+            return Ok(());
+        }
+        for plugin in before.values() {
+            println!(
+                "  {} {}，{}",
+                plugin.plugin_id,
+                plugin.plugin_version,
+                plugin.status_label()
+            );
+        }
+        let Some(id) = choose()? else { return Ok(()) };
+        ensure!(before.contains_key(&id), "插件 {id} 未安装；请先明确补装");
+        let running = self.running(&config)?;
+        let selection = Selection::all(release::available(&self.root)?);
+        self.local(agent, ["plugin", "enable", "--id", &id])?;
+        let after = self.plugins(agent)?;
+        let current = after.get(&id).context("启用后找不到插件记录")?;
+        ensure!(
+            current.enabled && current.digest == before[&id].digest,
+            "插件启用状态或载荷不符"
+        );
+        if let Some((owner, health)) = running {
+            let actual = self.checked_health(agent, owner.pid)?;
+            ensure!(
+                actual.boot_id == health.boot_id && actual.node_id == health.node_id,
+                "启用期间节点发生切换，请刷新实际状态"
+            );
+            ensure!(
+                current.ready && current.generation.is_some(),
+                "已启用，但插件未就绪：{}",
+                current.problem.as_deref().unwrap_or("未返回原因")
+            );
+            self.probes(agent, &selection, [id.as_str()])
+                .context("启用已记录，但真实调用尚未通过")?;
+            println!(
+                "{id} 已就绪，代次 {}。请刷新调试客户端的节点能力。",
+                current.generation.unwrap()
+            );
+        } else {
+            println!("{id} 启用已记录，将在下次启动时生效；未启动 Agent。");
+        }
+        Ok(())
+    }
+
     fn snapshot(&self, agent: &Binary, snapshot: &Path) -> Result<()> {
         self.local(
             agent,
@@ -589,6 +640,7 @@ impl Workspace {
         &self,
         selection: &Selection,
         release: &Release,
+        explicit_plugins: bool,
         confirm: impl FnOnce() -> Result<bool>,
     ) -> Result<()> {
         let _lock = self.lock()?;
@@ -630,6 +682,7 @@ impl Workspace {
             &before,
             running.is_some(),
             old.agent.is_none(),
+            explicit_plugins,
         );
         println!("\n开发更新摘要：");
         println!(
@@ -933,6 +986,7 @@ fn select_plugins<'a>(
     before: &Plugins,
     running: bool,
     first: bool,
+    explicit_plugins: bool,
 ) -> Plan<'a> {
     let mut plan = Plan {
         targets: BTreeMap::new(),
@@ -963,7 +1017,14 @@ fn select_plugins<'a>(
                         "初次配置，安装但保持禁用"
                     }
                 }
-                None => "当前未安装，只保留离线包",
+                None if explicit_plugins && !default_enabled(c) => {
+                    plan.targets.insert(id, c);
+                    "补装但保持禁用；请从高级设置单独启用"
+                }
+                None if explicit_plugins => {
+                    "当前未安装，载荷默认启用；为保留启用选择，只保留离线包"
+                }
+                None => "当前未安装，只保留离线包；可从指定插件明确补装",
             };
             plan.summary.push((id, label));
         }
@@ -1095,7 +1156,7 @@ mod tests {
             client: false,
             plugins,
         };
-        let release = Release {
+        let mut release = Release {
             setup_entry: PathBuf::new(),
             archive: PathBuf::new(),
             stage: PathBuf::new(),
@@ -1134,7 +1195,7 @@ mod tests {
             plugin("inactive", false),
             plugin("other", true),
         ]);
-        let plan = select_plugins(&selection, &release, &before, true, false);
+        let plan = select_plugins(&selection, &release, &before, true, false, false);
         assert_eq!(
             plan.targets.keys().copied().collect::<Vec<_>>(),
             ["changed", "inactive"]
@@ -1148,6 +1209,30 @@ mod tests {
         assert!(verify_restored(&before, &after, &plan.targets, true, false).is_err());
         after.get_mut("other").unwrap().generation = Some(3);
         assert!(verify_plugins(&before, &after, &plan.targets, true, false).is_err());
+
+        release
+            .components
+            .iter_mut()
+            .find(|c| c.id == "absent")
+            .unwrap()
+            .plugin_manifest = Some(gsm_plugin_manifest::Manifest {
+            default_enabled: Some(false),
+            ..Default::default()
+        });
+        let broad = select_plugins(&selection, &release, &before, true, false, false);
+        assert!(!broad.targets.contains_key("absent"));
+        let explicit = select_plugins(&selection, &release, &before, true, false, true);
+        let new = explicit.targets["absent"];
+        assert!(!default_enabled(new));
+        after.get_mut("other").unwrap().generation = Some(1);
+        let (id, mut inactive) = plugin("absent", false);
+        inactive.digest = "new".into();
+        after.insert(id, inactive);
+        assert!(verify_plugins(&before, &after, &explicit.targets, true, false).is_ok());
+        after.get_mut("absent").unwrap().enabled = true;
+        assert!(verify_plugins(&before, &after, &explicit.targets, true, false).is_err());
+        let fresh = select_plugins(&selection, &release, &Plugins::new(), false, true, false);
+        assert!(fresh.targets.contains_key("absent"));
         Ok(())
     }
 

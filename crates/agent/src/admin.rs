@@ -42,13 +42,31 @@ enum Reply {
 }
 
 pub enum Owner {
-    Offline { _lease: File },
+    Offline(OfflineLease),
     Online(Active),
 }
 
+pub struct OfflineLease {
+    state: PathBuf,
+    _lease: File,
+}
+
+impl OfflineLease {
+    pub fn acquire(state: &Path) -> Result<Option<Self>> {
+        Ok(take_lease(state)?.map(|lease| Self {
+            state: state.to_owned(),
+            _lease: lease,
+        }))
+    }
+
+    pub fn state_directory(&self) -> &Path {
+        &self.state
+    }
+}
+
 pub fn node_busy(state: &Path) -> Result<Owner> {
-    match take_lease(state)? {
-        Some(lease) => Ok(Owner::Offline { _lease: lease }),
+    match OfflineLease::acquire(state)? {
+        Some(lease) => Ok(Owner::Offline(lease)),
         None => Ok(Owner::Online(read_active(state)?)),
     }
 }

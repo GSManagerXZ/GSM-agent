@@ -15,6 +15,20 @@ mod os;
 #[path = "platform/windows.rs"]
 mod os;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(target_os = "linux")]
+pub struct RuntimePlan {
+    docker_gid: Option<u32>,
+    pub note: &'static str,
+}
+
+#[cfg(target_os = "linux")]
+impl RuntimePlan {
+    pub fn grants_docker(self) -> bool {
+        self.docker_gid.is_some()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     Missing,
@@ -138,6 +152,44 @@ impl Service {
     }
     pub fn register(&self) -> Result<()> {
         os::register(self)
+    }
+    pub fn prepare_plugin_owner(&self, id: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        return os::prepare_plugin_owner(self, id);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = id;
+            Ok(())
+        }
+    }
+    pub fn remove_plugin_owner(&self, id: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        return os::remove_plugin_owner(self, id);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = id;
+            Ok(())
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub fn plan_runtime(&self, docker_enabled: bool) -> Result<RuntimePlan> {
+        os::runtime::plan(docker_enabled)
+    }
+    #[cfg(target_os = "linux")]
+    pub fn resync_runtime(&self) -> Result<bool> {
+        os::runtime::resync(self)
+    }
+    #[cfg(target_os = "linux")]
+    pub fn configure_runtime(&self, grant: bool) -> Result<()> {
+        os::runtime::configure(self, grant)
+    }
+    #[cfg(target_os = "linux")]
+    pub fn check_runtime(&self, plan: RuntimePlan, grant: bool) -> Result<bool> {
+        if let Status::Running { pid } = self.status()? {
+            os::runtime::effective(pid, grant, plan)
+        } else {
+            Ok(true)
+        }
     }
     pub fn status(&self) -> Result<Status> {
         os::status(self)

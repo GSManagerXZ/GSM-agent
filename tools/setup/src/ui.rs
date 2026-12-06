@@ -16,6 +16,9 @@ use std::{
 };
 
 const DEFAULT_PORT: u16 = 4941;
+#[cfg(target_os = "linux")]
+const DOCKER_ACCESS_WARNING: &str =
+    "访问 rootful Docker Engine 通常等同于宿主管理权限；仅在信任此节点所有管理客户端时授权。";
 const PLAINTEXT_WARNING: &str = "明文不加密节点令牌、请求或响应，也无法验证节点身份。仅建议在可信内网或加密隧道内使用；不建议用于公网或不可信网络。";
 
 struct Menu {
@@ -87,7 +90,7 @@ impl Menu {
                 }
             } else {
                 println!(
-                    "1. 查看状态与版本        2. 启动 / 停止 / 重启\n3. 重载插件            4. 从离线包安装 / 更新\n5. 管理插件              6. 卸载组件 / 全部卸载\n7. 高级设置              0. 退出"
+                    "1. 查看状态与版本        2. 启动 / 停止 / 重启\n3. 重载插件            4. 从离线包安装 / 更新\n5. 管理插件              6. 卸载组件 / 全部卸载\n7. 高级设置              9. 更新运行环境\n0. 退出"
                 );
             }
             println!("Panel：未提供");
@@ -117,6 +120,7 @@ impl Menu {
                 "5" if !first => self.plugin_menu(),
                 "6" if self.discovered => self.remove(first),
                 "7" => self.advanced(first),
+                "9" if !first => self.update_runtime(),
                 _ => {
                     println!("无效选择。");
                     continue;
@@ -371,12 +375,21 @@ impl Menu {
                 "仅应用所选变化；运行中的插件单独热换，框架变化才重启一次，原来停止则保持停止。关闭正在使用待更新程序的调试客户端。"
             );
         }
+        #[cfg(target_os = "linux")]
+        let enable_docker = if first && ids.contains(install::DOCKER_PLUGIN) {
+            println!("{DOCKER_ACCESS_WARNING}");
+            confirmed("启用 Docker 插件并自动配置默认 Engine 权限？[y/N]：")?
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let enable_docker = false;
         println!("只确认你信任来源的离线包；摘要不是发行方签名。");
         if !confirmed("确认应用？[y/N]：")? {
             println!("已取消，未修改安装。");
             return Ok(());
         }
-        self.installation.apply(&package, &ids)?;
+        self.installation.apply(&package, &ids, enable_docker)?;
         if first {
             println!("接入信息含节点令牌，请勿公开分享。也可在高级设置 3 重新查看。");
             if self.terminal {
@@ -385,6 +398,28 @@ impl Menu {
             self.client_hint();
         }
         Ok(())
+    }
+
+    fn update_runtime(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let plan = self.installation.runtime_plan()?;
+            println!("{}", plan.note);
+            if plan.grants_docker() {
+                println!("{DOCKER_ACCESS_WARNING}");
+            }
+            println!("仅在服务权限需要变化时短暂重启运行中的 Agent；不会重启 Docker 或停止容器。");
+            if !confirmed("更新本节点的运行环境？[y/N]：")? {
+                println!("已取消，未修改运行环境。");
+                return Ok(());
+            }
+            self.installation.update_runtime(plan)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            println!("当前平台没有需要更新的宿主运行环境项目。");
+            Ok(())
+        }
     }
 
     fn status(&self) -> Result<()> {

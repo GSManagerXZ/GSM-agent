@@ -329,9 +329,10 @@ pub(super) fn spawn(spec: &CreateSpec) -> Result<PlatformSession> {
         .spawn_command(command)
         .with_context(|| format!("failed to start PTY program {:?}", spec.program))?;
     drop(pair.slave);
-    let session_id = child
+    let pid = child
         .process_id()
-        .context("PTY child has no process identity")? as libc::pid_t;
+        .context("PTY child has no process identity")?;
+    let session_id = pid as libc::pid_t;
     // portable-pty 在 exec 前建立新会话；不能用可变化的前台进程组作身份锚点。
     if unsafe { libc::getsid(session_id) } != session_id {
         let _ = child.kill();
@@ -377,6 +378,7 @@ pub(super) fn spawn(spec: &CreateSpec) -> Result<PlatformSession> {
         }
     });
     Ok(PlatformSession {
+        pid,
         reader,
         writer,
         control,
@@ -387,20 +389,23 @@ pub(super) fn spawn(spec: &CreateSpec) -> Result<PlatformSession> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::{model::RunState, pty::Session};
+    use crate::{RunRef, RunState, Session};
     use std::process::{Command, Stdio};
     use uuid::Uuid;
 
     fn shell(script: &str, cwd: &Path) -> Arc<Session> {
-        Session::spawn(&CreateSpec {
+        Session::spawn(&shell_spec(script, cwd)).expect("spawn Bash in a real PTY session")
+    }
+
+    fn shell_spec(script: &str, cwd: &Path) -> CreateSpec {
+        CreateSpec {
             operation_key: Uuid::new_v4(),
             program: "bash".into(),
             args: vec!["-c".into(), script.into()],
             cwd: Some(cwd.to_string_lossy().into_owned()),
             cols: 80,
             rows: 24,
-        })
-        .expect("spawn Bash in a real PTY session")
+        }
     }
 
     fn wait_for_output(session: &Session, needle: &str) -> String {
@@ -486,6 +491,7 @@ mod tests {
         };
         let background_pgid = value("PG:");
         let session_id = value("SID:");
+        assert_eq!(session.pid(), Some(session_id as u32));
         assert_eq!(unsafe { libc::getsid(background_pid) }, session_id);
         assert_ne!(
             background_pgid, session_id,
@@ -542,10 +548,16 @@ mod tests {
     #[test]
     fn session_cleanup_uses_the_controlling_tty_session_identity() {
         let cwd = tempfile::tempdir().unwrap();
-        let session = shell(
+        let run = RunRef {
+            instance_id: "process.native:test-instance".into(),
+            run_id: Uuid::new_v4(),
+        };
+        let spec = shell_spec(
             "printf 'SID:%s PGID:%s TTY:%s\\n' \"$(ps -o sid= -p $$ | tr -d ' ')\" \"$(ps -o pgid= -p $$ | tr -d ' ')\" \"$(tty)\"; sleep 60",
             cwd.path(),
         );
+        let session = Session::spawn_bound(&spec, run.clone()).unwrap();
+        assert_eq!(session.info().run, run);
         let output = wait_for_output(&session, "SID:");
         assert!(
             output.contains("/dev/pts/"),

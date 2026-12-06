@@ -183,7 +183,7 @@ impl Runtime {
         let launch = Arc::new(StdMutex::new(None));
         let view = self.root.plugin(WorkerAdapter {
             binary,
-            manifest: package.manifest.clone(),
+            package: package.clone(),
             number,
             launch: launch.clone(),
             log: self.log.clone(),
@@ -816,7 +816,7 @@ fn ready_ids<'a>(
 
 struct WorkerAdapter {
     binary: PathBuf,
-    manifest: Manifest,
+    package: Package,
     number: u64,
     launch: Arc<StdMutex<Option<std::result::Result<Worker, String>>>>,
     log: Log,
@@ -828,13 +828,13 @@ impl rutis::Plugin for WorkerAdapter {
     type Deps = ();
 
     fn name(&self) -> &str {
-        &self.manifest.plugin_id
+        &self.package.manifest.plugin_id
     }
 
     async fn apply(&self, ctx: &rutis::Ctx, (): ()) -> rutis::Result {
         let worker = match Worker::launch(
             &self.binary,
-            &self.manifest,
+            &self.package,
             self.number,
             self.log.clone(),
             &self.store,
@@ -853,7 +853,7 @@ impl rutis::Plugin for WorkerAdapter {
         let log = self.log.clone();
         let source = format!(
             "plugin={} generation={}",
-            self.manifest.plugin_id, self.number
+            self.package.manifest.plugin_id, self.number
         );
         ctx.effect(move || async move {
             match cleanup.drain().await {
@@ -915,15 +915,16 @@ pub async fn removal_preflight(store: &Store) -> Result<()> {
     owners::check(store, &store.load()?).await
 }
 
-pub async fn offline_change(store: &Store, change: Change) -> Result<Status> {
+pub async fn offline_change(lease: &crate::admin::OfflineLease, change: Change) -> Result<Status> {
+    let store = Store::new(lease.state_directory());
     if matches!(change, Change::Reload { .. }) {
         bail!("cannot reload while Agent is stopped");
     }
     let old = store.load()?;
     let removed = uninstall_target(&change);
-    let plan = plan::plan(store, &old, change)?;
+    let plan = plan::plan(&store, &old, change)?;
     let mut next = plan.next;
-    prepare_owner_removal(store, &old, &next, removed.as_deref()).await?;
+    prepare_owner_removal(&store, &old, &next, removed.as_deref()).await?;
     if old != next {
         store.save(&next)?;
     }
@@ -932,7 +933,11 @@ pub async fn offline_change(store: &Store, change: Change) -> Result<Status> {
         if let Some(entry) = old.plugins.get(&id).filter(|entry| entry.uninstall_pending) {
             store.confirm_legacy_worker_exits(&id, entry)?;
         }
-        plan::complete_uninstall(store, &mut next, &id)?;
+        #[cfg(target_os = "linux")]
+        store.confirm_worker_exits(&id).with_context(|| {
+            format!("plugin {id} is disabled, but its uninstall remains pending")
+        })?;
+        plan::complete_uninstall(&store, &mut next, &id)?;
     }
     Ok(offline_status(&next))
 }

@@ -72,7 +72,7 @@ fn confirm(prompt: &str) -> Result<bool> {
 
 fn advanced(workspace: &session::Workspace) -> Result<()> {
     println!(
-        "\n开发会话\n1. 查看实际状态、构建和插件代次\n2. 仅附着实时日志\n3. 停止本工作区开发会话\n0. 返回"
+        "\n开发会话\n1. 查看实际状态、构建和插件代次\n2. 仅附着实时日志\n3. 停止本工作区开发会话\n4. 启用已安装的插件\n0. 返回"
     );
     match read("选择：")?.as_deref() {
         Some("1") => workspace.status(),
@@ -80,6 +80,15 @@ fn advanced(workspace: &session::Workspace) -> Result<()> {
         Some("3") if confirm("停止本开发会话（不影响其他节点）？[y/N] ")? => {
             workspace.stop()
         }
+        Some("4") => workspace.enable_plugin(|| {
+            let Some(id) = read("输入要启用的插件 ID（回车返回）：")? else {
+                return Ok(None);
+            };
+            if id.is_empty() || !confirm("确认启用所选插件？[y/N] ")? {
+                return Ok(None);
+            }
+            Ok(Some(id))
+        }),
         Some("3" | "0" | "") | None => Ok(()),
         _ => bail!("请输入菜单中的编号"),
     }
@@ -89,7 +98,9 @@ fn build_menu(workspace: &session::Workspace) -> Result<()> {
     println!(
         "\n构建范围\n1. 全部（框架、调试客户端和全部插件）\n2. 指定插件（可多选）\n3. 仅框架\n0. 返回"
     );
-    let selection = match read("选择：")?.as_deref() {
+    let scope = read("选择：")?;
+    let explicit_plugins = scope.as_deref() == Some("2");
+    let selection = match scope.as_deref() {
         Some("1") => Selection::all(release::available(&workspace.root)?),
         Some("2") => {
             let plugins = release::available(&workspace.root)?;
@@ -135,7 +146,7 @@ fn build_menu(workspace: &session::Workspace) -> Result<()> {
             .unwrap_or("-");
         println!("  {} {}  构建摘要 {}", c.id, c.version, id);
     }
-    workspace.update(&selection, &release, || {
+    workspace.update(&selection, &release, explicit_plugins, || {
         confirm("是否应用到当前开发环境？[y/N] ")
     })
 }

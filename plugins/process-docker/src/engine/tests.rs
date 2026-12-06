@@ -1,0 +1,546 @@
+use super::*;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+
+const ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const ALT_ID: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+fn socket() -> (tempfile::TempDir, Engine, UnixListener) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("engine.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    (dir, Engine::new(path).unwrap(), listener)
+}
+
+fn pin(engine: &Engine) {
+    engine
+        .identity
+        .set((ApiVersion(1, 44), "local-engine".into()))
+        .unwrap();
+}
+
+async fn accept(listener: &UnixListener, expected: &str) -> (UnixStream, String, Vec<u8>) {
+    let (mut socket, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (headers, body) = timeout(Duration::from_secs(2), async {
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line, format!("{expected} HTTP/1.1\r\n"));
+        let mut headers = String::new();
+        let mut length = 0;
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            if let Some(value) = lower.strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+            headers.push_str(&lower);
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).await.unwrap();
+        (headers, body)
+    })
+    .await
+    .unwrap();
+    assert!(headers.contains("host: localhost\r\n"));
+    (socket, headers, body)
+}
+
+async fn response(mut socket: UnixStream, status: &str, headers: &str, body: &str) {
+    socket.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}", body.len()).as_bytes()).await.unwrap();
+}
+
+async fn ping_and_version(listener: &UnixListener, ping_api: &str, min: &str, max: &str) {
+    let (socket, _, _) = accept(listener, "GET /_ping").await;
+    response(
+        socket,
+        "200 OK",
+        &format!("API-Version: {ping_api}\r\n"),
+        "OK",
+    )
+    .await;
+    let (socket, _, _) = accept(listener, "GET /version").await;
+    response(
+        socket,
+        "200 OK",
+        "",
+        &json!({"Version":"29.0.0","ApiVersion":max,"MinAPIVersion":min,"Os":"linux"}).to_string(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn probes_supported_range_and_checks_engine_identity() {
+    for (min, max, selected) in [("1.44", "1.52", "1.44"), ("1.24", "1.43", "1.43")] {
+        let (_dir, engine, listener) = socket();
+        let server = async {
+            for id in ["engine-id", "other-engine"] {
+                ping_and_version(&listener, max, min, max).await;
+                let (socket, _, _) = accept(&listener, &format!("GET /v{selected}/info")).await;
+                response(
+                    socket,
+                    "200 OK",
+                    "",
+                    &json!({"ID":id,"OSType":"linux","ServerVersion":"29.0.0"}).to_string(),
+                )
+                .await;
+            }
+        };
+        let client = async {
+            let info = engine.probe().await.unwrap();
+            assert_eq!(
+                info,
+                EngineInfo {
+                    id: "engine-id".into(),
+                    api_version: selected.into(),
+                    version: "29.0.0".into()
+                }
+            );
+            assert!(matches!(
+                engine.clone().probe().await,
+                Err(EngineError::Protocol(_))
+            ));
+        };
+        tokio::join!(server, client);
+    }
+}
+
+#[tokio::test]
+async fn rejects_incompatible_versions_bad_ping_and_missing_id() {
+    for (ping, min, max) in [("1.52", "1.45", "1.52"), ("1.51", "1.44", "1.52")] {
+        let (_dir, engine, listener) = socket();
+        let ((), probe) = tokio::join!(ping_and_version(&listener, ping, min, max), engine.probe());
+        assert!(matches!(probe, Err(EngineError::Protocol(_))));
+    }
+    let (_dir, engine, listener) = socket();
+    let serve = async {
+        ping_and_version(&listener, "1.52", "1.44", "1.52").await;
+        let (socket, _, _) = accept(&listener, "GET /v1.44/info").await;
+        response(
+            socket,
+            "200 OK",
+            "",
+            r#"{"ID":"","OSType":"linux","ServerVersion":"29.0.0"}"#,
+        )
+        .await;
+    };
+    let ((), probe) = tokio::join!(serve, engine.probe());
+    assert!(matches!(probe, Err(EngineError::Protocol(_))));
+    assert!(matches!(
+        engine.images().await,
+        Err(EngineError::Connect(_))
+    ));
+}
+
+#[tokio::test]
+async fn lists_images_and_reads_necessary_container_metadata() {
+    let (_dir, engine, listener) = socket();
+    pin(&engine);
+    let server = async {
+        let (socket, _, _) = accept(&listener, "GET /v1.44/images/json").await;
+        response(
+            socket,
+            "200 OK",
+            "",
+            &json!([
+                {"Id":format!("sha256:{ID}"),"RepoTags":["busybox:latest"]},
+                {"Id":format!("sha256:{ALT_ID}"),"RepoTags":null}
+            ])
+            .to_string(),
+        )
+        .await;
+        let mut reply = json!({
+            "Id":ID,"Image":format!("sha256:{ID}"),
+            "State":{"Status":"exited","Running":false,"Paused":false,"Restarting":false,"OOMKilled":true,"Dead":false,
+                "ExitCode":137,"Error":"", "StartedAt":"2026-12-06T01:02:03.123456789Z", "FinishedAt":"2026-12-06T01:02:04.123456789Z"},
+            "Config":{"Labels":{"gsm.instance":"my-instance"},"Tty":true,"OpenStdin":true,"StdinOnce":false},
+            "HostConfig":{"AutoRemove":false}
+        });
+        let (socket, _, _) = accept(&listener, &format!("GET /v1.44/containers/{ID}/json")).await;
+        response(socket, "200 OK", "", &reply.to_string()).await;
+        reply["Id"] = json!(ALT_ID);
+        let (socket, _, _) = accept(&listener, &format!("GET /v1.44/containers/{ID}/json")).await;
+        response(socket, "200 OK", "", &reply.to_string()).await;
+    };
+    let client = async {
+        let images = engine.images().await.unwrap();
+        assert_eq!(images[0].id, format!("sha256:{ID}"));
+        assert_eq!(images[0].repo_tags, ["busybox:latest"]);
+        assert!(images[1].repo_tags.is_empty());
+        let inspect = engine.inspect(ID).await.unwrap();
+        assert_eq!(inspect.id, ID);
+        assert_eq!(inspect.labels["gsm.instance"], "my-instance");
+        assert_eq!(inspect.image, format!("sha256:{ID}"));
+        assert!(inspect.tty && inspect.open_stdin && !inspect.stdin_once && !inspect.auto_remove);
+        assert!(
+            !inspect.state.running
+                && !inspect.state.restarting
+                && !inspect.state.paused
+                && !inspect.state.dead
+        );
+        assert_eq!(inspect.state.status, "exited");
+        assert!(inspect.state.oom_killed && inspect.state.error.is_empty());
+        assert_eq!(inspect.state.exit_code, 137);
+        assert_eq!(inspect.state.started_at, "2026-12-06T01:02:03.123456789Z");
+        assert_eq!(inspect.state.finished_at, "2026-12-06T01:02:04.123456789Z");
+        assert!(matches!(
+            engine.inspect(ID).await,
+            Err(EngineError::Protocol(_))
+        ));
+    };
+    tokio::join!(server, client);
+}
+
+#[tokio::test]
+async fn full_ids_only_and_typed_requests_keep_parameters_literal() {
+    let (_dir, engine, listener) = socket();
+    pin(&engine);
+    let server = async {
+        let filter = "GET /v1.44/containers/json?all=true&filters=%7B%22label%22%3A%5B%22gsm.instance%3Da%26b%3D%2B%2F%25%22%5D%7D";
+        let (socket, _, _) = accept(&listener, filter).await;
+        response(
+            socket,
+            "200 OK",
+            "",
+            &json!([{"Id":ID,"Labels":{"gsm.instance":"a&b=+/%"}}]).to_string(),
+        )
+        .await;
+        let (socket, _, _) = accept(&listener, filter).await;
+        response(
+            socket,
+            "200 OK",
+            "",
+            &json!([{"Id":ID,"Labels":{"gsm.instance":"another"}}]).to_string(),
+        )
+        .await;
+        let (socket, headers, body) = accept(
+            &listener,
+            "POST /v1.44/containers/create?name=game%26force%3Dtrue%20%25",
+        )
+        .await;
+        assert!(headers.contains("content-type: application/json\r\n"));
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "Image":"image:local","Cmd":["hello world", "\"quoted\"", "a&b"],
+                "Tty":true,"OpenStdin":true,"StdinOnce":false,"Labels":{"gsm.instance":"mine"},
+                "ExposedPorts":{"3010/udp":{}},"HostConfig":{"AutoRemove":false,
+                    "PortBindings":{"3010/udp":[{"HostIp":"::1","HostPort":"3000"}]},
+                    "Mounts":[{"Type":"bind","Source":"/opt/game files:/data","Target":"/app/game files","ReadOnly":true}]}
+            })
+        );
+        response(
+            socket,
+            "201 Created",
+            "",
+            &json!({"Id":ID, "Warnings":[]}).to_string(),
+        )
+        .await;
+        for (method, suffix, status) in [
+            ("POST", "/start", "204 No Content"),
+            ("POST", "/stop?t=19", "204 No Content"),
+            ("DELETE", "?force=false&v=false", "204 No Content"),
+            ("POST", "/resize?h=31&w=92", "200 OK"),
+        ] {
+            let (socket, _, body) = accept(
+                &listener,
+                &format!("{method} /v1.44/containers/{ID}{suffix}"),
+            )
+            .await;
+            assert!(body.is_empty());
+            response(socket, status, "", "").await;
+        }
+    };
+    let client = async {
+        for bogus in [
+            "abcdef",
+            "named-container",
+            "../../other",
+            "foo%2Fstop",
+            "game\r\nOther: header",
+            &ID.to_ascii_uppercase(),
+        ] {
+            assert!(matches!(
+                engine.start(bogus).await,
+                Err(EngineError::Invalid(_))
+            ));
+            assert!(matches!(
+                engine.inspect(bogus).await,
+                Err(EngineError::Invalid(_))
+            ));
+        }
+        assert!(matches!(
+            engine.create("demo\r\n", &CreateConfig::default()).await,
+            Err(EngineError::Invalid(_))
+        ));
+        assert!(matches!(
+            engine.find_by_label("gsm.instance=x", "a").await,
+            Err(EngineError::Invalid(_))
+        ));
+        assert!(matches!(
+            engine.find_by_label("gsm.instance", "a\r\n").await,
+            Err(EngineError::Invalid(_))
+        ));
+        assert_eq!(
+            engine
+                .find_by_label("gsm.instance", "a&b=+/%")
+                .await
+                .unwrap(),
+            [ID]
+        );
+        assert!(matches!(
+            engine.find_by_label("gsm.instance", "a&b=+/%").await,
+            Err(EngineError::Protocol(_))
+        ));
+        assert_eq!(
+            engine
+                .create(
+                    "game&force=true %",
+                    &CreateConfig {
+                        image: "image:local".into(),
+                        cmd: vec!["hello world".into(), "\"quoted\"".into(), "a&b".into()],
+                        labels: BTreeMap::from([("gsm.instance".into(), "mine".into())]),
+                        host_config: CreateHostConfig {
+                            port_bindings: BTreeMap::from([(
+                                "3010/udp".into(),
+                                vec![PortBinding {
+                                    host_ip: "::1".into(),
+                                    host_port: "3000".into()
+                                }]
+                            )]),
+                            mounts: vec![BindMount {
+                                source: "/opt/game files:/data".into(),
+                                target: "/app/game files".into(),
+                                read_only: true
+                            }]
+                        },
+                    }
+                )
+                .await
+                .unwrap(),
+            ID
+        );
+        engine.start(ID).await.unwrap();
+        engine.stop(ID, 19).await.unwrap();
+        engine.delete(ID).await.unwrap();
+        engine.resize(ID, 31, 92).await.unwrap();
+    };
+    tokio::join!(server, client);
+}
+
+#[tokio::test]
+async fn distinguishes_connect_failures_authoritative_errors_and_lost_replies() {
+    let (_dir, mut engine, listener) = socket();
+    pin(&engine);
+    let no_socket = Engine::new(engine.socket_path().with_extension("missing")).unwrap();
+    assert!(matches!(
+        no_socket.probe().await,
+        Err(EngineError::Connect(_))
+    ));
+    assert!(matches!(
+        Engine::new("tcp://localhost:2375"),
+        Err(EngineError::Invalid(_))
+    ));
+    engine.request_timeout = Duration::from_millis(250);
+    let serve = async {
+        for (status, body) in [
+            ("404 Not Found", "{\"message\":\"No such container\"}"),
+            ("409 Conflict", "{\"message\":\"Container is running\"}"),
+            ("500 Internal Server Error", "Docker could not reply"),
+        ] {
+            let (socket, _, _) = accept(
+                &listener,
+                &format!("DELETE /v1.44/containers/{ID}?force=false&v=false"),
+            )
+            .await;
+            response(socket, status, "", body).await;
+        }
+        for (status, closes) in [
+            ("500 Internal Server Error", true),
+            ("404 Not Found", false),
+        ] {
+            let (mut socket, _, _) = accept(
+                &listener,
+                &format!("DELETE /v1.44/containers/{ID}?force=false&v=false"),
+            )
+            .await;
+            socket
+                .write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 20\r\n\r\n{{").as_bytes())
+                .await
+                .unwrap();
+            if !closes {
+                let mut byte = [0];
+                assert_eq!(
+                    timeout(Duration::from_secs(2), socket.read(&mut byte))
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    0
+                );
+            }
+        }
+        let (socket, _, _) = accept(&listener, "POST /v1.44/containers/create?name=test").await;
+        response(socket, "201 Created", "", r#"{"Id":"truncated"}"#).await;
+        let (socket, _, _) = accept(&listener, &format!("POST /v1.44/containers/{ID}/start")).await;
+        drop(socket);
+        let (mut socket, _, _) =
+            accept(&listener, &format!("POST /v1.44/containers/{ID}/start")).await;
+        // 已交付但无响应直到客户端主动关闭。
+        let mut byte = [0];
+        assert_eq!(
+            timeout(Duration::from_secs(2), socket.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let (mut socket, _, _) = accept(&listener, "GET /v1.44/images/json").await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n[")
+            .await
+            .unwrap();
+        // 头已收到也必须受同一预算约束，不能等响应体直到 EOF。
+        assert_eq!(
+            timeout(Duration::from_secs(2), socket.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    };
+    let client = async {
+        let err = engine.delete(ID).await.unwrap_err();
+        assert!(err.is_not_found() && !err.is_uncertain());
+        assert!(
+            matches!(err, EngineError::Http {status:404, message} if message == "No such container")
+        );
+        assert!(matches!(
+            engine.delete(ID).await,
+            Err(EngineError::Http { status: 409, .. })
+        ));
+        let err = engine.delete(ID).await.unwrap_err();
+        assert!(!err.is_not_found() && !err.is_uncertain());
+        assert!(
+            matches!(err, EngineError::Http { status: 500, message } if message == "Docker could not reply")
+        );
+        for code in [500, 404] {
+            let err = engine.delete(ID).await.unwrap_err();
+            assert!(!err.is_not_found() && err.is_uncertain());
+            assert!(
+                matches!(err, EngineError::Uncertain(message) if message.contains(&code.to_string())),
+                "missing status {code} in incomplete-response diagnostic"
+            );
+        }
+        assert!(
+            engine
+                .create("test", &CreateConfig::default())
+                .await
+                .unwrap_err()
+                .is_uncertain()
+        );
+        assert!(engine.start(ID).await.unwrap_err().is_uncertain());
+        assert!(engine.start(ID).await.unwrap_err().is_uncertain());
+        assert!(engine.images().await.unwrap_err().is_uncertain());
+    };
+    tokio::join!(serve, client);
+}
+
+#[tokio::test]
+async fn tty_upgrade_keeps_preread_bytes_and_rejects_framed_streams() {
+    let (_dir, engine, listener) = socket();
+    pin(&engine);
+    let serve = async {
+        let (mut socket, headers, body) = accept(&listener, &format!("POST /v1.44/containers/{ID}/attach?stream=true&logs=false&stdin=true&stdout=true&stderr=true")).await;
+        assert!(
+            headers.contains("connection: upgrade\r\n")
+                && headers.contains("upgrade: tcp\r\n")
+                && body.is_empty()
+        );
+        socket.write_all(b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n\x1b[32mready").await.unwrap();
+        let mut input = [0; 3];
+        assert_eq!(
+            timeout(Duration::from_secs(2), socket.read_exact(&mut input))
+                .await
+                .unwrap()
+                .unwrap(),
+            3
+        );
+        assert_eq!(&input, b"x\r\n");
+        socket.write_all(b"\x00done").await.unwrap();
+        let (mut socket, _, _) = accept(&listener, &format!("POST /v1.44/containers/{ID}/attach?stream=true&logs=false&stdin=false&stdout=true&stderr=true")).await;
+        socket.write_all(b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\n\r\nbytes").await.unwrap();
+    };
+    let client = async {
+        let mut stream = engine.attach(ID, true).await.unwrap();
+        let mut output = [0; 10];
+        timeout(Duration::from_secs(2), stream.read_exact(&mut output))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&output, b"\x1b[32mready");
+        stream.write_all(b"x\r\n").await.unwrap();
+        let mut extra = [0; 5];
+        timeout(Duration::from_secs(2), stream.read_exact(&mut extra))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&extra, b"\x00done");
+        drop(stream);
+        assert!(matches!(
+            engine.attach(ID, false).await,
+            Err(EngineError::Protocol(_))
+        ));
+    };
+    tokio::join!(serve, client);
+}
+
+#[tokio::test]
+async fn rejects_oversized_bodies_without_false_success() {
+    let (_dir, engine, listener) = socket();
+    pin(&engine);
+    assert!(matches!(
+        engine
+            .create(
+                "test",
+                &CreateConfig {
+                    cmd: vec!["a".repeat(1024 * 1024)],
+                    ..CreateConfig::default()
+                }
+            )
+            .await,
+        Err(EngineError::Invalid(_))
+    ));
+    let serve = async {
+        let (mut socket, _, _) = accept(&listener, "POST /v1.44/containers/create?name=test").await;
+        socket
+            .write_all(
+                b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 8388609\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            timeout(Duration::from_secs(2), socket.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    };
+    let config = CreateConfig::default();
+    let ((), result) = tokio::join!(serve, engine.create("test", &config));
+    assert!(result.unwrap_err().is_uncertain());
+}

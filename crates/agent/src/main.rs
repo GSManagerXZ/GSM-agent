@@ -499,9 +499,7 @@ async fn plugin(state: &Path, command: Plugin) -> Result<()> {
                     admin::send::<Status>(state, &active, admin::Request::Status).await?,
                     Some(active.boot_id),
                 ),
-                admin::Owner::Offline { _lease } => {
-                    (lifecycle::offline_status(&store.load()?), None)
-                }
+                admin::Owner::Offline(_lease) => (lifecycle::offline_status(&store.load()?), None),
             };
             return print_json(json!({"plugins":status.plugins,"bootId":boot_id}));
         }
@@ -514,7 +512,7 @@ async fn plugin(state: &Path, command: Plugin) -> Result<()> {
                 admin::Owner::Online(active) => {
                     admin::send(state, &active, admin::Request::Snapshot).await?
                 }
-                admin::Owner::Offline { _lease } => store.load()?,
+                admin::Owner::Offline(_lease) => store.load()?,
             };
             return store::write_json(&path, &snapshot);
         }
@@ -552,7 +550,7 @@ async fn plugin(state: &Path, command: Plugin) -> Result<()> {
         admin::Owner::Online(active) => {
             admin::send::<Status>(state, &active, admin::Request::Change { change }).await?
         }
-        admin::Owner::Offline { _lease } => lifecycle::offline_change(&store, change).await?,
+        admin::Owner::Offline(lease) => lifecycle::offline_change(&lease, change).await?,
     };
     print_json(status)
 }

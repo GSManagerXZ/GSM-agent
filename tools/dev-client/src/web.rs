@@ -23,6 +23,7 @@ const JS: &str = include_str!("../web/app.js");
 const NODES_JS: &str = include_str!("../web/nodes.js");
 const SCHEMA: &str = include_str!("../web/schema.js");
 const PLUGIN_MANAGEMENT_JS: &str = include_str!("../web/plugin-management.js");
+const INSTANCES_JS: &str = include_str!("../web/instances.js");
 const TERMINAL_JS: &str = include_str!("../web/terminal.js");
 const TERMINAL_CSS: &str = include_str!("../web/terminal.css");
 const XTERM_JS: &str = include_str!("../web/vendor/xterm/lib/xterm.js");
@@ -73,6 +74,10 @@ pub fn router(nodes: Nodes, host: String) -> Router {
                     PLUGIN_MANAGEMENT_JS,
                 )
             }),
+        )
+        .route(
+            "/instances.js",
+            get(|| async { ([(header::CONTENT_TYPE, JAVASCRIPT)], INSTANCES_JS) }),
         )
         .route(
             "/terminal.js",

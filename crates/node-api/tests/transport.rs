@@ -102,6 +102,11 @@ impl PluginManagement for TestBackend {
     async fn list_plugins(&self) -> Result<proto::PluginInventory, Status> {
         Ok(proto::PluginInventory {
             supports_reload: true,
+            supports_config_edit: true,
+            installed: vec![proto::InstalledPlugin {
+                has_editable_config: true,
+                ..Default::default()
+            }],
             ..Default::default()
         })
     }
@@ -151,7 +156,57 @@ impl PluginManagement for TestBackend {
             problem: None,
         })
     }
+
+    async fn get_plugin_config(
+        &self,
+        req: proto::GetPluginConfigRequest,
+    ) -> Result<proto::GetPluginConfigReply, Status> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        let (json_text, fields) = if req.plugin_id == "demo.empty" {
+            ("", vec![])
+        } else {
+            (
+                CONFIG_TEXT,
+                vec![proto::PluginConfigField {
+                    key: "limit".into(),
+                    json_value: "9007199254740993".into(),
+                }],
+            )
+        };
+        Ok(proto::GetPluginConfigReply {
+            plugin_id: req.plugin_id,
+            revision: "config-a".into(),
+            json_text: Some(json_text.into()),
+            mode: proto::PluginConfigMode::SaveOnly as i32,
+            form_available: !fields.is_empty(),
+            fields,
+        })
+    }
+
+    async fn save_plugin_config(
+        &self,
+        req: proto::SavePluginConfigRequest,
+    ) -> Result<proto::SavePluginConfigReply, Status> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(req.plugin_id, "demo.plugin");
+        assert_eq!(req.json_text.as_deref(), Some(CONFIG_TEXT));
+        if req.expected_revision != "config-a" {
+            return Err(Status::failed_precondition("配置版本已变化，请重新读取"));
+        }
+        Ok(proto::SavePluginConfigReply {
+            request_id: req.request_id,
+            installed: Some(proto::InstalledPlugin {
+                has_editable_config: true,
+                ..Default::default()
+            }),
+            revision: Some("config-b".into()),
+            outcome: proto::PluginConfigOutcome::Saved as i32,
+            message: None,
+        })
+    }
 }
+
+const CONFIG_TEXT: &str = "{\n  \"limit\": 9007199254740993\n}";
 
 fn state_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -221,6 +276,8 @@ fn descriptor_has_r1_and_future_contracts() {
     for (message, field, number) in [
         ("PluginInventory", "supports_reload", 7),
         ("InstalledPlugin", "custom_reload", 9),
+        ("PluginInventory", "supports_config_edit", 8),
+        ("InstalledPlugin", "has_editable_config", 10),
     ] {
         let field = fields(message).iter().find(|f| f.name() == field).unwrap();
         assert_eq!(field.number(), number);
@@ -234,10 +291,13 @@ fn descriptor_has_r1_and_future_contracts() {
             .iter()
             .all(|f| !f.name().starts_with("config_"))
     );
+    let old_inventory = proto::PluginInventory::decode(&[][..]).unwrap();
+    assert!(!old_inventory.supports_reload);
+    assert!(!old_inventory.supports_config_edit);
     assert!(
-        !proto::PluginInventory::decode(&[][..])
+        !proto::InstalledPlugin::decode(&[][..])
             .unwrap()
-            .supports_reload
+            .has_editable_config
     );
     assert!(
         gsm.service
@@ -504,20 +564,38 @@ async fn tls_and_r1_rpc_distinguish_failures_and_preserve_payload() {
         management.reload_plugin(req).await.unwrap_err().code(),
         Code::Unauthenticated
     );
+    let get_config = proto::GetPluginConfigRequest {
+        plugin_id: "demo.plugin".into(),
+    };
+    let save_config = proto::SavePluginConfigRequest {
+        request_id: "save-config-1".into(),
+        plugin_id: get_config.plugin_id.clone(),
+        expected_revision: "config-a".into(),
+        json_text: Some(CONFIG_TEXT.into()),
+    };
+    assert_eq!(
+        management
+            .get_plugin_config(get_config.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unauthenticated
+    );
+    let mut req = Request::new(save_config.clone());
+    bad.authorize(&mut req);
+    assert_eq!(
+        management.save_plugin_config(req).await.unwrap_err().code(),
+        Code::Unauthenticated
+    );
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 
     let good = Connection::connect(&access).await.unwrap();
     let mut management = PluginManagementServiceClient::new(good.channel());
     let mut req = Request::new(());
     good.authorize(&mut req);
-    assert!(
-        management
-            .list_plugins(req)
-            .await
-            .unwrap()
-            .into_inner()
-            .supports_reload
-    );
+    let inventory = management.list_plugins(req).await.unwrap().into_inner();
+    assert!(inventory.supports_reload && inventory.supports_config_edit);
+    assert!(inventory.installed[0].has_editable_config);
     let mut req = Request::new(reload);
     good.authorize(&mut req);
     let reply = management.reload_plugin(req).await.unwrap().into_inner();
@@ -526,7 +604,54 @@ async fn tls_and_r1_rpc_distinguish_failures_and_preserve_payload() {
     let installed = reply.installed.unwrap();
     assert!(installed.custom_reload);
     assert_eq!(installed.generation, Some(3));
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let mut req = Request::new(get_config);
+    good.authorize(&mut req);
+    let config = management
+        .get_plugin_config(req)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(config.plugin_id, "demo.plugin");
+    assert_eq!(config.revision, "config-a");
+    assert_eq!(config.json_text.as_deref(), Some(CONFIG_TEXT));
+    assert_eq!(config.mode(), proto::PluginConfigMode::SaveOnly);
+    assert!(config.form_available);
+    assert_eq!(config.fields[0].key, "limit");
+    assert_eq!(config.fields[0].json_value, "9007199254740993");
+
+    let mut req = Request::new(proto::GetPluginConfigRequest {
+        plugin_id: "demo.empty".into(),
+    });
+    good.authorize(&mut req);
+    let empty = management
+        .get_plugin_config(req)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(empty.json_text.as_deref(), Some(""));
+    assert!(!empty.form_available && empty.fields.is_empty());
+
+    let mut req = Request::new(proto::SavePluginConfigRequest {
+        expected_revision: "stale".into(),
+        ..save_config.clone()
+    });
+    good.authorize(&mut req);
+    let conflict = management.save_plugin_config(req).await.unwrap_err();
+    assert_eq!(conflict.code(), Code::FailedPrecondition);
+    assert!(!conflict.message().contains("9007199254740993"));
+
+    let mut req = Request::new(save_config);
+    good.authorize(&mut req);
+    let saved = management
+        .save_plugin_config(req)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(saved.outcome(), proto::PluginConfigOutcome::Saved);
+    assert_eq!(saved.request_id, "save-config-1");
+    assert_eq!(saved.revision.as_deref(), Some("config-b"));
+    assert!(saved.installed.unwrap().has_editable_config);
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
     drop(management);
 
     let mut node = proto::node_service_client::NodeServiceClient::new(good.channel());
@@ -627,7 +752,7 @@ async fn tls_and_r1_rpc_distinguish_failures_and_preserve_payload() {
         files.get_transfer_status(req).await.unwrap_err().code(),
         Code::Unimplemented
     );
-    assert_eq!(calls.load(Ordering::Relaxed), 7);
+    assert_eq!(calls.load(Ordering::Relaxed), 11);
     drop((node, plugin, tasks, tasks_good, files, good, bad));
     stop.send(()).unwrap();
     timeout(Duration::from_secs(5), server)

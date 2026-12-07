@@ -153,9 +153,10 @@
           <p class="problem" id="form-problem" hidden></p>
           <div class="actions"><button type="submit" id="run" class="primary" disabled>运行</button><button type="button" id="inspect" disabled>查看原始请求</button></div>
         </form>
-        <form id="advanced" class="pane-content" hidden>
+        <form id="advanced" class="pane-content" autocomplete="off" hidden>
           <label for="method">服务 / 方法</label><select id="method"></select>
           <p class="minor" id="signature"></p>
+          <p class="problem" id="config-transport-warning" hidden></p>
           <label for="message">Protobuf JSON</label><textarea id="message" rows="9" spellcheck="false">{}</textarea>
           <label for="metadata">Metadata · JSON</label><textarea id="metadata" rows="3" spellcheck="false">{}</textarea>
           <label for="deadline">Deadline · 毫秒</label><input type="number" id="deadline" value="10000" min="1" max="300000" step="1" required>

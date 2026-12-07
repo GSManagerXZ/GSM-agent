@@ -1,7 +1,9 @@
 mod bridge_routing;
+mod config_file;
 mod dependencies;
 mod owners;
 mod plan;
+pub(crate) mod plugin_config;
 mod reload;
 mod task_routing;
 #[cfg(test)]
@@ -142,17 +144,38 @@ impl Runtime {
             log,
             root,
         });
+        let recovery_store = runtime.store.clone();
+        let installed: Vec<_> = snapshot.plugins.keys().cloned().collect();
+        let blocked_configs = tokio::task::spawn_blocking(move || {
+            installed
+                .into_iter()
+                .filter_map(|id| {
+                    config_file::recover(&recovery_store.plugin_config_path(&id))
+                        .err()
+                        .map(|error| (id, error))
+                })
+                .collect::<BTreeMap<_, _>>()
+        })
+        .await
+        .context("插件配置恢复检查异常退出")?;
+        for (id, error) in &blocked_configs {
+            let error = anyhow::anyhow!(
+                "未完成的插件配置未能恢复，请保留原配置备份并在节点本机核对：{error:#}"
+            );
+            runtime.set_problem(id, &error);
+            runtime.log.warn(format!("plugin={id} {error:#}"));
+        }
         let graph = dependencies::graph(&snapshot);
         let (order, unresolved) = dependencies::topology(&graph);
         for id in order {
-            if !graph[id].enabled {
+            if !graph[id].enabled || blocked_configs.contains_key(id) {
                 continue;
             }
             let result = async {
                 dependencies::edges(&graph, graph[id])?;
                 let ready = runtime.visible.read().unwrap().ready_ids();
                 dependencies::require_ready(graph[id], |dep| ready.contains(dep))?;
-                runtime.start(&snapshot.plugins[id].active).await
+                runtime.start(&snapshot.plugins[id].active, false).await
             }
             .await;
             match result {
@@ -183,7 +206,11 @@ impl Runtime {
         Ok(runtime)
     }
 
-    async fn start(self: &Arc<Self>, package: &Package) -> Result<Arc<Generation>> {
+    async fn start(
+        self: &Arc<Self>,
+        package: &Package,
+        private_config: bool,
+    ) -> Result<Arc<Generation>> {
         check_compatibility(&package.manifest)?;
         let binary = self.store.verify(package)?;
         let number = self.store.next_generation()?;
@@ -195,6 +222,7 @@ impl Runtime {
             launch: launch.clone(),
             log: self.log.clone(),
             store: self.store.clone(),
+            private_config,
             tasks: WorkerTasks::new(self, package.manifest.plugin_id.clone(), number),
         });
         let running = view.running(Duration::from_secs(10)).await;
@@ -382,7 +410,7 @@ impl Runtime {
             }
             visible.prune_stopping();
         }
-        self.apply_change(Change::Apply { packages }).await
+        self.apply_change(Change::Apply { packages }, false).await
     }
 
     async fn execute(self: &Arc<Self>, change: Change) -> Result<Status> {
@@ -396,13 +424,17 @@ impl Runtime {
             visible.prune_stopping();
         }
         if let Change::Reload { id } = &change {
-            return self.reload_plugin(id).await;
+            return self.reload_plugin(id, false).await;
         }
-        self.apply_change(change).await
+        self.apply_change(change, false).await
     }
 
     // 调用者持有生命周期写锁，允许重载在同一操作中复用启用路径。
-    async fn apply_change(self: &Arc<Self>, change: Change) -> Result<Status> {
+    async fn apply_change(
+        self: &Arc<Self>,
+        change: Change,
+        private_config: bool,
+    ) -> Result<Status> {
         let old = self.snapshot();
         let removed = uninstall_target(&change);
         let plan = plan::plan(&self.store, &old, change)?;
@@ -437,7 +469,7 @@ impl Runtime {
                 dependencies::require_ready(graph[id], |dep| ready.contains(dep))?;
                 candidates.insert(
                     id.to_owned(),
-                    self.start(&next.plugins[id].active)
+                    self.start(&next.plugins[id].active, private_config)
                         .await
                         .with_context(|| format!("activate plugin {id}"))?,
                 );
@@ -889,6 +921,7 @@ struct WorkerAdapter {
     log: Log,
     store: Store,
     tasks: WorkerTasks,
+    private_config: bool,
 }
 
 impl rutis::Plugin for WorkerAdapter {
@@ -911,7 +944,11 @@ impl rutis::Plugin for WorkerAdapter {
         {
             Ok(worker) => worker,
             Err(error) => {
-                let error = format!("{error:#}");
+                let error = if self.private_config {
+                    "按候选配置启动 Worker 未能就绪；请检查配置格式、字段和插件前置条件".to_owned()
+                } else {
+                    format!("{error:#}")
+                };
                 *self.launch.lock().unwrap() = Some(Err(error.clone()));
                 return Err(rutis::Error::msg(error));
             }

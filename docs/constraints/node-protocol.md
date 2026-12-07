@@ -36,13 +36,22 @@
 | `ForceStopPlugin` | 明确指定 `plugin_id`、`generation`、列表返回的 `boot_id`，不允许旧节点启动标识或旧代次误停新 Worker |
 | `UninstallPlugin` | 依赖检查成功后先禁用，确认进程退出后移除载荷。停止或删除失败时，可以查到禁用状态和卸载进度 |
 
-管理写请求均携带 `request_id`。RPC 报文无效、未认证和强停请求的 `boot_id` 已过期分别返回对应的 gRPC 错误；已处理的管理请求返回 `PluginMutationReply`，必须检查 `applied`，不能只看 gRPC `OK`。`problem` 提供失败原因代码、说明和适用时的依赖 ID、要求与实际版本。部分完成的操作也如实返回当前 `installed`，完全卸载后该项不再存在。只读列表可重试；写请求断线后不自动重发，先刷新真实状态，`request_id` 不提供去重保证。
+管理写请求均携带 `request_id`。RPC 报文无效、未认证和强停请求的 `boot_id` 已过期分别返回对应的 gRPC 错误；上述生命周期写请求处理后返回 `PluginMutationReply`，必须检查 `applied`，不能只看 gRPC `OK`。`problem` 提供失败原因代码、说明和适用时的依赖 ID、要求与实际版本。部分完成的操作也如实返回当前 `installed`，完全卸载后该项不再存在。只读列表可重试；写请求断线后不自动重发，先刷新真实状态，`request_id` 不提供去重保证。
 
 ### 手动重载（API 1.4）
 
 `PluginManagementService/ReloadPlugin` 复用本节的 Bearer 认证及 `PluginMutationReply`。一元请求仅含 `request_id` 与 `plugin_id`，节点从本地已有位置读取配置。`PluginInventory.supports_reload` 明确本节点支持该操作，旧节点缺省为 `false`。`InstalledPlugin.custom_reload` 表示已就绪 Worker 协商了原位重载；没有钩子时，重载等旧 Worker 退出后重新启用原包。管理回执和清单不传配置路径或内容。
 
 请求已受理后，调用方断线不会中止节点上的操作。回执丢失先查询实际状态，必要时用插件业务查询核对配置效果。原位重载不会改变代次，代次相同不能据此推断操作未执行；客户端不自动重发。旧节点对新 RPC 返回 `UNIMPLEMENTED`。
+
+### 插件配置编辑（API 1.8）
+
+`PluginManagementService/GetPluginConfig` 与 `SavePluginConfig` 都是同一监听器上的一元 gRPC，沿用 HTTP/2 与 Bearer 认证。旧节点对新方法返回 `UNIMPLEMENTED`；清单的 `supports_config_edit` 和已装项的 `has_editable_config` 在旧节点均缺省为 `false`，客户端应同时检查两者。该能力只针对宿主发现的既有配置，不接受路径，不为无配置的插件创建配置，也不改变原手动重载。
+
+- 读取仅传 `plugin_id`，回执包括该 ID、不可解读的 `revision`、原样 `json_text` 和保存模式。模式区分原位重载（`IN_PLACE`）、重启 Worker（`RESTART_WORKER`）与只保存（`SAVE_ONLY`）；禁用插件不能被保存操作自动启用。可读的 UTF-8 正文即使不是有效 JSON 或为空也可回读以便修复；空正文明确传空字符串。只有能无损表示为对象时才提供 `form_available = true` 和 `fields`（键与每个值的 JSON 文本）；空对象可有表单但没有字段，否则只用原文。JSON 数值不经 `Struct` 浮点转换。
+- 保存传 `request_id`、`plugin_id`、读取取得的 `expected_revision` 和完整 `json_text`。宿主先验证候选，再在对应插件的生命周期事务内核对版本并尝试保存及必要的重载。无法确认目标或版本过期时不覆盖，客户端应重新读取再处理差异。错误、日志与插件清单不包含正文或字段值；客户端不缓存、不记日志、不保留配置历史。
+- 保存回执含 `request_id`、当前 `installed`（仍已装时）、可选 `revision`、`outcome` 和可选的安全诊断 `message`。`RELOADED` 表示新配置已重载，`SAVED` 表示只保存，`UNCHANGED` 表示无需修改；`RESTORED` 表示尝试失败但已恢复，`NEEDS_REVIEW` 表示需要人工核查，不能把 gRPC `OK` 当成保存或重载成功。没有可靠版本时可省略 `revision`。
+- `NOT_FOUND` 表示插件未装或没有已知配置；请求参数或候选无效为 `INVALID_ARGUMENT`；版本冲突、配置不可编辑或状态不允许为 `FAILED_PRECONDITION`；事务中断且结果未知时可能返回 `ABORTED`。只读可重试；保存断线不会取消已受理事务，结果未知时先读实际配置和插件状态，不自动重发。`request_id` 不提供去重保证。
 
 ## 插件异步任务（API 1.2）
 

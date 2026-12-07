@@ -2,6 +2,7 @@ import { buildFields, element } from './schema.js';
 
 import { startNodes } from './nodes.js';
 import { attachPluginManagement } from './plugin-management.js';
+import {isConfigMethod, GET_CONFIG, plaintextConfigWarning} from './plugin-config.mjs';
 import { attachTerminal } from './terminal.js';
 import { attachInstances } from './instances.js';
 import { attachFiles } from './files.js';
@@ -31,11 +32,12 @@ function explain(reply) {
 
 function createWorkbench(target, methods) {
 const root = document.getElementById('workbench-template').content.firstElementChild.cloneNode(true);
-const ui = Object.fromEntries(['state','node','version','boot','reconnect','refresh','connection-problem','standard-tab','advanced-tab','standard','advanced','action','action-detail','fields','form-problem','run','inspect','method','signature','message','metadata','deadline','send','stop-resources','direct-package','use-standard','receipt','receipt-meta','result-problem','response','copy','copy-status','history'].map((id) => [id, root.querySelector(`#${id}`)]));
+const ui = Object.fromEntries(['state','node','version','boot','reconnect','refresh','connection-problem','standard-tab','advanced-tab','standard','advanced','action','action-detail','fields','form-problem','run','inspect','method','signature','config-transport-warning','message','metadata','deadline','send','stop-resources','direct-package','use-standard','receipt','receipt-meta','result-problem','response','copy','copy-status','history'].map((id) => [id, root.querySelector(`#${id}`)]));
 const model = { snapshot: null, methods, actionKey:'', actionSignature:'', options:[], read:() => ({}), history:[], active: null, prepared: null, drafts: new Map(), sending:false, refreshing:false, revision:0 };
 const call = (path, data, headers) => api(`nodes/${target.id}/${path}`, data, headers);
 const files = attachFiles(root, {call, explain, inspect:inspectFrame});
-const updatePluginManagement = attachPluginManagement(root, call, explain, () => refresh('refresh'));
+const plugins = attachPluginManagement(root, call, explain, () => refresh('refresh'));
+let configEpoch = 0, configReceipt = false;
 const packages = attachPackageMaintenance(root, {call, explain, inspect:inspectFrame, targetName:target.name,
   refreshCapabilities:() => refresh('refresh'), rawBusy:() => model.sending,
   onControls:() => { if (model.snapshot) renderControls(); }});
@@ -55,7 +57,8 @@ function renderSnapshot(snapshot) {
   if (!snapshot.connected || bootChanged || (rawProvider && resourceGeneration(snapshot, rawProvider) !== rawGeneration)) {
     rawResources.stop('节点连接或提供方代次已改变；已关闭资源订阅。');
   }
-  updatePluginManagement(snapshot);
+  if (!snapshot.connected || bootChanged) clearConfigContext();
+  plugins.update(snapshot);
   packages.update(snapshot);
   terminal.update(snapshot);
   instances.update(snapshot);
@@ -125,11 +128,19 @@ function showMethod() {
   const stream = method?.path === WATCH;
   const detail = stream ? ' · 服务端流（deadline 0 = 手动停止）' : method?.path === BEGIN ? ' · 回执不显示一次性票据；可选用原始请求直传所选包。' : '';
   ui.signature.textContent = method ? `${method.input} → ${method.output}${detail}` : '';
+  const config = isConfigMethod(method?.path);
+  if (config) ui.signature.textContent += ' · 配置回执仅临时显示，不记入历史。';
+  renderConfigWarning();
   ui.deadline.min = stream ? '0' : '1';
   renderControls();
 }
 
+function renderConfigWarning() {
+  notice(ui['config-transport-warning'], isConfigMethod(ui.method.value) && model.snapshot?.fileTransferHttp ? plaintextConfigWarning : '');
+}
+
 function renderControls() {
+  renderConfigWarning();
   const connected = model.snapshot?.connected;
   const hasCapabilities = connected && Boolean(model.snapshot.capabilities);
   ui.action.disabled = !hasCapabilities || !model.options.length;
@@ -177,13 +188,31 @@ function fillDraft(draft) {
 }
 
 function clearSensitiveDraft() {
+  if (isConfigMethod(model.selectedMethod)) {
+    fillDraft({message:'{}', metadata:'{}', deadlineMs:10000});
+    return;
+  }
   const draft = currentDraft();
   const safe = safeDraft({...draft, method:model.selectedMethod});
   if (safe.message !== draft.message) fillDraft(safe);
 }
 
+function clearConfigContext() {
+  configEpoch++;
+  if (isConfigMethod(model.selectedMethod)) clearSensitiveDraft();
+  if (!configReceipt) return;
+  configReceipt = false;
+  model.active = null;
+  ui.receipt.textContent = '尚未发送请求';
+  ui.receipt.removeAttribute('data-ok'); ui.receipt.removeAttribute('data-error');
+  ui['receipt-meta'].replaceChildren(); ui['receipt-meta'].hidden = true;
+  ui.response.textContent = '—'; ui.copy.disabled = true; ui['copy-status'].textContent = '';
+  ui.history.disabled = model.sending || !model.history.length;
+  notice(ui['result-problem'], '');
+}
+
 function saveDraft() {
-  if (model.selectedMethod) model.drafts.set(model.selectedMethod, safeDraft({...currentDraft(), method:model.selectedMethod}));
+  if (model.selectedMethod && !isConfigMethod(model.selectedMethod)) model.drafts.set(model.selectedMethod, safeDraft({...currentDraft(), method:model.selectedMethod}));
 }
 
 function loadStandard() {
@@ -194,6 +223,7 @@ function inspectFrame(frame) {
   if (!model.methods.some((method) => method.path === frame.method && method.implemented)) return;
   rawResources.stop('原请求已替换；已关闭资源订阅。');
   instances.stopResources('已切换到原始请求；如需继续，请手动开始订阅。');
+  clearConfigContext();
   saveDraft();
   ui.method.value = frame.method;
   model.selectedMethod = frame.method;
@@ -204,9 +234,13 @@ function inspectFrame(frame) {
 
 function showMode(mode) {
   if (mode !== 'advanced') {
+    clearConfigContext();
     clearSensitiveDraft();
     rawResources.stop('已离开高级模式；已关闭资源订阅。');
-  } else instances.stopResources('已离开标准模式；已关闭资源订阅。');
+  } else {
+    plugins.deactivate();
+    instances.stopResources('已离开标准模式；已关闭资源订阅。');
+  }
   instances.showMode(mode);
   files.show(mode);
   ui.standard.hidden = mode !== 'standard';
@@ -241,6 +275,10 @@ function renderRawResource(event) {
 async function send(frame, source) {
   if (model.sending || rawResources.active() || !root.isConnected || !model.snapshot?.connected ||
       (packageMutation(frame.method) && !packages.canAdvanced())) return;
+  clearConfigContext();
+  const config = isConfigMethod(frame.method);
+  const ticket = configEpoch;
+  configReceipt = config;
   model.sending = true;
   packages.render();
   ui.receipt.textContent = '等待节点回执';
@@ -253,22 +291,31 @@ async function send(frame, source) {
   ui.history.disabled = true;
   let reply;
   try { reply = await call('send', frame); }
-  catch { reply = { phase:'local', reason:'本地连接中断，未取得回执', outcomeUnknown:frame.method === invoke || frame.method === CREATE || packageMutation(frame.method) || /\/PluginManagementService\/(?!ListPlugins$)/.test(frame.method) }; }
+  catch { reply = { phase:'local', reason:'本地连接中断，未取得回执', outcomeUnknown:frame.method === invoke || frame.method === CREATE || packageMutation(frame.method) || (frame.method !== GET_CONFIG && /\/PluginManagementService\/(?!ListPlugins$)/.test(frame.method)) }; }
   finally { model.sending = false; packages.render(); }
-  if (source === '高级') packages.trackAdvanced(frame, reply);
   const entry = {reply, source, method:frame.method.split('/').at(-1)};
+  if (config) {
+    ui.history.disabled = !model.history.length;
+    if (ticket === configEpoch && root.isConnected && model.snapshot?.connected && !ui.advanced.hidden && ui.method.value === frame.method) renderReply(entry, true);
+    return;
+  }
+  if (source === '高级') packages.trackAdvanced(frame, reply);
   model.history.unshift(entry); model.history.length = Math.min(model.history.length, 30);
   ui.history.replaceChildren(...model.history.map(({reply,source,method}, index) => new Option(`${source} · ${method} · ${reply.code || phases[reply.phase] || '无状态'}${reply.requestId ? ` · ${reply.requestId}` : ''}`, String(index))));
   ui.history.disabled = false;
   renderReply(entry);
 }
 
-function renderReply(entry) {
-  model.active = entry;
+function renderReply(entry, transient = false) {
+  if (!transient && configReceipt) clearConfigContext();
+  model.active = transient ? null : entry;
   const {reply, method} = entry;
   const {phase,code,response,reason,requestId,elapsedMs,outcomeUnknown} = reply;
   ui.receipt.textContent = `${method} · ${code || phases[phase] || '无 gRPC 状态'}${outcomeUnknown ? ' · 结果未知' : ''}`;
-  const operationProblem = response?.applied === true ? null : response?.problem?.message;
+  const configFailure = method === 'SavePluginConfig' && code === 'OK' &&
+    !['PLUGIN_CONFIG_OUTCOME_RELOADED', 'PLUGIN_CONFIG_OUTCOME_SAVED', 'PLUGIN_CONFIG_OUTCOME_UNCHANGED'].includes(response?.outcome);
+  const operationProblem = configFailure ? response?.message || '节点未确认保存配置成功。' :
+    response?.applied === true ? null : response?.problem?.message;
   ui.receipt.dataset.ok = String(code === 'OK' && !reason && !operationProblem);
   ui.receipt.dataset.error = String(code !== 'OK' || Boolean(reason || operationProblem));
   const facts = [['请求号', requestId || '—'], ['耗时', Number.isFinite(elapsedMs) && phase !== 'not_sent' ? `${elapsedMs} ms` : '—']];
@@ -278,7 +325,7 @@ function renderReply(entry) {
   ui['receipt-meta'].hidden = false;
   notice(ui['result-problem'], [reason || operationProblem, outcomeUnknown ? '此调用没有确定结果；客户端没有自动重发。' : null].filter(Boolean).join(' '));
   ui.response.textContent = response === undefined || response === null ? '—' : pretty(response);
-  ui.copy.disabled = false;
+  ui.copy.disabled = transient;
   ui['copy-status'].textContent = '';
 }
 
@@ -315,6 +362,7 @@ ui.inspect.addEventListener('click', () => {
 ui['use-standard'].addEventListener('click', loadStandard);
 ui.method.addEventListener('change', () => {
   rawResources.stop('已切换方法；已关闭资源订阅。');
+  clearConfigContext();
   saveDraft(); model.selectedMethod = ui.method.value;
   fillDraft(model.drafts.get(model.selectedMethod) || { message:'{}', metadata:'{}', deadlineMs:model.selectedMethod === WATCH ? 0 : 10000 });
   showMethod();
@@ -338,6 +386,8 @@ ui['direct-package'].addEventListener('click', () => {
   packages.direct({...currentDraft(), method:BEGIN, deadlineMs:Number(ui.deadline.value)});
 });
 ui.reconnect.addEventListener('click', () => {
+  clearConfigContext();
+  plugins.deactivate();
   rawResources.stop('正在重连节点；已关闭资源订阅。');
   instances.stopResources('正在重连节点；已关闭资源订阅。');
 });
@@ -360,7 +410,8 @@ return {
   root,
   deactivate() {
     rawResources.stop('已离开节点；已关闭资源订阅。');
-    terminal.deactivate(); instances.deactivate(); files.deactivate(); packages.deactivate(); clearSensitiveDraft();
+    terminal.deactivate(); instances.deactivate(); files.deactivate(); packages.deactivate(); plugins.deactivate();
+    clearConfigContext(); clearSensitiveDraft();
   },
   revision: () => model.revision,
   applySnapshot(snapshot, revision) {

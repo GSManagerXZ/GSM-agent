@@ -111,6 +111,8 @@ service PluginManagementService {
   rpc ForceStopPlugin(ForceStopPluginRequest) returns (PluginMutationReply);
   rpc UninstallPlugin(UninstallPluginRequest) returns (PluginMutationReply);
   rpc ReloadPlugin(ReloadPluginRequest) returns (PluginMutationReply);
+  rpc GetPluginConfig(GetPluginConfigRequest) returns (GetPluginConfigReply);
+  rpc SavePluginConfig(SavePluginConfigRequest) returns (SavePluginConfigReply);
 }
 
 message PluginTarget { string os = 1; string arch = 2; }
@@ -156,6 +158,7 @@ message InstalledPlugin {
   PluginProblem problem = 7;
   optional uint64 worker_generation = 8;
   bool custom_reload = 9;
+  bool has_editable_config = 10;
 }
 message PluginCandidate {
   PluginMetadata metadata = 1;
@@ -172,6 +175,7 @@ message PluginInventory {
   repeated PluginCandidate candidates = 5;
   repeated PluginProblem catalog_problems = 6;
   bool supports_reload = 7;
+  bool supports_config_edit = 8;
 }
 message InstallPluginRequest {
   string request_id = 1;
@@ -197,6 +201,49 @@ message PluginMutationReply {
   bool applied = 2;
   InstalledPlugin installed = 3;
   PluginProblem problem = 4;
+}
+
+message GetPluginConfigRequest { string plugin_id = 1; }
+
+enum PluginConfigMode {
+  PLUGIN_CONFIG_MODE_UNSPECIFIED = 0;
+  PLUGIN_CONFIG_MODE_IN_PLACE = 1;
+  PLUGIN_CONFIG_MODE_RESTART_WORKER = 2;
+  PLUGIN_CONFIG_MODE_SAVE_ONLY = 3;
+}
+message PluginConfigField {
+  string key = 1;
+  string json_value = 2;
+}
+message GetPluginConfigReply {
+  string plugin_id = 1;
+  string revision = 2;
+  // 成功时总是提供；既有配置为空时也明确传空字符串。
+  optional string json_text = 3;
+  PluginConfigMode mode = 4;
+  repeated PluginConfigField fields = 5;
+  bool form_available = 6;
+}
+message SavePluginConfigRequest {
+  string request_id = 1;
+  string plugin_id = 2;
+  string expected_revision = 3;
+  optional string json_text = 4;
+}
+enum PluginConfigOutcome {
+  PLUGIN_CONFIG_OUTCOME_UNSPECIFIED = 0;
+  PLUGIN_CONFIG_OUTCOME_RELOADED = 1;
+  PLUGIN_CONFIG_OUTCOME_SAVED = 2;
+  PLUGIN_CONFIG_OUTCOME_UNCHANGED = 3;
+  PLUGIN_CONFIG_OUTCOME_RESTORED = 4;
+  PLUGIN_CONFIG_OUTCOME_NEEDS_REVIEW = 5;
+}
+message SavePluginConfigReply {
+  string request_id = 1;
+  InstalledPlugin installed = 2;
+  optional string revision = 3;
+  PluginConfigOutcome outcome = 4;
+  optional string message = 5;
 }
 
 // R3 原生、R5 容器复用同一终端契约。这里定义传输，不代表已提供后端。

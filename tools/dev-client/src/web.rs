@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
-    body::Body,
-    extract::{DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
+    body::{Body, to_bytes},
+    extract::{DefaultBodyLimit, FromRequest, Path, Request, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, Response},
@@ -23,6 +23,11 @@ const JS: &str = include_str!("../web/app.js");
 const NODES_JS: &str = include_str!("../web/nodes.js");
 const SCHEMA: &str = include_str!("../web/schema.js");
 const PLUGIN_MANAGEMENT_JS: &str = include_str!("../web/plugin-management.js");
+const PLUGIN_CONFIG_JS: &str = include_str!("../web/plugin-config.mjs");
+const PLUGIN_CONFIG_EDITOR_JS: &str = include_str!("../web/plugin-config-editor.mjs");
+const BODY_LIMIT: usize = 1024 * 1024;
+// 两层 JSON 字符串最多各将引号或反斜杠扩为两倍，另留请求信封空间。
+const CONFIG_SEND_LIMIT: usize = 4 * crate::rpc::CONFIG_BYTES + 16 * 1024;
 const PACKAGE_MAINTENANCE_JS: &str = include_str!("../web/package-maintenance.js");
 const PACKAGE_PROTOCOL_JS: &str = include_str!("../web/package-protocol.mjs");
 const INSTANCES_JS: &str = include_str!("../web/instances.js");
@@ -80,6 +85,19 @@ pub fn router(nodes: Nodes, host: String) -> Router {
                 (
                     [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
                     PLUGIN_MANAGEMENT_JS,
+                )
+            }),
+        )
+        .route(
+            "/plugin-config.mjs",
+            get(|| async { ([(header::CONTENT_TYPE, JAVASCRIPT)], PLUGIN_CONFIG_JS) }),
+        )
+        .route(
+            "/plugin-config-editor.mjs",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, JAVASCRIPT)],
+                    PLUGIN_CONFIG_EDITOR_JS,
                 )
             }),
         )
@@ -155,9 +173,12 @@ pub fn router(nodes: Nodes, host: String) -> Router {
         .route("/api/nodes/{node}/remove", post(remove))
         .route("/api/nodes/{node}/refresh", post(refresh))
         .route("/api/nodes/{node}/reconnect", post(reconnect))
-        .route("/api/nodes/{node}/send", post(send))
+        .route(
+            "/api/nodes/{node}/send",
+            post(send).layer(DefaultBodyLimit::max(CONFIG_SEND_LIMIT)),
+        )
         .route("/api/nodes/{node}/resources", post(crate::resources::watch))
-        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(
             SameOrigin {
                 origin: format!("http://{host}"),
@@ -388,12 +409,22 @@ async fn refresh_target(
 async fn send(
     State(registry): State<Nodes>,
     Path(id): Path<String>,
-    headers: HeaderMap,
-    body: Result<Json<Frame>, JsonRejection>,
+    request: Request,
 ) -> Json<Reply> {
-    let Ok(Json(frame)) = body else {
-        return Json(Reply::local("本地请求封装无效，或超过 1 MiB；未发送"));
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = to_bytes(body, CONFIG_SEND_LIMIT).await else {
+        return Json(Reply::local("本地请求封装过大或无法读取；未发送"));
     };
+    let length = bytes.len();
+    let headers = parts.headers.clone();
+    let Ok(Json(frame)) =
+        Json::<Frame>::from_request(Request::from_parts(parts, Body::from(bytes)), &()).await
+    else {
+        return Json(Reply::local("本地请求封装无效；未发送"));
+    };
+    if length > BODY_LIMIT && frame.method != crate::rpc::SAVE_PLUGIN_CONFIG {
+        return Json(Reply::local("本地请求封装超过 1 MiB；未发送"));
+    }
     let Ok(id) = Uuid::parse_str(&id) else {
         return Json(missing_node());
     };
@@ -431,6 +462,49 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn config_send_body_limit_only_expands_save_envelope() {
+        use gsm_runtime_log::{Level, Log};
+        use serde_json::{Value, json};
+        use tonic::codegen::Service;
+
+        let root = tempfile::tempdir().unwrap();
+        let imports = crate::imports::Imports::new(root.path().join("imports")).unwrap();
+        let log = Log::open(root.path().join("logs"), "test", Level::Info, 1).unwrap();
+        let nodes = Nodes::open(None, imports, log).await.unwrap();
+        let mut router = router(nodes, "127.0.0.1:9320".into());
+        let text = format!("\"{}\"", "\\".repeat(crate::rpc::CONFIG_BYTES - 2));
+        serde_json::from_str::<Value>(&text).unwrap();
+        let message = json!({"pluginId":"demo.identity", "requestId":"test", "expectedRevision":"test", "jsonText":text}).to_string();
+        for (method, expected) in [
+            (
+                crate::rpc::SAVE_PLUGIN_CONFIG,
+                missing_node().reason.unwrap(),
+            ),
+            (crate::rpc::INVOKE, "本地请求封装超过 1 MiB；未发送".into()),
+        ] {
+            let body =
+                json!({"method":method,"message":message,"metadata":"{}","deadlineMs":60000})
+                    .to_string();
+            assert!((BODY_LIMIT + 1..=CONFIG_SEND_LIMIT).contains(&body.len()));
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/api/nodes/{}/send", Uuid::nil()))
+                .header("host", "127.0.0.1:9320")
+                .header("origin", "http://127.0.0.1:9320")
+                .header("x-gsm-dev-client", "1")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let response = router.call(request).await.unwrap();
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let response: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(response["reason"], expected);
+        }
+    }
 
     #[test]
     fn websocket_upgrade_requires_explicit_same_origin() {

@@ -28,6 +28,9 @@ pub const INVOKE: &str = "/gsm.agent.v1.PluginService/Invoke";
 pub const CREATE_TRANSFER: &str = "/gsm.agent.v1.FileTransferService/CreateTransfer";
 pub const RESOURCE_WATCH: &str = "/gsm.agent.v1.ResourceService/Watch";
 pub const BEGIN_PACKAGE_UPLOAD: &str = "/gsm.agent.v1.PackageService/BeginUpload";
+pub const GET_PLUGIN_CONFIG: &str = "/gsm.agent.v1.PluginManagementService/GetPluginConfig";
+pub const SAVE_PLUGIN_CONFIG: &str = "/gsm.agent.v1.PluginManagementService/SavePluginConfig";
+pub const CONFIG_BYTES: usize = 256 * 1024;
 const PACKAGE_SERVICE: &str = "gsm.agent.v1.PackageService";
 const PACKAGE_METHODS: [&str; 5] = ["GetPolicy", "BeginUpload", "GetUpload", "Prepare", "Apply"];
 const FILE_TRANSFER_METHODS: [(&str, &str); 2] = [
@@ -128,6 +131,15 @@ impl Methods {
         let message =
             DynamicMessage::deserialize(method.input(), &mut json).map_err(encoding_error)?;
         json.end().map_err(encoding_error)?;
+        if frame.method == SAVE_PLUGIN_CONFIG
+            && message
+                .get_field_by_name("json_text")
+                .as_deref()
+                .and_then(prost_reflect::Value::as_str)
+                .is_some_and(|text| text.len() > CONFIG_BYTES)
+        {
+            return Err(Reply::local("配置超过 256 KiB；未发送").into());
+        }
         let secret_input = if frame.method == INVOKE {
             serde_json::from_str::<Value>(&frame.message)
                 .ok()

@@ -9,6 +9,13 @@ main{max-width:1280px;margin:0 auto;padding:1.15rem 1.2rem 2rem}.connection{disp
 .plugin-management fieldset{min-width:0;margin:.65rem 0 0;border:0;padding:0;display:grid;gap:.55rem}
 .plugin-management article{border-top:1px solid var(--line);padding:.65rem 0;display:grid;gap:.32rem;overflow-wrap:anywhere}
 .plugin-management article>button{justify-self:start}
+.config-editor{margin-top:.55rem;padding:.7rem 0 0;border-top:1px solid var(--line);display:grid;gap:.55rem;min-width:0}
+.config-editor h3{margin:0;font-size:1rem}.config-editor h3:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.config-editor .config-modes{justify-self:start;max-width:100%;white-space:normal}.config-editor fieldset{margin:0}.config-editor [role='status']:empty,.config-review:empty{display:none}
+.config-fields,.config-review{display:grid;gap:.6rem;min-width:0}.config-review{border-top:1px solid var(--line);padding-top:.55rem}.config-review button{justify-self:start}
+.config-editor label{display:grid;gap:.25rem;min-width:0;font-size:.87rem;font-weight:650}
+.config-editor :is(textarea,input:not([type='checkbox'])){width:100%;min-width:0;padding:.48rem .55rem;border:1px solid var(--line);border-radius:4px;background:var(--surface);font-weight:400}
+.config-editor input[type='checkbox']{justify-self:start;margin:0;accent-color:var(--accent)}.config-editor textarea{resize:vertical;font-family:var(--mono)}
 .package-maintenance .actions { margin-block:.55rem; }
 .package-fields { display:flex; flex-wrap:wrap; gap:.65rem; margin-block:.65rem; }
 .package-fields label { display:grid; gap:.25rem; flex:1 1 16rem; min-width:0; font-size:.88rem; font-weight:650; }

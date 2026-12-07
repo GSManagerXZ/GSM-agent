@@ -1,4 +1,7 @@
-use crate::lifecycle::{Change, PluginStatus, Runtime};
+use crate::lifecycle::{
+    Change, PluginStatus, Runtime,
+    plugin_config::{ConfigError, ConfigMode, ConfigOutcome},
+};
 use crate::{VERSION, store::valid_identifier};
 use gsm_node_api::{PluginManagement, proto as p};
 use gsm_plugin_manifest::{CompatibilityError, Manifest, Target};
@@ -50,7 +53,12 @@ impl PluginAdmin {
             .plugins
             .into_iter()
             .find(|plugin| plugin.plugin_id == id)
-            .map(installed)
+            .map(|plugin| self.installed(plugin))
+    }
+
+    fn installed(&self, plugin: PluginStatus) -> p::InstalledPlugin {
+        let has_editable_config = self.runtime.has_editable_config(&plugin.plugin_id);
+        installed(plugin, has_editable_config)
     }
 
     async fn mutate(
@@ -152,7 +160,7 @@ impl PluginManagement for PluginAdmin {
                 .status()
                 .plugins
                 .into_iter()
-                .map(installed)
+                .map(|plugin| self.installed(plugin))
                 .collect(),
             candidates: candidates
                 .into_iter()
@@ -169,6 +177,7 @@ impl PluginManagement for PluginAdmin {
                 .collect(),
             catalog_problems,
             supports_reload: true,
+            supports_config_edit: true,
         })
     }
 
@@ -261,6 +270,83 @@ impl PluginManagement for PluginAdmin {
                 Change::Reload { id: req.plugin_id },
             )
             .await)
+    }
+
+    async fn get_plugin_config(
+        &self,
+        req: p::GetPluginConfigRequest,
+    ) -> Result<p::GetPluginConfigReply, Status> {
+        if !valid_identifier(&req.plugin_id) {
+            return Err(Status::invalid_argument("插件 ID 格式无效"));
+        }
+        let document = self
+            .runtime
+            .read_plugin_config(&self.boot_id, &req.plugin_id)
+            .await
+            .map_err(config_status)?;
+        Ok(p::GetPluginConfigReply {
+            plugin_id: req.plugin_id,
+            revision: document.revision,
+            json_text: Some(document.json_text),
+            mode: match document.mode {
+                ConfigMode::InPlace => p::PluginConfigMode::InPlace,
+                ConfigMode::RestartWorker => p::PluginConfigMode::RestartWorker,
+                ConfigMode::SaveOnly => p::PluginConfigMode::SaveOnly,
+            } as i32,
+            form_available: document.fields.is_some(),
+            fields: document
+                .fields
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(key, json_value)| p::PluginConfigField { key, json_value })
+                .collect(),
+        })
+    }
+
+    async fn save_plugin_config(
+        &self,
+        req: p::SavePluginConfigRequest,
+    ) -> Result<p::SavePluginConfigReply, Status> {
+        validate_ids(&req.request_id, &req.plugin_id)?;
+        if req.expected_revision.is_empty() {
+            return Err(Status::invalid_argument("保存配置须提供读取时取得的版本"));
+        }
+        let json_text = req
+            .json_text
+            .ok_or_else(|| Status::invalid_argument("保存配置须提供完整 JSON 正文"))?;
+        let result = self
+            .runtime
+            .save_plugin_config(
+                self.boot_id.clone(),
+                req.plugin_id.clone(),
+                req.expected_revision,
+                json_text,
+            )
+            .await
+            .map_err(config_status)?;
+        Ok(p::SavePluginConfigReply {
+            request_id: req.request_id,
+            installed: self.installed_plugin(&req.plugin_id),
+            revision: result.revision,
+            outcome: match result.outcome {
+                ConfigOutcome::Reloaded => p::PluginConfigOutcome::Reloaded,
+                ConfigOutcome::Saved => p::PluginConfigOutcome::Saved,
+                ConfigOutcome::Unchanged => p::PluginConfigOutcome::Unchanged,
+                ConfigOutcome::Restored => p::PluginConfigOutcome::Restored,
+                ConfigOutcome::NeedsReview => p::PluginConfigOutcome::NeedsReview,
+            } as i32,
+            message: result.message,
+        })
+    }
+}
+
+fn config_status(error: ConfigError) -> Status {
+    match error {
+        ConfigError::NotFound(message) => Status::not_found(message),
+        ConfigError::FailedPrecondition(message) => Status::failed_precondition(message),
+        ConfigError::InvalidArgument(message) => Status::invalid_argument(message),
+        ConfigError::Internal(message) => Status::internal(message),
+        ConfigError::Aborted(message) => Status::aborted(message),
     }
 }
 
@@ -366,7 +452,7 @@ fn catalog_error(error: anyhow::Error) -> p::PluginProblem {
     )
 }
 
-fn installed(plugin: PluginStatus) -> p::InstalledPlugin {
+fn installed(plugin: PluginStatus, has_editable_config: bool) -> p::InstalledPlugin {
     let problem = compatibility(&plugin.manifest)
         .err()
         .map(|error| compatibility_problem(&plugin.manifest, error))
@@ -384,6 +470,7 @@ fn installed(plugin: PluginStatus) -> p::InstalledPlugin {
         stopping_generations: plugin.stopping_generations,
         uninstall_pending: plugin.uninstall_pending,
         custom_reload: plugin.custom_reload,
+        has_editable_config,
         problem,
     }
 }

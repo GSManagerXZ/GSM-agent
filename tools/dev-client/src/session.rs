@@ -10,7 +10,10 @@ use zeroize::Zeroizing;
 
 use crate::{
     imports::Imports,
-    rpc::{BEGIN_PACKAGE_UPLOAD, CAPABILITIES, Frame, INFO, INVOKE, Methods, Reply},
+    rpc::{
+        BEGIN_PACKAGE_UPLOAD, CAPABILITIES, Frame, GET_PLUGIN_CONFIG, INFO, INVOKE, Methods, Reply,
+        SAVE_PLUGIN_CONFIG,
+    },
 };
 
 pub enum Source {
@@ -87,6 +90,25 @@ impl Peer {
         if let Some(fingerprint) = &self.manual_fingerprint {
             reply.redact_ascii_case(fingerprint);
         }
+    }
+}
+
+fn redact_config_read(reply: &mut Reply, redact: impl FnOnce(&mut Reply)) {
+    let payload = reply
+        .response
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .map(|response| (response.remove("jsonText"), response.remove("fields")));
+    redact(reply);
+    if let (Some((text, fields)), Some(response)) = (
+        payload,
+        reply.response.as_mut().and_then(Value::as_object_mut),
+    ) {
+        response.extend(
+            [("jsonText", text), ("fields", fields)]
+                .into_iter()
+                .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value))),
+        );
     }
 }
 
@@ -380,11 +402,14 @@ impl Session {
 
     async fn send_inner(&self, frame: Frame, direct: bool) -> Reply {
         let package_grant = frame.method == BEGIN_PACKAGE_UPLOAD;
+        let config_read = frame.method == GET_PLUGIN_CONFIG;
         let peer = self.0.live.read().await.peer.clone();
         let method = match frame.method.as_str() {
             INFO => "GetNodeInfo",
             CAPABILITIES => "ListCapabilities",
             INVOKE => "Invoke",
+            GET_PLUGIN_CONFIG => "GetPluginConfig",
+            SAVE_PLUGIN_CONFIG => "SavePluginConfig",
             _ => "其他方法",
         };
         let mut reply = match (self.0.methods.prepare(frame), &peer) {
@@ -393,7 +418,11 @@ impl Session {
             (Ok(request), Some(peer)) => request.send(&peer.connection).await,
         };
         if let Some(peer) = &peer {
-            peer.redact(&mut reply);
+            if config_read && reply.code == Some("OK") {
+                redact_config_read(&mut reply, |reply| peer.redact(reply));
+            } else {
+                peer.redact(&mut reply);
+            }
             if package_grant {
                 crate::package_ticket::constrain(&mut reply, &peer.endpoint, direct);
             }
@@ -420,6 +449,22 @@ impl Session {
 }
 
 type Verified = (Arc<Peer>, Value, String, String);
+
+#[cfg(test)]
+#[test]
+fn config_read_keeps_exact_json_and_fields_while_redacting_envelope() {
+    use serde_json::json;
+    let text = r#"{"auth-token":"fixture-secret", "x":90071992547409931}"#;
+    let fields = json!([{"key":"auth-token","jsonValue":"\"fixture-secret\""}]);
+    let mut reply = Reply::local("fixture-secret");
+    reply.response = Some(json!({"jsonText":text, "fields":fields, "message":"fixture-secret"}));
+    redact_config_read(&mut reply, |reply| reply.redact("fixture-secret"));
+    assert_eq!(reply.reason.as_deref(), Some("[已隐藏]"));
+    let response = reply.response.unwrap();
+    assert_eq!(response["jsonText"], text);
+    assert_eq!(response["fields"], fields);
+    assert_eq!(response["message"], "[已隐藏]");
+}
 
 #[cfg(test)]
 #[path = "session_tests.rs"]

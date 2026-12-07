@@ -317,6 +317,19 @@ async fn default_reload_waits_for_exit_and_can_recover_after_invalid_config() ->
 
     std::fs::write(&config, "true")?;
     assert!(reload().await?.plugins[0].generation > next.generation);
+    use super::plugin_config::{ConfigMode, ConfigOutcome};
+    let read = || runtime.read_plugin_config("boot", "configured");
+    let save = |revision: String, text: &str| {
+        runtime.save_plugin_config("boot".into(), "configured".into(), revision, text.into())
+    };
+    let before = read().await?;
+    let running = runtime.status().plugins[0].generation;
+    assert_eq!(before.mode, ConfigMode::RestartWorker);
+    let rejected = save(before.revision.clone(), "false").await?;
+    assert_eq!(rejected.outcome, ConfigOutcome::Restored);
+    assert_eq!(read().await?.json_text, "true");
+    assert!(runtime.status().plugins[0].generation > running);
+    assert!(save(before.revision, "true").await.is_err());
     runtime
         .change(Change::SetEnabled {
             id: "configured".into(),
@@ -325,11 +338,24 @@ async fn default_reload_waits_for_exit_and_can_recover_after_invalid_config() ->
         .await?;
     assert!(reload().await.is_err());
     assert!(!runtime.status().plugins[0].enabled);
+    let disabled = read().await?;
+    assert_eq!(disabled.mode, ConfigMode::SaveOnly);
+    std::fs::write(&config, " false ")?;
+    assert!(save(disabled.revision, "null").await.is_err());
+    let disabled = read().await?;
+    assert!(save(disabled.revision.clone(), "{").await.is_err());
+    assert_eq!(
+        save(disabled.revision, "true").await?.outcome,
+        ConfigOutcome::Saved
+    );
+    assert_eq!(read().await?.json_text, "true");
+    assert!(!runtime.status().plugins[0].enabled);
     runtime
         .change(Change::Uninstall {
             id: "configured".into(),
         })
         .await?;
+    assert!(read().await.is_err());
     assert_eq!(std::fs::read_to_string(config)?, "true");
     runtime.shutdown().await?;
     Ok(())

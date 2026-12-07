@@ -46,4 +46,6 @@ pub const PLUGIN_MANAGEMENT_METHODS: &[(&str, &str)] = &[
     ("gsm.agent.v1.PluginManagementService", "ForceStopPlugin"),
     ("gsm.agent.v1.PluginManagementService", "UninstallPlugin"),
     ("gsm.agent.v1.PluginManagementService", "ReloadPlugin"),
+    ("gsm.agent.v1.PluginManagementService", "GetPluginConfig"),
+    ("gsm.agent.v1.PluginManagementService", "SavePluginConfig"),
 ];

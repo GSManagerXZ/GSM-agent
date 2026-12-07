@@ -324,7 +324,7 @@ async fn serve(
         boot_id: boot_id.clone(),
         agent_version: VERSION.into(),
         api_major: 1,
-        api_minor: 7,
+        api_minor: 8,
     };
     let build = store::sha256_file(&std::env::current_exe()?)?;
     let runtime = lifecycle::Runtime::open(state, log.clone()).await?;

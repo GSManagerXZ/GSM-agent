@@ -77,6 +77,15 @@ pub enum InvokeError {
 
 const RELOAD_LIMIT: Duration = Duration::from_secs(8);
 
+#[derive(Debug)]
+pub(crate) struct ReloadOutcomeUnknown;
+
+impl std::fmt::Display for ReloadOutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("重载结果未知；请刷新插件状态，不要自动重试")
+    }
+}
+
 type ReloadRequest = oneshot::Sender<Result<()>>;
 
 struct ReloadChannel {
@@ -95,6 +104,9 @@ impl ReloadChannel {
         }
         let (_, reply) = self.pending.take().expect("matched reload sequence");
         let result = match error {
+            Some(message) if message == "插件重载超时" => {
+                Err(anyhow::anyhow!("插件重载超时").context(ReloadOutcomeUnknown))
+            }
             Some(message) => Err(anyhow::anyhow!("插件重载失败：{message}")),
             None => Ok(()),
         };
@@ -431,9 +443,13 @@ impl Worker {
         })?;
         timeout(RELOAD_LIMIT, result)
             .await
-            .context("等待重载回执超时，结果未知；不要自动重试")?
-            .context("Worker 未返回重载回执，结果未知；请刷新插件状态")??;
-        ensure!(self.is_alive(), "重载已应答，但 Worker 已不可用");
+            .context(ReloadOutcomeUnknown)?
+            .context(ReloadOutcomeUnknown)??;
+        if !self.is_alive() {
+            return Err(
+                anyhow::anyhow!("重载已应答，但 Worker 已不可用").context(ReloadOutcomeUnknown)
+            );
+        }
         Ok(())
     }
 

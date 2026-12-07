@@ -4,7 +4,11 @@ use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 
 impl Runtime {
-    pub(super) async fn reload_plugin(self: &Arc<Self>, id: &str) -> Result<Status> {
+    pub(super) async fn reload_plugin(
+        self: &Arc<Self>,
+        id: &str,
+        private_config: bool,
+    ) -> Result<Status> {
         let custom = {
             let mut visible = self.visible.write().unwrap();
             let item = visible
@@ -46,10 +50,13 @@ impl Runtime {
             return Err(error);
         }
         match self
-            .apply_change(Change::SetEnabled {
-                id: id.to_owned(),
-                enabled: true,
-            })
+            .apply_change(
+                Change::SetEnabled {
+                    id: id.to_owned(),
+                    enabled: true,
+                },
+                private_config,
+            )
             .await
         {
             Ok(status) => Ok(status),

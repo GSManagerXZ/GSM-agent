@@ -108,6 +108,18 @@ pub trait PluginManagement: Send + Sync {
         &self,
         request: proto::ReloadPluginRequest,
     ) -> Result<proto::PluginMutationReply, Status>;
+    async fn get_plugin_config(
+        &self,
+        _: proto::GetPluginConfigRequest,
+    ) -> Result<proto::GetPluginConfigReply, Status> {
+        Err(Status::unimplemented("节点未提供插件配置读取"))
+    }
+    async fn save_plugin_config(
+        &self,
+        _: proto::SavePluginConfigRequest,
+    ) -> Result<proto::SavePluginConfigReply, Status> {
+        Err(Status::unimplemented("节点未提供插件配置保存"))
+    }
 }
 
 #[derive(Debug, Error)]
@@ -506,6 +518,26 @@ impl<B: Backend> PluginManagementService for Rpc<B> {
     ) -> Result<Response<proto::PluginMutationReply>, Status> {
         self.management()?
             .reload_plugin(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn get_plugin_config(
+        &self,
+        request: Request<proto::GetPluginConfigRequest>,
+    ) -> Result<Response<proto::GetPluginConfigReply>, Status> {
+        self.management()?
+            .get_plugin_config(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn save_plugin_config(
+        &self,
+        request: Request<proto::SavePluginConfigRequest>,
+    ) -> Result<Response<proto::SavePluginConfigReply>, Status> {
+        self.management()?
+            .save_plugin_config(request.into_inner())
             .await
             .map(Response::new)
     }

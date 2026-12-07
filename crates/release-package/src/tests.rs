@@ -202,8 +202,15 @@ fn verified_package_stages_from_the_same_private_snapshot() -> Result<()> {
         Package::open_for(&path, format.os(), ARCH)?.stage(&["gsm-agent"])?;
         assert!(Package::open_verified_for(&path, format.os(), "wrong-arch", &[public]).is_err());
         let verified = Package::open_verified_for(&path, format.os(), ARCH, &[other, public])?;
+        assert!(
+            Package::open_verified_file_for(File::open(&path)?, format.os(), ARCH, &[other])
+                .is_err()
+        );
+        let from_handle =
+            Package::open_verified_file_for(File::open(&path)?, format.os(), ARCH, &[public])?;
         assert_eq!(verified.key_id(), release_key_id(&public));
         assert_eq!(verified.fingerprint(), sha(&fs::read(&path)?));
+        assert_eq!(from_handle.fingerprint(), verified.fingerprint());
         assert_eq!(verified.manifest().format_version, version);
 
         // 删除来源，替换为可读但内容不同的未签名文件；认证对象不能再读该路径。
@@ -217,6 +224,9 @@ fn verified_package_stages_from_the_same_private_snapshot() -> Result<()> {
         );
         let staged = verified.stage_plugin_for("demo.sample", format.os(), ARCH)?;
         assert_eq!(fs::read(staged.path().join(&data.plugin_entry))?, WORKER);
+        let staged = from_handle.stage(&["gsm-agent"])?;
+        assert_eq!(fs::read(staged.path().join(&data.agent_entry))?, AGENT);
+        assert!(!staged.path().join(&data.plugin_entry).exists());
         assert!(!staged.path().join(RELEASE_SIGNATURE_PATH).exists());
         assert_eq!(
             fs::read(

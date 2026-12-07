@@ -2,6 +2,7 @@ use gsm_release_package as archive;
 mod install;
 mod package_updater;
 mod panel;
+mod panel_updater;
 mod platform;
 mod state;
 mod transport;
@@ -63,9 +64,17 @@ fn run() -> Result<()> {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(OsStr::new(archive::maintenance::UPDATER_COMMAND)) {
+    let command = args.next();
+    let entry = match command.as_deref().and_then(OsStr::to_str) {
+        Some(archive::maintenance::UPDATER_COMMAND) => {
+            Some(package_updater::run as fn() -> Result<()>)
+        }
+        Some(panel_updater::COMMAND) => Some(panel_updater::run as fn() -> Result<()>),
+        _ => None,
+    };
+    if let Some(execute) = entry {
         return match if args.next().is_none() {
-            package_updater::run()
+            execute()
         } else {
             Err(anyhow::anyhow!("更新执行器不接受其他参数"))
         } {

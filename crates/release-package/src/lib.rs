@@ -285,6 +285,33 @@ impl Package {
         Self::open_verified_with(path, Some((os, arch)), trusted_keys)
     }
 
+    /// 调用方已安全打开并钉住来源文件，不再按路径打开归档。
+    pub fn open_verified_file_for(
+        mut input: File,
+        os: &str,
+        arch: &str,
+        trusted_keys: &[ReleasePublicKey],
+    ) -> Result<VerifiedPackage> {
+        ensure!(!trusted_keys.is_empty(), "未配置受信发行公钥");
+        let (mut file, fingerprint, format) =
+            snapshot_file(&mut input)?.context("不是 ZIP 或 TAR.GZ 离线包")?;
+        let (package, key_id) = Self::inspect(
+            Path::new("package.archive"),
+            &mut file,
+            fingerprint,
+            format,
+            Some((os, arch)),
+            Some(trusted_keys),
+        )?;
+        Ok(VerifiedPackage {
+            package: PinnedPackage {
+                package,
+                snapshot: Mutex::new(file),
+            },
+            key_id: key_id.context("缺少已验证的发行签名")?,
+        })
+    }
+
     fn open_verified_with(
         path: &Path,
         target: Option<(&str, &str)>,
@@ -538,9 +565,17 @@ fn snapshot(path: &Path) -> Result<Option<(File, String, Format)>> {
         "包路径不是普通文件"
     );
     let mut input = File::open(path).with_context(context)?;
-    let meta = input.metadata().with_context(context)?;
-    ensure!(regular(&meta), "包路径不是普通文件");
-    let Some(format) = Format::detect(&mut input)? else {
+    ensure!(
+        regular(&input.metadata().with_context(context)?),
+        "包路径不是普通文件"
+    );
+    snapshot_file(&mut input)
+}
+
+fn snapshot_file(input: &mut File) -> Result<Option<(File, String, Format)>> {
+    let meta = input.metadata()?;
+    ensure!(meta.is_file(), "包来源不是普通文件");
+    let Some(format) = Format::detect(input)? else {
         return Ok(None);
     };
     ensure!(meta.len() <= MAX_COMPRESSED, "压缩包超过大小上限");

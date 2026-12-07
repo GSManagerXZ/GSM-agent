@@ -1,7 +1,7 @@
 use crate::{
     archive::{self, Package},
     install::{self, Installation},
-    panel,
+    panel, panel_updater,
     platform::{self, Service},
     state::{self, AGENT, CLIENT},
     transport::Transport,
@@ -63,7 +63,7 @@ impl Menu {
             let agent_pending = self.discovered
                 && (self.installation.files.transaction()?.is_some()
                     || crate::package_updater::has_pending(&self.installation.service)?);
-            let panel_pending = panel::pending()?;
+            let panel_pending = panel::recovery_pending()?;
             let pending = agent_pending || panel_pending;
             let has_panel = panel::record()?.is_some();
             let has_agent = self.discovered && self.installation.files.record()?.is_some();
@@ -166,13 +166,37 @@ impl Menu {
         match (agent, has_panel) {
             (true, true) => match ask("1. Agent  2. 面板  0. 返回：")?.as_deref() {
                 Some("1") => self.update_runtime(),
-                Some("2") => panel::refresh_runtime(),
+                Some("2") => self.update_panel_runtime(),
                 Some("0" | "") | None => Ok(()),
                 _ => bail!("无效的组件选择"),
             },
-            (false, true) => panel::refresh_runtime(),
+            (false, true) => self.update_panel_runtime(),
             _ => self.update_runtime(),
         }
+    }
+
+    fn update_panel_runtime(&self) -> Result<()> {
+        let Some(input) =
+            ask("面板网页升级信任：填写 64 位小写十六进制发行公钥（回车保留，- 撤销，0 返回）：")?
+        else {
+            return Ok(());
+        };
+        let change = match input.as_str() {
+            "0" => return Ok(()),
+            "" => None,
+            "-" => Some(None),
+            key => {
+                panel_updater::parse_key(key)?;
+                Some(Some(key))
+            }
+        };
+        if !confirmed("部署面板网页更新执行器并应用以上信任设置？[y/N]：")? {
+            return Ok(());
+        }
+        let restart = confirmed(
+            "已运行的旧安装首次补接需重启一次。现在重启运行中的面板？（已停止面板不启动）[y/N]：",
+        )?;
+        panel::refresh_runtime(change, restart)
     }
 
     fn component_advanced(&mut self, agent: bool, has_panel: bool) -> Result<()> {

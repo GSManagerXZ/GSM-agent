@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     panel::{ID, SETTINGS, clear_data},
-    state,
+    panel_updater, state,
 };
 use std::io::Write;
 use windows_sys::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
@@ -61,7 +61,8 @@ pub fn command(executable: &Path) -> Result<Command> {
         .env_remove("GSM_PANEL_TLS_CERT")
         .env_remove("GSM_PANEL_TLS_KEY")
         .env_remove("GSM_PANEL_EXTERNAL_HTTPS")
-        .env_remove("GSM_PANEL_LAUNCH_ACK");
+        .env_remove("GSM_PANEL_LAUNCH_ACK")
+        .env_remove(panel_updater::ENV);
     Ok(command)
 }
 
@@ -141,6 +142,7 @@ pub fn start() -> Result<()> {
     let mut command = command(&binary()?)?;
     command
         .creation_flags(CREATE_NO_WINDOW)
+        .env(panel_updater::ENV, panel_updater::directory()?)
         .env("GSM_PANEL_LAUNCH_ACK", &ack_path)
         .stdin(guard)
         .stdout(log.try_clone()?)
@@ -194,6 +196,76 @@ pub fn stop() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn updater_layout(path: &Path, create: bool) -> Result<bool> {
+    if !updater_directory(path, create)? {
+        return Ok(false);
+    }
+    for name in ["inbox", "results", "private"] {
+        if !updater_directory(&path.join(name), create)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn updater_file(path: &Path) -> Result<bool> {
+    controlled_file(path)
+}
+
+pub(crate) fn updater_readable(_file: &File) -> Result<()> {
+    Ok(()) // 继承安装账号和 SYSTEM 专用的目录 DACL。
+}
+
+pub(crate) fn updater_input(path: &Path) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "收件箱交接不能是重解析点或非普通文件"
+    );
+    check_link_count(&file, path)?;
+    Ok(file)
+}
+
+pub(crate) fn same_input(a: &fs::Metadata, file: &File, path: &Path) -> Result<bool> {
+    check_link_count(file, path)?;
+    let b = file.metadata()?;
+    Ok(a.len() == b.len() && a.modified()? == b.modified()?)
+}
+
+pub(crate) fn move_updater_file(source: &Path, dest: &Path, replace: bool) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let encode = |path| winpath(path).map_err(io::Error::other);
+    let source = encode(source)?;
+    let dest = encode(dest)?;
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
+    if unsafe { MoveFileExW(source.as_ptr(), dest.as_ptr(), flags) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn register_updater(_path: &Path) -> Result<()> {
+    Ok(()) // 当前安装账号由面板唤醒固定执行器，不登记服务或提升权限。
+}
+
+pub(crate) fn unregister_updater(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
 pub fn unregister() -> Result<()> {
     stop()
 }
@@ -203,4 +275,25 @@ pub fn remove_data() -> Result<()> {
         clear_data(&data()?)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod updater_tests {
+    use super::*;
+
+    #[test]
+    fn updater_input_rejects_hard_links_and_blocks_writers() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("archive");
+        let link = temp.path().join("link");
+        fs::write(&source, b"payload")?;
+        fs::hard_link(&source, &link)?;
+        assert!(updater_input(&link).is_err());
+        fs::remove_file(link)?;
+        let opened = updater_input(&source)?;
+        assert!(fs::OpenOptions::new().write(true).open(&source).is_err());
+        assert!(same_input(&opened.metadata()?, &opened, &source)?);
+        assert!(updater_input(temp.path()).is_err());
+        Ok(())
+    }
 }

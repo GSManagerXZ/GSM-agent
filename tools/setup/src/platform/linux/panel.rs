@@ -5,6 +5,10 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+#[path = "panel/updater.rs"]
+mod updater;
+pub(crate) use updater::*;
+
 const ROOT: &str = "/opt/GSManager-panel";
 const UNIT: &str = "/etc/systemd/system/gsm-panel.service";
 const NAME: &str = "gsm-panel.service";
@@ -89,7 +93,7 @@ pub fn command(executable: &Path) -> Result<Command> {
 
 fn unit() -> String {
     format!(
-        "# GSManager Panel setup registration\n[Unit]\nDescription=GSManager Panel\nAfter=network.target\n\n[Service]\nType=exec\nUser={USER}\nGroup={USER}\nNoNewPrivileges=yes\nUMask=0077\nWorkingDirectory={ROOT}\nEnvironment={}\nEnvironment={}\nExecStart=:{}\nTimeoutStopSec=30s\n",
+        "# GSManager Panel setup registration\n[Unit]\nDescription=GSManager Panel\nAfter=network.target\n\n[Service]\nType=exec\nUser={USER}\nGroup={USER}\nNoNewPrivileges=yes\nUMask=0077\nWorkingDirectory={ROOT}\nEnvironment={}\nEnvironment={}\nEnvironment={}\nExecStart=:{}\nTimeoutStopSec=30s\n",
         quote_systemd(std::ffi::OsStr::new(&format!(
             "GSM_PANEL_DATA_DIR={}",
             data().display()
@@ -97,6 +101,7 @@ fn unit() -> String {
         quote_systemd(std::ffi::OsStr::new(&format!(
             "GSM_PANEL_SETTINGS={ROOT}/{SETTINGS}"
         ))),
+        updater_environment(),
         quote_systemd(binary().as_os_str())
     )
 }
@@ -105,6 +110,7 @@ fn unit() -> String {
 enum Registration {
     Absent,
     Legacy,
+    Previous,
     Current,
 }
 
@@ -116,8 +122,19 @@ fn registration() -> Result<Registration> {
     registration_content(&fs::read_to_string(UNIT)?)
 }
 
-fn legacy_unit(current: &str) -> String {
-    current.replace(
+fn updater_environment() -> String {
+    quote_systemd(std::ffi::OsStr::new(&format!(
+        "{}={ROOT}/updater",
+        crate::panel_updater::ENV
+    )))
+}
+
+fn previous_unit(current: &str) -> String {
+    current.replace(&format!("Environment={}\n", updater_environment()), "")
+}
+
+fn legacy_unit(previous: &str) -> String {
+    previous.replace(
         &format!("WorkingDirectory={ROOT}\n"),
         &format!("WorkingDirectory=\"{ROOT}\"\n"),
     )
@@ -128,7 +145,11 @@ fn registration_content(content: &str) -> Result<Registration> {
     if content == current {
         return Ok(Registration::Current);
     }
-    if content == legacy_unit(&current) {
+    let old = previous_unit(&current);
+    if content == old {
+        return Ok(Registration::Previous);
+    }
+    if content == legacy_unit(&old) {
         return Ok(Registration::Legacy);
     }
     bail!("面板 systemd 单元与本安装登记不符，拒绝接管或覆盖")
@@ -163,9 +184,9 @@ fn needs_reload(disk: Registration, values: &BTreeMap<String, String>) -> Result
     let reload = property("NeedDaemonReload");
     let stopped = matches!(active, "inactive" | "failed") && pid == "0";
     match (disk, load, fragment, reload) {
-        (Registration::Current, "loaded", UNIT, "no") => Ok(false),
+        (Registration::Current | Registration::Previous, "loaded", UNIT, "no") => Ok(false),
         (Registration::Legacy, "loaded", UNIT, "no" | "yes")
-        | (Registration::Current, "loaded", UNIT, "yes") => Ok(true),
+        | (Registration::Current | Registration::Previous, "loaded", UNIT, "yes") => Ok(true),
         // 旧单元导致 bad-setting；写入修正版后中断也会留下相同缓存。
         (disk, "bad-setting", UNIT, _) if disk != Registration::Absent && stopped => Ok(true),
         (disk, "not-found", "", _) if active == "inactive" && pid == "0" => {
@@ -180,12 +201,12 @@ fn needs_reload(disk: Registration, values: &BTreeMap<String, String>) -> Result
 fn properties(allow_reload: bool) -> Result<BTreeMap<String, String>> {
     let on_disk = registration()?;
     let mut values = query()?;
-    if needs_reload(on_disk, &values)? {
+    if needs_reload(on_disk, &values)? || (allow_reload && on_disk == Registration::Previous) {
         ensure!(
             allow_reload,
             "面板 systemd 已核对自有单元但尚未同步；请使用菜单「更新运行环境」或恢复未完成事务"
         );
-        if on_disk == Registration::Legacy {
+        if matches!(on_disk, Registration::Legacy | Registration::Previous) {
             publish_unit(true)?;
         }
         systemctl(&["daemon-reload"]).context("重新加载面板 systemd 登记失败")?;
@@ -209,7 +230,10 @@ fn publish_unit(replace_legacy: bool) -> Result<()> {
     file.as_file().sync_all()?;
     if replace_legacy {
         ensure!(
-            registration()? == Registration::Legacy,
+            matches!(
+                registration()?,
+                Registration::Legacy | Registration::Previous
+            ),
             "面板旧单元已变化，未覆盖；请重新核对"
         );
         file.persist(UNIT).context("无法迁移面板 systemd 服务")?;
@@ -312,7 +336,9 @@ mod tests {
                 .any(|line| line == format!("WorkingDirectory={ROOT}"))
         );
         assert_eq!(registration_content(&current)?, Registration::Current);
-        let legacy = legacy_unit(&current);
+        let previous = previous_unit(&current);
+        assert_eq!(registration_content(&previous)?, Registration::Previous);
+        let legacy = legacy_unit(&previous);
         assert_eq!(registration_content(&legacy)?, Registration::Legacy);
         assert!(registration_content(&legacy.replace("UMask=0077", "UMask=0022")).is_err());
         Ok(())
@@ -330,6 +356,7 @@ mod tests {
         assert!(!needs_reload(Absent, &not_loaded)?);
         assert!(needs_reload(Current, &info("loaded", UNIT, "yes"))?);
         assert!(!needs_reload(Current, &info("loaded", UNIT, "no"))?);
+        assert!(!needs_reload(Previous, &info("loaded", UNIT, "no"))?);
         assert!(
             needs_reload(
                 Legacy,

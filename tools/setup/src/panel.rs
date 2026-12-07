@@ -1,6 +1,6 @@
 use crate::{
     archive::Component,
-    install,
+    install, panel_updater,
     platform::{self, panel as os},
     state::{self, Build},
 };
@@ -89,6 +89,7 @@ pub fn network() -> Result<Network> {
 pub fn reconfigure(next: Network) -> Result<()> {
     let _lock = platform::installation_lock()?;
     ensure!(!pending()?, "请先恢复面板安装事务");
+    panel_updater::ensure_idle()?;
     let build = record()?.context("尚未安装面板")?;
     state::verify_digest(&binary()?, &build.build.digest)?;
     next.validate()?;
@@ -210,7 +211,7 @@ pub fn pending() -> Result<bool> {
     Ok(pending_update()?.is_some())
 }
 
-fn compatible(old: Option<&Record>, next: &Record) -> Result<()> {
+pub(super) fn compatible(old: Option<&Record>, next: &Record) -> Result<()> {
     if let Some(old) = old {
         ensure!(
             old.schema == next.schema,
@@ -235,12 +236,27 @@ pub fn candidate(component: &Component) -> Result<Record> {
     Ok(result)
 }
 
-fn verify_metadata(path: &Path, expected: &Record) -> Result<()> {
+fn verify_release_info(json: &[u8], expected: &Record, require_web_protocol: bool) -> Result<()> {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Info {
         version: String,
         schema: u32,
+        panel_upgrade_protocol: Option<u32>,
     }
+    let info: Info = serde_json::from_slice(json).context("面板候选返回无效构建信息")?;
+    ensure!(
+        info.version == expected.build.version && info.schema == expected.schema,
+        "面板程序的版本或数据库格式与清单不符"
+    );
+    ensure!(
+        !require_web_protocol || info.panel_upgrade_protocol == Some(1),
+        "候选面板不支持网页升级结果对账；请使用统一安装入口执行离线更新或回退"
+    );
+    Ok(())
+}
+
+fn verify_metadata(path: &Path, expected: &Record, require_web_protocol: bool) -> Result<()> {
     state::verify_digest(path, &expected.build.digest)?;
     let result = os::command(path)?
         .arg("release-info")
@@ -251,12 +267,7 @@ fn verify_metadata(path: &Path, expected: &Record) -> Result<()> {
         "面板候选未通过静态检查：{}",
         String::from_utf8_lossy(&result.stderr).trim()
     );
-    let info: Info = serde_json::from_slice(&result.stdout).context("面板候选返回无效构建信息")?;
-    ensure!(
-        info.version == expected.build.version && info.schema == expected.schema,
-        "面板程序的版本或数据库格式与清单不符"
-    );
-    Ok(())
+    verify_release_info(&result.stdout, expected, require_web_protocol)
 }
 
 fn cache(src: &Path, build: &Record) -> Result<PathBuf> {
@@ -297,11 +308,23 @@ fn finalize_update(tx: &Update) -> Result<()> {
 }
 
 pub fn apply_locked(candidate: Record, source: &Path) -> Result<()> {
+    panel_updater::ensure_idle()?;
+    apply_locked_with(candidate, source, false, panel_updater::deploy_locked)
+}
+
+pub(super) fn apply_locked_with(
+    candidate: Record,
+    source: &Path,
+    require_running: bool,
+    before_switch: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     ensure!(!pending()?, "面板有未完成事务，请先恢复");
     let old = record()?;
     compatible(old.as_ref(), &candidate)?;
     if old.as_ref() == Some(&candidate) {
         state::verify_digest(&binary()?, &candidate.build.digest)?;
+        os::prepare()?;
+        before_switch()?;
         println!("面板已是同版本、同构建；未重启。");
         return Ok(());
     }
@@ -315,13 +338,14 @@ pub fn apply_locked(candidate: Record, source: &Path) -> Result<()> {
     }
     os::prepare()?;
     let running = old.is_some() && os::pid()?.is_some();
+    ensure!(!require_running || running, "原面板已停止，未执行网页更新");
     let settings = child_path(SETTINGS)?;
     if !state::regular(&settings)? {
         state::write_settings(&settings, &Network::default())?;
     }
     network()?;
     let staged = cache(source, &candidate)?;
-    if let Err(error) = verify_metadata(&staged, &candidate) {
+    if let Err(error) = verify_metadata(&staged, &candidate, require_running) {
         clear_verified_backup(&candidate)?;
         return Err(error);
     }
@@ -333,7 +357,8 @@ pub fn apply_locked(candidate: Record, source: &Path) -> Result<()> {
         next: candidate,
         running,
     };
-    state::write(&update_path()?, &tx)?;
+    before_switch()?;
+    panel_updater::write_json(&update_path()?, &tx, false, false)?;
     let outcome = (|| -> Result<()> {
         os::stop()?;
         install_binary(&tx.next)?;
@@ -350,7 +375,7 @@ pub fn apply_locked(candidate: Record, source: &Path) -> Result<()> {
         if tx.running || tx.old.is_none() {
             start_build(&tx.next)?;
         }
-        state::write(&record_path()?, &tx.next)?;
+        panel_updater::write_json(&record_path()?, &tx.next, false, true)?;
         finalize_update(&tx)?;
         Ok(())
     })();
@@ -374,7 +399,13 @@ pub fn apply_locked(candidate: Record, source: &Path) -> Result<()> {
 
 pub fn recover() -> Result<()> {
     let _lock = platform::installation_lock()?;
-    recover_locked()
+    let local = recover_locked();
+    let remote = panel_updater::recover_locked();
+    local.and(remote)
+}
+
+pub fn recovery_pending() -> Result<bool> {
+    Ok(pending()? || panel_updater::pending()?)
 }
 
 fn recovery_committed(current: Option<&Record>, tx: &Update) -> Result<bool> {
@@ -388,7 +419,7 @@ fn recovery_committed(current: Option<&Record>, tx: &Update) -> Result<bool> {
     Ok(false)
 }
 
-fn recover_locked() -> Result<()> {
+pub(super) fn recover_locked() -> Result<()> {
     let Some(tx) = pending_update()? else {
         return Ok(());
     };
@@ -451,6 +482,7 @@ pub fn status() -> Result<()> {
 pub fn power(action: &str) -> Result<()> {
     let _lock = platform::installation_lock()?;
     ensure!(!pending()?, "请先恢复未完成的面板事务");
+    panel_updater::ensure_idle()?;
     let build = record()?.context("尚未安装面板")?;
     match action {
         "start" => start_build(&build)?,
@@ -465,21 +497,33 @@ pub fn power(action: &str) -> Result<()> {
     status()
 }
 
-pub fn refresh_runtime() -> Result<()> {
+pub fn refresh_runtime(key: Option<Option<&str>>, restart_running: bool) -> Result<()> {
     let _lock = platform::installation_lock()?;
     ensure!(!pending()?, "请先恢复未完成的面板事务");
+    panel_updater::ensure_idle()?;
     let build = record()?.context("尚未安装面板")?;
     state::verify_digest(&binary()?, &build.build.digest)?;
     os::prepare()?;
     network()?;
+    let running = os::pid()?.is_some();
+    panel_updater::deploy_locked()?;
+    if let Some(key) = key {
+        panel_updater::write_trust_locked(key)?;
+    }
     os::register()?;
-    println!("已核对面板运行环境，未改变运行或停止状态。");
+    if running && restart_running {
+        os::stop()?;
+        start_build(&build)
+            .context("面板程序和数据未更换，但运行环境生效后未能恢复原进程，请从本机入口启动")?;
+    }
+    println!("已核对面板网页更新运行环境。未配置受信公钥时拒绝网页更新。");
     status()
 }
 
 pub fn remove(erase: bool) -> Result<()> {
     let _lock = platform::installation_lock()?;
     ensure!(!pending()?, "请先恢复未完成的面板事务");
+    panel_updater::ensure_idle()?;
     let build = record()?.context("尚未安装面板")?;
     let path = binary()?;
     if state::regular(&path)? {
@@ -487,6 +531,7 @@ pub fn remove(erase: bool) -> Result<()> {
     }
     os::stop()?;
     os::unregister()?;
+    panel_updater::remove_locked()?;
     state::remove_file(&path)?;
     if erase {
         os::remove_data()?;
@@ -501,6 +546,19 @@ pub fn remove(erase: bool) -> Result<()> {
         }
     );
     Ok(())
+}
+
+pub(super) fn verify_running(build: &Record) -> Result<()> {
+    state::verify_digest(&binary()?, &build.build.digest)?;
+    let pid = os::pid()?.context("原面板进程未运行")?;
+    probe(pid, &build.build.version).context("无法验证面板进程身份及就绪状态")
+}
+
+pub(super) fn restore_running(build: &Record) -> Result<()> {
+    if os::pid()?.is_none() {
+        return start_build(build);
+    }
+    verify_running(build)
 }
 
 fn start_build(build: &Record) -> Result<()> {
@@ -571,5 +629,35 @@ mod tests {
         assert!(recovery_committed(Some(&build("3", 1)), &tx).is_err());
         assert!(recovery_committed(None, &tx).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn web_candidate_must_support_receipt_protocol_but_offline_rollback_can_use_legacy()
+    -> Result<()> {
+        let candidate = build("1", 2);
+        let legacy = br#"{"version":"1","schema":2}"#;
+        verify_release_info(legacy, &candidate, false)?;
+        assert!(verify_release_info(legacy, &candidate, true).is_err());
+        assert!(
+            verify_release_info(
+                br#"{"version":"1","schema":2,"panelUpgradeProtocol":2}"#,
+                &candidate,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            verify_release_info(
+                br#"{"version":"1","schema":3,"panelUpgradeProtocol":1}"#,
+                &candidate,
+                true
+            )
+            .is_err()
+        );
+        verify_release_info(
+            br#"{"version":"1","schema":2,"panelUpgradeProtocol":1}"#,
+            &candidate,
+            true,
+        )
     }
 }

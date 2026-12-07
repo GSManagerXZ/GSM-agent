@@ -1,6 +1,7 @@
 use gsm_release_package as archive;
 mod install;
 mod package_updater;
+mod panel;
 mod platform;
 mod state;
 mod transport;

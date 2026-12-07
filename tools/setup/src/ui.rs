@@ -1,6 +1,7 @@
 use crate::{
     archive::{self, Package},
     install::{self, Installation},
+    panel,
     platform::{self, Service},
     state::{self, AGENT, CLIENT},
     transport::Transport,
@@ -59,10 +60,14 @@ pub fn run(source: &Path) -> Result<()> {
 impl Menu {
     fn run(mut self) -> Result<()> {
         loop {
-            let pending = self.discovered
+            let agent_pending = self.discovered
                 && (self.installation.files.transaction()?.is_some()
                     || crate::package_updater::has_pending(&self.installation.service)?);
-            let first = !self.discovered || self.installation.files.record()?.is_none();
+            let panel_pending = panel::pending()?;
+            let pending = agent_pending || panel_pending;
+            let has_panel = panel::record()?.is_some();
+            let has_agent = self.discovered && self.installation.files.record()?.is_some();
+            let first = !has_agent && !has_panel;
             let title = if first {
                 "GSManager 离线安装"
             } else {
@@ -92,10 +97,20 @@ impl Menu {
                 }
             } else {
                 println!(
-                    "1. 查看状态与版本        2. 启动 / 停止 / 重启\n3. 重载插件            4. 从离线包安装 / 更新\n5. 管理插件              6. 卸载组件 / 全部卸载\n7. 高级设置              9. 更新运行环境\n0. 退出"
+                    "1. 查看状态与版本        2. 启动 / 停止 / 重启\n4. 从离线包安装 / 更新    6. 卸载组件\n7. 高级设置              9. 更新运行环境\n0. 退出"
                 );
+                if has_agent {
+                    println!("3. 重载插件  5. 管理插件");
+                }
             }
-            println!("Panel：未提供");
+            println!(
+                "面板：{}",
+                if has_panel {
+                    "已安装"
+                } else {
+                    "未安装（由同目录离线包提供）"
+                }
+            );
             let prompt = if first && !pending {
                 "选择 [回车安装，0 退出]："
             } else {
@@ -106,23 +121,29 @@ impl Menu {
             };
             let result = match input.as_str() {
                 "0" => return Ok(()),
-                "8" if pending => self
-                    .installation
-                    .recover()
-                    .map(|()| println!("恢复已完成；请核对当前状态。")),
+                "8" if pending => (|| {
+                    if agent_pending {
+                        self.installation.recover()?;
+                    }
+                    if panel_pending {
+                        panel::recover()?;
+                    }
+                    println!("恢复已完成；请核对当前状态。");
+                    Ok(())
+                })(),
                 _ if pending => {
                     println!("请先选择 8 恢复，或选择 0 退出。");
                     continue;
                 }
                 "" if first => self.update(None),
                 "4" => self.update(None),
-                "1" if !first => self.status(),
-                "2" if !first => self.power(),
-                "3" if !first => self.plugin_operation(true),
-                "5" if !first => self.plugin_menu(),
-                "6" if self.discovered => self.remove(first),
-                "7" => self.advanced(first),
-                "9" if !first => self.update_runtime(),
+                "1" if !first => self.component_status(has_agent, has_panel),
+                "2" if !first => self.component_power(has_agent, has_panel),
+                "3" if has_agent => self.plugin_operation(true),
+                "5" if has_agent => self.plugin_menu(),
+                "6" if self.discovered || has_panel => self.component_remove(has_agent, has_panel),
+                "7" => self.component_advanced(has_agent, has_panel),
+                "9" if !first => self.component_runtime(has_agent, has_panel),
                 _ => {
                     println!("无效选择。");
                     continue;
@@ -139,6 +160,163 @@ impl Menu {
                 self.discovered = false;
             }
         }
+    }
+
+    fn component_runtime(&self, agent: bool, has_panel: bool) -> Result<()> {
+        match (agent, has_panel) {
+            (true, true) => match ask("1. Agent  2. 面板  0. 返回：")?.as_deref() {
+                Some("1") => self.update_runtime(),
+                Some("2") => panel::refresh_runtime(),
+                Some("0" | "") | None => Ok(()),
+                _ => bail!("无效的组件选择"),
+            },
+            (false, true) => panel::refresh_runtime(),
+            _ => self.update_runtime(),
+        }
+    }
+
+    fn component_advanced(&mut self, agent: bool, has_panel: bool) -> Result<()> {
+        if !has_panel {
+            return self.advanced(!agent);
+        }
+        match ask("1. Agent 高级设置  2. 面板监听与 HTTPS  0. 返回：")?.as_deref() {
+            Some("1") => return self.advanced(!agent),
+            Some("2") => (),
+            Some("0" | "") | None => return Ok(()),
+            _ => bail!("无效的组件选择"),
+        }
+        let mut next = panel::network()?;
+        let Some(bind) = ask(&format!(
+            "面板监听地址 [{}]（回车保持，- 返回）：",
+            next.listen
+        ))?
+        else {
+            return Ok(());
+        };
+        if bind == "-" {
+            return Ok(());
+        }
+        if !bind.is_empty() {
+            next.listen = bind
+                .parse()
+                .context("请填写 IP 与端口，例如 127.0.0.1:2080")?;
+        }
+        match ask("1. HTTP  2. 反向代理终止 HTTPS  3. 面板原生 HTTPS  回车保持当前  0. 返回：")?
+            .as_deref()
+        {
+            Some("1") => {
+                next.external_https = false;
+                next.tls_cert = None;
+                next.tls_key = None;
+            }
+            Some("2") => {
+                next.external_https = true;
+                next.tls_cert = None;
+                next.tls_key = None;
+            }
+            Some("3") => {
+                let Some(cert) = ask("证书绝对路径（回车返回）：")?.filter(|v| !v.is_empty())
+                else {
+                    return Ok(());
+                };
+                let Some(key) = ask("私钥绝对路径（回车返回）：")?.filter(|v| !v.is_empty())
+                else {
+                    return Ok(());
+                };
+                next.tls_cert = Some(cert.into());
+                next.tls_key = Some(key.into());
+                next.external_https = false;
+            }
+            Some("") => (),
+            Some("0") | None => return Ok(()),
+            _ => bail!("无效的面板传输设置"),
+        }
+        if next.tls_cert.is_none() && !next.listen.ip().is_loopback() {
+            println!(
+                "面板本机 HTTP 监听会明文传递凭据和数据；仅在可信网络或已部署加密代理时使用。"
+            );
+        }
+        if confirmed("应用面板网络设置？原先运行的面板会重新启动。[y/N]：")?
+        {
+            panel::reconfigure(next)?;
+        }
+        Ok(())
+    }
+
+    fn component_status(&self, agent: bool, has_panel: bool) -> Result<()> {
+        if has_panel {
+            panel::status()?;
+        }
+        if agent {
+            self.status()?;
+        }
+        Ok(())
+    }
+
+    fn component_power(&self, agent: bool, has_panel: bool) -> Result<()> {
+        if !has_panel {
+            return self.power();
+        }
+        if agent {
+            match ask("1. Agent  2. 面板  0. 返回：")?.as_deref() {
+                Some("1") => return self.power(),
+                Some("2") => (),
+                Some("0" | "") | None => return Ok(()),
+                _ => bail!("无效的组件选择"),
+            }
+        }
+        let action = match ask("面板：1. 启动  2. 停止  3. 重启  0. 返回：")?.as_deref()
+        {
+            Some("1") => "start",
+            Some("2") => "stop",
+            Some("3") => "restart",
+            Some("0" | "") | None => return Ok(()),
+            _ => bail!("无效的启停操作"),
+        };
+        panel::power(action)
+    }
+
+    fn component_remove(&self, agent: bool, has_panel: bool) -> Result<()> {
+        if !has_panel {
+            return self.remove(!agent);
+        }
+        let mut both = false;
+        if self.discovered {
+            match ask("1. Agent 与其配套组件  2. 面板  3. 两者全部卸载  0. 返回：")?.as_deref()
+            {
+                Some("1") => return self.remove(!agent),
+                Some("2") => (),
+                Some("3") => both = true,
+                Some("0" | "") | None => return Ok(()),
+                _ => bail!("无效的组件选择"),
+            }
+        }
+        let erase = match ask("卸载面板：1. 保留数据（默认）  2. 删除面板数据  0. 返回：")?
+            .as_deref()
+        {
+            Some("1" | "") => false,
+            Some("2") => true,
+            Some("0") | None => return Ok(()),
+            _ => bail!("无效的卸载操作"),
+        };
+        let prompt = if both && erase {
+            "确认卸载 Agent（含插件和节点凭据）及面板，并删除面板数据库与会话？[y/N]："
+        } else if both {
+            "确认卸载 Agent（含插件和节点凭据）及面板，保留面板数据？[y/N]："
+        } else if erase {
+            "确认卸载面板并删除面板数据库与会话，不影响 Agent？[y/N]："
+        } else {
+            "确认卸载面板，保留数据，不影响 Agent？[y/N]："
+        };
+        if confirmed(prompt)? {
+            panel::remove(erase)?;
+            if both {
+                self.installation
+                    .uninstall()
+                    .context("面板已单独卸载；Agent 卸载未完成")?;
+            }
+        }
+        Ok(())
     }
 
     fn package(&self) -> Result<Option<Package>> {
@@ -211,17 +389,42 @@ impl Menu {
         let missing_agent = self.discovered
             && self.installation.files.record()?.is_some()
             && !state::regular(&self.installation.files.binary(AGENT))?;
+        let bundle_has_agent_components = package
+            .manifest()
+            .components
+            .iter()
+            .any(|c| c.id != panel::ID);
+        let mut agent_unknown = false;
         let (record, plugins) = if missing_agent {
             println!("Agent 程序缺失；请先用原包单独选择 gsm-agent 修复，节点状态将保留。");
             (self.installation.files.record()?, Default::default())
-        } else if self.discovered {
-            self.installation.overview()?
+        } else if self.discovered && bundle_has_agent_components {
+            match self.installation.overview() {
+                Ok(overview) => overview,
+                Err(error)
+                    if package
+                        .manifest()
+                        .components
+                        .iter()
+                        .any(|c| c.id == panel::ID) =>
+                {
+                    agent_unknown = true;
+                    eprintln!(
+                        "此时无法核对 Agent 安装，Agent 选项不可用；仍可管理面板：{}",
+                        visible(&format!("{error:#}"))
+                    );
+                    (self.installation.files.record()?, Default::default())
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             (None, Default::default())
         };
         let missing_client = record.as_ref().is_some_and(|r| r.client.is_some())
             && !state::regular(&self.installation.files.binary(CLIENT))?;
-        let first = record.is_none();
+        let panel_record = panel::record()?;
+        let agent_first = record.is_none();
+        let first = agent_first && panel_record.is_none();
         let mut listed: Vec<_> = package
             .manifest()
             .components
@@ -242,8 +445,15 @@ impl Menu {
         let mut plugin_manifests = BTreeMap::new();
         for component in &listed {
             let title = visible(&component.id);
-            if !matches!(component.kind.as_str(), "agent" | "devClient" | "plugin") {
+            if !matches!(
+                component.kind.as_str(),
+                "agent" | "devClient" | "plugin" | "panel"
+            ) {
                 println!("{title}：此组件未提供安装业务。");
+                continue;
+            }
+            if agent_unknown && component.id != panel::ID {
+                println!("{title}：当前 Agent 状态未能确认，不可选");
                 continue;
             }
             let mut selectable = platform_issue.is_none();
@@ -299,7 +509,11 @@ impl Menu {
                 }
             }
             let candidate = install::component_build(component)?;
-            let old = install::installed_build(record.as_ref(), &plugins, &component.id);
+            let old = if component.kind == "panel" {
+                panel_record.as_ref().map(|p| p.build.clone())
+            } else {
+                install::installed_build(record.as_ref(), &plugins, &component.id)
+            };
             let missing = (component.id == AGENT && missing_agent)
                 || (component.id == CLIENT && missing_client);
             let suffix = match &old {
@@ -349,16 +563,21 @@ impl Menu {
             println!("未选择组件，未作修改。");
             return Ok(());
         }
-        let selected: Vec<_> = listed.into_iter().filter(|c| ids.contains(&c.id)).collect();
-        install::validate_dependencies(&selected, record.as_ref())?;
-        let target_framework = (if ids.contains(AGENT) {
+        let selected: Vec<_> = listed
+            .into_iter()
+            .filter(|c| ids.contains(&c.id) && c.id != panel::ID)
+            .collect();
+        if !selected.is_empty() {
+            install::validate_dependencies(&selected, record.as_ref())?;
+        }
+        let target_framework = if ids.contains(AGENT) {
             bundled_framework
         } else {
             current_framework
-        })
-        .context("未选择 Agent 且没有已装框架")?;
+        };
         for id in &ids {
             if let Some(manifest) = plugin_manifests.get(id) {
+                let target_framework = target_framework.context("未选择 Agent 且没有已装框架")?;
                 manifest
                     .compatibility(OS, ARCH, target_framework, 1)
                     .with_context(|| format!("{id} 与选定的 Agent {target_framework} 不兼容"))?;
@@ -368,7 +587,14 @@ impl Menu {
             "选中：{}",
             ids.iter().cloned().collect::<Vec<_>>().join("，")
         );
-        if first {
+        if ids.contains(panel::ID) {
+            println!(
+                "将应用面板组件，受管位置：{}；监听：{}。未选择的组件不会改变。",
+                platform::panel::root()?.display(),
+                panel::LISTEN
+            );
+        }
+        if agent_first && ids.contains(AGENT) {
             println!(
                 "将安装到 {}，管理 gRPC 使用 {}，监听 {}，安装成功后启动并验证节点。",
                 visible(&self.installation.service.root().display().to_string()),
@@ -378,13 +604,13 @@ impl Menu {
             if self.installation.service.transport() == Transport::Plaintext {
                 println!("{PLAINTEXT_WARNING}");
             }
-        } else {
+        } else if !selected.is_empty() {
             println!(
                 "仅应用所选变化；运行中的插件单独热换，框架变化才重启一次，原来停止则保持停止。关闭正在使用待更新程序的调试客户端。"
             );
         }
         #[cfg(target_os = "linux")]
-        let enable_docker = if first && ids.contains(install::DOCKER_PLUGIN) {
+        let enable_docker = if agent_first && ids.contains(install::DOCKER_PLUGIN) {
             println!("{DOCKER_ACCESS_WARNING}");
             confirmed("启用 Docker 插件并自动配置默认 Engine 权限？[y/N]：")?
         } else {
@@ -393,7 +619,7 @@ impl Menu {
         #[cfg(not(target_os = "linux"))]
         let enable_docker = false;
         #[cfg(target_os = "linux")]
-        let file_root = if first && ids.contains(install::FILE_PLUGIN) {
+        let file_root = if agent_first && ids.contains(install::FILE_PLUGIN) {
             self.ask_file_root()?
         } else {
             None
@@ -405,9 +631,49 @@ impl Menu {
             println!("已取消，未修改安装。");
             return Ok(());
         }
-        self.installation
-            .apply(&package, &ids, enable_docker, file_root.as_deref())?;
-        if first {
+        let _lock = platform::installation_lock()?;
+        let mut stage_ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        #[cfg(target_os = "linux")]
+        if ids.contains(install::FILE_PLUGIN) {
+            stage_ids.push("gsm-file-executor");
+        }
+        #[cfg(windows)]
+        let _ = &mut stage_ids;
+        let staged = package
+            .stage(&stage_ids)
+            .context("选中载荷校验失败，未应用任何组件")?;
+        let mut agent_ids = ids.clone();
+        let panel_changed = agent_ids.remove(panel::ID);
+        if panel_changed {
+            let component = package
+                .manifest()
+                .components
+                .iter()
+                .find(|c| c.id == panel::ID)
+                .context("缺少面板组件")?;
+            panel::apply_locked(
+                panel::candidate(component)?,
+                &staged.path().join(&component.path),
+            )?;
+        }
+        if !agent_ids.is_empty() {
+            self.installation
+                .apply_staged_locked(
+                    package.manifest(),
+                    &staged,
+                    &agent_ids,
+                    enable_docker,
+                    file_root.as_deref(),
+                )
+                .with_context(|| {
+                    if panel_changed {
+                        "Agent 组件未完成；上面的面板结果已经单独提交"
+                    } else {
+                        "Agent 组件未完成"
+                    }
+                })?;
+        }
+        if agent_first && ids.contains(AGENT) {
             println!("接入信息含节点令牌，请勿公开分享。也可在高级设置 3 重新查看。");
             if self.terminal {
                 println!("{}", self.installation.access()?);

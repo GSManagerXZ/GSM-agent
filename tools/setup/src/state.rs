@@ -314,12 +314,28 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     ))
 }
 
-fn write(path: &Path, data: &impl Serialize) -> Result<()> {
+pub(crate) fn write(path: &Path, data: &impl Serialize) -> Result<()> {
+    write_json(path, data, false)
+}
+
+pub(crate) fn write_settings(path: &Path, data: &impl Serialize) -> Result<()> {
+    write_json(path, data, true)
+}
+
+fn write_json(path: &Path, data: &impl Serialize, readable: bool) -> Result<()> {
     let parent = path.parent().context("安装记录没有父目录")?;
     regular(path)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer_pretty(file.as_file_mut(), data)?;
     file.write_all(b"\n")?;
+    #[cfg(unix)]
+    if readable {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    #[cfg(not(unix))]
+    let _ = readable;
     file.as_file().sync_all()?;
     file.persist(path)
         .with_context(|| format!("无法写入 {}", path.display()))?;

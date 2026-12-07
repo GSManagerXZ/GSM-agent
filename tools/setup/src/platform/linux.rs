@@ -3,6 +3,8 @@ use anyhow::bail;
 
 #[path = "linux/clients.rs"]
 mod clients;
+#[path = "linux/panel.rs"]
+pub(crate) mod panel;
 pub(super) use clients::stop_clients;
 #[path = "linux/file_manager.rs"]
 pub(crate) mod file_manager;

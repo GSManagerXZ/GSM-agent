@@ -296,6 +296,10 @@ pub fn port() -> Result<u16> {
 }
 
 pub fn web_ready(port: u16) -> Result<()> {
+    http_ready(port, "/health")
+}
+
+pub fn http_ready(port: u16, path: &str) -> Result<()> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let timeout = Duration::from_millis(500);
     let mut conn = TcpStream::connect_timeout(&addr, timeout).context("客户端尚未监听")?;
@@ -303,7 +307,7 @@ pub fn web_ready(port: u16) -> Result<()> {
     conn.set_write_timeout(Some(timeout))?;
     write!(
         conn,
-        "GET /health HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     )?;
     let mut line = String::new();
     BufReader::new(conn).read_line(&mut line)?;
@@ -314,9 +318,7 @@ pub fn web_ready(port: u16) -> Result<()> {
     Ok(())
 }
 
-pub fn open_browser(port: u16) {
-    let url = format!("http://127.0.0.1:{port}/");
-    println!("调试客户端：{url}");
+pub fn open_browser(url: &str) {
     #[cfg(windows)]
     let mut command = {
         let mut c = Command::new("rundll32.exe");

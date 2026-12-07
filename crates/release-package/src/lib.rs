@@ -47,6 +47,7 @@ pub struct Component {
     pub version: String,
     pub path: String,
     pub package_digest: Option<String>,
+    pub panel_schema: Option<u32>,
     // 调用者只通过 Package::plugin_manifest 读取核验后的插件元数据。
     #[serde(default)]
     plugin_manifest: Option<Manifest>,
@@ -367,7 +368,7 @@ impl Package {
         let manifest: ReleaseManifest =
             serde_json::from_slice(&files).context("发行清单 JSON 无效")?;
         ensure!(
-            matches!(manifest.format_version, 1 | 2),
+            matches!(manifest.format_version, 1..=3),
             "不支持的发行清单版本：{}",
             manifest.format_version
         );
@@ -751,15 +752,23 @@ fn validate_inventory(manifest: &ReleaseManifest, catalog: &Catalog) -> Result<(
         ensure!(valid_version(&component.version), "组件 {id} 的版本无效");
         ensure!(
             component.default_selected.is_none()
-                || (manifest.format_version == 2 && component.kind == "plugin"),
-            "只有 v2 的插件组件可声明 defaultSelected：{id}"
+                || (manifest.format_version >= 2 && component.kind == "plugin"),
+            "只有 v2 及以上的插件组件可声明 defaultSelected：{id}"
+        );
+        ensure!(
+            if component.kind == "panel" {
+                manifest.format_version == 3 && component.panel_schema.is_some_and(|v| v > 0)
+            } else {
+                component.panel_schema.is_none()
+            },
+            "只有 v3 的面板组件须声明有效的 panelSchema：{id}"
         );
         match component.kind.as_str() {
-            "agent" | "devClient" => {
-                let expected_id = if component.kind == "agent" {
-                    "gsm-agent"
-                } else {
-                    "gsm-dev-client"
+            "agent" | "devClient" | "panel" => {
+                let expected_id = match component.kind.as_str() {
+                    "agent" => "gsm-agent",
+                    "devClient" => "gsm-dev-client",
+                    _ => "gsm-panel",
                 };
                 let suffix = if manifest.os == "windows" { ".exe" } else { "" };
                 ensure!(
@@ -775,7 +784,7 @@ fn validate_inventory(manifest: &ReleaseManifest, catalog: &Catalog) -> Result<(
             }
             "fileExecutor" => {
                 ensure!(
-                    manifest.format_version == 2
+                    manifest.format_version >= 2
                         && manifest.os == "linux"
                         && manifest.arch == "x86_64"
                         && id == "gsm-file-executor"
@@ -792,6 +801,7 @@ fn validate_inventory(manifest: &ReleaseManifest, catalog: &Catalog) -> Result<(
                 ensure!(
                     !id.eq_ignore_ascii_case("gsm-agent")
                         && !id.eq_ignore_ascii_case("gsm-dev-client")
+                        && !id.eq_ignore_ascii_case("gsm-panel")
                         && component.path == format!("plugins/{id}")
                         && component
                             .package_digest

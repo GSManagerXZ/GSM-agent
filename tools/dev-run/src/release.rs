@@ -1,5 +1,8 @@
 mod go;
+mod panel;
 mod store;
+
+pub use panel::{PanelBuild, build_panel, panel_root};
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, write::GzEncoder};
@@ -107,6 +110,8 @@ pub struct Component {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub package_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_schema: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_manifest: Option<Manifest>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -247,7 +252,7 @@ pub fn available(root: &Path) -> Result<Vec<Plugin>> {
         );
         let id = plugin.id.to_ascii_lowercase();
         ensure!(
-            id != "gsm-agent" && id != "gsm-dev-client" && ids.insert(id),
+            !matches!(id.as_str(), "gsm-agent" | "gsm-dev-client" | "gsm-panel") && ids.insert(id),
             "构建清单有重复或冲突的组件 ID：{}",
             plugin.id
         );
@@ -537,6 +542,16 @@ pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> 
 }
 
 pub fn build_to(root: &Path, home: &Path, output: &Path, selected: &Selection) -> Result<Release> {
+    build_selected(root, home, output, selected, None)
+}
+
+pub fn build_selected(
+    root: &Path,
+    home: &Path,
+    output: &Path,
+    selected: &Selection,
+    panel: Option<&Path>,
+) -> Result<Release> {
     for plugin in &selected.plugins {
         if let Some(reason) = plugin.target_issue(OS, ARCH) {
             bail!("不能编译 {}：{reason}", plugin.id);
@@ -565,7 +580,7 @@ pub fn build_to(root: &Path, home: &Path, output: &Path, selected: &Selection) -
         packages.push("gsm-agent");
     }
     ensure!(
-        !packages.is_empty() || !go_builds.is_empty() || selected.client,
+        !packages.is_empty() || !go_builds.is_empty() || selected.client || panel.is_some(),
         "没有选择构建组件"
     );
     // 安装入口在压缩包外；插件单包与仅框架包也必须能直接交付给用户。
@@ -600,6 +615,7 @@ pub fn build_to(root: &Path, home: &Path, output: &Path, selected: &Selection) -
             version: metadata.version(id)?,
             path: path.clone(),
             package_digest: None,
+            panel_schema: None,
             plugin_manifest: None,
             default_selected: None,
             dependencies: vec![],
@@ -648,6 +664,7 @@ pub fn build_to(root: &Path, home: &Path, output: &Path, selected: &Selection) -
             version: metadata.version("gsm-file-access")?,
             path: path.into(),
             package_digest: None,
+            panel_schema: None,
             plugin_manifest: None,
             default_selected: None,
             dependencies: vec![],
@@ -667,10 +684,30 @@ pub fn build_to(root: &Path, home: &Path, output: &Path, selected: &Selection) -
             files.push(payload(&stage, &path)?);
         }
     }
-    fs::write(
-        stage.join("README.md"),
-        include_str!("../../../docs/usage.md"),
-    )?;
+    if let Some(root) = panel {
+        let built = build_panel(root, home)?;
+        let path = format!("bin/{}", executable("gsm-panel"));
+        let file = copy(&stage, &built.binary.path, &path)?;
+        ensure!(file.sha256 == built.binary.sha256, "面板缓存摘要发生变化");
+        components.push(Component {
+            id: "gsm-panel".into(),
+            kind: "panel".into(),
+            version: built.binary.version,
+            path,
+            package_digest: None,
+            panel_schema: Some(built.schema),
+            plugin_manifest: None,
+            default_selected: None,
+            dependencies: vec![],
+            files: vec![file],
+        });
+        fs::copy(root.join("docs/usage.md"), stage.join("README.md"))?;
+    } else {
+        fs::write(
+            stage.join("README.md"),
+            include_str!("../../../docs/usage.md"),
+        )?;
+    }
     files.push(payload(&stage, "README.md")?);
     let manifest = ReleaseManifest {
         format_version: format_version(&components),
@@ -680,7 +717,12 @@ pub fn build_to(root: &Path, home: &Path, output: &Path, selected: &Selection) -
         files,
     };
     let archive_name = format!(
-        "gsm-agent-{OS}-{ARCH}.{}",
+        "{}-{OS}-{ARCH}.{}",
+        if panel.is_some() {
+            "gsmanager"
+        } else {
+            "gsm-agent"
+        },
         if OS == "windows" { "zip" } else { "tar.gz" }
     );
     let key_path = std::env::var_os(SIGNING_KEY_ENV).map(PathBuf::from);
@@ -703,7 +745,9 @@ pub fn build_to(root: &Path, home: &Path, output: &Path, selected: &Selection) -
 }
 
 fn format_version(components: &[Component]) -> u32 {
-    if components
+    if components.iter().any(|c| c.kind == "panel") {
+        3
+    } else if components
         .iter()
         .any(|c| c.default_selected.is_some() || c.kind == "fileExecutor")
     {
@@ -730,6 +774,7 @@ fn collect_plugin(stage: &Path, host: &Path, plugin: &Plugin) -> Result<Componen
         version: plugin.version.clone(),
         path,
         package_digest,
+        panel_schema: None,
         dependencies: vec![Dependency {
             id: "gsm-agent".into(),
             ipc_major: Some(manifest.ipc_major),
@@ -872,6 +917,7 @@ mod tests {
                 version: "0.1.0".into(),
                 path: entry.into(),
                 package_digest: None,
+                panel_schema: None,
                 plugin_manifest: None,
                 default_selected: None,
                 dependencies: vec![],
@@ -1020,6 +1066,7 @@ mod tests {
                 version: "0.1.0".into(),
                 path: name.into(),
                 package_digest: None,
+                panel_schema: None,
                 plugin_manifest: None,
                 default_selected: None,
                 dependencies: vec![],

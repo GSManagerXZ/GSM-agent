@@ -113,6 +113,51 @@ fn test_signing_key() -> Result<(ring::pkcs8::Document, ReleasePublicKey)> {
 }
 
 #[test]
+fn panel_v3_can_be_staged_without_agent_and_rejects_legacy_type() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("release");
+    for format in [Format::Zip, Format::TarGz] {
+        let mut data = fixture(format);
+        let panel_entry = if format == Format::Zip {
+            "bin/gsm-panel.exe"
+        } else {
+            "bin/gsm-panel"
+        };
+        let panel = json!({"id":"gsm-panel", "kind":"panel", "version":"0.1.0", "path":panel_entry, "panelSchema":1,
+            "dependencies":[], "files":[{"path":panel_entry, "sha256":sha(b"panel")}]});
+        data.payload.push((panel_entry.into(), b"panel".to_vec()));
+        data.manifest["components"]
+            .as_array_mut()
+            .unwrap()
+            .push(panel.clone());
+        bundle(&path, format, &data)?;
+        assert!(Package::open(&path).is_err(), "v1 不允许 Panel");
+        data.manifest["formatVersion"] = json!(3);
+        data.manifest["components"][1]["defaultSelected"] = json!(false);
+        bundle(&path, format, &data)?;
+        let package = Package::open(&path)?;
+        let staged = package.stage(&["gsm-panel"])?;
+        assert_eq!(fs::read(staged.path().join(panel_entry))?, b"panel");
+        assert!(!staged.path().join(&data.agent_entry).exists());
+        assert!(!staged.path().join(&data.plugin_entry).exists());
+        data.payload
+            .retain(|(name, _)| name == panel_entry || name == "README.md");
+        data.manifest["components"] = json!([panel]);
+        bundle(&path, format, &data)?;
+        let package = Package::open(&path)?;
+        assert!(package.stage(&["gsm-agent"]).is_err());
+        assert_eq!(package.manifest().components[0].panel_schema, Some(1));
+        data.manifest["components"][0]["panelSchema"] = json!(0);
+        bundle(&path, format, &data)?;
+        assert!(
+            Package::open(&path).is_err(),
+            "必须明确声明有效的数据库版本"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn unsigned_snapshot_validates_every_payload_without_reopening_the_source() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("unsigned.bundle");
@@ -125,7 +170,10 @@ fn unsigned_snapshot_validates_every_payload_without_reopening_the_source() -> R
         let broken = Package::open_pinned_for(&path, format.os(), ARCH)?;
         valid.verify_payloads()?;
         assert!(broken.verify_payloads().is_err());
-        assert_eq!(fs::read(valid.stage(&["gsm-agent"])?.path().join(&data.agent_entry))?, AGENT);
+        assert_eq!(
+            fs::read(valid.stage(&["gsm-agent"])?.path().join(&data.agent_entry))?,
+            AGENT
+        );
     }
     Ok(())
 }

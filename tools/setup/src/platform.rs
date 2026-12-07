@@ -16,6 +16,7 @@ pub(crate) use os::file_manager;
 #[cfg(windows)]
 #[path = "platform/windows.rs"]
 mod os;
+pub(crate) use os::panel;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg(target_os = "linux")]

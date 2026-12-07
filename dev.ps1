@@ -100,5 +100,5 @@ try {
     $lock.Dispose()
 }
 
-& $launcher --workspace $agentRoot
+& $launcher --workspace $agentRoot @args
 exit $LASTEXITCODE

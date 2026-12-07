@@ -2,6 +2,8 @@ use super::*;
 use anyhow::bail;
 #[path = "windows/clients.rs"]
 mod clients;
+#[path = "windows/panel.rs"]
+pub(crate) mod panel;
 pub(super) use clients::stop_clients;
 use std::os::windows::io::AsRawHandle;
 use std::{
@@ -613,7 +615,7 @@ fn creation(handle: HANDLE) -> Result<u64> {
     }
     Ok((u64::from(at.dwHighDateTime) << 32) | u64::from(at.dwLowDateTime))
 }
-fn matches_agent(handle: HANDLE, service: &Service) -> Result<bool> {
+fn matches_binary(handle: HANDLE, executable: &Path) -> Result<bool> {
     if wait(handle, Duration::ZERO)? {
         return Ok(false);
     }
@@ -626,12 +628,12 @@ fn matches_agent(handle: HANDLE, service: &Service) -> Result<bool> {
         return Err(io::Error::last_os_error()).context("无法核对后台进程程序路径");
     }
     let path = PathBuf::from(OsString::from_wide(&path[..size as usize]));
-    Ok(path.canonicalize()? == service.agent().canonicalize()?)
+    Ok(path.canonicalize()? == executable.canonicalize()?)
 }
 fn known_process(service: &Service, pid: u32, when: u64) -> Result<Option<Handle>> {
     if let Some(handle) = process(pid)?
         && creation(handle.0)? == when
-        && matches_agent(handle.0, service)?
+        && matches_binary(handle.0, &service.agent())?
     {
         return Ok(Some(handle));
     }

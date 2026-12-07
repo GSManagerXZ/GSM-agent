@@ -25,18 +25,35 @@ pub fn install_handler() -> Result<()> {
 }
 
 pub fn follow(directory: &Path) -> Result<()> {
-    println!(
-        "\n实时日志：{}（Ctrl+C 返回菜单；不会停止进程）",
-        directory.display()
-    );
-    let mut offsets = BTreeMap::new();
+    follow_many(&[directory])
+}
+
+pub fn follow_many(directories: &[&Path]) -> Result<()> {
+    println!("\n实时日志（Ctrl+C 返回菜单；不会停止进程）");
+    for directory in directories {
+        println!("  {}", directory.display());
+    }
+    let mut offsets = vec![BTreeMap::new(); directories.len()];
     let mut initial = true;
     while !INTERRUPTED.swap(false, Ordering::Relaxed) {
         terminal::with_stdout(|output, color| {
-            poll(directory, &mut offsets, initial, output, color)
+            poll_many(directories, &mut offsets, initial, output, color)
         })?;
         initial = false;
         thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+fn poll_many(
+    directories: &[&Path],
+    offsets: &mut [BTreeMap<PathBuf, u64>],
+    initial: bool,
+    output: &mut dyn Write,
+    color: bool,
+) -> Result<()> {
+    for (directory, offsets) in directories.iter().zip(offsets) {
+        poll(directory, offsets, initial, output, color)?;
     }
     Ok(())
 }
@@ -109,6 +126,30 @@ fn poll(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follows_each_directory_without_replaying_other_logs() -> Result<()> {
+        let agent = tempfile::tempdir()?;
+        let panel = tempfile::tempdir()?;
+        let path = agent.path().join("dev-client.log");
+        fs::write(&path, b"agent\n")?;
+        fs::write(panel.path().join("panel.log"), b"panel\n")?;
+        let directories = [agent.path(), panel.path()];
+        let mut offsets = vec![BTreeMap::new(); directories.len()];
+        let mut out = Vec::new();
+        poll_many(&directories, &mut offsets, true, &mut out, false)?;
+        assert_eq!(&out, b"agent\npanel\n");
+        out.clear();
+        poll_many(&directories, &mut offsets, false, &mut out, false)?;
+        assert!(out.is_empty());
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)?
+            .write_all(b"next\n")?;
+        poll_many(&directories, &mut offsets, false, &mut out, false)?;
+        assert_eq!(&out, b"next\n");
+        Ok(())
+    }
 
     #[test]
     fn keeps_offsets_through_new_day_and_partial_append() -> Result<()> {

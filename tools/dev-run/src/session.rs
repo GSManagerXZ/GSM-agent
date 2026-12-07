@@ -341,7 +341,7 @@ impl Workspace {
         Ok(owner)
     }
 
-    pub fn start(&self) -> Result<u16> {
+    pub fn start(&self) -> Result<()> {
         let _lock = self.lock()?;
         let mut config = self.config()?;
         let was_new = config.agent.is_none();
@@ -499,7 +499,9 @@ impl Workspace {
             "Agent 已就绪：版本 {}，PID {}，启动标识 {}",
             health.agent_version, owner.pid, health.boot_id
         );
-        client.port.context("客户端登记缺少端口")
+        let port = client.port.context("客户端登记缺少端口")?;
+        println!("调试客户端（手动访问）：http://127.0.0.1:{port}/");
+        Ok(())
     }
 
     pub fn stop(&self) -> Result<()> {
@@ -1527,6 +1529,7 @@ mod tests {
                     version: "1".into(),
                     path: p.id.clone(),
                     package_digest: Some(if p.id == "identical" { "old" } else { "new" }.into()),
+                    panel_schema: None,
                     plugin_manifest: None,
                     default_selected: None,
                     dependencies: vec![],
@@ -1625,6 +1628,7 @@ mod tests {
                 version: "1".into(),
                 path: "new".into(),
                 package_digest: None,
+                panel_schema: None,
                 plugin_manifest: None,
                 default_selected: None,
                 dependencies: vec![],

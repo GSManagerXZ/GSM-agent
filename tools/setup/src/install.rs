@@ -1,7 +1,5 @@
 use crate::{
-    archive::{
-        Component, Package, PinnedPackage, ReleaseManifest, Staged, maintenance::UpdateRequest,
-    },
+    archive::{Component, PinnedPackage, ReleaseManifest, Staged, maintenance::UpdateRequest},
     platform::{Service, Status},
     state::{self, AGENT, Build, CLIENT, Files, Record, Transaction},
 };
@@ -678,17 +676,18 @@ impl Installation {
         Ok(())
     }
 
-    pub fn apply(
+    /// 本机菜单持有安装锁，并已从同一个包快照核验所有选中载荷。
+    pub fn apply_staged_locked(
         &self,
-        package: &Package,
+        manifest: &ReleaseManifest,
+        staged: &Staged,
         ids: &BTreeSet<String>,
         enable_docker: bool,
         file_root: Option<&Path>,
     ) -> Result<()> {
-        let _lock = crate::platform::installation_lock()?;
         self.apply_inner(
-            package.manifest(),
-            |ids| package.stage(ids),
+            manifest,
+            |_| Ok(staged),
             ids,
             (enable_docker, file_root),
             None,
@@ -712,10 +711,10 @@ impl Installation {
         )
     }
 
-    fn apply_inner(
+    fn apply_inner<S: std::borrow::Borrow<Staged>>(
         &self,
         manifest: &ReleaseManifest,
-        stage_package: impl FnOnce(&[&str]) -> Result<Staged>,
+        stage_package: impl FnOnce(&[&str]) -> Result<S>,
         ids: &BTreeSet<String>,
         options: (bool, Option<&Path>),
         remote: Option<(&UpdateRequest, &str)>,
@@ -776,6 +775,7 @@ impl Installation {
         #[cfg(not(target_os = "linux"))]
         let _ = &mut id_list;
         let raw = stage_package(&id_list).context("选定载荷未通过校验，未应用更新")?;
+        let raw = raw.borrow();
         if remote.is_none() {
             self.no_pending()?;
             self.service.prepare_root()?;
@@ -1771,7 +1771,7 @@ pub fn installed_build(record: Option<&Record>, plugins: &Plugins, id: &str) -> 
 pub fn component_build(component: &Component) -> Result<Build> {
     let digest = match component.kind.as_str() {
         "plugin" => component.package_digest.as_ref(),
-        "agent" | "devClient" => component
+        "agent" | "devClient" | "panel" => component
             .files
             .iter()
             .find(|file| file.path == component.path)

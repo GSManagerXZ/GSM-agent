@@ -1,4 +1,5 @@
 mod log_view;
+mod panel;
 mod process;
 mod release;
 mod session;
@@ -24,23 +25,47 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    ensure!(
-        args.first().is_some_and(|arg| arg == "--workspace") && matches!(args.len(), 2 | 4),
-        "用法：gsm-dev-run --workspace <Agent 源码目录> [--package-only <输出目录>]"
-    );
+    let usage = "用法：gsm-dev-run --workspace <Agent 源码目录> [--with-panel] [--package-only <输出目录> [agent|panel|both]]";
+    ensure!(args.len() >= 2 && args[0] == "--workspace", "{usage}");
     let root = Path::new(&args[1]);
-    if let [_, _, mode, output] = args.as_slice() {
+    let mut rest = &args[2..];
+    let with_panel = rest.first().is_some_and(|arg| arg == "--with-panel");
+    if with_panel {
+        rest = &rest[1..];
+    }
+    if !rest.is_empty() {
         ensure!(
-            mode == "--package-only",
-            "未知选项：{}",
-            mode.to_string_lossy()
+            matches!(rest.len(), 2 | 3) && rest[0] == "--package-only",
+            "{usage}"
+        );
+        let scope = rest.get(2).and_then(|it| it.to_str()).unwrap_or("agent");
+        ensure!(
+            scope == "agent" || (with_panel && matches!(scope, "panel" | "both")),
+            "{usage}"
         );
         let workspace = session::Workspace::open(root)?;
-        let output = Path::new(output);
+        let output = Path::new(&rest[1]);
         std::fs::create_dir_all(output)?;
         let output = output.canonicalize()?;
-        let selection = Selection::all(release::available(&workspace.root)?);
-        let package = release::build_to(&workspace.root, &workspace.home, &output, &selection)?;
+        let selection = if scope == "panel" {
+            Selection {
+                agent: false,
+                client: false,
+                plugins: vec![],
+            }
+        } else {
+            Selection::all(release::available(&workspace.root)?)
+        };
+        let panel = (scope != "agent")
+            .then(|| release::panel_root(&workspace.root))
+            .transpose()?;
+        let package = release::build_selected(
+            &workspace.root,
+            &workspace.home,
+            &output,
+            &selection,
+            panel.as_deref(),
+        )?;
         println!(
             "离线压缩包：{}\n同目录安装入口：{}",
             package.archive.display(),
@@ -52,22 +77,40 @@ fn run() -> Result<()> {
     log_view::install_handler()?;
     loop {
         println!(
-            "\nGSManager Agent 开发菜单\n1. 启动 Agent 与调试客户端，实时查看日志\n2. 编译打包，可选择应用更新\n3. 高级设置与会话管理\n4. 一键关闭所有 GSM 进程（本工作区）\n0. 退出（保留开发会话）"
+            "\nGSManager 开发菜单\n1. 启动 Agent 与调试客户端（手动访问），实时查看日志\n2. 编译打包，可选择应用更新\n3. 高级设置与会话管理\n4. 一键关闭所有 GSM 进程（本工作区）\n0. 退出（保留开发会话）"
         );
+        if with_panel {
+            println!(
+                "5. 启动开发面板\n6. 同时启动 Agent 和面板\n7. 面板状态、日志与停止\n8. 编译面板或合包"
+            );
+        }
         let Some(answer) = read("选择：")? else {
             return Ok(());
         };
         let result = match answer.as_str() {
-            "1" => workspace.start().and_then(|port| {
-                process::open_browser(port);
-                log_view::follow(&workspace.logs())
-            }),
+            "1" => workspace
+                .start()
+                .and_then(|()| log_view::follow(&workspace.logs())),
             "2" => build_menu(&workspace),
             "3" => advanced(&workspace),
+            "5" if with_panel => {
+                panel::start(&workspace).and_then(|()| log_view::follow(&panel::logs(&workspace)))
+            }
+            "6" if with_panel => (|| {
+                workspace.start()?;
+                panel::start(&workspace)
+                    .map_err(|error| error.context("Agent 和调试客户端已启动，面板未启动"))?;
+                log_view::follow_many(&[&workspace.logs(), &panel::logs(&workspace)])
+            })(),
+            "7" if with_panel => panel_menu(&workspace),
+            "8" if with_panel => panel_build_menu(&workspace),
             "4" => (|| -> Result<()> {
                 if confirm(
                     "确认停止本工作区的所有 GSM 进程？不影响正式安装、其他工作区、游戏和容器。[y/N] ",
                 )? {
+                    if with_panel {
+                        panel::stop(&workspace)?;
+                    }
                     workspace.stop_all()?;
                 }
                 Ok(())
@@ -177,6 +220,45 @@ fn network_mode(workspace: &session::Workspace) -> Result<()> {
         return Ok(());
     }
     workspace.set_plaintext(plaintext)
+}
+
+fn panel_menu(workspace: &session::Workspace) -> Result<()> {
+    panel::status(workspace)?;
+    match read("1. 查看实时日志  2. 停止开发面板  0. 返回：")?.as_deref() {
+        Some("1") => log_view::follow(&panel::logs(workspace)),
+        Some("2") if confirm("停止本工作区的开发面板？[y/N] ")? => {
+            panel::stop(workspace)
+        }
+        Some("2" | "0" | "") | None => Ok(()),
+        _ => bail!("请输入菜单中的编号"),
+    }
+}
+
+fn panel_build_menu(workspace: &session::Workspace) -> Result<()> {
+    let selection = match read("1. 仅面板  2. Agent 与面板合包  0. 返回：")?.as_deref() {
+        Some("1") => Selection {
+            agent: false,
+            client: false,
+            plugins: vec![],
+        },
+        Some("2") => Selection::all(release::available(&workspace.root)?),
+        Some("0" | "") | None => return Ok(()),
+        _ => bail!("请输入菜单中的编号"),
+    };
+    let panel = release::panel_root(&workspace.root)?;
+    let package = release::build_selected(
+        &workspace.root,
+        &workspace.home,
+        &workspace.home,
+        &selection,
+        Some(&panel),
+    )?;
+    println!(
+        "离线压缩包：{}\n同目录安装入口：{}\n未应用更新。",
+        package.archive.display(),
+        package.setup_entry.display()
+    );
+    Ok(())
 }
 
 fn build_menu(workspace: &session::Workspace) -> Result<()> {

@@ -9,7 +9,7 @@ const MAX_DEPTH: usize = 64;
 
 impl Root {
     pub(in crate::linux) fn directory_proof(&self, path: &str) -> io::Result<DirectoryProof> {
-        proof(&open(&self.dir, self.path(path)?, DIR)?.metadata()?)
+        proof(&open(&self.dir, self.path(path)?, DIR)?)
     }
 
     pub(in crate::linux) fn create_bound_directory(
@@ -19,7 +19,7 @@ impl Root {
         owner: u32,
     ) -> io::Result<DirectoryProof> {
         let target = self.target(path)?;
-        if proof(&target.parent.metadata()?)? != *parent {
+        if proof(&target.parent)? != *parent {
             return Err(changed());
         }
         // 私下创建、读取同一新对象的身份，再用不可覆盖重命名发布。
@@ -31,15 +31,14 @@ impl Root {
             if dir.metadata()?.uid() != owner {
                 os(unsafe { libc::fchown(dir.as_raw_fd(), owner, u32::MAX) })?;
             }
-            let made = proof(&dir.metadata()?)?;
+            let made = proof(&dir)?;
             target.check()?;
             dir.sync_all()?;
             move_at(&self.staging, &name, &target.parent, &target.name, false)?;
             sync(&self.staging)?;
             sync(&target.parent)?;
             if open(&target.parent, &target.name, DIR)
-                .and_then(|dir| dir.metadata())
-                .and_then(|meta| proof(&meta))
+                .and_then(|dir| proof(&dir))
                 .map_err(after_change)?
                 != made
                 || target.check().is_err()
@@ -64,7 +63,7 @@ impl Root {
         }
         let target = self.target(path)?;
         let original = open(&target.parent, &target.name, DIR)?;
-        if proof(&original.metadata()?)? != *expected {
+        if proof(&original)? != *expected {
             return Err(changed());
         }
         let mut work = Work {

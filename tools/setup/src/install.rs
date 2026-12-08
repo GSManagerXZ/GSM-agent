@@ -547,8 +547,12 @@ impl Installation {
         let node = file_manager::node(&self.service.state())?;
         let previous = file_manager::root(&node)?;
         let peer = file_manager::service_peer()?;
-        let enabled = plugin.is_some_and(|plugin| plugin.enabled);
-        if enabled && root != previous.as_deref() {
+        let canonical = root
+            .map(|path| file_manager::root_dir(path, self.service.root()))
+            .transpose()?;
+        let root = canonical.as_deref();
+        let quiesce = plugin.is_some_and(|plugin| plugin.enabled) && root != previous.as_deref();
+        if quiesce {
             self.agent(&record.agent, ["plugin", "disable", "--id", FILE_PLUGIN])?;
             let plugin = self
                 .plugins(&record.agent)?
@@ -562,7 +566,7 @@ impl Installation {
             );
         }
         let result = file_manager::configure(&node, root, peer, self.service.root());
-        if enabled
+        if quiesce
             && (root.is_some() && result.is_ok()
                 || result.is_err() && previous.is_some() && file_manager::root(&node)?.is_some())
         {
@@ -570,6 +574,18 @@ impl Installation {
                 .context("授权处理完成，但插件未能恢复启用")?;
         }
         result
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn repair_file_traversal(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        self.no_pending()?;
+        self.need_record()?;
+        file_manager::repair(
+            &file_manager::node(&self.service.state())?,
+            file_manager::service_peer()?,
+            self.service.root(),
+        )
     }
 
     #[cfg(target_os = "linux")]

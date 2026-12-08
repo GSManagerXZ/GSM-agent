@@ -6,6 +6,8 @@ mod clients;
 #[path = "linux/panel.rs"]
 pub(crate) mod panel;
 pub(super) use clients::stop_clients;
+#[path = "linux/file_acl.rs"]
+mod file_acl;
 #[path = "linux/file_manager.rs"]
 pub(crate) mod file_manager;
 #[path = "linux/runner.rs"]
@@ -966,15 +968,23 @@ mod tests {
             Transport::Https,
         )?;
         assert_eq!(parse_unit_registration(legacy, &https)?, https);
-        let plain = https.with_network(https.listen(), None, Transport::Plaintext)?;
+        let plain = https.with_network("127.0.0.1:4980".parse()?, None, Transport::Plaintext)?;
         let unit_text = unit(&plain)?;
         assert_eq!(parse_unit_registration(&unit_text, &https)?, plain);
+        assert_ne!(plain, https);
         assert!(unit_text.contains("\"transport\":\"plaintext\""));
-        assert!(unit_text.contains("\"127.0.0.1:4941\" \"--plaintext\"\n"));
+        assert!(unit_text.contains("\"127.0.0.1:4980\" \"--plaintext\"\n"));
         assert!(
             parse_unit_registration(&unit_text.replace(" \"--plaintext\"", ""), &https).is_err()
         );
-        let restored = plain.with_network(plain.listen(), None, Transport::Https)?;
+        let foreign_anchor = Service::new(
+            Path::new("/opt/OtherAgent"),
+            https.listen(),
+            None,
+            Transport::Https,
+        )?;
+        assert!(parse_unit_registration(&unit_text, &foreign_anchor).is_err());
+        let restored = plain.with_network(https.listen(), None, Transport::Https)?;
         assert_eq!(legacy_unit(&restored)?, legacy);
         assert!(unit(&restored)?.contains("Environment=GSM_TERMINAL_ACTIVATION=systemd\n"));
         assert!(unit(&restored)?.contains("KillMode=mixed\n"));

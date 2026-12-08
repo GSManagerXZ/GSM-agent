@@ -724,6 +724,9 @@ impl Menu {
             "授权根：{}。仅文件管理可列出、读写或删除此树中的文件，包括普通节点账户无权访问的文件。",
             visible(&root.display().to_string())
         );
+        println!(
+            "安装器只给 Agent 服务账号补齐授权根和必要上级目录的遍历权限，不额外授予列举或写入权限。"
+        );
         Ok(confirmed("确认授权该目录？[y/N]：")?.then_some(root))
     }
 
@@ -785,7 +788,8 @@ impl Menu {
                             .as_deref()
                             .map_or_else(|| "未授权".into(), |p| visible(&p.display().to_string()))
                     );
-                    println!("1. 设置 / 换根  2. 撤销  3. 更新现有文件执行器（保留授权）  0. 返回");
+                    println!("1. 设置 / 换根  2. 撤销  3. 更新现有文件执行器（保留授权）");
+                    println!("4. 修复当前授权的目录遍历权限  0. 返回");
                     return match ask("选择操作：")?.as_deref() {
                         Some("1") => {
                             if let Some(root) = self.ask_file_root()? {
@@ -812,6 +816,17 @@ impl Menu {
                                     self.installation.update_file_executor(&package)?;
                                     println!("已核验新版执行器及原授权，刷新节点目录能力后使用。");
                                 }
+                            }
+                            Ok(())
+                        }
+                        Some("4") => {
+                            if confirmed(
+                                "只补齐当前授权所需的遍历权限？不换根、不重启服务。[y/N]：",
+                            )? {
+                                self.installation.repair_file_traversal()?;
+                                println!(
+                                    "已用 Agent 服务身份核验当前授权根的遍历权限；授权根和代次不变。"
+                                );
                             }
                             Ok(())
                         }

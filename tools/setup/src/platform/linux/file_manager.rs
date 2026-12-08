@@ -1,7 +1,9 @@
+use super::file_acl::Peer;
 use super::*;
+#[path = "file_traversal.rs"]
+mod traversal;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -312,14 +314,16 @@ fn staging(generation: &str) -> String {
     format!(".gsm-file-staging-{}", generation.replace('-', ""))
 }
 
-fn create_staging(root: &Path, name: &str, uid: u32, gid: u32) -> Result<(u64, u64)> {
-    let directory = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(root)?;
-    let meta = directory.metadata()?;
-    let name = std::ffi::CString::new(name)?;
+fn create_staging(runtime: &Runtime) -> Result<()> {
+    let root = &runtime.grant.root;
+    let directory = super::file_acl::Directory::open(root)?;
+    ensure!(
+        (directory.object.dev, directory.object.ino) == (runtime.dev, runtime.ino),
+        "暂存目录所在的授权根 {} 已变化，未写入",
+        root.display()
+    );
     let fd = directory.as_raw_fd();
+    let name = std::ffi::CString::new(staging(&runtime.grant.generation))?;
     ensure!(
         unsafe { libc::mkdirat(fd, name.as_ptr(), 0o700) } == 0,
         "无法建立本授权的私有暂存目录：{}",
@@ -340,15 +344,15 @@ fn create_staging(root: &Path, name: &str, uid: u32, gid: u32) -> Result<(u64, u
     let child = unsafe { fs::File::from_raw_fd(child) };
     let m = child.metadata()?;
     ensure!(
-        m.uid() == 0 && m.dev() == meta.dev() && m.mode() & 0o777 == 0o700,
+        m.uid() == 0 && m.dev() == runtime.dev && m.mode() & 0o777 == 0o700,
         "私有暂存目录身份异常"
     );
     ensure!(
-        unsafe { libc::fchown(child.as_raw_fd(), uid, gid) } == 0,
+        unsafe { libc::fchown(child.as_raw_fd(), runtime.run_uid, runtime.run_gid) } == 0,
         "无法设置私有暂存目录属主：{}",
         io::Error::last_os_error()
     );
-    Ok((meta.dev(), meta.ino()))
+    Ok(())
 }
 
 fn render(id: &str, runtime: &Runtime) -> (String, String) {
@@ -544,16 +548,45 @@ fn cleanup_units(id: &str) -> Result<()> {
     remove(&runtime_path(id))
 }
 
+pub(crate) fn repair(id: &str, peer: (u32, u32), protected: &Path) -> Result<()> {
+    require_admin()?;
+    traversal::recover()?;
+    let path = root(id)?.context("没有可修复的文件授权；请先设置授权根")?;
+    ensure!(
+        root_dir(&path, protected)? == path,
+        "已登记授权根经过链接，不修改 ACL；请核对授权后重试"
+    );
+    let runtime = installed(id)?.context("文件执行器授权记录缺失")?;
+    let credentials = traversal_peer(peer, protected, false)?;
+    traversal::reconcile(
+        id,
+        Some(&runtime),
+        Some((&runtime, &credentials)),
+        || Ok(()),
+    )
+}
+
 pub(crate) fn configure(
     id: &str,
     root: Option<&Path>,
     peer: (u32, u32),
     protected: &Path,
 ) -> Result<()> {
+    configure_with_groups(id, root, peer, protected, false)
+}
+
+fn configure_with_groups(
+    id: &str,
+    requested_root: Option<&Path>,
+    peer: (u32, u32),
+    protected: &Path,
+    development: bool,
+) -> Result<()> {
     require_admin()?;
+    traversal::recover()?;
     let old = installed(id)?;
-    if old.is_none() && root.is_none() {
-        return Ok(());
+    if old.is_none() && requested_root.is_none() {
+        return traversal::reconcile(id, None, None, || Ok(()));
     }
     let (sock, svc) = service_names(id);
     if let Some(previous) = &old {
@@ -575,23 +608,27 @@ pub(crate) fn configure(
             "发现未归属的同名文件执行器登记"
         );
     }
-    let next = if let Some(path) = root {
+    let credentials = requested_root
+        .map(|_| traversal_peer(peer, protected, development))
+        .transpose()?;
+    let next = if let Some(path) = requested_root {
         let path = root_dir(path, protected)?;
         let m = fs::metadata(&path)?;
-        if let Some(old) = old.as_ref().filter(|old| {
-            old.grant.root == path
-                && old.dev == m.dev()
-                && old.ino == m.ino()
-                && (old.peer_uid, old.peer_gid) == peer
-        }) {
-            if optional_protected(&registration(id))? && probe(old).is_ok() {
-                return Ok(());
+        if let Some(previous) = old.as_ref().filter(|old| old.grant.root == path) {
+            ensure!(
+                (previous.dev, previous.ino) == (m.dev(), m.ino())
+                    && (previous.peer_uid, previous.peer_gid) == peer,
+                "原授权根对象或服务账号已变化，拒绝把旧授权转给新对象；请核对授权后重试"
+            );
+            if root(id)?.is_some() {
+                return traversal::reconcile(
+                    id,
+                    Some(previous),
+                    Some((previous, credentials.as_ref().unwrap())),
+                    || Ok(()),
+                );
             }
         }
-        ensure!(
-            peer.0 != 0 && peer.1 != 0,
-            "必须以普通节点身份使用文件执行器"
-        );
         ensure!(
             controlled_file(&executor(id))?,
             "缺少可信文件执行器；请从含文件管理的同目录发行包补装"
@@ -605,8 +642,6 @@ pub(crate) fn configure(
             "文件执行器必须使用独立账号"
         );
         let generation = generation()?;
-        let (dev, ino) = create_staging(&path, &staging(&generation), run_uid, run_gid)?;
-        ensure!((dev, ino) == (m.dev(), m.ino()), "授权根在建立暂存时变化");
         Some(Runtime {
             grant: Grant {
                 socket: socket(id),
@@ -614,8 +649,8 @@ pub(crate) fn configure(
                 generation,
                 root: path,
             },
-            dev,
-            ino,
+            dev: m.dev(),
+            ino: m.ino(),
             peer_uid: peer.0,
             peer_gid: peer.1,
             run_uid,
@@ -624,32 +659,114 @@ pub(crate) fn configure(
     } else {
         None
     };
-    if old.is_some() {
-        stop(id).context("旧授权入口已撤回，未确认执行器收尾，不发布新授权")?;
-    }
-    let result = match &next {
-        Some(next) => publish(id, next),
-        None => cleanup_units(id),
+    traversal::reconcile(
+        id,
+        old.as_ref(),
+        next.as_ref().zip(credentials.as_ref()),
+        || {
+            if let Some(next) = &next {
+                create_staging(next)?;
+            }
+            let result = (|| -> Result<()> {
+                if old.is_some() {
+                    stop(id).context("未确认原文件执行器停止")?;
+                }
+                match &next {
+                    Some(next) => publish(id, next),
+                    None => cleanup_units(id),
+                }
+            })();
+            if let Err(error) = result {
+                let restore = (|| -> Result<()> {
+                    if next.is_some() {
+                        stop(id)?;
+                    }
+                    if let Some(old) = &old {
+                        publish(id, old)
+                    } else {
+                        cleanup_units(id)
+                    }
+                })();
+                return match restore {
+                    Ok(()) => Err(error).context("授权变更未应用，已恢复原授权登记"),
+                    Err(restore) => {
+                        Err(error).context(format!("授权登记恢复失败：{restore:#}；请核对后重试"))
+                    }
+                };
+            }
+            Ok(())
+        },
+    )
+}
+
+fn traversal_peer(peer: (u32, u32), protected: &Path, development: bool) -> Result<Peer> {
+    let (uid, gid) = peer;
+    ensure!(uid != 0 && gid != 0, "必须以普通节点身份使用文件执行器");
+    let name = if development {
+        uid.to_string()
+    } else {
+        USER.to_owned()
     };
-    if let Err(error) = result {
-        let restore = (|| -> Result<()> {
-            if next.is_some() {
-                stop(id)?;
-            }
-            if let Some(old) = &old {
-                publish(id, old)
-            } else {
-                cleanup_units(id)
-            }
-        })();
-        return match restore {
-            Ok(()) => Err(error).context("授权变更未应用，已恢复到变更前状态"),
-            Err(restore) => {
-                Err(error).context(format!("授权不可用；未发布新登记，恢复失败：{restore:#}"))
-            }
+    let account_groups = || -> Result<Vec<u32>> {
+        let output = checked("id", &["-G", "--", &name])?;
+        groups(&String::from_utf8(output.stdout)?)
+    };
+    let supplementary = if development {
+        account_groups()?
+    } else {
+        // 锚点只固定安装根；监听与传输以当前受管单元的登记为准。
+        let anchor = anchor()?.context("缺少 Agent 安装登记，无法核对目录遍历身份")?;
+        let service = unit_registration(Some(&anchor))?
+            .context("缺少受管 Agent systemd 单元，无法核对目录遍历身份")?;
+        ensure!(
+            service.root() == protected && account(false)? == peer,
+            "Agent 服务登记或账号已变化"
+        );
+        let active_pid = match owned(&service)?.context("无法核对已登记的 Agent 服务")? {
+            Status::Running { pid } => Some(pid),
+            Status::Stopped | Status::Failed(_) => None,
+            _ => bail!("Agent 服务正在切换状态，未修改目录权限；请稍后重试"),
         };
-    }
-    Ok(())
+        if let Some(pid) = active_pid {
+            let status = fs::read_to_string(format!("/proc/{pid}/status"))
+                .context("无法读取实际 Agent 服务进程凭据，请重试")?;
+            let field = |key| {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .context("Agent 进程凭据不完整")
+            };
+            ensure!(
+                groups(field("Uid:")?)? == [uid; 4] && groups(field("Gid:")?)? == [gid; 4],
+                "实际 Agent 服务 UID/GID 与登记不一致"
+            );
+            groups(field("Groups:")?)?
+        } else {
+            let mut supplement = account_groups()?;
+            if registered_docker(&service)? {
+                supplement.push(
+                    super::runtime::docker_gid()?
+                        .context("已配置的 Docker 组不存在，无法核对 Agent 服务身份")?,
+                );
+            }
+            supplement
+        }
+    };
+    Ok(Peer {
+        uid,
+        gid,
+        supplementary,
+    })
+}
+
+fn groups(text: &str) -> Result<Vec<u32>> {
+    text.split_whitespace()
+        .map(|value| {
+            value
+                .parse()
+                .context("无法解析 Agent 服务 UID/GID 或组列表")
+        })
+        .collect()
 }
 
 pub(crate) fn service_peer() -> Result<(u32, u32)> {
@@ -759,7 +876,7 @@ pub(crate) fn development(source: &Path, args: &[std::ffi::OsString]) -> Result<
         &stage.path().join(&component.path),
         &component.files[0].sha256,
     )?;
-    configure(&id, Some(&root), (uid, gid), protected)?;
+    configure_with_groups(&id, Some(&root), (uid, gid), protected, true)?;
     println!("开发节点文件授权已生效。");
     Ok(())
 }

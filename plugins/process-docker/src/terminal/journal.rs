@@ -41,6 +41,57 @@ impl Journal {
         Self(root.join(format!("{instance}-{run}")))
     }
 
+    pub(super) fn purge(&self) -> io::Result<bool> {
+        match self.check_directory() {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        let original = self.0.symlink_metadata()?;
+        // 原实例已停止且生命周期锁仍被持有；拒绝清理任何仍由采集者持有的记录。
+        let mut files = Vec::new();
+        for item in std::fs::read_dir(&self.0)? {
+            let name = item?.file_name();
+            let name = name
+                .to_str()
+                .filter(|name| {
+                    matches!(
+                        *name,
+                        "writer.lock" | "live.lock" | "ring" | "pending" | "head"
+                    )
+                })
+                .ok_or_else(|| bad("存在归属不明的终端日志文件，未删除该代次"))?;
+            let file = self.open(name, false)?;
+            if name.ends_with(".lock") {
+                fs2::FileExt::try_lock_exclusive(&file)?;
+            }
+            files.push((name.to_owned(), file));
+        }
+        self.metadata()?;
+        for (name, file) in files {
+            let actual = self.0.symlink_metadata()?;
+            if (original.dev(), original.ino()) != (actual.dev(), actual.ino()) {
+                return Err(bad("终端日志目录已被替换"));
+            }
+            let path = self.0.join(name);
+            let current = path.symlink_metadata()?;
+            let expected = file.metadata()?;
+            if (expected.dev(), expected.ino()) != (current.dev(), current.ino())
+                || current.nlink() != 1
+            {
+                return Err(bad("终端日志对象已被替换"));
+            }
+            std::fs::remove_file(path)?;
+        }
+        let current = self.0.symlink_metadata()?;
+        if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
+            return Err(bad("终端日志目录已被替换"));
+        }
+        std::fs::remove_dir(&self.0)?;
+        File::open(self.0.parent().expect("journal parent"))?.sync_all()?;
+        Ok(true)
+    }
+
     pub(super) fn claim(&self) -> io::Result<Option<Writer>> {
         match DirBuilder::new().mode(0o700).create(&self.0) {
             Ok(()) => File::open(self.0.parent().expect("journal parent"))?.sync_all()?,

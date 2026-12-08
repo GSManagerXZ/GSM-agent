@@ -11,24 +11,19 @@ use std::{path::PathBuf, sync::Arc};
 
 const PLUGIN_ID: &str = "file.manager";
 
-#[cfg(target_os = "linux")]
-fn node_access(state: &std::path::Path) -> anyhow::Result<Access> {
+fn node_id(state: &std::path::Path) -> anyhow::Result<uuid::Uuid> {
     use std::io::Read;
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Node {
-        node_id: String,
+        node_id: uuid::Uuid,
     }
     // 只取节点 ID；注册记录与套接字身份仍由 file-access 独立验证。
     let file = std::fs::File::open(state.join("node-identity.json")).context("无法读取节点身份")?;
     let node: Node = serde_json::from_reader(std::io::BufReader::new(file.take(1 << 20)))
         .map_err(|_| anyhow::anyhow!("节点身份格式无效"))?;
-    Ok(Access::for_node(&node.node_id)?)
-}
-
-#[cfg(windows)]
-fn node_access(_: &std::path::Path) -> anyhow::Result<Access> {
-    Ok(Access::from_env()?)
+    anyhow::ensure!(!node.node_id.is_nil(), "节点身份为空");
+    Ok(node.node_id)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -47,13 +42,17 @@ async fn serve() -> anyhow::Result<()> {
     let state = std::env::var_os("GSM_NODE_STATE_DIRECTORY")
         .map(PathBuf::from)
         .context("缺少节点状态目录")?;
-    let access = node_access(&state).context("无法初始化文件访问")?;
+    let node = node_id(&state)?;
+    #[cfg(target_os = "linux")]
+    let access = Access::for_node(&node.to_string()).context("无法初始化文件访问")?;
+    #[cfg(windows)]
+    let access = Access::from_env().context("无法初始化文件访问")?;
     let offline = Arc::new(offline::Offline::new(
         access.clone(),
         state.join("file-manager").join("offline-inputs"),
     )?);
     let transfers = Arc::new(transfer::Transfers::new(access.clone()));
-    let manager = Arc::new(management::Manager::new(access));
+    let manager = Arc::new(management::Manager::new(access, node));
     let bridge_manager = Arc::clone(&manager);
     let mut actions = management::actions();
     actions.push(management::action(

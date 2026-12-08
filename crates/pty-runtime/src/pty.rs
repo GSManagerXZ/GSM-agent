@@ -30,6 +30,9 @@ pub(super) struct PlatformSession {
 pub(super) trait PlatformControl: Send + Sync {
     fn resize(&self, cols: u16, rows: u16) -> Result<(u16, u16)>;
     fn kill(&self) -> Result<()>;
+    #[cfg(unix)]
+    fn notify_stop(&self) -> Result<()>;
+    fn kill_now(&self) -> Result<()>;
 }
 
 pub struct Session {
@@ -407,6 +410,43 @@ impl Session {
         info.cols = cols;
         info.rows = rows;
         Ok((cols, rows))
+    }
+
+    /// 仅通知应用退出；不等同于退出，也不在请求线程等待。
+    pub fn begin_graceful_stop(&self, input: Option<&[u8]>) -> Result<bool> {
+        let mut info = self.info.lock().unwrap_or_else(|error| error.into_inner());
+        if !matches!(info.state, RunState::Running | RunState::Stopping) {
+            return Ok(false);
+        }
+        if let Some(input) = input {
+            anyhow::ensure!(
+                !input.is_empty() && input.len() <= 4096,
+                "正常退出输入须为 1 到 4096 字节"
+            );
+            self.writer
+                .try_send(input.to_vec())
+                .map_err(|_| anyhow::anyhow!("原 PTY 输入队列不可用，未送入退出输入"))?;
+        } else {
+            #[cfg(unix)]
+            self.control.notify_stop()?;
+            #[cfg(windows)]
+            self.writer
+                .try_send(vec![3])
+                .map_err(|_| anyhow::anyhow!("原 ConPTY 输入队列不可用，未送入 Ctrl+C"))?;
+        }
+        info.state = RunState::Stopping;
+        Ok(true)
+    }
+
+    /// 只对该 Session 自己持有的原运行发出强停，由原观察器核实退出。
+    pub fn force_stop(&self) -> Result<bool> {
+        let mut info = self.info.lock().unwrap_or_else(|error| error.into_inner());
+        if !matches!(info.state, RunState::Running | RunState::Stopping) {
+            return Ok(false);
+        }
+        self.control.kill_now()?;
+        info.state = RunState::Stopping;
+        Ok(true)
     }
 
     pub fn stop(&self) -> Result<bool> {

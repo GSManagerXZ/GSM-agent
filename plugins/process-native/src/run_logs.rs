@@ -193,6 +193,10 @@ impl RunLogs {
         Ok(store.config)
     }
 
+    pub fn purge_instance(&self, instance: Uuid) -> io::Result<usize> {
+        self.store.lock().unwrap().purge_instance(instance)
+    }
+
     pub fn begin(&self, instance_id: Uuid, run_id: Uuid, enabled: bool) -> RunCapture {
         let key = (instance_id, run_id);
         let progress = self.store.lock().unwrap().begin(key, enabled);

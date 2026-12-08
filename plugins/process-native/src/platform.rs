@@ -48,6 +48,21 @@ impl Process {
     pub fn request_stop(&mut self) {
         self.backend.request_stop();
     }
+    pub fn begin_graceful_stop(&mut self) -> Result<bool> {
+        if self.ended {
+            return Ok(false);
+        }
+        self.backend.begin_graceful_stop()
+    }
+
+    pub fn force_stop(&mut self) -> bool {
+        if self.ended {
+            return false;
+        }
+        self.backend.force_stop();
+        true
+    }
+
     pub fn stopping(&self) -> bool {
         self.backend.stopping()
     }

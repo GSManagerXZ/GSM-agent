@@ -1,4 +1,4 @@
-use crate::{CHUNK_SIZE, Entry, WriteMode, invalid};
+use crate::{CHUNK_SIZE, DirectoryProof, Entry, WriteMode, invalid};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{self, Read, Write},
@@ -12,6 +12,18 @@ const FRAME: usize = 4 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 pub(super) enum Request {
     Generation {},
+    DirectoryBindingVersion {},
+    DirectoryProof {
+        path: String,
+    },
+    CreateBoundDirectory {
+        path: String,
+        parent: DirectoryProof,
+    },
+    RemoveBoundDirectory {
+        path: String,
+        proof: DirectoryProof,
+    },
     Stat {
         path: String,
     },
@@ -80,6 +92,8 @@ pub(super) enum Value {
     Entry(Entry),
     Entries(Vec<Entry>),
     Text(String),
+    Proof(DirectoryProof),
+    Removed(usize),
     Bytes(Vec<u8>),
     Unit(()),
 }

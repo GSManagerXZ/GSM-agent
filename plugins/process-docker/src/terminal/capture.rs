@@ -18,8 +18,21 @@ pub(super) async fn serve(
     // 每个订阅可竞争成为唯一采集者。采集不等待任何 gRPC 输出额度；最后一个订阅退出后
     // 释放本地连接和锁，绝不 shutdown 容器 stdin。下一任用持久 gap 标记未监视区间。
     let mut writer = loop {
+        let guard = match service.journal_guard(run.instance, run.id) {
+            Ok(guard) => guard,
+            Err(error) if error.is_unavailable() => {
+                sleep(POLL).await;
+                continue;
+            }
+            Err(error) => return Err(error.into_stream()),
+        };
         let journal = journal.clone();
-        if let Some(writer) = disk(move || journal.claim()).await? {
+        if let Some(writer) = disk(move || {
+            let _guard = guard;
+            journal.claim()
+        })
+        .await?
+        {
             break writer;
         }
         sleep(POLL).await;

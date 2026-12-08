@@ -573,6 +573,29 @@ impl Installation {
     }
 
     #[cfg(target_os = "linux")]
+    pub fn update_file_executor(&self, package: &crate::archive::Package) -> Result<()> {
+        let _lock = self.lock()?;
+        self.no_pending()?;
+        self.need_record()?;
+        package.check_target(std::env::consts::OS, std::env::consts::ARCH)?;
+        let component = package
+            .manifest()
+            .components
+            .iter()
+            .find(|c| c.id == file_manager::EXECUTOR)
+            .context("发行包未包含 Linux 文件执行器")?;
+        let payload = component.files.first().context("文件执行器没有有效载荷")?;
+        let stage = package.stage(&[file_manager::EXECUTOR])?;
+        let node = file_manager::node(&self.service.state())?;
+        file_manager::update_bound_executor(
+            &node,
+            file_manager::service_peer()?,
+            &stage.path().join(&component.path),
+            &payload.sha256,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn native_delegation_plan(&self) -> Result<crate::platform::NativeDelegationPlan> {
         let record = self.need_record()?;
         let plugins = self.plugins(&record.agent)?;

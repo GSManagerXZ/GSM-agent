@@ -113,6 +113,33 @@ fn started_at_has_nanosecond_identity_and_no_never_started_identity() {
 }
 
 #[test]
+fn saved_docker_options_preserve_legacy_digest_input_and_reject_invalid_values() {
+    let legacy = r#"{"mode":"docker","image":"probe","args":[],"ports":[{"hostPort":9000,"containerPort":80}],"mounts":[]}"#;
+    let mut config: Config = serde_json::from_str(legacy).unwrap();
+    assert_eq!(config.ports[0].protocol, PortProtocol::Tcp);
+    assert_eq!(serde_json::to_string(&config).unwrap(), legacy);
+    config.ports[0].protocol = PortProtocol::Udp;
+    config.env.insert("EXAMPLE".into(), "a=b $literal".into());
+    config.working_dir = Some("/game data".into());
+    assert!(config.validate().is_ok());
+    let encoded = serde_json::to_value(&config).unwrap();
+    assert_eq!(encoded["ports"][0]["protocol"], "udp");
+    assert_eq!(encoded["env"]["EXAMPLE"], "a=b $literal");
+    assert_eq!(encoded["workingDir"], "/game data");
+    for bad_key in ["", "key=value", "key\0value"] {
+        let mut bad = config.clone();
+        bad.env.insert(bad_key.into(), String::new());
+        assert!(bad.validate().is_err());
+    }
+    config.working_dir = Some("relative".into());
+    assert!(config.validate().is_err());
+    assert!(
+        serde_json::from_str::<Port>(r#"{"hostPort":9000,"containerPort":80,"protocol":"sctp"}"#)
+            .is_err()
+    );
+}
+
+#[test]
 fn root_and_dotdot_mounts_are_accepted_without_rewriting() {
     let mut config: Config = serde_json::from_value(serde_json::json!({
         "mode":"docker", "image":"probe", "args":["a & b", "'c'"],
@@ -150,6 +177,7 @@ fn reconnect_keeps_run_id_but_external_restart_replaces_it() {
         stdin_once: false,
         auto_remove: false,
         limits: Default::default(),
+        mounts: None,
         state: serde_json::from_value(serde_json::json!({
             "Status":"running", "Running":true, "Restarting":false, "Paused":false,
             "Dead":false, "OOMKilled":false, "StartedAt":"2026-12-06T00:00:00Z",

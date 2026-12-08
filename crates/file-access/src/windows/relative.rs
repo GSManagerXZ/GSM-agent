@@ -1,4 +1,7 @@
 use super::*;
+#[path = "bound_remove.rs"]
+mod bound;
+pub(super) use bound::{bind_directory, remove_bound_directory};
 use std::{
     ffi::{OsStr, OsString, c_void},
     os::windows::io::FromRawHandle,
@@ -102,6 +105,26 @@ fn child(
     disposition: u32,
     allow_leaf_reparse: bool,
 ) -> io::Result<File> {
+    child_shared(
+        parent,
+        name,
+        access,
+        directory,
+        disposition,
+        allow_leaf_reparse,
+        7,
+    )
+}
+
+fn child_shared(
+    parent: &File,
+    name: &OsStr,
+    access: u32,
+    directory: bool,
+    disposition: u32,
+    allow_leaf_reparse: bool,
+    sharing: u32,
+) -> io::Result<File> {
     let mut name: Vec<u16> = name.encode_wide().collect();
     if name.is_empty()
         || name.iter().any(|v| matches!(*v, 0 | 47 | 58 | 92))
@@ -142,7 +165,7 @@ fn child(
             &mut status,
             std::ptr::null(),
             0x80,
-            7,
+            sharing,
             disposition,
             opts,
             std::ptr::null(),
@@ -210,7 +233,9 @@ pub(super) fn read(path: &Path) -> io::Result<Reader> {
 }
 pub(super) fn list(path: &Path, after: Option<&str>, limit: usize) -> io::Result<Vec<Entry>> {
     let (root, parts) = split(path)?;
-    let dir = descend(root, &parts)?;
+    list_dir(&descend(root, &parts)?, after, limit)
+}
+fn list_dir(dir: &File, after: Option<&str>, limit: usize) -> io::Result<Vec<Entry>> {
     let mut page = std::collections::BTreeMap::new();
     let mut buffer = [0u64; 512];
     let mut restart = 1;

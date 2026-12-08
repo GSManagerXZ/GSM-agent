@@ -1,3 +1,6 @@
+#[path = "bound_remove.rs"]
+mod bound;
+
 use crate::{
     Entry, EntryKind, WriteMode, changed, denied, invalid, relative_components, unsupported,
 };

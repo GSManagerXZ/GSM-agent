@@ -15,6 +15,8 @@ pub struct Hello {
     pub resource_protocol: u32,
     #[serde(default, skip_serializing_if = "is_false")]
     pub resource_environment: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stop_control: bool,
 }
 
 fn is_false(value: &bool) -> bool {

@@ -1,4 +1,5 @@
 use super::*;
+mod binding;
 mod relative;
 use std::{
     fs::{self, File},
@@ -46,6 +47,32 @@ impl Client {
             return Err(denied("authorization generation changed"));
         }
         Ok(())
+    }
+    pub(super) fn bind_directory(
+        &self,
+        path: &str,
+        generation: &str,
+        create: bool,
+        _host_view: bool,
+    ) -> io::Result<DirectoryBinding> {
+        self.check(generation)?;
+        relative::bind_directory(path_arg(path)?, generation, create)
+    }
+    pub(super) fn bound_cleanup_available(&self, generation: &str) -> io::Result<bool> {
+        self.check(generation)?;
+        Ok(true)
+    }
+    pub(super) fn remove_bound_directory(
+        &self,
+        path: &str,
+        generation: &str,
+        proof: &DirectoryProof,
+    ) -> io::Result<usize> {
+        self.check(generation)?;
+        let _guard = PUBLISH
+            .lock()
+            .map_err(|_| io::Error::other("文件发布锁不可用"))?;
+        relative::remove_bound_directory(path_arg(path)?, proof)
     }
     pub(super) fn stat(&self, path: &str, generation: &str) -> io::Result<Entry> {
         self.check(generation)?;

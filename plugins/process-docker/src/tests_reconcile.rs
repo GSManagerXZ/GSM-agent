@@ -198,6 +198,113 @@ async fn complete_start_failure_releases_intent_but_transport_absence_does_not()
 }
 
 #[tokio::test]
+async fn immediate_stop_reaches_exact_container_before_normal_stop_returns() {
+    use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+    use tokio::sync::Notify;
+    let root = tempfile::tempdir().unwrap();
+    let node = Uuid::new_v4();
+    let node_file = root.path().join("node-identity.json");
+    fs::write(&node_file, json!({"nodeId":node}).to_string()).unwrap();
+    fs::set_permissions(&node_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let socket = root.path().join("test.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let service = Service::new(
+        root.path(),
+        &Settings {
+            socket_path: socket.clone(),
+        },
+    )
+    .unwrap();
+    let mut data = Data::default();
+    let config: Config =
+        serde_json::from_value(json!({"mode":"docker","image":"fixture"})).unwrap();
+    let (id, run) = (Uuid::new_v4(), Uuid::new_v4());
+    let cid = "c".repeat(64);
+    let stamp = "2026-12-06T00:00:00.000000000Z";
+    let binding = Binding {
+        nonce: Uuid::new_v4(),
+        digest: digest(&config).unwrap(),
+        container_id: Some(cid.clone()),
+        resource_unverified: false,
+    };
+    let labels = labels(node, id, &binding);
+    data.instances.insert(
+        id,
+        Entry {
+            instance: Instance {
+                instance_id: id,
+                name: "probe".into(),
+                revision: 1,
+                state: State::Running,
+                config,
+                run: None,
+                error: None,
+            },
+            binding: Some(binding),
+            history: Default::default(),
+        },
+    );
+    let normal_entered = Arc::new(Notify::new());
+    let complete_normal = Arc::new(Notify::new());
+    let fixture = {
+        let (normal_entered, complete_normal, cid) =
+            (normal_entered.clone(), complete_normal.clone(), cid.clone());
+        tokio::spawn(async move {
+            let mut sockets = tokio::task::JoinSet::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (labels, normal_entered, complete_normal, cid) = (
+                    labels.clone(),
+                    normal_entered.clone(),
+                    complete_normal.clone(),
+                    cid.clone(),
+                );
+                sockets.spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                    while { line.clear(); stream.read_line(&mut line).await.unwrap(); !line.trim().is_empty() } {}
+                    let (status, api, body) = match path.as_str() {
+                        "/_ping" => ("200 OK", "API-Version: 1.44\r\n", "OK".into()),
+                        "/version" => ("200 OK", "", json!({"Version":"fixture","ApiVersion":"1.44","MinAPIVersion":"1.43","Os":"linux"}).to_string()),
+                        "/v1.44/info" => ("200 OK", "", json!({"ID":"fixture-engine","OSType":"linux","ServerVersion":"fixture"}).to_string()),
+                        p if p.contains("/containers/json?") => ("200 OK", "", json!([{"Id":cid,"Labels":labels}]).to_string()),
+                        p if p == format!("/v1.44/containers/{cid}/json") => ("200 OK", "", json!({"Id":cid,"Image":"fixture","Config":{"Labels":labels,"Tty":true,"OpenStdin":true,"StdinOnce":false},"HostConfig":{"AutoRemove":false},"State":{"Status":"running","Running":true,"Restarting":false,"Paused":false,"Dead":false,"OOMKilled":false,"ExitCode":0,"Error":"","StartedAt":stamp,"FinishedAt":"0001-01-01T00:00:00Z"}}).to_string()),
+                        p if p == format!("/v1.44/containers/{cid}/stop?t={STOP_SECS}") => { normal_entered.notify_one(); complete_normal.notified().await; ("204 No Content", "", String::new()) },
+                        p if p == format!("/v1.44/containers/{cid}/kill?signal=SIGKILL") => ("204 No Content", "", String::new()),
+                        _ => panic!("unexpected API path {path}"),
+                    };
+                    stream.get_mut().write_all(format!("HTTP/1.1 {status}\r\n{api}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                });
+            }
+        })
+    };
+    let (engine, _) = service.engine(&data).await.unwrap();
+    let stop = service.stop_wait(&engine, &data, id, run, &cid, stamp);
+    let control = async {
+        normal_entered.notified().await;
+        assert!(
+            service
+                .stop_control
+                .request(id, Uuid::new_v4())
+                .await
+                .is_err()
+        );
+        service.stop_control.request(id, run).await.unwrap();
+        complete_normal.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        tokio::join!(stop, control)
+    })
+    .await
+    .unwrap();
+    let (reply, forced) = result.unwrap();
+    assert!(reply.is_ok() && forced);
+    fixture.abort();
+}
+
+#[tokio::test]
 async fn requested_limits_require_capability_clean_create_and_matching_inspect_before_start() {
     use std::{fs, os::unix::fs::PermissionsExt};
     for (cpu_support, warnings, inspected_cpu, should_start) in [

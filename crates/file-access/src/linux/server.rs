@@ -400,7 +400,7 @@ fn serve(listener: UnixListener, root: Arc<Root>, generation: String, peer: u32)
                 let generation = generation.clone();
                 let lock = lock.clone();
                 let worker = thread::Builder::new().spawn(move || {
-                    let _ = session(stream, &root, &generation, &lock);
+                    let _ = session(stream, &root, &generation, &lock, peer);
                     if let Ok(mut tracked) = track.lock() {
                         tracked.take();
                     }
@@ -439,6 +439,7 @@ fn session(
     root: &Root,
     generation: &str,
     lock: &Mutex<()>,
+    peer_uid: u32,
 ) -> io::Result<()> {
     let mut state = Session::default();
     while !STOPPING.load(Ordering::Relaxed) {
@@ -450,7 +451,7 @@ fn session(
                 request,
             }) if supplied == generation => {
                 if matches!(request, Request::Read { .. } | Request::Write { .. }) {
-                    state.apply(root, request)
+                    state.apply(root, request, peer_uid)
                 } else {
                     // 串行裁决执行器内操作；宿主进程仍可能移动已经打开的 inode。
                     let _guard = lock
@@ -459,7 +460,7 @@ fn session(
                     if STOPPING.load(Ordering::Relaxed) {
                         Err(denied("authorization is stopping"))
                     } else {
-                        state.apply(root, request)
+                        state.apply(root, request, peer_uid)
                     }
                 }
             }
@@ -471,7 +472,7 @@ fn session(
     Ok(())
 }
 impl Session {
-    fn apply(&mut self, root: &Root, request: Request) -> io::Result<Value> {
+    fn apply(&mut self, root: &Root, request: Request, peer_uid: u32) -> io::Result<Value> {
         if let Some(writer) = &mut self.writer {
             return match request {
                 Request::Write { data } if data.len() <= CHUNK_SIZE => {
@@ -524,6 +525,14 @@ impl Session {
             };
         }
         match request {
+            Request::DirectoryBindingVersion {} => Ok(Value::Text("1".into())),
+            Request::DirectoryProof { path } => root.directory_proof(&path).map(Value::Proof),
+            Request::CreateBoundDirectory { path, parent } => root
+                .create_bound_directory(&path, &parent, peer_uid)
+                .map(Value::Proof),
+            Request::RemoveBoundDirectory { path, proof } => root
+                .remove_bound_directory(&path, &proof)
+                .map(Value::Removed),
             Request::Stat { path } => root.stat(&path).map(Value::Entry),
             Request::List { path, after, limit } => root
                 .list(&path, after.as_deref(), limit)

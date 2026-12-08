@@ -6,6 +6,7 @@ use crate::{
     },
     limits::check_create_warnings,
     model::*,
+    stop_control::StopControl,
     store::{Guard, Store},
 };
 use chrono::{DateTime, SecondsFormat};
@@ -31,6 +32,7 @@ pub struct Service {
     pub(crate) node: Uuid,
     pub(crate) socket: PathBuf,
     pub(crate) resource_permits: tokio::sync::Semaphore,
+    pub(crate) stop_control: StopControl,
 }
 
 // 仅在读取到当前容器时返回，不写入持久记录，也不从保存配置推断。
@@ -61,6 +63,7 @@ impl Service {
             node,
             socket: settings.socket_path.clone(),
             resource_permits: tokio::sync::Semaphore::new(crate::resources::MAX_SAMPLERS),
+            stop_control: StopControl::default(),
         })
     }
     pub async fn startup(&self) -> Result<(), Fault> {
@@ -319,11 +322,23 @@ impl Service {
             }
             guard.write(&data)?;
         }
-        if kind == Lifecycle::Delete
-            && get(&data, id)?.binding.is_none()
+        if kind == Lifecycle::DeleteKeepData && get(&data, id)?.binding.is_some() {
+            return Err(Fault::unavailable(
+                "此实例已有容器或未决容器归属，无法保证保留可写层；未删除实例、容器或数据",
+            ));
+        }
+        if matches!(
+            kind,
+            Lifecycle::Delete | Lifecycle::DeleteKeepData | Lifecycle::DeleteOwned
+        ) && get(&data, id)?.binding.is_none()
             && data.pending_for(id).is_none()
         {
-            let result = deleted(id);
+            let result = if kind == Lifecycle::DeleteOwned {
+                let journals = self.purge_journals(&data, id).await?;
+                owned_deleted(id, false, journals)
+            } else {
+                deleted(id)
+            };
             data.instances.remove(&id);
             data.operations.insert(
                 task.into(),
@@ -373,6 +388,76 @@ impl Service {
         result
     }
 
+    async fn stop_wait(
+        &self,
+        engine: &Engine,
+        data: &Data,
+        id: Uuid,
+        run_id: Uuid,
+        container: &str,
+        started_at: &str,
+    ) -> Result<(Result<(), EngineError>, bool), Fault> {
+        let mut control = self.stop_control.open(id, run_id)?;
+        let stop = engine.stop(container, STOP_SECS);
+        tokio::pin!(stop);
+        let request = tokio::select! {
+            biased;
+            reply = &mut stop => {
+                control.receiver.close();
+                if let Ok(request) = control.receiver.try_recv() {
+                    let _ = request.send(Err(Fault::missing("原正常停止等待已结束，未派发强停")));
+                }
+                return Ok((reply, false));
+            },
+            request = &mut control.receiver => request,
+        };
+        let Ok(request) = request else {
+            return Ok((stop.await, false));
+        };
+        let (stop_reply, (forced, unclear)) = tokio::join!(stop, async {
+            // 保持原任务的操作锁。重新查原 Engine、完整 ID、标签和精确启动戳。
+            let checked = async {
+                engine.check_identity().await.map_err(unavailable)?;
+                let hit = self
+                    .observe(engine, data, id)
+                    .await?
+                    .ok_or_else(|| Fault::missing("原容器已不存在，未发送强停"))?;
+                if hit.id != container
+                    || !active(&hit)
+                    || hit.state.restarting
+                    || hit.state.dead
+                    || start_time(&hit.state.started_at)?.as_deref() != Some(started_at)
+                {
+                    return Err(Fault::missing("原运行已退出或切换代次，未发送强停"));
+                }
+                Ok(())
+            }
+            .await;
+            let (force, unclear) = match checked {
+                Err(error) => (Err(error), false),
+                Ok(()) => match engine.kill(container).await {
+                    Ok(()) => (Ok(()), false),
+                    Err(error) if definitive(&error) => (Err(unavailable(error)), false),
+                    Err(_) => (
+                        Err(Fault::unknown(
+                            "Docker 强停回执不明确；同容器不得启动新代次，请核对原任务",
+                        )),
+                        true,
+                    ),
+                },
+            };
+            let forced = force.is_ok();
+            let _ = request.send(force);
+            (forced, unclear)
+        });
+        if unclear {
+            return Err(Fault::unknown(
+                "Docker 强停回执不明确；同容器不得启动新代次，请核对原任务",
+            ));
+        }
+        Ok((stop_reply, forced))
+    }
+
     async fn execute(
         &self,
         guard: &Guard,
@@ -413,9 +498,30 @@ impl Service {
             if observed.state.restarting || observed.state.dead {
                 return Err(Fault::unavailable("容器正在切换状态，不能停止或重启该代次"));
             }
+            let mut confirmed_forced = false;
             if active(observed) {
                 let started_at = run.started_at.clone();
                 let container = observed.id.clone();
+                phase(
+                    guard,
+                    data,
+                    task,
+                    Some(Phase::StopUnconfirmed {
+                        container_id: container.clone(),
+                    }),
+                )?;
+                let (reply, forced) = self
+                    .stop_wait(engine, data, id, run_id, &container, &started_at)
+                    .await?;
+                let reply = match reply {
+                    Err(EngineError::Http { status: 304, .. }) => Ok(()),
+                    other => other,
+                };
+                if reply.as_ref().is_err_and(|e| !definitive(e)) {
+                    return Err(Fault::unknown(
+                        "Docker 停止回执不明确；同容器不得启动新代次，请核对原任务",
+                    ));
+                }
                 phase(
                     guard,
                     data,
@@ -424,7 +530,6 @@ impl Service {
                         started_at: started_at.clone(),
                     }),
                 )?;
-                let reply = engine.stop(&container, STOP_SECS).await;
                 Self::verify_engine(engine, data)
                     .await
                     .map_err(as_unknown)?;
@@ -448,24 +553,72 @@ impl Service {
                 } else {
                     return Err(Fault::unknown("停止期间无法再找到原容器"));
                 }
-                if let Err(e) = reply {
+                phase(guard, data, task, None)?;
+                confirmed_forced = forced;
+                if forced && kind == Lifecycle::Restart {
+                    return Err(Fault::unavailable(
+                        "原代次已立即终止，未自动启动；请按需重新启动",
+                    ));
+                }
+                if let Err(e) = reply
+                    && !forced
+                {
                     return Err(Fault::unknown(format!(
                         "原代次已退出，但停止回执未确认：{e}"
                     )));
                 }
-                phase(guard, data, task, None)?;
             }
             if kind == Lifecycle::Stop {
-                return value(&get(data, id)?.instance);
+                let mut reply = value(&get(data, id)?.instance)?;
+                reply["stopMode"] = json!(if confirmed_forced { "forced" } else { "exited" });
+                return Ok(reply);
             }
         }
-        if kind == Lifecycle::Delete {
+        if matches!(kind, Lifecycle::Delete | Lifecycle::DeleteOwned) {
+            let container_present = current.is_some();
+            let journals = if kind == Lifecycle::DeleteOwned {
+                if let Some(observed) = &current {
+                    if !stopped(observed) {
+                        return Err(Fault::invalid("只允许清理已确认停止的 Docker 实例"));
+                    }
+                    let mounts = observed.mounts.as_ref().ok_or_else(|| {
+                        Fault::unknown("Engine 未提供挂载清单，不能确认全部 Docker 数据的归属")
+                    })?;
+                    if let Some(mount) = mounts
+                        .iter()
+                        .find(|m| !matches!(m.kind.as_str(), "bind" | "tmpfs"))
+                    {
+                        return Err(Fault::unavailable(format!(
+                            "容器挂载 {:?} 的数据归属无法核实；未删除容器或实例",
+                            mount.destination
+                        )));
+                    }
+                } else if get(data, id)?.binding.is_some() {
+                    return Err(Fault::unknown(
+                        "找不到曾登记的原容器，无法核实挂载和数据清理结果",
+                    ));
+                }
+                Some(self.purge_journals(data, id).await?)
+            } else {
+                None
+            };
             if let Some(observed) = current {
                 self.remove(guard, data, engine, task, id, observed, true)
-                    .await?;
+                    .await
+                    .map_err(|mut error| {
+                        if let Some(journals) = journals {
+                            error.message = format!(
+                                "已清理 {journals} 个插件终端目录；容器尚待核对：{}",
+                                error.message
+                            );
+                        }
+                        error
+                    })?;
             }
             data.instances.remove(&id);
-            return Ok(deleted(id));
+            return Ok(
+                journals.map_or_else(|| deleted(id), |n| owned_deleted(id, container_present, n))
+            );
         }
         if let Some(observed) = &current {
             if active(observed) {
@@ -788,6 +941,15 @@ impl Service {
                     "旧代次已结束或切换，不能确认由原请求停止",
                 )))
             }
+            (Some(Phase::StopUnconfirmed { container_id }), None)
+                if entry.binding.as_ref().and_then(|b| b.container_id.as_ref())
+                    == Some(container_id) =>
+            {
+                // 只有原完整容器 ID 已不存在，迟到的控制才不能伤及新运行。
+                Some(Err(Fault::unknown(
+                    "原容器已不存在，仍无法确认旧停止请求的结果",
+                )))
+            }
             _ => None,
         };
         if let (Some(key), Some(result)) = (pending, resolved) {
@@ -799,6 +961,44 @@ impl Service {
             guard.write(data)?;
         }
         Ok(hit)
+    }
+
+    async fn purge_journals(&self, data: &Data, id: Uuid) -> Result<usize, Fault> {
+        let entry = get(data, id)?;
+        if entry.instance.run.as_ref().is_some_and(|r| {
+            matches!(
+                r.state,
+                State::Starting | State::Running | State::Stopping | State::Unknown
+            )
+        }) {
+            return Err(Fault::unavailable("实际运行尚未确认结束，不清理其终端目录"));
+        }
+        let mut runs: std::collections::BTreeSet<_> = entry.history.keys().copied().collect();
+        if let Some(run) = &entry.instance.run {
+            runs.insert(run.run_id);
+        }
+        let directory = self.terminal_dir().to_owned();
+        tokio::task::spawn_blocking(move || crate::terminal::purge_instance(&directory, id, &runs))
+            .await
+            .map_err(|error| Fault::unknown(format!("终端目录清理结果不明：{error}")))?
+            .map_err(|error| Fault::unknown(error.to_string()))
+    }
+
+    pub fn journal_guard(&self, id: Uuid, run: Uuid) -> Result<Guard, Fault> {
+        let guard = self.store.lock()?;
+        let data = guard.read()?;
+        writable(&data)?;
+        let instance = get(&data, id)?;
+        if !instance
+            .instance
+            .run
+            .as_ref()
+            .is_some_and(|r| r.run_id == run)
+            && !instance.history.contains_key(&run)
+        {
+            return Err(Fault::missing("原运行代次已不存在，不再创建日志"));
+        }
+        Ok(guard)
     }
 
     pub fn terminal_dir(&self) -> &Path {
@@ -873,6 +1073,9 @@ fn writable(data: &Data) -> Result<(), Fault> {
 fn deleted(id: Uuid) -> Value {
     json!({"instanceId":id,"deleted":true})
 }
+fn owned_deleted(id: Uuid, container: bool, journal_dirs: usize) -> Value {
+    json!({"instanceId":id,"deleted":true,"containerRemoved":container,"journalDirectoriesRemoved":journal_dirs})
+}
 pub(crate) fn value(v: &impl serde::Serialize) -> Result<Value, Fault> {
     serde_json::to_value(v).map_err(Fault::internal)
 }
@@ -884,7 +1087,7 @@ fn snapshot_view(data: Data, selected: Option<Uuid>) -> Result<Value, Fault> {
             .and_then(|task| data.operations[task].phase.as_ref());
         let state = match pending {
             Some(Phase::Creating | Phase::Starting { .. }) => State::Starting,
-            Some(Phase::Stopping { .. }) => State::Stopping,
+            Some(Phase::Stopping { .. } | Phase::StopUnconfirmed { .. }) => State::Stopping,
             Some(Phase::Removing { .. }) => State::Unknown,
             None if entry.binding.is_some() => State::Unknown,
             None => instance.state,
@@ -1017,7 +1220,11 @@ fn create_config(
     let mut port_bindings = BTreeMap::<_, Vec<_>>::new();
     for port in &config.ports {
         port_bindings
-            .entry(format!("{}/tcp", port.container_port))
+            .entry(format!(
+                "{}/{}",
+                port.container_port,
+                port.protocol.as_str()
+            ))
             .or_default()
             .push(PortBinding {
                 host_ip: port.host_ip.clone().unwrap_or_default(),
@@ -1036,6 +1243,12 @@ fn create_config(
     CreateConfig {
         image: config.image.clone(),
         cmd: config.args.clone(),
+        env: config
+            .env
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect(),
+        working_dir: config.working_dir.clone(),
         labels,
         host_config: CreateHostConfig {
             port_bindings,

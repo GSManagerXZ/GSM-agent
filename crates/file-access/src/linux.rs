@@ -1,3 +1,4 @@
+mod binding;
 mod client;
 mod root;
 mod server;

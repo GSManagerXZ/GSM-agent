@@ -14,6 +14,7 @@ pub const TASKS: &[&str] = &[
     "file.removeTree",
     "file.archive.create",
     "file.archive.extract",
+    crate::directory::REMOVE,
 ];
 const MAX_PAGE: usize = 128;
 const MAX_TEXT: usize = 256 * 1024;
@@ -23,15 +24,17 @@ type Reply = Result<Object, CallError>;
 
 pub struct Manager {
     access: Access,
+    node: uuid::Uuid,
     short: Arc<Semaphore>,
     bulk: Arc<Semaphore>,
     bridge_io: Arc<Semaphore>,
 }
 
 impl Manager {
-    pub fn new(access: Access) -> Self {
+    pub fn new(access: Access, node: uuid::Uuid) -> Self {
         Self {
             access,
+            node,
             short: Arc::new(Semaphore::new(8)),
             bulk: Arc::new(Semaphore::new(1)),
             bridge_io: Arc::new(Semaphore::new(8)),
@@ -68,7 +71,41 @@ impl Manager {
     }
 
     pub async fn handle(&self, call: Call, context: TaskContext) -> Reply {
+        use crate::directory;
         let access = self.access.clone();
+        let node = self.node;
+        match call.action.as_str() {
+            directory::CAPABILITIES | directory::RESOLVE | directory::CREATE => {
+                return blocking(self.short.clone(), move || {
+                    directory::query(&access, node, &call.action, &call.input)
+                })
+                .await;
+            }
+            directory::REMOVE_SUBMIT => {
+                directory::Remove::parse(node, &call.input)?;
+                let snapshot = context
+                    .tasks
+                    .submit(directory::REMOVE, call.request_id, call.input)
+                    .await
+                    .map_err(submission_error)?;
+                return Ok(response(json!({"taskId":snapshot.task_id})));
+            }
+            directory::REMOVE => {
+                if !context.is_running_task() {
+                    return Err(CallError::invalid(
+                        "请用 file.removeBoundDirectory.submit 提交持久清理任务",
+                    ));
+                }
+                let request = directory::Remove::parse(node, &call.input)?;
+                let permit = self.bridge_bulk().await?;
+                return join(tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    request.execute(&access)
+                }))
+                .await;
+            }
+            _ => (),
+        }
         if let Some(task) = call
             .action
             .strip_suffix(".submit")
@@ -104,18 +141,7 @@ impl Manager {
                 .tasks
                 .submit(action, call.request_id, input)
                 .await
-                .map_err(|e| CallError {
-                    code: match e.code {
-                        TaskErrorCode::Unavailable => CallCode::Unavailable,
-                        TaskErrorCode::ResourceExhausted => CallCode::ResourceExhausted,
-                        TaskErrorCode::InvalidArgument
-                        | TaskErrorCode::Conflict
-                        | TaskErrorCode::FailedPrecondition => CallCode::InvalidArgument,
-                        TaskErrorCode::NotFound => CallCode::NotFound,
-                        TaskErrorCode::Internal => CallCode::Internal,
-                    },
-                    message: e.message,
-                })?;
+                .map_err(submission_error)?;
             return Ok(response(json!({"taskId": snapshot.task_id})));
         }
         if TASKS.contains(&call.action.as_str()) {
@@ -522,6 +548,21 @@ pub fn fs_error(error: io::Error) -> CallError {
     }
 }
 
+fn submission_error(e: gsm_plugin_sdk::TaskError) -> CallError {
+    CallError {
+        code: match e.code {
+            TaskErrorCode::Unavailable => CallCode::Unavailable,
+            TaskErrorCode::ResourceExhausted => CallCode::ResourceExhausted,
+            TaskErrorCode::InvalidArgument
+            | TaskErrorCode::Conflict
+            | TaskErrorCode::FailedPrecondition => CallCode::InvalidArgument,
+            TaskErrorCode::NotFound => CallCode::NotFound,
+            TaskErrorCode::Internal => CallCode::Internal,
+        },
+        message: e.message,
+    }
+}
+
 fn unavailable(reason: &str) -> CallError {
     CallError {
         code: CallCode::Unavailable,
@@ -631,5 +672,6 @@ pub fn actions() -> Vec<Action> {
         }
         actions.push(action(name, &task_fields, &task_required, json!({})));
     }
+    actions.extend(crate::directory::actions());
     actions
 }

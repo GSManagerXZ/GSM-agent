@@ -193,6 +193,74 @@ pub(crate) fn publish_executor(id: &str, source: &Path, digest: &str) -> Result<
     crate::state::publish_binary(source, &path, digest, present)
 }
 
+/// 在统一安装入口替换执行器，但保留已核对的授权根、账号、运行单元和代次。
+pub(crate) fn update_bound_executor(
+    id: &str,
+    peer: (u32, u32),
+    source: &Path,
+    digest: &str,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    require_admin()?;
+    crate::state::verify_digest(source, digest)?;
+    let runtime = installed(id)?.context("请先设置文件授权，再更新现有执行器")?;
+    ensure!(
+        (runtime.peer_uid, runtime.peer_gid) == peer && root(id)?.is_some(),
+        "授权登记与当前节点不匹配"
+    );
+    let filesystem = fs::symlink_metadata(&runtime.grant.root)?;
+    ensure!(
+        filesystem.is_dir() && (filesystem.dev(), filesystem.ino()) == (runtime.dev, runtime.ino),
+        "原授权目录身份已变化，未更换执行器"
+    );
+    let dest = executor(id);
+    ensure!(controlled_file(&dest)?, "现有受信执行器缺失");
+    let (socket_name, _) = service_names(id);
+    let was_active = super::runner::properties(&socket_name)?
+        .get("ActiveState")
+        .is_some_and(|s| s == "active");
+    let mut backup = tempfile::NamedTempFile::new_in(dest.parent().context("执行器目录无效")?)?;
+    std::io::copy(&mut fs::File::open(&dest)?, backup.as_file_mut())?;
+    backup.as_file().sync_all()?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(backup.path())?, &mut hash)?;
+    let original = format!("{:x}", hash.finalize());
+    crate::state::verify_digest(&dest, &original)?;
+    set_running(id, peer, false)?;
+    let applied = (|| -> Result<()> {
+        crate::state::publish_binary(source, &dest, digest, true)?;
+        set_running(id, peer, true)?;
+        probe_features(&runtime, true)?;
+        if !was_active {
+            set_running(id, peer, false)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = applied {
+        let restored = (|| -> Result<()> {
+            set_running(id, peer, false)?;
+            crate::state::publish_binary(backup.path(), &dest, &original, true)?;
+            if was_active {
+                set_running(id, peer, true)?;
+                probe(&runtime)?;
+            }
+            Ok(())
+        })();
+        if let Err(restore) = restored {
+            let backup_path = backup
+                .into_temp_path()
+                .keep()
+                .context("执行器回退失败且旧载荷备份无法保留")?;
+            return Err(error).context(format!(
+                "执行器未验收；恢复失败：{restore:#}；旧载荷备份：{}",
+                backup_path.display()
+            ));
+        }
+        return Err(error).context("执行器更新未通过校验，已恢复原执行器和监听状态");
+    }
+    Ok(())
+}
+
 pub(crate) fn root(id: &str) -> Result<Option<PathBuf>> {
     let Some(runtime) = installed(id)? else {
         return Ok(None);
@@ -384,6 +452,10 @@ fn publish(id: &str, runtime: &Runtime) -> Result<()> {
 }
 
 fn probe(runtime: &Runtime) -> Result<()> {
+    probe_features(runtime, false)
+}
+
+fn probe_features(runtime: &Runtime, binding: bool) -> Result<()> {
     // 子进程以真实节点 UID/GID 发同一探针，父进程不改变账号或组。
     let pid = unsafe { libc::fork() };
     ensure!(
@@ -417,20 +489,29 @@ fn probe(runtime: &Runtime) -> Result<()> {
             );
             stream.set_read_timeout(Some(Duration::from_secs(3)))?;
             stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-            let request = br#"{"Generation":{}}"#;
-            stream.write_all(&(request.len() as u32).to_be_bytes())?;
-            stream.write_all(request)?;
-            let mut header = [0u8; 4];
-            stream.read_exact(&mut header)?;
-            let size = u32::from_be_bytes(header) as usize;
-            ensure!((1..=4096).contains(&size), "执行器探针回执大小异常");
-            let mut body = vec![0; size];
-            stream.read_exact(&mut body)?;
-            let value: serde_json::Value = serde_json::from_slice(&body)?;
-            ensure!(
-                value.get("Ok").and_then(|value| value.as_str()) == Some(&runtime.grant.generation),
-                "执行器未确认授权代次"
-            );
+            let mut check = |request: &[u8], want: &str| -> Result<()> {
+                stream.write_all(&(request.len() as u32).to_be_bytes())?;
+                stream.write_all(request)?;
+                let mut header = [0u8; 4];
+                stream.read_exact(&mut header)?;
+                let size = u32::from_be_bytes(header) as usize;
+                ensure!((1..=4096).contains(&size), "执行器探针回执大小异常");
+                let mut body = vec![0; size];
+                stream.read_exact(&mut body)?;
+                let value: serde_json::Value = serde_json::from_slice(&body)?;
+                ensure!(
+                    value.get("Ok").and_then(|value| value.as_str()) == Some(want),
+                    "执行器未确认所需授权代次或协议版本"
+                );
+                Ok(())
+            };
+            check(br#"{"Generation":{}}"#, &runtime.grant.generation)?;
+            if binding {
+                let request = serde_json::to_vec(&serde_json::json!({
+                    "generation":runtime.grant.generation,"request":{"DirectoryBindingVersion":{}}
+                }))?;
+                check(&request, "1")?;
+            }
             Ok(())
         })();
         if let Err(ref error) = result {

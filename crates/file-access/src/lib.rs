@@ -36,6 +36,24 @@ pub struct Entry {
     pub identity: String,
 }
 
+/// 目录对象的文件系统身份；缺少创建时间时不能签发长期删除凭据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectoryProof {
+    pub identity: String,
+    pub birth: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectoryBinding {
+    pub file_path: String,
+    pub host_path: String,
+    pub generation: String,
+    pub proof: DirectoryProof,
+    pub can_remove: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WriteMode {
     CreateNew,
@@ -106,6 +124,29 @@ impl Access {
     ) -> io::Result<()> {
         self.0
             .delete(path, generation, directory, Some(expected_identity))
+    }
+    pub fn bind_directory(
+        &self,
+        path: &str,
+        generation: &str,
+        create: bool,
+        host_view: bool,
+    ) -> io::Result<DirectoryBinding> {
+        self.0.bind_directory(path, generation, create, host_view)
+    }
+    pub fn bound_cleanup_available(&self, generation: &str) -> io::Result<bool> {
+        self.0.bound_cleanup_available(generation)
+    }
+    pub fn remove_bound_directory(
+        &self,
+        path: &str,
+        generation: &str,
+        proof: &DirectoryProof,
+    ) -> io::Result<usize> {
+        if proof.birth.is_none() {
+            return Err(unsupported("缺少可用于长期清理的目录创建时间"));
+        }
+        self.0.remove_bound_directory(path, generation, proof)
     }
     pub fn begin_directory(&self, path: &str, generation: &str) -> io::Result<DirectoryStage> {
         self.0

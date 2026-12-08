@@ -24,6 +24,8 @@ const ASYNC: &[&str] = &[
     "instance.stop",
     "instance.restart",
     "instance.delete",
+    "instance.deleteKeepData",
+    "instance.deleteOwned",
 ];
 
 pub async fn main() -> Result<()> {
@@ -149,18 +151,40 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
             let task: Task = parse(input)?;
             service.operation(&task.task_id, &context.tasks).await?
         }
-        "instance.start" | "instance.stop" | "instance.restart" | "instance.delete" => {
+        "instance.forceStop" => {
+            let target: Target = parse(input)?;
+            let run = target.run_id.ok_or_else(|| Fault::invalid("缺少 runId"))?;
+            service
+                .stop_control
+                .request(target.instance_id, run)
+                .await?;
+            json!({"accepted":true})
+        }
+        "instance.start"
+        | "instance.stop"
+        | "instance.restart"
+        | "instance.delete"
+        | "instance.deleteKeepData"
+        | "instance.deleteOwned" => {
             let kind = match call.action.as_str() {
                 "instance.start" => Lifecycle::Start,
                 "instance.stop" => Lifecycle::Stop,
                 "instance.restart" => Lifecycle::Restart,
+                "instance.deleteKeepData" => Lifecycle::DeleteKeepData,
+                "instance.deleteOwned" => Lifecycle::DeleteOwned,
                 _ => Lifecycle::Delete,
             };
             let task = context
                 .task_id
                 .as_deref()
                 .ok_or_else(|| Fault::invalid("缺少任务 ID"))?;
-            let target = if matches!(kind, Lifecycle::Start | Lifecycle::Delete) {
+            let target = if matches!(
+                kind,
+                Lifecycle::Start
+                    | Lifecycle::Delete
+                    | Lifecycle::DeleteKeepData
+                    | Lifecycle::DeleteOwned
+            ) {
                 let key: Key = parse(input)?;
                 Target {
                     instance_id: key.instance_id,
@@ -195,7 +219,7 @@ fn declarations() -> Vec<Action> {
     );
     let port = schema(
         &["hostPort", "containerPort"],
-        json!({"hostPort":{"type":"integer","minimum":1,"maximum":65535},"containerPort":{"type":"integer","minimum":1,"maximum":65535},"hostIp":{"type":"string"}}),
+        json!({"hostPort":{"type":"integer","minimum":1,"maximum":65535},"containerPort":{"type":"integer","minimum":1,"maximum":65535},"hostIp":{"type":"string"},"protocol":{"enum":["tcp","udp"],"default":"tcp"}}),
     );
     let mount = schema(
         &["source", "target"],
@@ -209,7 +233,7 @@ fn declarations() -> Vec<Action> {
     );
     let config = schema(
         &["mode", "image"],
-        json!({"mode":{"enum":["docker"]},"image":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"mounts":{"type":"array","items":mount},"ports":{"type":"array","items":port},"limits":limits}),
+        json!({"mode":{"enum":["docker"]},"image":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"mounts":{"type":"array","items":mount},"ports":{"type":"array","items":port},"limits":limits,"env":{"type":"object","propertyNames":{"minLength":1},"additionalProperties":{"type":"string"}},"workingDir":{"type":"string","minLength":1}}),
     );
     let sample = schema(
         &["sampledAtUnixMs"],
@@ -231,7 +255,10 @@ fn declarations() -> Vec<Action> {
         ("instance.delete", picked.clone(), deleted.clone()),
         ("instance.start", picked, instance.clone()),
         ("instance.stop", targeted.clone(), instance.clone()),
+        ("instance.forceStop", targeted.clone(), schema(&["accepted"], json!({"accepted":{"const":true}}))),
         ("instance.restart", targeted.clone(), instance.clone()),
+        ("instance.deleteKeepData", schema(&["instanceId"], json!({"instanceId":id})), deleted.clone()),
+        ("instance.deleteOwned", schema(&["instanceId"], json!({"instanceId":id})), schema(&["instanceId","deleted","containerRemoved","journalDirectoriesRemoved"], json!({"instanceId":id,"deleted":{"const":true},"containerRemoved":{"type":"boolean"},"journalDirectoriesRemoved":{"type":"integer"}}))),
         (RESOURCE_GET_ACTION, targeted, sample),
         ("instance.operation", schema(&["taskId"], json!({"taskId":{"type":"string","minLength":1}})), json!({"type":"object","anyOf":[instance,deleted]})),
         ("image.list", schema(&[], json!({})), json!({"type":"object","required":["images"],"properties":{"images":{"type":"array","items":image}}})),

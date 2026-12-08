@@ -312,6 +312,17 @@ impl Engine {
         .await
     }
 
+    pub(crate) async fn kill(&self, id: &str) -> Result<()> {
+        self.empty(
+            Method::POST,
+            id,
+            "/kill?signal=SIGKILL",
+            StatusCode::NO_CONTENT,
+            self.request_timeout,
+        )
+        .await
+    }
+
     pub(crate) async fn delete(&self, id: &str) -> Result<()> {
         self.empty(
             Method::DELETE,

@@ -22,7 +22,13 @@ use std::{
 
 const SHORT: Duration = Duration::from_secs(2);
 const TASK: Duration = Duration::from_secs(10);
-const ASYNC: &[&str] = &["instance.start", "instance.stop", "instance.restart"];
+const ASYNC: &[&str] = &[
+    "instance.start",
+    "instance.stop",
+    "instance.restart",
+    "instance.stopGracefully",
+    "instance.purgeLocalData",
+];
 
 pub async fn run() -> Result<()> {
     let path = std::env::var_os("GSM_NODE_STATE_DIRECTORY")
@@ -276,6 +282,24 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
     if is_task != task.task_id.is_some() {
         return Err(CallError::invalid("生命周期操作必须走宿主持久任务"));
     }
+    if action == "instance.controlCapabilities" {
+        if input.as_object().is_none_or(|v| !v.is_empty()) {
+            return Err(CallError::invalid("控制能力查询不接受参数"));
+        }
+        return as_object(
+            json!({"gracefulStop":link.stop_control,"forceStop":link.stop_control,"stopOnStdinEof":link.stop_control && cfg!(windows)}),
+        );
+    }
+    if !link.stop_control
+        && (matches!(
+            action.as_str(),
+            "instance.stopGracefully" | "instance.forceStop" | "instance.purgeLocalData"
+        ) || input.pointer("/config/stopOnStdinEof").is_some())
+    {
+        return Err(
+            Fault::unavailable("现有原生 Runner 不支持此停止能力；排空后重新加载插件").into(),
+        );
+    }
     if action == RESOURCE_GET_ACTION {
         let query =
             serde_json::from_value(input).map_err(|error| Fault::invalid(error.to_string()))?;
@@ -307,16 +331,23 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
                 input: input.clone(),
                 task_id: task.task_id.clone(),
             },
-            if is_task { TASK } else { SHORT },
+            if action == "instance.purgeLocalData" {
+                Duration::from_secs(65)
+            } else if is_task {
+                TASK
+            } else {
+                SHORT
+            },
         )
         .await
     {
         Ok(answer) => answer,
-        Err(error) if is_task && error.after_dispatch => {
+        Err(error) if is_task && action != "instance.purgeLocalData" && error.after_dispatch => {
             let task_id = task.task_id.expect("生命周期任务已核验");
             let kind = match action.as_str() {
                 "instance.start" => Lifecycle::Start,
                 "instance.stop" => Lifecycle::Stop,
+                "instance.stopGracefully" => Lifecycle::StopGracefully,
                 _ => Lifecycle::Restart,
             };
             let checked: LifecycleInput = serde_json::from_value(input)
@@ -384,14 +415,14 @@ fn declarations() -> Vec<Action> {
     );
     let config = schema(
         &["mode", "program", "args"],
-        json!({"mode":{"enum":["native","pty"]},"program":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"recordLogs":{"type":"boolean","default":true},"cols":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_COLS},"rows":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_ROWS},"limits":limits}),
+        json!({"mode":{"enum":["native","pty"]},"program":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"recordLogs":{"type":"boolean","default":true},"cols":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_COLS},"rows":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_ROWS},"limits":limits,"stopOnStdinEof":{"type":"boolean","default":false}}),
     );
     let sample = schema(
         &["sampledAtUnixMs"],
         json!({"sampledAtUnixMs":decimal,"cpuPercent":{"type":"number","minimum":0},"memoryBytes":decimal,"memoryKind":{"type":"string"},"taskCount":decimal,"taskKind":{"type":"string"},"rxBytes":decimal,"txBytes":decimal,"readBytes":decimal,"writeBytes":decimal,"limits":limits}),
     );
     let run = json!({"type":"object","required":["runId","mode","state","recordLogs"],"properties":{"runId":id,"mode":{"enum":["native","pty"]},"state":{"enum":["starting","running","stopping","stopped","exited","unknown"]},"recordLogs":{"type":"boolean"}}});
-    let instance = json!({"type":"object","required":["instanceId","name","config","revision","state"],"properties":{"instanceId":id,"name":{"type":"string"},"config":config,"revision":{"type":"integer"},"state":{"enum":["starting","running","stopping","stopped","exited","unknown"]},"run":run}});
+    let instance = json!({"type":"object","required":["instanceId","name","config","revision","state"],"properties":{"instanceId":id,"name":{"type":"string"},"config":config,"revision":{"type":"integer"},"state":{"enum":["starting","running","stopping","stopped","exited","unknown"]},"run":run,"stopMode":{"enum":["exited","forced"]}}});
     let specs = [
         (
             "instance.list",
@@ -413,8 +444,37 @@ fn declarations() -> Vec<Action> {
             picked.clone(),
             json!({"type":"object","required":["deleted","instanceId"],"properties":{"deleted":{"type":"boolean"},"instanceId":id}}),
         ),
+        (
+            "instance.purgeLocalData",
+            picked.clone(),
+            schema(
+                &["instanceId", "logFilesRemoved"],
+                json!({"instanceId":id,"logFilesRemoved":{"type":"integer"}}),
+            ),
+        ),
         ("instance.start", picked, instance.clone()),
         ("instance.stop", targeted.clone(), instance.clone()),
+        (
+            "instance.stopGracefully",
+            schema(
+                &["instanceId", "runId"],
+                json!({"instanceId":id,"runId":id,"stopInput":{"type":"string","maxLength":4096}}),
+            ),
+            instance.clone(),
+        ),
+        (
+            "instance.forceStop",
+            targeted.clone(),
+            schema(&["accepted"], json!({"accepted":{"const":true}})),
+        ),
+        (
+            "instance.controlCapabilities",
+            schema(&[], json!({})),
+            schema(
+                &["gracefulStop", "forceStop", "stopOnStdinEof"],
+                json!({"gracefulStop":{"type":"boolean"},"forceStop":{"type":"boolean"},"stopOnStdinEof":{"type":"boolean"}}),
+            ),
+        ),
         ("instance.restart", targeted, instance.clone()),
         (
             "instance.logs",

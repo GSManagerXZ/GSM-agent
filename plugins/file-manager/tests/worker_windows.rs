@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+const NODE: &str = "7b836fb2-64e0-499a-a76b-99e738dfeb44";
+
 struct Worker {
     child: Child,
     input: ChildStdin,
@@ -13,6 +15,11 @@ struct Worker {
 }
 impl Worker {
     async fn new(state: &Path) -> Self {
+        std::fs::write(
+            state.join("node-identity.json"),
+            json!({"nodeId":NODE}).to_string(),
+        )
+        .unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_gsm-plugin-file-manager"))
             .env("GSM_NODE_STATE_DIRECTORY", state)
             .stdin(Stdio::piped())
@@ -106,6 +113,45 @@ async fn file_contract_and_archives_use_the_worker_path() {
     std::fs::create_dir_all(&empty).unwrap();
     std::fs::create_dir(&state).unwrap();
     let mut w = Worker::new(&state).await;
+
+    let fresh = data.join("instance");
+    let proof = w
+        .call(
+            "file.createBoundDirectory",
+            json!({"path":fresh,"view":"host"}),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(proof["nodeId"], NODE);
+    assert_eq!(proof["binding"]["canRemove"], true);
+    assert!(
+        w.call(
+            "file.createBoundDirectory",
+            json!({"path":fresh,"view":"host"}),
+            false
+        )
+        .await
+        .is_err()
+    );
+    std::fs::write(fresh.join("world"), "owned").unwrap();
+    let remove = |node: &str| json!({"nodeId":node,"expected":proof["binding"],"confirm":true});
+    assert!(
+        w.call(
+            "file.removeBoundDirectory",
+            remove("deadbeef-1111-4444-aaaa-bbbbbbbbbbbb"),
+            true
+        )
+        .await
+        .is_err()
+    );
+    assert!(fresh.join("world").exists());
+    let receipt = w
+        .call("file.removeBoundDirectory", remove(NODE), true)
+        .await
+        .unwrap();
+    assert_eq!(receipt["removed"], 2);
+    assert!(!fresh.exists());
 
     w.call("file.create", json!({"path":file,"kind":"file"}), false)
         .await

@@ -33,7 +33,9 @@ use windows_sys::Win32::{
 pub struct Process {
     process: OwnedHandle,
     job: OwnedHandle,
-    stopping: bool,
+    stop_input: Option<OwnedHandle>,
+    notified: bool,
+    force: bool,
     terminated: bool,
 }
 
@@ -61,20 +63,28 @@ pub fn spawn(
         lpSecurityDescriptor: null_mut(),
         bInheritHandle: 1,
     };
-    let input = owned(unsafe {
-        CreateFileW(
-            wide(OsStr::new("NUL")).as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &mut access,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            null_mut(),
+    let (input, stop_input) = if config.stop_on_stdin_eof {
+        let (reader, writer) = pipe(&access, true)?;
+        (reader, Some(writer))
+    } else {
+        (
+            owned(unsafe {
+                CreateFileW(
+                    wide(OsStr::new("NUL")).as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    &mut access,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    null_mut(),
+                )
+            })
+            .context("无法打开空标准输入")?,
+            None,
         )
-    })
-    .context("无法打开空标准输入")?;
-    let (output, stdout) = pipe(&access)?;
-    let (errors, stderr) = pipe(&access)?;
+    };
+    let (output, stdout) = pipe(&access, false)?;
+    let (errors, stderr) = pipe(&access, false)?;
     let mut handles = [raw(&input), raw(&stdout), raw(&stderr)];
     let attributes = Attributes::new(&mut handles)?;
     let mut startup = STARTUPINFOEXW::default();
@@ -126,7 +136,9 @@ pub fn spawn(
             Process {
                 process,
                 job,
-                stopping: false,
+                stop_input,
+                notified: false,
+                force: false,
                 terminated: false,
             },
             config.limits.clone(),
@@ -139,10 +151,21 @@ pub fn spawn(
 
 impl Process {
     pub fn request_stop(&mut self) {
-        self.stopping = true;
+        // 旧调用的行为保持不变；新面板用单独的正常停止动作。
+        self.force_stop();
     }
+
+    pub fn begin_graceful_stop(&mut self) -> Result<bool> {
+        self.notified |= self.stop_input.take().is_some();
+        Ok(self.notified)
+    }
+
+    pub fn force_stop(&mut self) {
+        self.force = true;
+    }
+
     pub fn stopping(&self) -> bool {
-        self.stopping
+        self.force || self.notified
     }
 
     pub fn sample(&self) -> Result<(Option<u64>, ResourceSample)> {
@@ -152,7 +175,7 @@ impl Process {
     pub fn poll(&mut self) -> Result<Option<Exit>> {
         let info = resources::accounting(raw(&self.job))?;
         if info.ActiveProcesses != 0 {
-            if self.stopping && !self.terminated {
+            if self.force && !self.terminated {
                 check(
                     unsafe { TerminateJobObject(raw(&self.job), 1) },
                     "无法终止 Windows 进程树",
@@ -222,18 +245,19 @@ impl Drop for Attributes {
     }
 }
 
-fn pipe(access: &SECURITY_ATTRIBUTES) -> Result<(OwnedHandle, OwnedHandle)> {
+fn pipe(access: &SECURITY_ATTRIBUTES, stdin: bool) -> Result<(OwnedHandle, OwnedHandle)> {
     let mut read = null_mut();
     let mut write = null_mut();
     check(
         unsafe { CreatePipe(&mut read, &mut write, access, 0) },
-        "无法创建输出管道",
+        "无法创建标准输入输出管道",
     )?;
     let reader = owned(read)?;
     let writer = owned(write)?;
+    let parent_end = if stdin { &writer } else { &reader };
     check(
-        unsafe { SetHandleInformation(raw(&reader), HANDLE_FLAG_INHERIT, 0) },
-        "无法禁止继承管道的读端",
+        unsafe { SetHandleInformation(raw(parent_end), HANDLE_FLAG_INHERIT, 0) },
+        "无法禁止继承 Runner 保留的管道端点",
     )?;
     Ok((reader, writer))
 }
@@ -382,6 +406,7 @@ mod tests {
                 record_logs: false,
                 cols: None,
                 rows: None,
+                stop_on_stdin_eof: false,
                 limits: ResourceLimits {
                     cpu_millicores: Some(500),
                     memory_bytes: Some(128 * 1024 * 1024),

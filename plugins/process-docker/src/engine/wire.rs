@@ -97,6 +97,7 @@ pub(crate) struct ContainerInspect {
     pub(crate) stdin_once: bool,
     pub(crate) auto_remove: bool,
     pub(crate) limits: HostLimits,
+    pub(crate) mounts: Option<Vec<InspectMount>>,
     pub(crate) state: ContainerState,
 }
 
@@ -123,7 +124,16 @@ pub(super) struct InspectReply {
     image: String,
     config: InspectConfig,
     host_config: InspectHostConfig,
+    mounts: Option<Vec<InspectMount>>,
     state: ContainerState,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct InspectMount {
+    #[serde(rename = "Type")]
+    pub(crate) kind: String,
+    pub(crate) destination: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,6 +165,7 @@ impl From<InspectReply> for ContainerInspect {
             stdin_once: wire.config.stdin_once,
             auto_remove: wire.host_config.auto_remove,
             limits: wire.host_config.limits,
+            mounts: wire.mounts,
             state: wire.state,
         }
     }
@@ -164,6 +175,8 @@ impl From<InspectReply> for ContainerInspect {
 pub(crate) struct CreateConfig {
     pub(crate) image: String,
     pub(crate) cmd: Vec<String>,
+    pub(crate) env: Vec<String>,
+    pub(crate) working_dir: Option<String>,
     pub(crate) labels: BTreeMap<String, String>,
     pub(crate) host_config: CreateHostConfig,
 }
@@ -195,6 +208,10 @@ pub(crate) struct BindMount {
 pub(super) struct CreateRequest<'a> {
     image: &'a str,
     cmd: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    env: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    working_dir: Option<&'a str>,
     tty: bool,
     open_stdin: bool,
     stdin_once: bool,
@@ -231,6 +248,8 @@ impl<'a> From<&'a CreateConfig> for CreateRequest<'a> {
         Self {
             image: &config.image,
             cmd: &config.cmd,
+            env: &config.env,
+            working_dir: config.working_dir.as_deref(),
             tty: true,
             open_stdin: true,
             stdin_once: false,

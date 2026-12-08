@@ -25,6 +25,8 @@ pub struct Process {
     leader: OwnedFd,
     sid: i32,
     stop_at: Option<Instant>,
+    graceful_only: bool,
+    force: bool,
     empty_scans: u8,
     group: Option<cgroup::Group>,
     group_stop_signalled: bool,
@@ -113,6 +115,8 @@ pub fn spawn(
                 leader,
                 sid: pid as i32,
                 stop_at: None,
+                graceful_only: false,
+                force: false,
                 empty_scans: 0,
                 group,
                 group_stop_signalled: false,
@@ -127,6 +131,20 @@ pub fn spawn(
 
 impl Process {
     pub fn request_stop(&mut self) {
+        self.graceful_only = false;
+        self.stop_at.get_or_insert_with(Instant::now);
+    }
+
+    pub fn begin_graceful_stop(&mut self) -> Result<bool> {
+        signal(&self.leader, libc::SIGTERM).context("向原运行首进程发送正常停止信号失败")?;
+        self.graceful_only = true;
+        self.group_stop_signalled = true;
+        self.stop_at.get_or_insert_with(Instant::now);
+        Ok(true)
+    }
+
+    pub fn force_stop(&mut self) {
+        self.force = true;
         self.stop_at.get_or_insert_with(Instant::now);
     }
 
@@ -145,7 +163,9 @@ impl Process {
         if let Some(group) = &mut self.group {
             if group.populated()? {
                 if let Some(start) = self.stop_at {
-                    if start.elapsed() >= Duration::from_millis(750) {
+                    if self.force
+                        || (!self.graceful_only && start.elapsed() >= Duration::from_millis(750))
+                    {
                         // 原子整组终止，涵盖新建会话、派生及未被扫描到的后代。
                         group.kill()?;
                     } else if !self.group_stop_signalled {
@@ -164,13 +184,19 @@ impl Process {
         if self.stop_at.is_none() && !leader_exited(&self.leader)? {
             return Ok(None);
         }
-        let signal_number = self.stop_at.map(|start| {
-            if start.elapsed() >= Duration::from_millis(750) {
-                libc::SIGKILL
-            } else {
-                libc::SIGTERM
-            }
-        });
+        let signal_number = if self.force {
+            Some(libc::SIGKILL)
+        } else if self.graceful_only {
+            None
+        } else {
+            self.stop_at.map(|start| {
+                if start.elapsed() >= Duration::from_millis(750) {
+                    libc::SIGKILL
+                } else {
+                    libc::SIGTERM
+                }
+            })
+        };
         let mut live = false;
         for entry in fs::read_dir("/proc").context("无法核验 Linux 会话成员")? {
             let entry = entry?;

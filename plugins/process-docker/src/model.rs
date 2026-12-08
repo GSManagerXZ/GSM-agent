@@ -53,6 +53,10 @@ pub struct Config {
     pub mounts: Vec<Mount>,
     #[serde(default, skip_serializing_if = "ResourceLimits::is_empty")]
     pub limits: ResourceLimits,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
 }
 impl Config {
     pub fn validate(&self) -> Result<(), Fault> {
@@ -81,10 +85,49 @@ impl Config {
                 "挂载源和目标须为绝对 Unix 路径，不能包含空字符",
             ));
         }
+        if self
+            .env
+            .iter()
+            .any(|(key, value)| key.is_empty() || key.contains(['=', '\0']) || value.contains('\0'))
+        {
+            return Err(Fault::invalid(
+                "环境变量名不能为空或含等号，名称和值不能包含空字符",
+            ));
+        }
+        if self
+            .working_dir
+            .as_ref()
+            .is_some_and(|path| !clean_absolute(Path::new(path)))
+        {
+            return Err(Fault::invalid(
+                "容器工作目录必须是绝对 Linux 路径且不能包含空字符",
+            ));
+        }
         self.limits.validate().map_err(Fault::invalid)?;
         Ok(())
     }
 }
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PortProtocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+impl PortProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+
+    fn is_tcp(&self) -> bool {
+        *self == Self::Tcp
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Port {
@@ -94,6 +137,8 @@ pub struct Port {
     pub container_port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "PortProtocol::is_tcp")]
+    pub protocol: PortProtocol,
 }
 
 fn deserialize_port<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
@@ -238,6 +283,10 @@ pub enum Phase {
     Stopping {
         started_at: String,
     },
+    // 只要原完整容器 ID 仍在，迟到的 Engine 控制就可能命中同 ID 上的新运行。
+    StopUnconfirmed {
+        container_id: String,
+    },
     Removing {
         delete_instance: bool,
         container_id: String,
@@ -249,6 +298,8 @@ pub enum Lifecycle {
     Stop,
     Restart,
     Delete,
+    DeleteKeepData,
+    DeleteOwned,
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

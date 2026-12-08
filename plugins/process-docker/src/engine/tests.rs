@@ -237,6 +237,7 @@ async fn full_ids_only_and_typed_requests_keep_parameters_literal() {
             value,
             json!({
                 "Image":"image:local","Cmd":["hello world", "\"quoted\"", "a&b"],
+                "Env":["EMPTY=", "PATH_LABEL=a=b"],"WorkingDir":"/app/game files",
                 "Tty":true,"OpenStdin":true,"StdinOnce":false,"Labels":{"gsm.instance":"mine"},
                 "ExposedPorts":{"3010/udp":{}},"HostConfig":{"AutoRemove":false,
                     "PortBindings":{"3010/udp":[{"HostIp":"::1","HostPort":"3000"}]},
@@ -253,6 +254,7 @@ async fn full_ids_only_and_typed_requests_keep_parameters_literal() {
         for (method, suffix, status) in [
             ("POST", "/start", "204 No Content"),
             ("POST", "/stop?t=19", "204 No Content"),
+            ("POST", "/kill?signal=SIGKILL", "204 No Content"),
             ("DELETE", "?force=false&v=false", "204 No Content"),
             ("POST", "/resize?h=31&w=92", "200 OK"),
         ] {
@@ -313,6 +315,8 @@ async fn full_ids_only_and_typed_requests_keep_parameters_literal() {
                     &CreateConfig {
                         image: "image:local".into(),
                         cmd: vec!["hello world".into(), "\"quoted\"".into(), "a&b".into()],
+                        env: vec!["EMPTY=".into(), "PATH_LABEL=a=b".into()],
+                        working_dir: Some("/app/game files".into()),
                         labels: BTreeMap::from([("gsm.instance".into(), "mine".into())]),
                         host_config: CreateHostConfig {
                             port_bindings: BTreeMap::from([(
@@ -338,6 +342,7 @@ async fn full_ids_only_and_typed_requests_keep_parameters_literal() {
         );
         engine.start(ID).await.unwrap();
         engine.stop(ID, 19).await.unwrap();
+        engine.kill(ID).await.unwrap();
         engine.delete(ID).await.unwrap();
         engine.resize(ID, 31, 92).await.unwrap();
     };

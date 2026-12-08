@@ -785,7 +785,7 @@ impl Menu {
                             .as_deref()
                             .map_or_else(|| "未授权".into(), |p| visible(&p.display().to_string()))
                     );
-                    println!("1. 设置 / 换根  2. 撤销  0. 返回");
+                    println!("1. 设置 / 换根  2. 撤销  3. 更新现有文件执行器（保留授权）  0. 返回");
                     return match ask("选择操作：")?.as_deref() {
                         Some("1") => {
                             if let Some(root) = self.ask_file_root()? {
@@ -799,6 +799,20 @@ impl Menu {
                         {
                             self.installation.configure_files(None)?;
                             println!("授权已撤销，保留业务数据。");
+                            Ok(())
+                        }
+                        Some("3") => {
+                            if let Some(package) = self.package()? {
+                                println!("整包 SHA-256：{}", package.fingerprint());
+                                println!(
+                                    "仅短暂中断文件执行器，保留当前授权根和代次，不停止 Agent 或游戏；先等待文件任务结束。"
+                                );
+                                if confirmed("用所选离线包更新文件执行器？[y/N]：")?
+                                {
+                                    self.installation.update_file_executor(&package)?;
+                                    println!("已核验新版执行器及原授权，刷新节点目录能力后使用。");
+                                }
+                            }
                             Ok(())
                         }
                         _ => Ok(()),

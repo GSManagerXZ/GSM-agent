@@ -52,6 +52,7 @@ pub struct Link {
     node: Uuid,
     owner: Uuid,
     resource_protocol: u32,
+    pub stop_control: bool,
 }
 impl Link {
     pub fn supports_resources(&self) -> bool {
@@ -287,7 +288,7 @@ pub async fn start(state: &Path) -> Result<Link> {
             && resources_registered(&state)
             && hello.resource_protocol == crate::wire::RESOURCE_PROTOCOL
             && !hello.resource_environment;
-        let retired = if hello.resource_protocol == 0 || update_environment {
+        let retired = if hello.resource_protocol == 0 || update_environment || !hello.stop_control {
             // 只在 Worker 激活时尝试一次。旧版 Retire 原子核对活运行与在途操作；不得强制退出。
             match ipc::request(
                 &state,
@@ -318,6 +319,7 @@ pub async fn start(state: &Path) -> Result<Link> {
                 node,
                 owner: owner.owner_id,
                 resource_protocol: hello.resource_protocol,
+                stop_control: hello.stop_control,
             });
         }
         wait_retired(&state, &dir, node, owner.owner_id, Instant::now() + CONTROL).await?;
@@ -386,6 +388,7 @@ pub async fn start(state: &Path) -> Result<Link> {
                 node,
                 owner: current.owner_id,
                 resource_protocol: hello.resource_protocol,
+                stop_control: hello.stop_control,
             });
         }
         ensure!(

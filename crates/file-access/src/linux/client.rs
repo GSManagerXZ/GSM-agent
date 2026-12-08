@@ -1,7 +1,9 @@
 use super::wire::*;
 #[cfg(test)]
 mod tests;
-use crate::{Entry, WriteMode, changed, denied, invalid};
+use crate::{
+    DirectoryBinding, DirectoryProof, Entry, WriteMode, changed, denied, invalid, unsupported,
+};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
     ffi::OsStr,
@@ -22,8 +24,25 @@ use std::{
 pub(in crate::linux) struct Connection {
     stream: Arc<Mutex<Option<UnixStream>>>,
     generation: String,
+    root: Option<String>,
 }
 impl Connection {
+    fn binding_version(&self) -> io::Result<bool> {
+        match self.call::<String>(Request::DirectoryBindingVersion {}, false) {
+            Ok(version) => Ok(version == "1"),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::InvalidData
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
     fn call<T: DeserializeOwned>(&self, req: Request, mutation: bool) -> io::Result<T> {
         self.exchange(
             &Call::Scoped(Scoped {
@@ -68,6 +87,8 @@ struct Registration {
     socket: String,
     executor_uid: u32,
     generation: String,
+    #[serde(default)]
+    root: Option<String>,
 }
 impl Client {
     pub(crate) fn from_env() -> io::Result<Self> {
@@ -118,6 +139,7 @@ impl Client {
         Ok(Connection {
             stream: Arc::new(Mutex::new(Some(stream))),
             generation: reg.generation,
+            root: reg.root,
         })
     }
     pub(crate) fn generation(&self) -> io::Result<String> {
@@ -135,6 +157,124 @@ impl Client {
         mutation: bool,
     ) -> io::Result<T> {
         self.connect(Some(generation))?.call(req, mutation)
+    }
+    pub(crate) fn bound_cleanup_available(&self, generation: &str) -> io::Result<bool> {
+        self.connect(Some(generation))?.binding_version()
+    }
+    pub(crate) fn bind_directory(
+        &self,
+        path: &str,
+        generation: &str,
+        create: bool,
+        host_view: bool,
+    ) -> io::Result<DirectoryBinding> {
+        use super::binding;
+        let conn = self.connect(Some(generation))?;
+        if !conn.binding_version()? {
+            return Err(unsupported("现有文件执行器不支持目录绑定，请更新运行环境"));
+        }
+        let root = std::path::Path::new(
+            conn.root
+                .as_deref()
+                .ok_or_else(|| denied("授权登记没有宿主根"))?,
+        );
+        let file_path = if host_view {
+            let extra = std::path::Path::new(path)
+                .strip_prefix(root)
+                .map_err(|_| denied("宿主目录不在当前文件授权根内"))?;
+            format!(
+                "/{}",
+                extra
+                    .to_str()
+                    .ok_or_else(|| invalid("文件视图路径不是有效 UTF-8"))?
+            )
+        } else {
+            path.to_string()
+        };
+        let view = binding::view_path(&file_path)?;
+        let expected: DirectoryProof =
+            conn.call(Request::DirectoryProof { path: "/".into() }, false)?;
+        let host_root = binding::verify_root(root, &expected)?;
+        let proof: DirectoryProof = if create {
+            if view.is_empty() {
+                return Err(invalid("不能创建授权根"));
+            }
+            let parent = view.rsplit_once('/').map_or("", |(parent, _)| parent);
+            let parent_proof: DirectoryProof = conn.call(
+                Request::DirectoryProof {
+                    path: format!("/{parent}"),
+                },
+                false,
+            )?;
+            binding::verify_target(root, &host_root, parent, &parent_proof)?;
+            conn.call(
+                Request::CreateBoundDirectory {
+                    path: file_path.clone(),
+                    parent: parent_proof,
+                },
+                true,
+            )?
+        } else {
+            conn.call(
+                Request::DirectoryProof {
+                    path: file_path.clone(),
+                },
+                false,
+            )?
+        };
+        let host_path = (|| {
+            let current_root = binding::verify_root(root, &expected)?;
+            binding::verify_target(root, &current_root, view, &proof)?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| invalid("宿主路径不是有效 UTF-8"))
+        })()
+        .map_err(|error| {
+            if create {
+                io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    format!("已发布目录但无法复核宿主路径：{error}"),
+                )
+            } else {
+                error
+            }
+        })?;
+        let can_remove = !view.is_empty() && proof.birth.is_some();
+        Ok(DirectoryBinding {
+            file_path,
+            host_path,
+            generation: generation.into(),
+            can_remove,
+            proof,
+        })
+    }
+    pub(crate) fn remove_bound_directory(
+        &self,
+        path: &str,
+        generation: &str,
+        proof: &DirectoryProof,
+    ) -> io::Result<usize> {
+        let conn = self.connect(Some(generation))?;
+        if !conn.binding_version()? {
+            return Err(unsupported(
+                "现有文件执行器不支持按原目录身份清理，请更新运行环境",
+            ));
+        }
+        if let Some(stream) = conn
+            .stream
+            .lock()
+            .map_err(|_| io::Error::other("IPC 锁不可用"))?
+            .as_ref()
+        {
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(65)))?;
+        }
+        conn.call(
+            Request::RemoveBoundDirectory {
+                path: path.into(),
+                proof: proof.clone(),
+            },
+            true,
+        )
     }
     pub(crate) fn stat(&self, path: &str, generation: &str) -> io::Result<Entry> {
         self.perform(generation, Request::Stat { path: path.into() }, false)

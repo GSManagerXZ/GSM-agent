@@ -6,6 +6,7 @@ fn malformed_reply_closes_shared_connection_but_business_error_does_not() -> io:
     let conn = Connection {
         stream: Arc::new(Mutex::new(Some(stream))),
         generation: "test".into(),
+        root: None,
     };
     let shared = conn.clone();
     let worker = std::thread::spawn(move || -> io::Result<()> {

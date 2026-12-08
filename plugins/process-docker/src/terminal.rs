@@ -21,6 +21,38 @@ struct Run {
     id: Uuid,
 }
 
+pub(crate) fn purge_instance(
+    root: &std::path::Path,
+    instance: Uuid,
+    runs: &std::collections::BTreeSet<Uuid>,
+) -> io::Result<usize> {
+    let prefix = format!("{instance}-");
+    for item in std::fs::read_dir(root)? {
+        let name = item?.file_name();
+        if let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) {
+            let id = Uuid::parse_str(suffix)
+                .ok()
+                .filter(|id| id.to_string() == suffix);
+            if id.is_none_or(|id| !runs.contains(&id)) {
+                return Err(io::Error::other("发现没有原运行记录的终端目录，已保留"));
+            }
+        }
+    }
+    let mut removed = 0;
+    for run in runs {
+        match Journal::new(root, instance, *run).purge() {
+            Ok(true) => removed += 1,
+            Ok(false) => (),
+            Err(e) => {
+                return Err(io::Error::other(format!(
+                    "已清理 {removed} 个终端目录；代次 {run} 待核查：{e}"
+                )));
+            }
+        }
+    }
+    Ok(removed)
+}
+
 pub(crate) async fn serve(
     service: &Service,
     first: Vec<u8>,

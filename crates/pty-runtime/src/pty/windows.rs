@@ -17,8 +17,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Console::{COORD, HPCON};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Pipes::CreatePipe;
@@ -76,6 +77,7 @@ pub(super) fn spawn(spec: &CreateSpec) -> Result<PlatformSession> {
     let control = Arc::new(Control(Mutex::new(State {
         job: Some(job),
         console: Some(console),
+        terminated: false,
     })));
     let waiter = Arc::clone(&control);
     Ok(PlatformSession {
@@ -435,23 +437,26 @@ struct State {
     // 自动析构时先关 Job，再关闭控制台。
     job: Option<OwnedHandle>,
     console: Option<Console>,
+    terminated: bool,
 }
 
 impl Control {
     fn wait(&self, process: OwnedHandle) -> Result<ExitInfo> {
         let result = wait_process(&process);
-        let (job_result, console) = {
+        let (job_result, job, console) = {
             let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
             // 主进程自然退出后也不能遗留该会话的子进程。
             let job_result = state.terminate_job();
-            drop(state.job.take());
-            (job_result, state.console.take())
+            (job_result, state.job.take(), state.console.take())
         };
+        let members = job.as_ref().map(wait_job_empty).transpose();
+        drop(job);
         // 关闭可能同步写出剩余终端数据；必须让独立输出线程继续读到 EOF。
         // 不在持锁期间关闭，也不要求输入线程先完成可能阻塞的写入。
         drop(console);
         let code = result?;
         job_result?;
+        members?;
         Ok(ExitInfo {
             code: Some(code),
             signal: None,
@@ -462,12 +467,14 @@ impl Control {
 
 impl State {
     fn terminate_job(&mut self) -> Result<()> {
-        if let Some(job) = &self.job {
+        if let Some(job) = &self.job
+            && !self.terminated
+        {
             win32(
                 unsafe { TerminateJobObject(raw(job), 1) },
                 "TerminateJobObject",
             )?;
-            drop(self.job.take());
+            self.terminated = true;
         }
         Ok(())
     }
@@ -486,10 +493,42 @@ impl PlatformControl for Control {
     }
 
     fn kill(&self) -> Result<()> {
+        self.kill_now()
+    }
+
+    fn kill_now(&self) -> Result<()> {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .terminate_job()
+    }
+}
+
+fn wait_job_empty(job: &OwnedHandle) -> Result<()> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        win32(
+            unsafe {
+                QueryInformationJobObject(
+                    raw(job),
+                    JobObjectBasicAccountingInformation,
+                    (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    null_mut(),
+                )
+            },
+            "QueryInformationJobObject",
+        )?;
+        if info.ActiveProcesses == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "未能确认原 Windows PTY Job 已清空"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

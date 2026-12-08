@@ -283,6 +283,77 @@ impl Store {
         true
     }
 
+    pub(super) fn purge_instance(&mut self, instance: Uuid) -> io::Result<usize> {
+        let keys: Vec<_> = self
+            .runs
+            .keys()
+            .copied()
+            .filter(|key| key.0 == instance)
+            .collect();
+        let verify = |store: &Self| -> io::Result<usize> {
+            let disk = store
+                .disk
+                .as_ref()
+                .ok_or_else(|| io::Error::other("原日志目录身份不可用"))?;
+            let prefix = format!("run-{}-", instance.simple());
+            let mut count = 0;
+            for item in disk.entries()? {
+                let name = item?.file_name();
+                let Some(name) = name.to_str().filter(|s| s.starts_with(&prefix)) else {
+                    continue;
+                };
+                let tracked = disk::parse_name(name).and_then(|(key, blob)| {
+                    let items = store.runs.get(&key)?;
+                    match blob {
+                        Blob::Meta => items.checkpoint.as_ref().map(|(r, _, _)| r),
+                        Blob::Segment(order) => items
+                            .segments
+                            .values()
+                            .find(|s| s.order == order)
+                            .map(|s| &s.file),
+                    }
+                });
+                if tracked.is_none() {
+                    return Err(io::Error::other("存在无法核实归属的实例日志，已保留"));
+                }
+                count += 1;
+            }
+            Ok(count)
+        };
+        if keys.iter().any(|key| {
+            self.runs[key].progress.as_ref().is_some_and(|p| {
+                let state = p.lock().unwrap();
+                state.active_drains != 0 || state.pending != 0 || state.exit.is_none()
+            })
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "实例日志采集尚未收尾，请等结束后重试",
+            ));
+        }
+        let count = verify(self)?;
+        for key in keys {
+            let entries: Vec<_> = self.runs[&key].segments.keys().copied().collect();
+            if entries
+                .into_iter()
+                .any(|first| !self.remove_segment(key, first))
+                || !self.remove_meta(key)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "日志有未清项；已清理部分不回退，按原实例核对",
+                ));
+            }
+        }
+        if verify(self).map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "仍有实例日志，不能确认清理完成",
+            ));
+        }
+        Ok(count)
+    }
+
     fn oldest(&self, instance: Option<Uuid>) -> Option<(Key, u64)> {
         let eligible = |order: &u64, key| !self.blocked.contains_key(&(key, *order));
         if let Some(id) = instance {

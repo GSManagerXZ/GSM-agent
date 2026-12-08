@@ -33,6 +33,8 @@ pub struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub rows: Option<u16>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_on_stdin_eof: bool,
 }
 
 fn dimension<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<u16>, D::Error> {
@@ -164,6 +166,7 @@ pub enum Lifecycle {
     Start,
     Stop,
     Restart,
+    StopGracefully,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -171,6 +174,8 @@ pub enum Lifecycle {
 pub struct LifecycleInput {
     pub instance_id: Uuid,
     pub run_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_input: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

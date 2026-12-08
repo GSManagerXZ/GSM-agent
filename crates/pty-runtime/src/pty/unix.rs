@@ -45,6 +45,28 @@ impl PlatformControl for Control {
         }
         self.clean_session()
     }
+
+    fn notify_stop(&self) -> Result<()> {
+        let reaped = self
+            .leader_reaped
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !*reaped {
+            self.signal_session(libc::SIGHUP)?;
+        }
+        Ok(())
+    }
+
+    fn kill_now(&self) -> Result<()> {
+        let reaped = self
+            .leader_reaped
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !*reaped {
+            self.signal_session(libc::SIGKILL)?;
+        }
+        Ok(())
+    }
 }
 
 impl Control {

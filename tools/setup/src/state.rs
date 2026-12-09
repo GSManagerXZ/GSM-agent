@@ -283,13 +283,17 @@ pub fn remove_empty_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn verify_digest(path: &Path, expected: &str) -> Result<()> {
+pub fn file_digest(path: &Path) -> Result<String> {
     ensure!(regular(path)?, "缺少文件 {}", path.display());
     let mut file = File::open(path)?;
     let mut sha = Sha256::new();
     std::io::copy(&mut file, &mut sha)?;
+    Ok(format!("{:x}", sha.finalize()))
+}
+
+pub fn verify_digest(path: &Path, expected: &str) -> Result<()> {
     ensure!(
-        format!("{:x}", sha.finalize()) == expected,
+        file_digest(path)? == expected,
         "文件校验不一致：{}",
         path.display()
     );

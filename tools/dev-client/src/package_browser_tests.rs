@@ -106,6 +106,7 @@ impl PackageMaintenance for Probe {
             supports_agent_update: true,
             trusted_key_ids: vec![],
             accepts_unsigned_archives: true,
+            trusted_file_bundle_sha256: vec![],
         }
     }
     async fn begin_upload(

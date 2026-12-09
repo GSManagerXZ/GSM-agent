@@ -12,7 +12,13 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use gsm_node_api::{PackageMaintenance, TransferBody, TransferGrant, proto};
 use gsm_plugin_sdk::{CallCode, Object, TaskState};
-use gsm_release_package::{Package, PinnedPackage, maintenance::canonical_task_id};
+use gsm_release_package::{
+    Package, PinnedPackage,
+    maintenance::{
+        FILE_BUNDLE, FileBundleBaseline, FileBundleOutcome, FileBundlePolicy, canonical_task_id,
+        file_bundle,
+    },
+};
 use handoff::Handoff;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -50,6 +56,7 @@ pub(crate) struct Packages {
 
 struct LocalUpdate {
     state: PathBuf,
+    node_id: String,
     boot_id: String,
     build: String,
     registered: OnceLock<Handoff>,
@@ -76,7 +83,16 @@ struct Preparation {
     // 兼容从旧节点版本保存的预览结构；当前任务不依赖发行签名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publisher_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_bundle: Option<FileBundlePreview>,
     components: Vec<ComponentPreview>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FileBundlePreview {
+    boot_id: String,
+    baseline: FileBundleBaseline,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,11 +121,13 @@ impl Packages {
         state: &Path,
         runtime: Arc<Runtime>,
         endpoint: String,
+        node_id: String,
         boot_id: String,
         build: String,
     ) -> Result<Self> {
         let handoff = Arc::new(LocalUpdate {
             state: state.to_owned(),
+            node_id,
             boot_id,
             build,
             registered: OnceLock::new(),
@@ -150,22 +168,47 @@ impl Packages {
             return Ok(());
         };
         let Some(receipt) = handoff.receipt(&request)? else {
+            if handoff.unresolved_file_bundle(&request)? {
+                let store = self.runtime.task_store();
+                let task = store
+                    .get(request.task_id.clone(), Some(OWNER.into()))
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.message))?;
+                if task.action == APPLY && task.state == TaskState::Running {
+                    store.finish(request.task_id, TaskState::OutcomeUnknown,
+                        Some(object(serde_json::json!({"archiveSha256": request.archive_sha256, "outcomeUnknown": true}))?),
+                        Some("未能核实原文件组合事务；保留本机恢复资料，不要重发".into()))
+                        .await.map_err(|error| anyhow::anyhow!(error.message))?;
+                }
+                // 原交接保留，阻止派发新维护任务；安装器仍可对原任务报告确定终态。
+                return Ok(());
+            }
             // Windows 检查并以受控间隔重启异常退出的同一次执行器；Linux 由固定 timer 补漏。
             handoff.notify()?;
             return Ok(());
         };
-        let output = object(serde_json::json!({
-            "applied": if receipt.applied { vec!["gsm-agent"] } else { vec![] },
-            "agentRestarted": receipt.applied,
-            "rolledBack": receipt.rolled_back,
-            "archiveSha256": receipt.archive_sha256,
-        }))?;
+        let mut succeeded = receipt.applied;
+        let output = if let Some(result) = receipt.file_bundle {
+            succeeded |= result.outcome == FileBundleOutcome::AlreadyCurrent;
+            file_bundle_output(
+                &receipt.archive_sha256,
+                result.outcome,
+                result.agent_restarted,
+            )?
+        } else {
+            object(serde_json::json!({
+                "applied": if receipt.applied { vec!["gsm-agent"] } else { vec![] },
+                "agentRestarted": receipt.applied,
+                "rolledBack": receipt.rolled_back,
+                "archiveSha256": receipt.archive_sha256,
+            }))?
+        };
         self.runtime
             .task_store()
             .finish_handoff(
                 request.task_id.clone(),
                 request.archive_sha256.clone(),
-                receipt.applied,
+                succeeded,
                 output,
                 receipt.reason,
             )
@@ -232,10 +275,56 @@ impl Packages {
             .iter()
             .any(|c| c.kind == "fileExecutor");
         let supports_agent_update = self.handoff.registered().ok().flatten().is_some();
+        let exact_file_bundle = file_bundle(package.manifest());
+        let file_bundle = if exact_file_bundle {
+            self.trusted_file_policy()
+                .filter(|policy| {
+                    policy
+                        .trusted_archive_sha256
+                        .iter()
+                        .any(|sha| sha == package.fingerprint())
+                })
+                .and_then(|policy| {
+                    let old = installed.iter().find(|p| {
+                        p.plugin_id == FILE_BUNDLE[0]
+                            && !p.uninstall_pending
+                            && (!p.enabled || p.ready)
+                    })?;
+                    Some(FileBundlePreview {
+                        boot_id: self.handoff.boot_id.clone(),
+                        baseline: FileBundleBaseline {
+                            plugin_sha256: old.digest.clone(),
+                            plugin_enabled: old.enabled,
+                            executor_sha256: policy.executor_sha256,
+                            generation: policy.generation,
+                        },
+                    })
+                })
+        } else {
+            None
+        };
         let agent_build = self.handoff.build.clone();
         tokio::task::spawn_blocking(move || {
             // 完整包可能分阶段应用，先核对全部字节，避免坏插件载荷在 Agent 已重启后才发现。
             package.verify_payloads()?;
+            let file_compatibility = exact_file_bundle.then(|| {
+                package
+                    .plugin_manifest(FILE_BUNDLE[0])
+                    .and_then(|manifest| {
+                        manifest.compatibility(OS, ARCH, VERSION, gsm_plugin_sdk::IPC_MAJOR)?;
+                        Ok(())
+                    })
+            });
+            let file_problem = if exact_file_bundle && file_bundle.is_none() {
+                Some(
+                    "原包未获本机更新器信任，或已装文件组件/授权未就绪；请从本机入口检查"
+                        .to_owned(),
+                )
+            } else {
+                file_compatibility
+                    .and_then(Result::err)
+                    .map(|error| format!("文件组合包与当前节点不兼容：{error:#}"))
+            };
             let components = package
                 .manifest()
                 .components
@@ -244,32 +333,48 @@ impl Packages {
                     let prior = installed.iter().find(|plugin| plugin.plugin_id == item.id);
                     let (current_version, current_digest) = if item.kind == "agent" {
                         (Some(VERSION.to_owned()), Some(agent_build.clone()))
+                    } else if item.kind == "fileExecutor" && exact_file_bundle {
+                        (
+                            None,
+                            file_bundle
+                                .as_ref()
+                                .map(|preview| preview.baseline.executor_sha256.clone()),
+                        )
                     } else {
                         (
                             prior.map(|plugin| plugin.plugin_version.clone()),
                             prior.map(|plugin| plugin.digest.clone()),
                         )
                     };
-                    let problem = selection_problem(
-                        &item.id,
-                        &item.kind,
-                        has_file_executor,
-                        prior.is_some(),
-                        supports_agent_update,
-                    )
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        if item.kind != "plugin" {
-                            return None;
-                        }
-                        let result = package.plugin_manifest(&item.id).and_then(|manifest| {
-                            manifest.compatibility(OS, ARCH, VERSION, gsm_plugin_sdk::IPC_MAJOR)?;
-                            Ok(())
-                        });
-                        result
-                            .err()
-                            .map(|error| format!("插件包与当前节点不兼容：{error:#}"))
-                    });
+                    let problem = if exact_file_bundle {
+                        file_problem.clone()
+                    } else {
+                        selection_problem(
+                            &item.id,
+                            &item.kind,
+                            has_file_executor,
+                            prior.is_some(),
+                            supports_agent_update,
+                        )
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            if item.kind != "plugin" {
+                                return None;
+                            }
+                            let result = package.plugin_manifest(&item.id).and_then(|manifest| {
+                                manifest.compatibility(
+                                    OS,
+                                    ARCH,
+                                    VERSION,
+                                    gsm_plugin_sdk::IPC_MAJOR,
+                                )?;
+                                Ok(())
+                            });
+                            result
+                                .err()
+                                .map(|error| format!("插件包与当前节点不兼容：{error:#}"))
+                        })
+                    };
                     ComponentPreview {
                         id: item.id.clone(),
                         kind: item.kind.clone(),
@@ -285,6 +390,7 @@ impl Packages {
                 upload_id,
                 archive_sha256: package.fingerprint().into(),
                 publisher_key_id: None,
+                file_bundle: file_bundle.filter(|_| file_problem.is_none()),
                 components,
             })
         })
@@ -294,6 +400,29 @@ impl Packages {
 
     async fn apply_task(&self, task_id: String, input: Object) -> Result<Option<Object>> {
         let apply: Apply = serde_json::from_value(serde_json::Value::Object(input))?;
+        let is_file_bundle = apply.component_ids.as_slice() == FILE_BUNDLE;
+        let archive = apply.archive_sha256.clone();
+        match self.apply_prepared(&task_id, apply).await {
+            Err(error) if is_file_bundle => {
+                // 本地预检错误在可见交接写入之前；写入后即使通知失败也只按原请求对账。
+                self.runtime
+                    .task_store()
+                    .finish_handoff(
+                        task_id,
+                        archive.clone(),
+                        false,
+                        file_bundle_output(&archive, FileBundleOutcome::NoChange, false)?,
+                        Some(format!("文件组合预检失败，未切换组件：{error:#}")),
+                    )
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.message))?;
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
+    async fn apply_prepared(&self, task_id: &str, apply: Apply) -> Result<Option<Object>> {
         let preparation = self
             .runtime
             .task_store()
@@ -318,6 +447,53 @@ impl Packages {
             )
             .await?;
         let selected = apply.component_ids;
+        if file_bundle(package.manifest()) || selected.as_slice() == FILE_BUNDLE {
+            ensure!(
+                file_bundle(package.manifest()) && selected.as_slice() == FILE_BUNDLE,
+                "文件执行器组合包必须同时选择 file.manager 与 gsm-file-executor"
+            );
+            let preview = prepared
+                .file_bundle
+                .context("原预览未核实文件组合维护能力")?;
+            ensure!(
+                preview.boot_id == self.handoff.boot_id,
+                "Agent 启动代次已改变，请重新预览"
+            );
+            let policy = self
+                .trusted_file_policy()
+                .context("当前无可用的受管文件组合更新器或有效授权")?;
+            ensure!(
+                policy
+                    .trusted_archive_sha256
+                    .contains(&apply.archive_sha256)
+                    && policy.generation == preview.baseline.generation
+                    && policy.executor_sha256 == preview.baseline.executor_sha256,
+                "文件组合包不受信或执行器/授权已改变，请重新预览"
+            );
+            let old = self
+                .runtime
+                .status()
+                .plugins
+                .into_iter()
+                .find(|plugin| plugin.plugin_id == FILE_BUNDLE[0])
+                .context("文件插件未安装")?;
+            ensure!(
+                !old.uninstall_pending
+                    && (!old.enabled || old.ready)
+                    && old.digest == preview.baseline.plugin_sha256
+                    && old.enabled == preview.baseline.plugin_enabled,
+                "已装文件插件与原预览不符，请重新预览"
+            );
+            let handoff = self.handoff.registered()?.context("未配置独立更新器")?;
+            handoff.publish(
+                task_id.into(),
+                prepared.upload_id,
+                apply.archive_sha256,
+                Some(preview.baseline),
+            )?;
+            // Linux 的固定 path/timer 会执行同一个原任务；交接后不返回失败。
+            return Ok(None);
+        }
         if selected.iter().any(|id| id == "gsm-agent") {
             ensure!(
                 selected == ["gsm-agent"],
@@ -349,7 +525,12 @@ impl Packages {
                 .handoff
                 .registered()?
                 .context("未配置独立 Agent 更新执行器")?;
-            handoff.publish(task_id, prepared.upload_id, apply.archive_sha256)?;
+            handoff.publish(
+                task_id.into(),
+                prepared.upload_id,
+                apply.archive_sha256,
+                None,
+            )?;
             // 请求已发布；任何后续通知失败都不能声明操作没发生。外部执行器会独立核验摘要和身份。
             if let Err(error) = handoff.notify() {
                 self.runtime.log_task_error(
@@ -415,6 +596,22 @@ impl Packages {
         object(serde_json::json!({"applied": selected, "agentRestarted": false, "archiveSha256": apply.archive_sha256})).map(Some)
     }
 
+    fn trusted_file_policy(&self) -> Option<FileBundlePolicy> {
+        let handoff = self.handoff.registered().ok().flatten()?;
+        if handoff.is_pending()
+            || !self.runtime.status().plugins.iter().any(|p| {
+                p.plugin_id == FILE_BUNDLE[0] && !p.uninstall_pending && (!p.enabled || p.ready)
+            })
+        {
+            return None;
+        }
+        handoff
+            .file_bundle_policy()
+            .ok()
+            .flatten()
+            .filter(|policy| policy.node_id.eq_ignore_ascii_case(&self.handoff.node_id))
+    }
+
     async fn inspect_upload(
         &self,
         id: String,
@@ -442,6 +639,23 @@ impl Packages {
         .await
         .context("包验证任务中断")?
     }
+}
+
+fn file_bundle_output(sha: &str, outcome: FileBundleOutcome, restarted: bool) -> Result<Object> {
+    let mut output = object(serde_json::json!({
+        "archiveSha256": sha,
+        "applied": if outcome == FileBundleOutcome::Applied { FILE_BUNDLE.to_vec() } else { vec![] },
+        "agentRestarted": restarted,
+    }))?;
+    if let Some(flag) = match outcome {
+        FileBundleOutcome::Applied => None,
+        FileBundleOutcome::AlreadyCurrent => Some("alreadyCurrent"),
+        FileBundleOutcome::NoChange => Some("noChange"),
+        FileBundleOutcome::RolledBack => Some("rolledBack"),
+    } {
+        output.insert(flag.into(), true.into());
+    }
+    Ok(output)
 }
 
 fn selection_problem(
@@ -481,6 +695,10 @@ impl PackageMaintenance for Packages {
             supports_agent_update: self.handoff.registered().ok().flatten().is_some(),
             trusted_key_ids: Vec::new(),
             accepts_unsigned_archives: true,
+            trusted_file_bundle_sha256: self
+                .trusted_file_policy()
+                .map(|policy| policy.trusted_archive_sha256)
+                .unwrap_or_default(),
         }
     }
 
@@ -584,5 +802,32 @@ mod tests {
             ["demo.echo", "demo.identity"]
         );
         assert!(!valid_identifier(OWNER));
+        assert_eq!(
+            selection_problem("file.manager", "plugin", false, true, false),
+            None
+        );
+        assert_eq!(
+            selection_problem("demo.echo", "plugin", false, true, false),
+            None
+        );
+    }
+
+    #[test]
+    fn file_bundle_outputs_do_not_confuse_no_write_with_success_or_rollback() -> Result<()> {
+        let sha = "11".repeat(32);
+        let applied = file_bundle_output(&sha, FileBundleOutcome::Applied, true)?;
+        assert_eq!(applied["applied"], serde_json::json!(FILE_BUNDLE));
+        assert_eq!(applied["agentRestarted"], true);
+        for (outcome, flag) in [
+            (FileBundleOutcome::AlreadyCurrent, "alreadyCurrent"),
+            (FileBundleOutcome::NoChange, "noChange"),
+            (FileBundleOutcome::RolledBack, "rolledBack"),
+        ] {
+            let out = file_bundle_output(&sha, outcome, false)?;
+            assert_eq!(out["applied"], serde_json::json!([]));
+            assert_eq!(out[flag], true);
+            assert_eq!(out["archiveSha256"], sha);
+        }
+        Ok(())
     }
 }

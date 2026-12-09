@@ -34,6 +34,9 @@ const UNIT: &str = "/etc/systemd/system/gsm-agent.service";
 const WANTS: &str = "/etc/systemd/system/multi-user.target.wants/gsm-agent.service";
 const WANT_TARGET: &str = "../gsm-agent.service";
 const MARKER: &str = "# GSM setup registration: ";
+const FILE_BUNDLE_HOLD: &str = "/etc/gsm-agent-setup/file-bundle-hold.json";
+const FILE_BUNDLE_CONDITION: &str =
+    "ConditionPathExists=!/etc/gsm-agent-setup/file-bundle-hold.json\n";
 
 pub(super) fn default_root() -> Result<PathBuf> {
     Ok(PathBuf::from("/opt/GSManager"))
@@ -453,6 +456,63 @@ fn render_agent_unit(
     ))
 }
 
+fn gated_agent_unit(text: &str, gated: bool) -> String {
+    if gated {
+        text.replacen("[Unit]\n", &format!("[Unit]\n{FILE_BUNDLE_CONDITION}"), 1)
+    } else {
+        text.to_owned()
+    }
+}
+
+fn gate_enabled(content: &str) -> bool {
+    content
+        .lines()
+        .any(|line| line == FILE_BUNDLE_CONDITION.trim_end())
+}
+
+pub(crate) fn file_bundle_gate_supported(service: &Service) -> Result<bool> {
+    Ok(owned(service)?.is_some() && gate_enabled(&fs::read_to_string(UNIT)?))
+}
+
+pub(crate) fn deploy_file_bundle_gate(service: &Service, enable: bool) -> Result<()> {
+    ensure!(owned(service)?.is_some(), "缺少可核验的 Agent 管理服务登记");
+    ensure!(
+        !controlled_file(Path::new(FILE_BUNDLE_HOLD))?,
+        "文件组合更新尚未收尾，不能改写启动门闩"
+    );
+    let previous = fs::read_to_string(UNIT)?;
+    if gate_enabled(&previous) == enable {
+        return Ok(());
+    }
+    let next = render_agent_unit(service, true, has_docker_directive(&previous, service)?)?;
+    replace_unit_content(&gated_agent_unit(&next, enable))?;
+    if let Err(error) = systemctl(&["daemon-reload"]).and_then(|_| owned(service).map(|_| ())) {
+        replace_unit_content(&previous)?;
+        systemctl(&["daemon-reload"])?;
+        return Err(error).context("文件组合服务启动门闩部署失败，已恢复原服务单元");
+    }
+    Ok(())
+}
+
+pub(crate) fn file_bundle_hold(service: &Service, task: &str, hold: bool) -> Result<()> {
+    ensure!(
+        file_bundle_gate_supported(service)?,
+        "本机未加载受管文件组合启动门闩"
+    );
+    let path = Path::new(FILE_BUNDLE_HOLD);
+    if controlled_file(path)? {
+        let current = crate::state::read::<String>(path)?.context("启动门闩记录丢失")?;
+        ensure!(current == task, "启动门闩属于另一维护任务");
+    } else if hold {
+        crate::state::write(path, &task)?;
+    }
+    if !hold {
+        crate::state::remove_file(path)?;
+    }
+    fs::File::open(path.parent().unwrap())?.sync_all()?;
+    Ok(())
+}
+
 fn upgrade_agent_unit(service: &Service) -> Result<()> {
     let path = Path::new(UNIT);
     if !controlled_file(path)? {
@@ -461,7 +521,11 @@ fn upgrade_agent_unit(service: &Service) -> Result<()> {
     let previous = fs::read_to_string(path)?;
     parse_unit_registration(&previous, service)?;
     let docker = has_docker_directive(&previous, service)?;
-    if previous == render_agent_unit(service, true, docker)? {
+    let next = gated_agent_unit(
+        &render_agent_unit(service, true, docker)?,
+        gate_enabled(&previous),
+    );
+    if previous == next {
         return Ok(());
     }
     let info = properties()?;
@@ -474,7 +538,7 @@ fn upgrade_agent_unit(service: &Service) -> Result<()> {
                 .is_some_and(|value| value == "no"),
         "无法安全迁移旧 Agent 单元；systemd 加载状态与本机登记不匹配"
     );
-    replace_unit(service)?;
+    replace_unit_content(&next)?;
     if let Err(error) = systemctl(&["daemon-reload"]).and_then(|_| owned(service).map(|_| ())) {
         replace_unit_content(&previous).context("迁移失败且恢复旧 Agent 单元内容失败")?;
         systemctl(&["daemon-reload"]).context("迁移失败且旧 Agent 单元恢复后无法重新加载")?;
@@ -522,11 +586,13 @@ fn parse_unit_registration(bytes: &str, old: &Service) -> Result<Service> {
 }
 
 fn has_docker_directive(bytes: &str, service: &Service) -> Result<bool> {
-    if bytes == render_agent_unit(service, true, true)? {
+    let gated = gate_enabled(bytes);
+    if bytes == gated_agent_unit(&render_agent_unit(service, true, true)?, gated) {
         return Ok(true);
     }
     ensure!(
-        bytes == unit(service)? || bytes == legacy_unit(service)?,
+        bytes == gated_agent_unit(&unit(service)?, gated)
+            || (!gated && bytes == legacy_unit(service)?),
         "systemd 服务命令、账户或登记与安装器记录不符；拒绝接管"
     );
     Ok(false)
@@ -826,26 +892,19 @@ pub(super) fn reconfigure(old: &Service, next: &Service) -> Result<()> {
         "仅能修改已登记且停止的服务"
     );
     let docker = registered_docker(old)?;
-    replace_unit_content(&render_agent_unit(next, true, docker)?)?;
+    let previous = fs::read_to_string(UNIT)?;
+    replace_unit_content(&gated_agent_unit(
+        &render_agent_unit(next, true, docker)?,
+        gate_enabled(&previous),
+    ))?;
     if let Err(error) = systemctl(&["daemon-reload"]).and_then(|_| owned(next).map(|_| ())) {
-        replace_unit_content(&render_agent_unit(old, true, docker)?)
+        replace_unit_content(&previous)
             .and_then(|_| systemctl(&["daemon-reload"]).map(|_| ()))
             .context("写入新配置失败，且还原原 systemd 配置失败")?;
         return Err(error).context("新 systemd 配置无法加载，已还原原服务配置");
     }
     Ok(())
 }
-fn replace_unit(service: &Service) -> Result<()> {
-    use std::io::Write;
-    let mut file = tempfile::NamedTempFile::new_in(Path::new(UNIT).parent().unwrap())?;
-    file.write_all(unit(service)?.as_bytes())?;
-    file.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o644))?;
-    file.as_file().sync_all()?;
-    file.persist(UNIT)?;
-    Ok(())
-}
-
 pub(super) fn logs(service: &Service) -> Result<String> {
     ensure!(
         owned(service)?.is_some(),
@@ -938,7 +997,15 @@ mod tests {
         fs::create_dir_all(root.join("bin"))?;
         fs::copy(tool("true")?, service.agent())?;
         let path = temp.path().join("gsm-platform-parser-test.service");
-        fs::write(&path, unit(&service)?)?;
+        let gated = gated_agent_unit(&unit(&service)?, true);
+        assert!(gated.contains(FILE_BUNDLE_CONDITION));
+        assert!(!has_docker_directive(&gated, &service)?);
+        let docker = gated_agent_unit(&render_agent_unit(&service, true, true)?, true);
+        assert!(has_docker_directive(&docker, &service)?);
+        assert!(
+            has_docker_directive(&format!("{gated}\n[Service]\nUser=root\n"), &service).is_err()
+        );
+        fs::write(&path, gated)?;
         let out = Command::new(executable)
             .args(["verify", "--man=no"])
             .arg(&path)

@@ -773,6 +773,7 @@ mod tests {
                 component_ids: vec!["gsm-agent".into()],
                 expected_agent_sha256: "bb".repeat(32),
                 expected_boot_id: Uuid::new_v4().to_string(),
+                file_bundle: None,
             })?,
         )?;
         drop(used);

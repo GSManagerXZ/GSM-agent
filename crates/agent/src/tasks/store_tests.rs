@@ -77,6 +77,7 @@ async fn restart_preserves_only_handed_off_update_and_records_matching_receipt()
         component_ids: vec!["gsm-agent".into()],
         expected_agent_sha256: "ab".repeat(32),
         expected_boot_id: "01".repeat(16),
+        file_bundle: None,
     };
     std::fs::write(
         request_directory.join(REQUEST_FILE),

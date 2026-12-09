@@ -275,6 +275,17 @@ pub(super) fn check_registration(service: &Service) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn verify_registration(service: &Service) -> Result<()> {
+    for (name, content) in unit_contents(service)? {
+        ensure!(check_unit(name, &content)?, "缺少已部署的更新器单元 {name}");
+        verify_loaded_unit(name, true)?;
+    }
+    for name in [WATCH, TIMER] {
+        ctl(&["is-active", "--", name])?;
+    }
+    Ok(())
+}
+
 pub(super) fn register(service: &Service) -> Result<()> {
     let root = Path::new(UNIT_ROOT);
     check_registration(service)?;

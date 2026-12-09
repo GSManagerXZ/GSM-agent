@@ -195,6 +195,89 @@ pub(crate) fn publish_executor(id: &str, source: &Path, digest: &str) -> Result<
     crate::state::publish_binary(source, &path, digest, present)
 }
 
+/// 组合维护始终核对同一个受保护授权，不能新授权、换根或接管自配进程。
+pub(crate) fn bound_build(
+    id: &str,
+    peer: (u32, u32),
+    require_ready: bool,
+) -> Result<(String, String)> {
+    require_admin()?;
+    let runtime = installed(id)?.context("节点尚未获得受管文件授权")?;
+    ensures_bound(id, peer, &runtime)?;
+    let path = executor(id);
+    ensure!(controlled_file(&path)?, "原受管文件执行器缺失");
+    if require_ready {
+        verify_units(id, &runtime)?;
+        let (socket, _) = service_names(id);
+        ensure!(
+            super::runner::properties(&socket)?
+                .get("ActiveState")
+                .is_some_and(|s| s == "active"),
+            "既有文件执行器未在监听"
+        );
+        probe(&runtime)?;
+    }
+    Ok((crate::state::file_digest(&path)?, runtime.grant.generation))
+}
+
+fn ensures_bound(id: &str, peer: (u32, u32), runtime: &Runtime) -> Result<()> {
+    ensure!(
+        (runtime.peer_uid, runtime.peer_gid) == peer && root(id)?.is_some(),
+        "授权登记与当前节点不匹配"
+    );
+    let filesystem = fs::symlink_metadata(&runtime.grant.root)?;
+    ensure!(
+        filesystem.is_dir() && (filesystem.dev(), filesystem.ino()) == (runtime.dev, runtime.ino),
+        "原授权目录身份已变化，未更换执行器"
+    );
+    Ok(())
+}
+
+pub(crate) fn backup_bound_build(id: &str, backup: &Path, original: &str) -> Result<()> {
+    let source = executor(id);
+    ensure!(controlled_file(&source)?, "原受管文件执行器缺失");
+    crate::state::publish_binary(&source, backup, original, false)?;
+    fs::File::open(backup.parent().context("备份目录无效")?)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn replace_bundle_executor(
+    id: &str,
+    peer: (u32, u32),
+    generation: &str,
+    expected: &str,
+    source: &Path,
+    digest: &str,
+    candidate: bool,
+) -> Result<()> {
+    let current = bound_build(id, peer, false)?;
+    ensure!(
+        current.0 == expected && current.1 == generation,
+        "执行器或授权代次已改变，拒绝覆盖"
+    );
+    if expected != digest {
+        crate::state::verify_digest(source, digest)?;
+        set_running(id, peer, false)?;
+        let dest = executor(id);
+        crate::state::publish_binary(source, &dest, digest, true)?;
+        fs::File::open(dest.parent().context("执行器目录无效")?)?.sync_all()?;
+    }
+    set_running(id, peer, true)?;
+    let runtime = installed(id)?.context("文件授权消失")?;
+    if candidate {
+        probe_bundle_features(&runtime)
+    } else {
+        probe(&runtime)
+    }
+}
+
+pub(crate) fn verify_bundle_executor_features(id: &str, peer: (u32, u32)) -> Result<()> {
+    let runtime = installed(id)?.context("文件组合授权消失")?;
+    ensures_bound(id, peer, &runtime)?;
+    verify_units(id, &runtime)?;
+    probe_bundle_features(&runtime)
+}
+
 /// 在统一安装入口替换执行器，但保留已核对的授权根、账号、运行单元和代次。
 pub(crate) fn update_bound_executor(
     id: &str,
@@ -206,15 +289,7 @@ pub(crate) fn update_bound_executor(
     require_admin()?;
     crate::state::verify_digest(source, digest)?;
     let runtime = installed(id)?.context("请先设置文件授权，再更新现有执行器")?;
-    ensure!(
-        (runtime.peer_uid, runtime.peer_gid) == peer && root(id)?.is_some(),
-        "授权登记与当前节点不匹配"
-    );
-    let filesystem = fs::symlink_metadata(&runtime.grant.root)?;
-    ensure!(
-        filesystem.is_dir() && (filesystem.dev(), filesystem.ino()) == (runtime.dev, runtime.ino),
-        "原授权目录身份已变化，未更换执行器"
-    );
+    ensures_bound(id, peer, &runtime)?;
     let dest = executor(id);
     ensure!(controlled_file(&dest)?, "现有受信执行器缺失");
     let (socket_name, _) = service_names(id);
@@ -402,16 +477,8 @@ pub(crate) fn set_running(id: &str, peer: (u32, u32), running: bool) -> Result<(
         (runtime.peer_uid, runtime.peer_gid) == peer && root(id)?.is_some(),
         "文件执行器授权与当前节点不匹配或不完整"
     );
+    verify_units(id, &runtime)?;
     let (socket, service) = service_names(id);
-    let (socket_unit, service_unit) = render(id, &runtime);
-    for (name, expected) in [(&socket, socket_unit), (&service, service_unit)] {
-        let path = Path::new(UNITS).join(name);
-        ensure!(
-            controlled_file(&path)? && fs::read_to_string(&path)? == expected,
-            "文件执行器单元缺失或被外部修改：{name}"
-        );
-        super::runner::verify_loaded(name, &path)?;
-    }
     if running {
         systemctl(&["start", "--", &socket])?;
         let info = super::runner::properties(&socket)?;
@@ -438,6 +505,20 @@ pub(crate) fn set_running(id: &str, peer: (u32, u32), running: bool) -> Result<(
     Ok(())
 }
 
+fn verify_units(id: &str, runtime: &Runtime) -> Result<()> {
+    let (socket, service) = service_names(id);
+    let (socket_unit, service_unit) = render(id, runtime);
+    for (name, expected) in [(socket, socket_unit), (service, service_unit)] {
+        let path = Path::new(UNITS).join(&name);
+        ensure!(
+            controlled_file(&path)? && fs::read_to_string(&path)? == expected,
+            "文件执行器单元缺失或被外部修改：{name}"
+        );
+        super::runner::verify_loaded(&name, &path)?;
+    }
+    Ok(())
+}
+
 fn publish(id: &str, runtime: &Runtime) -> Result<()> {
     let (sock, svc) = service_names(id);
     let (socket_unit, service_unit) = render(id, runtime);
@@ -460,6 +541,14 @@ fn probe(runtime: &Runtime) -> Result<()> {
 }
 
 fn probe_features(runtime: &Runtime, binding: bool) -> Result<()> {
+    probe_protocol(runtime, binding, false)
+}
+
+fn probe_bundle_features(runtime: &Runtime) -> Result<()> {
+    probe_protocol(runtime, true, true)
+}
+
+fn probe_protocol(runtime: &Runtime, binding: bool, instance: bool) -> Result<()> {
     // 子进程以真实节点 UID/GID 发同一探针，父进程不改变账号或组。
     let pid = unsafe { libc::fork() };
     ensure!(
@@ -513,6 +602,12 @@ fn probe_features(runtime: &Runtime, binding: bool) -> Result<()> {
             if binding {
                 let request = serde_json::to_vec(&serde_json::json!({
                     "generation":runtime.grant.generation,"request":{"DirectoryBindingVersion":{}}
+                }))?;
+                check(&request, "1")?;
+            }
+            if instance {
+                let request = serde_json::to_vec(&serde_json::json!({
+                    "generation":runtime.grant.generation,"request":{"InstanceVersion":{}}
                 }))?;
                 check(&request, "1")?;
             }

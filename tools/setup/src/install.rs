@@ -112,7 +112,7 @@ impl Installation {
         Ok((record, plugins))
     }
 
-    fn agent(
+    pub(super) fn agent(
         &self,
         build: &Build,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
@@ -358,7 +358,7 @@ impl Installation {
         Ok(())
     }
 
-    fn stop_checked(&self) -> Result<()> {
+    pub(super) fn stop_checked(&self) -> Result<()> {
         if !matches!(self.service.status()?, Status::Missing | Status::Stopped) {
             self.service.stop()?;
         }

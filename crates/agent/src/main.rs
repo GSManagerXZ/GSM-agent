@@ -139,6 +139,8 @@ enum Plugin {
     },
     Snapshot {
         path: PathBuf,
+        #[arg(long, hide = true)]
+        verify_id: Option<String>,
     },
     Restore {
         path: PathBuf,
@@ -334,6 +336,7 @@ async fn serve(
         state,
         runtime.clone(),
         endpoint.clone(),
+        identity.node_id().to_owned(),
         boot_id.clone(),
         build,
     ) {
@@ -569,14 +572,27 @@ async fn plugin(state: &Path, command: Plugin) -> Result<()> {
             lifecycle::stop_owners(&store, &ids, check).await?;
             return print_json(json!({"checked":true,"stopped":!check}));
         }
-        Plugin::Snapshot { path } => {
+        Plugin::Snapshot { path, verify_id } => {
             let snapshot: Snapshot = match owner {
                 admin::Owner::Online(active) => {
                     admin::send(state, &active, admin::Request::Snapshot).await?
                 }
                 admin::Owner::Offline(_lease) => store.load()?,
             };
-            return store::write_json(&path, &snapshot);
+            if let Some(id) = verify_id {
+                let item = snapshot.plugins.get(&id).context("待核对的插件未安装")?;
+                ensure!(!item.uninstall_pending, "待核对的插件正在卸载");
+                store.verify(&item.active)?;
+                if let Some(previous) = &item.previous {
+                    store.verify(previous)?;
+                }
+            }
+            // 安装器可直接读取快照，不必让 root 打开节点账号可换名的暂存文件。
+            return if path.as_os_str() == "-" {
+                print_json(snapshot)
+            } else {
+                store::write_json(&path, &snapshot)
+            };
         }
         Plugin::Apply { packages } => Change::Apply {
             packages: packages

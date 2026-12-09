@@ -111,7 +111,10 @@ pub(in crate::platform) fn configure(service: &Service, grant: bool) -> Result<(
         "必须先停止 Agent 才能更新服务凭据"
     );
     let previous = fs::read_to_string(UNIT)?;
-    let next = render_agent_unit(service, true, grant)?;
+    let next = gated_agent_unit(
+        &render_agent_unit(service, true, grant)?,
+        gate_enabled(&previous),
+    );
     replace_unit_content(&next)?;
     if let Err(error) = resync(service) {
         replace_unit_content(&previous)?;

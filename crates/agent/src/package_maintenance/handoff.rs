@@ -1,8 +1,9 @@
 use crate::store;
 use anyhow::{Context, Result, ensure};
 use gsm_release_package::maintenance::{
-    MAX_HANDOFF_BYTES, REQUEST_DIRECTORY, REQUEST_FILE, UPDATER_DIRECTORY, UPDATER_FILENAME,
-    UPDATER_RESULTS_DIRECTORY, UpdateReceipt, UpdateRequest,
+    FILE_BUNDLE, FILE_BUNDLE_UNRESOLVED, FileBundleBaseline, FileBundlePolicy,
+    FileBundleUnresolved, MAX_HANDOFF_BYTES, REQUEST_DIRECTORY, REQUEST_FILE, UPDATER_DIRECTORY,
+    UPDATER_FILENAME, UPDATER_RESULTS_DIRECTORY, UpdateReceipt, UpdateRequest,
 };
 use serde::de::DeserializeOwned;
 use std::{
@@ -95,19 +96,75 @@ impl Handoff {
         Ok(Some(receipt))
     }
 
+    pub(super) fn unresolved_file_bundle(&self, request: &UpdateRequest) -> Result<bool> {
+        let path = self.results.join(FILE_BUNDLE_UNRESOLVED);
+        if request.file_bundle.is_none() || !path.try_exists()? {
+            return Ok(false);
+        }
+        protected(&path)?;
+        let marker: Option<FileBundleUnresolved> = read_small(&path)?;
+        Ok(marker.is_some_and(|value| {
+            value.task_id == request.task_id && value.archive_sha256 == request.archive_sha256
+        }))
+    }
+
+    pub(super) fn file_bundle_policy(&self) -> Result<Option<FileBundlePolicy>> {
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        return Ok(None);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let path = self
+                .results
+                .join(gsm_release_package::maintenance::FILE_BUNDLE_POLICY);
+            protected(&self.results)?;
+            if !path.try_exists()? {
+                return Ok(None);
+            }
+            protected(&path)?;
+            protected(&self.program)?;
+            let policy: FileBundlePolicy = read_small(&path)?.context("文件组合维护登记消失")?;
+            policy.validate()?;
+            ensure!(
+                store::sha256_file(&self.program)? == policy.updater_sha256,
+                "已部署的更新器与文件组合能力登记不匹配"
+            );
+            let node = &policy.node_id;
+            #[derive(serde::Deserialize)]
+            struct Grant {
+                generation: String,
+            }
+            let grant_dir = Path::new("/etc/gsm/file-manager");
+            protected(grant_dir)?;
+            let grant = grant_dir.join(format!("{node}.json"));
+            protected(&grant)?;
+            let grant: Grant = read_small(&grant)?.context("现有文件授权未登记")?;
+            ensure!(
+                grant.generation == policy.generation,
+                "文件授权代次与维护登记不匹配"
+            );
+            Ok(Some(policy))
+        }
+    }
+
     pub(super) fn publish(
         &self,
         task_id: String,
         upload_id: String,
         archive_sha256: String,
+        file_bundle: Option<FileBundleBaseline>,
     ) -> Result<()> {
         let request = UpdateRequest {
             task_id,
             upload_id,
             archive_sha256,
-            component_ids: vec!["gsm-agent".into()],
+            component_ids: if file_bundle.is_some() {
+                FILE_BUNDLE.map(str::to_owned).to_vec()
+            } else {
+                vec!["gsm-agent".into()]
+            },
             expected_agent_sha256: self.agent_sha256.clone(),
             expected_boot_id: self.boot_id.clone(),
+            file_bundle,
         };
         request.validate()?;
         let mut staged = tempfile::NamedTempFile::new_in(&self.request_dir)?;

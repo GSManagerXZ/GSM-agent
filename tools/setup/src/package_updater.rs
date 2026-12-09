@@ -1,6 +1,8 @@
 //! 独立于 Agent 进程存续的本机更新执行器。
 
 #[cfg(target_os = "linux")]
+mod file_bundle;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(windows)]
 mod windows;
@@ -45,6 +47,10 @@ struct Intent {
 
 pub(super) fn has_pending(service: &Service) -> Result<bool> {
     if state::regular(&service.management().join(INTENT))? {
+        return Ok(true);
+    }
+    #[cfg(target_os = "linux")]
+    if file_bundle::has_pending(service)? {
         return Ok(true);
     }
     if !os::verify_results(service)? {
@@ -98,7 +104,13 @@ pub(super) fn deploy(service: &Service) -> Result<()> {
         );
         state::publish_binary(&exe, &target, &digest, exists)?;
     }
-    let deployed = os::register(service).and_then(|()| os::ensure_results(service));
+    let deployed = (|| -> Result<()> {
+        os::register(service)?;
+        os::ensure_results(service)?;
+        #[cfg(target_os = "linux")]
+        file_bundle::deploy(service)?;
+        Ok(())
+    })();
     if let Err(error) = deployed {
         if !exists {
             // 不把只有部分单元或程序的首装当成已部署；已有部署则保留管理状态供本机恢复。
@@ -129,6 +141,8 @@ pub(super) fn uninstall(service: &Service) -> Result<()> {
         state::remove_file(&binary)?;
     }
     if have_results {
+        #[cfg(target_os = "linux")]
+        file_bundle::remove_policy(service)?;
         let directory = results(service);
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
@@ -162,10 +176,12 @@ pub(super) fn run() -> Result<()> {
         "仅允许从已登记的执行器运行"
     );
     let installation = Installation::new(service);
-    if recover_locked(&installation)? {
-        return Ok(());
+    if !recover_locked(&installation)? {
+        process_request_locked(&installation)?;
     }
-    process_request_locked(&installation)
+    #[cfg(target_os = "linux")]
+    file_bundle::refresh_policy(&installation.service)?;
+    Ok(())
 }
 
 /// 本机菜单可对账未到执行器的交接，复用原安装身份和包字节核验。
@@ -182,6 +198,10 @@ pub(super) fn process_request_locked(installation: &Installation) -> Result<()> 
     let request = decode_request(file)?;
     if already_reported(&installation.service, &request)? {
         return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if request.file_bundle.is_some() {
+        return file_bundle::process(installation, request);
     }
     let (intent, package) = match prepare(installation, &request) {
         Ok(prepared) => prepared,
@@ -219,6 +239,10 @@ pub(super) fn process_request_locked(installation: &Installation) -> Result<()> 
 
 /// 已持有本机安装锁。即使 Agent 无法重新启动，也可从本机菜单按同一意图收尾。
 pub(super) fn recover_locked(installation: &Installation) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    if file_bundle::recover(installation)? {
+        return Ok(true);
+    }
     let path = installation.service.management().join(INTENT);
     let Some(intent) = state::read::<Intent>(&path)? else {
         return Ok(false);
@@ -401,6 +425,7 @@ fn receipt(
         applied,
         rolled_back,
         reason,
+        file_bundle: None,
     }
 }
 
@@ -473,6 +498,7 @@ mod tests {
             component_ids: vec![AGENT.into()],
             expected_agent_sha256: "22".repeat(32),
             expected_boot_id: "00000000-0000-4000-8000-000000000002".into(),
+            file_bundle: None,
         }
     }
 

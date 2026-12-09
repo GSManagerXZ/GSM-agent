@@ -12,7 +12,9 @@ use std::{
 #[path = "platform/linux.rs"]
 mod os;
 #[cfg(target_os = "linux")]
-pub(crate) use os::file_manager;
+pub(crate) use os::{
+    deploy_file_bundle_gate, file_bundle_gate_supported, file_bundle_hold, file_manager,
+};
 #[cfg(windows)]
 #[path = "platform/windows.rs"]
 mod os;

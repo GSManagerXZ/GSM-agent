@@ -13,6 +13,12 @@ const FRAME: usize = 4 * 1024 * 1024;
 pub(super) enum Request {
     Generation {},
     DirectoryBindingVersion {},
+    InstanceVersion {},
+    Instance {
+        root: String,
+        proof: DirectoryProof,
+        request: Box<Request>,
+    },
     DirectoryProof {
         path: String,
     },
@@ -71,6 +77,7 @@ pub(super) enum Request {
         path: String,
     },
     Commit,
+    CommitBefore { unix_ms: u64 },
     Abort,
 }
 

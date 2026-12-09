@@ -126,7 +126,9 @@ pub(crate) fn query(
             }
             fault
         })?;
-    Ok(response(json!({"nodeId":node,"binding":binding})))
+    Ok(response(
+        json!({"nodeId":node,"canonicalHostPath":binding.host_path,"binding":binding}),
+    ))
 }
 
 fn decode<T: serde::de::DeserializeOwned>(input: &Object) -> Result<T, CallError> {
@@ -152,7 +154,7 @@ pub(crate) fn actions() -> Vec<Action> {
             name,
             &[("path", "string"), ("view", "string")],
             &["path"],
-            json!({"nodeId":{"type":"string"},"binding":binding}),
+            json!({"nodeId":{"type":"string"},"canonicalHostPath":{"type":"string"},"binding":binding}),
         )
     };
     vec![

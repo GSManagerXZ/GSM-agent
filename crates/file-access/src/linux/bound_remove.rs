@@ -111,6 +111,74 @@ impl Root {
     }
 }
 
+pub(super) fn instance_move(stage: &File, source: &Target, dest: &Target) -> io::Result<()> {
+    source.check()?;
+    dest.check()?;
+    match open(&dest.parent, &dest.name, libc::O_PATH) {
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    let source_handle = open(&source.parent, &source.name, libc::O_PATH)?;
+    let node = Node {
+        name: source.name.clone(),
+        meta: source_handle.metadata()?,
+        children: vec![],
+    };
+    allowed(&node.meta)?;
+    source.check()?;
+    let label = isolate(stage, &source.parent, &node)?;
+    if let Err(error) = dest
+        .check()
+        .and_then(|()| move_at(stage, &label, &dest.parent, &dest.name, false))
+    {
+        if let Err(lost) = source.check() {
+            return Err(after_change(io::Error::other(format!(
+                "原父目录已变化，保留隔离对象 {label}：{error}；{lost}"
+            ))));
+        }
+        return restore(stage, &label, &source.parent, &source.name, error);
+    }
+    sync(&source.parent)?;
+    sync(&dest.parent)?;
+    sync(stage)
+}
+
+pub(super) fn instance_delete(
+    stage: &File,
+    target: &Target,
+    directory: bool,
+    expected: Option<&str>,
+) -> io::Result<()> {
+    let file = open(&target.parent, &target.name, libc::O_PATH)?;
+    let node = Node {
+        name: target.name.clone(),
+        meta: file.metadata()?,
+        children: vec![],
+    };
+    let current = entry(&node.meta, target.name.clone())?;
+    if directory != (current.kind == EntryKind::Directory)
+        || expected.is_some_and(|v| v != current.identity)
+    {
+        return Err(changed());
+    }
+    target.check()?;
+    let label = isolate(stage, &target.parent, &node)?;
+    if let Err(error) = target
+        .check()
+        .and_then(|()| remove(stage, &label, directory))
+    {
+        if let Err(lost) = target.check() {
+            return Err(after_change(io::Error::other(format!(
+                "原父目录已变化，保留隔离对象 {label}：{error}；{lost}"
+            ))));
+        }
+        return restore(stage, &label, &target.parent, &target.name, error);
+    }
+    sync(&target.parent)?;
+    sync(stage)
+}
+
 fn after_change(error: io::Error) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionAborted, error)
 }
@@ -227,6 +295,74 @@ fn restore(
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn scoped_io_rejects_links_and_checks_original_root_at_publication() -> io::Result<()> {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir()?;
+        let game = tmp.path().join("game");
+        let outside = tmp.path().join("private");
+        fs::write(&outside, b"outside")?;
+        fs::create_dir(&game)?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(tmp.path().join(".stage"))?;
+        let uid = unsafe { libc::geteuid() };
+        let root = Root::new(File::open(tmp.path())?, ".stage".into(), uid)?;
+        let expected = root.directory_proof("/game")?;
+        assert!(root.instance("/", root.directory_proof("/")?, uid).is_err());
+        let bound = root.instance("/game", expected.clone(), uid)?;
+        fs::write(game.join("good.txt"), b"abc")?;
+        fs::hard_link(&outside, game.join("hard"))?;
+        symlink(&outside, game.join("link"))?;
+        symlink(tmp.path(), game.join("junction"))?;
+        for path in ["../private", "/private", "hard", "link", "junction/private"] {
+            assert!(bound.read(path).is_err(), "{path}");
+        }
+        assert_eq!(
+            bound
+                .list("", None, 10)?
+                .iter()
+                .filter(|e| e.kind == EntryKind::Other)
+                .count(),
+            3
+        );
+        if std::path::Path::new("/proc/self").exists() {
+            assert!(open(&File::open("/")?, "proc", DIR).is_err());
+        }
+        bound.mkdir("directory")?;
+        fs::write(game.join("keep"), b"keep")?;
+        assert!(bound.rename("good.txt", "keep").is_err());
+        bound.rename("good.txt", "directory/moved.txt")?;
+        let revision = bound.stat("directory/moved.txt")?.revision;
+        let stale = bound.writer(
+            "directory/moved.txt",
+            WriteMode::IfRevision(revision.clone()),
+        )?;
+        let mut editor = bound.writer("directory/moved.txt", WriteMode::IfRevision(revision))?;
+        editor.write(b"def")?;
+        let saved = editor.commit()?;
+        assert!(stale.commit().is_err());
+        assert_eq!(saved.revision, bound.stat("directory/moved.txt")?.revision);
+        assert_eq!(fs::read(game.join("directory/moved.txt"))?, b"def");
+        assert_eq!(fs::read(game.join("keep"))?, b"keep");
+        let mut expired = bound.writer("expired", WriteMode::CreateNew)?;
+        expired.write(b"expired")?;
+        assert!(expired.commit_before(0).is_err());
+        assert!(!game.join("expired").exists());
+        let mut upload = bound.writer("pending", WriteMode::CreateNew)?;
+        upload.write(b"upload")?;
+        let old = tmp.path().join("old");
+        fs::rename(&game, &old)?;
+        fs::create_dir(&game)?;
+        assert!(root.instance("/game", expected, uid).is_err());
+        assert!(upload.commit().is_err());
+        assert!(!game.join("pending").exists() && !old.join("pending").exists());
+        assert_eq!(fs::read(outside)?, b"outside");
+        Ok(())
+    }
+
     #[test]
     fn refuses_replaced_root_and_links_but_removes_original_tree() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;

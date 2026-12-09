@@ -18,7 +18,14 @@ pub struct Node {
     pub entry: Entry,
 }
 
-pub fn join(path: &str, name: &str) -> String {
+pub fn join(access: &Access, path: &str, name: &str) -> String {
+    if access.is_instance() {
+        return if path.is_empty() {
+            name.into()
+        } else {
+            format!("{path}/{name}")
+        };
+    }
     Path::new(path)
         .join(name)
         .into_os_string()
@@ -114,7 +121,7 @@ fn snapshot_with_check(
                     return Err(CallError::invalid("底层返回了不能无损表示的文件名"));
                 }
                 let child = Node {
-                    path: join(&path, &name),
+                    path: join(access, &path, &name),
                     relative: if relative.is_empty() {
                         name.clone()
                     } else {

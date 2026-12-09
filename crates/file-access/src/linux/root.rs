@@ -339,6 +339,23 @@ pub(super) struct Root {
     pub dir: File,
     pub staging: File,
     hidden: String,
+    instance: Option<std::sync::Arc<Scope>>,
+}
+
+struct Scope {
+    parent: File,
+    path: String,
+    proof: crate::DirectoryProof,
+    owner: u32,
+}
+impl Scope {
+    fn check(&self) -> io::Result<()> {
+        let current = open(&self.parent, &self.path, DIR)?;
+        if crate::linux::binding::proof(&current)? != self.proof {
+            return Err(changed());
+        }
+        Ok(())
+    }
 }
 impl Root {
     pub(super) fn new(dir: File, hidden: String, uid: u32) -> io::Result<Self> {
@@ -358,10 +375,47 @@ impl Root {
             dir,
             staging,
             hidden,
+            instance: None,
         })
     }
+    pub(super) fn instance(
+        &self,
+        path: &str,
+        proof: crate::DirectoryProof,
+        owner: u32,
+    ) -> io::Result<Self> {
+        let path = self.path(path)?;
+        if path == "." || proof.birth.is_none() {
+            return Err(denied("实例根须为可核实的独立工作目录，不能使用文件授权根"));
+        }
+        let dir = open(&self.dir, path, DIR)?;
+        if crate::linux::binding::proof(&dir)? != proof {
+            return Err(changed());
+        }
+        Ok(Self {
+            dir,
+            staging: self.staging.try_clone()?,
+            hidden: self.hidden.clone(),
+            instance: Some(std::sync::Arc::new(Scope {
+                parent: self.dir.try_clone()?,
+                path: path.into(),
+                proof,
+                owner,
+            })),
+        })
+    }
+    pub(super) fn check(&self) -> io::Result<()> {
+        if let Some(instance) = &self.instance {
+            instance.check()?;
+        }
+        Ok(())
+    }
     fn path<'a>(&self, path: &'a str) -> io::Result<&'a str> {
-        let path = path.strip_prefix('/').unwrap_or(path);
+        let path = if self.instance.is_some() {
+            path
+        } else {
+            path.strip_prefix('/').unwrap_or(path)
+        };
         if path.is_empty() {
             return Ok(".");
         }
@@ -428,17 +482,31 @@ impl Root {
         Ok(page.into_values().collect())
     }
     fn target(&self, path: &str) -> io::Result<Target> {
-        Target::new(&self.dir, self.path(path)?)
+        let mut target = Target::new(&self.dir, self.path(path)?)?;
+        target.instance = self.instance.clone();
+        Ok(target)
     }
     pub(super) fn mkdir(&self, path: &str) -> io::Result<()> {
         let t = self.target(path)?;
         t.check()?;
+        if let Some(scope) = &self.instance {
+            return self
+                .create_bound_directory(
+                    path,
+                    &crate::linux::binding::proof(&t.parent)?,
+                    scope.owner,
+                )
+                .map(drop);
+        }
         mkdir(&t.parent, &t.name, 0o777)?;
         sync(&t.parent)
     }
     pub(super) fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let a = self.target(from)?;
         let b = self.target(to)?;
+        if self.instance.is_some() {
+            return bound::instance_move(&self.staging, &a, &b);
+        }
         let original = raw_entry(&a.parent, &a.name)?;
         a.check()?;
         b.check()?;
@@ -457,6 +525,9 @@ impl Root {
     ) -> io::Result<()> {
         let t = self.target(path)?;
         t.check()?;
+        if self.instance.is_some() {
+            return bound::instance_delete(&self.staging, &t, directory, expected);
+        }
         let actual = raw_entry(&t.parent, &t.name)?;
         if expected.is_some_and(|id| id != actual.identity) {
             return Err(changed());
@@ -477,6 +548,7 @@ impl Root {
                 parent: self.dir.try_clone()?,
                 dirname: ".".into(),
                 name: ".".into(),
+                instance: self.instance.clone(),
             }
         } else {
             self.target(path)?
@@ -490,6 +562,7 @@ struct Target {
     parent: File,
     dirname: String,
     name: String,
+    instance: Option<std::sync::Arc<Scope>>,
 }
 impl Target {
     fn new(root: &File, path: &str) -> io::Result<Self> {
@@ -501,9 +574,13 @@ impl Target {
             parent,
             dirname: dirname.into(),
             name: name.into(),
+            instance: None,
         })
     }
     fn check(&self) -> io::Result<()> {
+        if let Some(scope) = &self.instance {
+            scope.check()?;
+        }
         if !same(
             &open(&self.root, &self.dirname, DIR)?.metadata()?,
             &self.parent.metadata()?,
@@ -525,6 +602,10 @@ pub(super) struct StagedFile {
 }
 impl StagedFile {
     fn new(staging: &File, target: Target, mode: WriteMode) -> io::Result<Self> {
+        if target.instance.is_some() && mode == WriteMode::Replace {
+            return Err(invalid("实例操作不支持无条件覆盖"));
+        }
+        target.check()?;
         let current = match if mode == WriteMode::Replace {
             raw_replace_entry(&target.parent, &target.name)
         } else {
@@ -572,7 +653,16 @@ impl StagedFile {
     pub(super) fn write(&mut self, data: &[u8]) -> io::Result<()> {
         self.file.write_all(data)
     }
-    pub(super) fn commit(mut self) -> io::Result<Entry> {
+    pub(super) fn commit(self) -> io::Result<Entry> {
+        self.publish(None)
+    }
+    pub(super) fn commit_before(self, unix_ms: u64) -> io::Result<Entry> {
+        if self.target.instance.is_none() || self.mode != WriteMode::CreateNew {
+            return Err(invalid("到期发布仅允许实例上传新文件"));
+        }
+        self.publish(Some(unix_ms))
+    }
+    fn publish(mut self, before: Option<u64>) -> io::Result<Entry> {
         self.target.check()?;
         if let Some(original) = &self.original {
             let (source, current) = if self.mode == WriteMode::Replace {
@@ -594,8 +684,24 @@ impl StagedFile {
                 return Err(changed());
             }
         }
+        if self.original.is_none()
+            && let Some(scope) = &self.target.instance
+        {
+            change_owner(&self.file, scope.owner)?;
+        }
         self.file.sync_all()?;
         let mut result = entry(&self.file.metadata()?, self.target.name.clone())?;
+        if self.target.instance.is_some() {
+            self.target.check()?;
+            if let Some(expected) = &self.original
+                && raw_entry(&self.target.parent, &self.target.name)?.revision != expected.revision
+            {
+                return Err(changed());
+            }
+        }
+        if let Some(unix_ms) = before {
+            crate::check_publish_time(unix_ms)?;
+        }
         move_at(
             &self.dir,
             &self.name,
@@ -606,6 +712,11 @@ impl StagedFile {
         self.live = false;
         sync(&self.target.parent)?;
         sync(&self.dir)?;
+        if self.target.instance.is_some() {
+            self.target
+                .check()
+                .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?;
+        }
         result.revision = entry(
             &self
                 .file
@@ -628,6 +739,13 @@ impl Drop for StagedFile {
             let _ = remove(&self.dir, &self.name, false);
         }
     }
+}
+
+fn change_owner(file: &File, owner: u32) -> io::Result<()> {
+    if file.metadata()?.uid() != owner {
+        os(unsafe { libc::fchown(file.as_raw_fd(), owner, u32::MAX) })?;
+    }
+    Ok(())
 }
 
 fn preserve(source: &File, dest: &File) -> io::Result<()> {
@@ -739,14 +857,16 @@ impl StagedDirectory {
     }
     pub(super) fn mkdir(&self, path: &str) -> io::Result<()> {
         let t = Target::new(&self.dir, path)?;
-        mkdir(&t.parent, &t.name, 0o777)
+        mkdir(&t.parent, &t.name, 0o777)?;
+        if let Some(scope) = &self.target.instance {
+            change_owner(&open(&t.parent, &t.name, DIR)?, scope.owner)?;
+        }
+        Ok(())
     }
     pub(super) fn writer(&self, path: &str) -> io::Result<StagedFile> {
-        StagedFile::new(
-            &self.staging,
-            Target::new(&self.dir, path)?,
-            WriteMode::CreateNew,
-        )
+        let mut target = Target::new(&self.dir, path)?;
+        target.instance = self.target.instance.clone();
+        StagedFile::new(&self.staging, target, WriteMode::CreateNew)
     }
     pub(super) fn publish_child(&self, path: &str) -> io::Result<()> {
         if relative_components(path)?.len() != 1 {
@@ -763,6 +883,7 @@ impl StagedDirectory {
         ) {
             return Err(changed());
         }
+        self.target.check()?;
         move_at(&self.dir, path, merge, path, false)?;
         sync(merge)?;
         sync(&self.dir)
@@ -772,7 +893,11 @@ impl StagedDirectory {
             return Err(invalid("cannot replace the authorization root"));
         }
         self.target.check()?;
+        if let Some(scope) = &self.target.instance {
+            change_owner(&self.dir, scope.owner)?;
+        }
         self.dir.sync_all()?;
+        self.target.check()?;
         move_at(
             &self.staging,
             &self.name,

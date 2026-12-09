@@ -274,3 +274,94 @@ async fn file_contract_and_archives_use_the_worker_path() {
     }
     w.close().await;
 }
+
+#[tokio::test]
+async fn instance_worker_actions_scope_cursor_and_derive_archive_targets() {
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("instance");
+    let src = game.join("source/files");
+    let state = temp.path().join("state");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(src.join("data.txt"), "original").unwrap();
+    std::fs::write(game.join("test.txt"), "text").unwrap();
+    let mut w = Worker::new(&state).await;
+    let caps = w
+        .call("file.instanceCapabilities", json!({}), false)
+        .await
+        .unwrap();
+    assert_eq!(caps["nodeId"], NODE);
+    assert_eq!(caps["version"], 1);
+    assert_eq!(caps["os"], "windows");
+    let resolved = w
+        .call(
+            "file.resolveDirectory",
+            json!({"path":game,"view":"host"}),
+            false,
+        )
+        .await
+        .unwrap();
+    let scope = &resolved["binding"];
+    assert_eq!(resolved["canonicalHostPath"], scope["hostPath"]);
+    assert_eq!(caps["generation"], scope["generation"]);
+    let list = w
+        .call(
+            "file.instance",
+            json!({"scope":scope,"operation":"list","path":"","limit":1}),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(list["entries"][0]["path"], "source");
+    let cursor = list["nextCursor"].as_str().unwrap();
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let decoded: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor).unwrap()).unwrap();
+    assert_eq!(decoded["path"], "");
+    assert_ne!(decoded["generation"], scope["generation"]);
+    let next = w
+        .call(
+            "file.instance",
+            json!({"scope":scope,"operation":"list","path":"","limit":1,"cursor":cursor}),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(next["entries"][0]["path"], "test.txt");
+    let content = w
+        .call(
+            "file.instance",
+            json!({"scope":scope,"operation":"readText","path":"test.txt"}),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(content["text"], "text");
+    let updated = w.call("file.instance", json!({"scope":scope,"operation":"writeText","path":"test.txt","text":"edited","revision":content["revision"]}), false).await.unwrap();
+    assert_ne!(updated["revision"], content["revision"]);
+    let original: gsm_file_access::DirectoryBinding =
+        serde_json::from_value(scope.clone()).unwrap();
+    let access = gsm_file_access::Access::from_env()
+        .unwrap()
+        .instance(&original)
+        .unwrap();
+    let source = access.stat("source", &original.generation).unwrap();
+    w.call("file.instance.task", json!({"scope":scope,"operation":"archive","path":"source","target":"packed.zip","format":"zip","sourceIdentity":source.identity}), true).await.unwrap();
+    let archive = access.stat("packed.zip", &original.generation).unwrap();
+    w.call("file.instance.task", json!({"scope":scope,"operation":"extract","path":"packed.zip","target":"new","sourceIdentity":archive.identity}), true).await.unwrap();
+    assert_eq!(
+        std::fs::read(game.join("new/files/data.txt")).unwrap(),
+        b"original"
+    );
+    std::fs::write(game.join("new/files/data.txt"), "keep").unwrap();
+    assert!(w.call("file.instance.task", json!({"scope":scope,"operation":"extract","path":"packed.zip","target":"new","sourceIdentity":archive.identity}), true).await.is_err());
+    assert_eq!(
+        std::fs::read(game.join("new/files/data.txt")).unwrap(),
+        b"keep"
+    );
+    w.call("file.instance.task", json!({"scope":scope,"operation":"extract","path":"packed.zip","target":"","sourceIdentity":archive.identity}), true).await.unwrap();
+    assert_eq!(
+        std::fs::read(game.join("files/data.txt")).unwrap(),
+        b"original"
+    );
+    w.close().await;
+}

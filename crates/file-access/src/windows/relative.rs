@@ -2,6 +2,12 @@ use super::*;
 #[path = "bound_remove.rs"]
 mod bound;
 pub(super) use bound::{bind_directory, remove_bound_directory};
+#[path = "instance.rs"]
+mod instance;
+pub(super) use instance::Instance;
+pub(super) fn unlinked(file: &File, kind: EntryKind) -> io::Result<bool> {
+    instance::unlinked(file, kind)
+}
 use std::{
     ffi::{OsStr, OsString, c_void},
     os::windows::io::FromRawHandle,
@@ -229,13 +235,25 @@ pub(super) fn read(path: &Path) -> io::Result<Reader> {
     if metadata.kind != EntryKind::File {
         return Err(invalid("not a regular file"));
     }
-    Ok(Reader { file, metadata })
+    Ok(Reader {
+        file,
+        metadata,
+        pins: vec![],
+    })
 }
 pub(super) fn list(path: &Path, after: Option<&str>, limit: usize) -> io::Result<Vec<Entry>> {
     let (root, parts) = split(path)?;
     list_dir(&descend(root, &parts)?, after, limit)
 }
 fn list_dir(dir: &File, after: Option<&str>, limit: usize) -> io::Result<Vec<Entry>> {
+    list_inner(dir, after, limit, false)
+}
+fn list_inner(
+    dir: &File,
+    after: Option<&str>,
+    limit: usize,
+    scoped: bool,
+) -> io::Result<Vec<Entry>> {
     let mut page = std::collections::BTreeMap::new();
     let mut buffer = [0u64; 512];
     let mut restart = 1;
@@ -281,7 +299,11 @@ fn list_dir(dir: &File, after: Option<&str>, limit: usize) -> io::Result<Vec<Ent
                 .collect::<Vec<_>>(),
         )
         .map_err(|_| invalid("directory entry is not valid Unicode"))?;
-        if name == "." || name == ".." || after.is_some_and(|v| name.as_str() <= v) {
+        if name == "."
+            || name == ".."
+            || after.is_some_and(|v| name.as_str() <= v)
+            || (scoped && instance::staging_name(&name))
+        {
             continue;
         }
         if page.len() == limit && page.last_key_value().is_some_and(|(last, _)| &name >= last) {
@@ -292,7 +314,22 @@ fn list_dir(dir: &File, after: Option<&str>, limit: usize) -> io::Result<Vec<Ent
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        page.insert(name.clone(), entry(Path::new(&name), &file)?);
+        let mut item = entry(Path::new(&name), &file)?;
+        if scoped {
+            if !stage_component(&name)
+                || item.kind == EntryKind::Other
+                || !instance::unlinked(&file, item.kind)?
+            {
+                item.kind = EntryKind::Other;
+                item.identity.clear();
+                item.revision.clear();
+                item.size = 0;
+                item.modified_ms = None;
+            } else {
+                instance::change_revision(&file, &mut item)?;
+            }
+        }
+        page.insert(name, item);
         if page.len() > limit {
             page.pop_last();
         }
@@ -365,6 +402,8 @@ pub(crate) struct Stage {
     name: OsString,
     live: bool,
     owner: Option<(Arc<Tree>, String)>,
+    pins: Vec<File>,
+    revision: Option<String>,
 }
 impl Stage {
     pub(super) fn create(path: &Path) -> io::Result<Self> {
@@ -372,29 +411,105 @@ impl Stage {
         Self::new(parent, name)
     }
     fn new(parent: File, name: OsString) -> io::Result<Self> {
+        Self::new_inner(parent, name, vec![], None, false)
+    }
+    fn new_inner(
+        parent: File,
+        name: OsString,
+        pins: Vec<File>,
+        revision: Option<String>,
+        scoped: bool,
+    ) -> io::Result<Self> {
         let temp = OsString::from(format!(".gsm-stage-{}", uuid::Uuid::new_v4().simple()));
-        let file = child(&parent, &temp, DELETE | 2, false, 2, false)?;
+        let file = child_shared(
+            &parent,
+            &temp,
+            DELETE | 2 | if revision.is_some() { 0x00060000 } else { 0 },
+            false,
+            2,
+            false,
+            if scoped { 0 } else { 7 },
+        )?;
         Ok(Self {
             file,
             parent,
             name,
             live: true,
             owner: None,
+            pins,
+            revision,
         })
     }
-    pub(super) fn commit(mut self) -> io::Result<Entry> {
+    pub(super) fn commit(self) -> io::Result<Entry> {
+        self.publish(None)
+    }
+    pub(super) fn commit_before(self, unix_ms: u64) -> io::Result<Entry> {
+        if self.pins.is_empty() || self.revision.is_some() {
+            return Err(invalid("到期发布仅允许实例上传新文件"));
+        }
+        self.publish(Some(unix_ms))
+    }
+    fn publish(mut self, before: Option<u64>) -> io::Result<Entry> {
         self.file.sync_all()?;
         let _guard = PUBLISH
             .lock()
             .map_err(|_| io::Error::other("file publication lock poisoned"))?;
-        rename_handle(&self.file, &self.parent, &self.name)?;
+        for dir in &self.pins {
+            ordinary(dir)?;
+        }
+        if let Some(revision) = &self.revision {
+            let original = child_shared(
+                &self.parent,
+                &self.name,
+                DELETE | 0x20000 | 1,
+                false,
+                1,
+                false,
+                1,
+            )?;
+            instance::canonical(&original, &self.name)?;
+            let current = instance::regular(&original, &self.name)?;
+            if current.kind != EntryKind::File || &current.revision != revision {
+                return Err(changed());
+            }
+            instance::preserve(&original, &self.file)?;
+            // NTFS 不允许原文件禁止共享删除时直接覆盖。先用同一独占句柄隔离原件，
+            // 再不可覆盖发布；第三方抢占原名时保留隔离原件，不覆盖第三方文件。
+            let backup = OsString::from(format!(".gsm-stage-{}", uuid::Uuid::new_v4().simple()));
+            rename_handle(&original, &self.parent, &backup)?;
+            if let Err(error) = rename_handle(&self.file, &self.parent, &self.name) {
+                return match rename_handle(&original, &self.parent, &self.name) {
+                    Ok(()) => Err(error),
+                    Err(restore) => Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!("条件保存后无法恢复原位，保留原件 {backup:?}：{error}；{restore}"),
+                    )),
+                };
+            }
+            self.live = false;
+            disposition(&original).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    format!("新内容已发布，原件 {backup:?} 未清理：{e}"),
+                )
+            })?;
+        } else {
+            if let Some(unix_ms) = before {
+                crate::check_publish_time(unix_ms)?;
+            }
+            rename_handle(&self.file, &self.parent, &self.name)?;
+        }
         self.live = false;
         if let Some((tree, path)) = &self.owner {
             tree.remember(path, &self.file)
                 .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?;
         }
-        entry(Path::new(&self.name), &self.file)
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))
+        if self.pins.is_empty() {
+            entry(Path::new(&self.name), &self.file)
+        } else {
+            instance::regular(&self.file, &self.name)
+        }
+        .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))
     }
     pub(super) fn abort(mut self) -> io::Result<()> {
         disposition(&self.file)?;
@@ -421,12 +536,14 @@ impl Write for Stage {
 struct Tree {
     dir: File,
     children: Mutex<Vec<(String, String)>>,
+    scoped: bool,
 }
 pub(crate) struct TreeStage {
     tree: Arc<Tree>,
     parent: Option<(File, OsString)>,
     merge: Option<File>,
     live: bool,
+    pins: Vec<File>,
 }
 impl TreeStage {
     pub(super) fn create(path: &Path) -> io::Result<Self> {
@@ -442,17 +559,35 @@ impl TreeStage {
         } else {
             (None, Some(root))
         };
+        Self::new(parent, merge, vec![])
+    }
+    fn new(
+        parent: Option<(File, OsString)>,
+        merge: Option<File>,
+        pins: Vec<File>,
+    ) -> io::Result<Self> {
         let base = parent.as_ref().map(|p| &p.0).or(merge.as_ref()).unwrap();
         let temp = OsString::from(format!(".gsm-stage-{}", uuid::Uuid::new_v4().simple()));
-        let dir = child(base, &temp, DELETE | 0x21, true, 2, false)?;
+        let scoped = !pins.is_empty();
+        let dir = child_shared(
+            base,
+            &temp,
+            DELETE | 0x21,
+            true,
+            2,
+            false,
+            if scoped { 3 } else { 7 },
+        )?;
         Ok(Self {
             tree: Arc::new(Tree {
                 dir,
                 children: Mutex::new(vec![]),
+                scoped,
             }),
             parent,
             merge,
             live: true,
+            pins,
         })
     }
     pub(super) fn mkdir(&self, rel: &str) -> io::Result<()> {
@@ -462,7 +597,7 @@ impl TreeStage {
     }
     pub(super) fn writer(&self, rel: &str) -> io::Result<Stage> {
         let (parent, name) = self.tree.target(rel)?;
-        let mut writer = Stage::new(parent, name)?;
+        let mut writer = Stage::new_inner(parent, name, vec![], None, self.tree.scoped)?;
         writer.owner = Some((self.tree.clone(), rel.into()));
         Ok(writer)
     }
@@ -485,6 +620,11 @@ impl TreeStage {
             }
         }
         let file = self.tree.owned(rel)?;
+        if self.tree.scoped {
+            self.pins.iter().try_for_each(ordinary)?;
+            ordinary(merge)?;
+            self.tree.verify(&file, Some(rel))?;
+        }
         rename_handle(&file, merge, OsStr::new(rel))?;
         self.tree
             .children
@@ -509,6 +649,10 @@ impl TreeStage {
             .parent
             .as_ref()
             .ok_or_else(|| invalid("cannot replace volume root"))?;
+        if self.tree.scoped {
+            self.pins.iter().try_for_each(ordinary)?;
+            self.tree.verify(&self.tree.dir, None)?;
+        }
         rename_handle(&self.tree.dir, parent, name)?;
         self.live = false;
         Ok(())
@@ -555,7 +699,10 @@ fn stage_component(part: &str) -> bool {
 impl Tree {
     fn target(&self, path: &str) -> io::Result<(File, OsString)> {
         let mut parts = relative_components(path)?;
-        if parts.iter().any(|part| !stage_component(part)) {
+        if parts
+            .iter()
+            .any(|part| !stage_component(part) || (self.scoped && instance::staging_name(part)))
+        {
             return Err(invalid("invalid staged Windows name"));
         }
         let name = parts.pop().unwrap();
@@ -579,11 +726,95 @@ impl Tree {
             .map(|(_, id)| id.clone())
             .ok_or_else(changed)?;
         let (parent, name) = self.target(path)?;
-        let file = child(&parent, &name, DELETE, false, 1, false)?;
+        let file = child_shared(
+            &parent,
+            &name,
+            DELETE | if self.scoped { 1 } else { 0 },
+            false,
+            1,
+            false,
+            if self.scoped { 3 } else { 7 },
+        )?;
         if entry(Path::new(""), &file)?.identity != id {
             return Err(changed());
         }
         Ok(file)
+    }
+    fn verify(&self, start: &File, top: Option<&str>) -> io::Result<()> {
+        use std::collections::BTreeMap;
+        fn visit(
+            dir: &File,
+            prefix: &str,
+            ids: &mut BTreeMap<&str, &str>,
+            depth: u8,
+        ) -> io::Result<()> {
+            if depth > 64 {
+                return Err(invalid("暂存目录嵌套过深"));
+            }
+            let mut after = None;
+            loop {
+                let page = list_dir(dir, after.as_deref(), 128)?;
+                if page.is_empty() {
+                    return Ok(());
+                }
+                after = page.last().map(|e| e.name.clone());
+                for item in page {
+                    let name = OsStr::new(&item.name);
+                    if !stage_component(&item.name) || instance::staging_name(&item.name) {
+                        return Err(changed());
+                    }
+                    let path = if prefix.is_empty() {
+                        item.name.clone()
+                    } else {
+                        format!("{prefix}/{}", item.name)
+                    };
+                    let is_dir = item.kind == EntryKind::Directory;
+                    let file = child_shared(
+                        dir,
+                        name,
+                        if is_dir { 0x21 } else { 0 },
+                        is_dir,
+                        1,
+                        false,
+                        3,
+                    )?;
+                    let current = instance::regular(&file, name)?;
+                    if current.kind != item.kind
+                        || ids.remove(path.as_str()) != Some(current.identity.as_str())
+                    {
+                        return Err(changed());
+                    }
+                    if is_dir {
+                        visit(&file, &path, ids, depth + 1)?;
+                    }
+                }
+            }
+        }
+        let known = self.children.lock().unwrap();
+        let mut ids: BTreeMap<_, _> = known
+            .iter()
+            .filter(|(path, _)| {
+                top.is_none_or(|prefix| {
+                    path == prefix
+                        || path
+                            .strip_prefix(prefix)
+                            .is_some_and(|tail| tail.starts_with('/'))
+                })
+            })
+            .map(|(path, id)| (path.as_str(), id.as_str()))
+            .collect();
+        let name = top.unwrap_or_default();
+        let entry = instance::regular(start, OsStr::new(name))?;
+        if top.is_some() && ids.remove(name) != Some(entry.identity.as_str()) {
+            return Err(changed());
+        }
+        if entry.kind == EntryKind::Directory {
+            visit(start, name, &mut ids, 0)?;
+        }
+        if !ids.is_empty() {
+            return Err(changed());
+        }
+        Ok(())
     }
     fn clean(&self) -> io::Result<()> {
         let paths: Vec<_> = self

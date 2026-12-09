@@ -187,7 +187,7 @@ pub fn extract(
         if existing {
             // 先核对全部冲突，保持可复现的拒绝发生在首个发布之前。
             for name in &top {
-                match access.stat(&tree::join(target, name), generation) {
+                match access.stat(&tree::join(access, target, name), generation) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => (),
                     Err(error) => return Err(fs_error(error)),
                     Ok(_) => {

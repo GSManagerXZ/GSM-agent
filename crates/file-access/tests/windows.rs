@@ -135,3 +135,101 @@ fn recursive_handles_and_version_guard() -> io::Result<()> {
     assert_eq!(std::fs::read_dir(temp.path())?.count(), 1);
     Ok(())
 }
+
+#[test]
+fn instance_rejects_aliases_links_and_root_replacement() -> io::Result<()> {
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("game");
+    let other = temp.path().join("outside");
+    fs::create_dir(&other)?;
+    fs::write(other.join("private.txt"), b"outside")?;
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let original = access.bind_directory(root.to_str().unwrap(), &g, true, false)?;
+    let scoped = access.instance(&original)?;
+    fs::write(root.join("save.txt"), b"original")?;
+    fs::write(root.join("existing.txt"), b"keep")?;
+    fs::hard_link(other.join("private.txt"), root.join("hard"))?;
+    let junction = root.join("junction");
+    let fixture = std::process::Command::new("cmd.exe")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&other)
+        .output()?;
+    assert!(fixture.status.success());
+    for name in [
+        "../outside/private.txt",
+        "junction/private.txt",
+        "hard",
+        "save.txt:track",
+        "CON.txt",
+        "COM¹.dat",
+        "NUL ",
+        "save.txt.",
+        r"C:\yes",
+        "SAVE.TXT",
+    ] {
+        assert!(scoped.open_read(name, &g).is_err(), "{name}");
+    }
+    assert!(scoped.mkdir("CON.txt", &g).is_err());
+    assert_eq!(
+        scoped
+            .list("", &g, None, 10)
+            .map_err(|e| io::Error::other(format!("list: {e}")))?
+            .iter()
+            .filter(|e| e.kind == EntryKind::Other)
+            .count(),
+        2
+    );
+    assert!(scoped.rename("save.txt", "existing.txt", &g).is_err());
+    assert_eq!(fs::read(root.join("existing.txt"))?, b"keep");
+    let phase = |name| move |e| io::Error::other(format!("{name}: {e}"));
+    scoped.mkdir("dirname", &g).map_err(phase("mkdir"))?;
+    scoped
+        .rename("save.txt", "dirname/moved.txt", &g)
+        .map_err(phase("rename"))?;
+    let version = scoped
+        .stat("dirname/moved.txt", &g)
+        .map_err(phase("stat"))?
+        .revision;
+    let mut staged = scoped
+        .begin_write(
+            "dirname/moved.txt",
+            &g,
+            WriteMode::IfRevision(version.clone()),
+        )
+        .map_err(phase("stage first"))?;
+    let stale = scoped
+        .begin_write("dirname/moved.txt", &g, WriteMode::IfRevision(version))
+        .map_err(phase("stage second"))?;
+    staged.write_all(b"new")?;
+    let saved = staged
+        .commit()
+        .map_err(|e| io::Error::other(format!("scoped IfRevision: {e}")))?;
+    assert!(stale.commit().is_err());
+    assert_eq!(fs::read(root.join("dirname/moved.txt"))?, b"new");
+    assert_eq!(
+        scoped.stat("dirname/moved.txt", &g)?.revision,
+        saved.revision
+    );
+    let mut expired = scoped.begin_write("expired", &g, WriteMode::CreateNew)?;
+    expired.write_all(b"expired")?;
+    assert!(expired.commit_before(0).is_err());
+    assert!(!root.join("expired").exists());
+    let mut uploading = scoped.begin_write("incoming", &g, WriteMode::CreateNew)?;
+    uploading.write_all(b"upload")?;
+    assert!(fs::rename(&root, temp.path().join("old")).is_err());
+    uploading.abort()?;
+    fs::remove_dir(junction)?;
+    fs::rename(&root, temp.path().join("old"))?;
+    fs::create_dir(&root)?;
+    assert!(
+        scoped
+            .begin_write("incoming", &g, WriteMode::CreateNew)
+            .is_err()
+    );
+    assert!(!root.join("incoming").exists());
+    assert_eq!(fs::read(other.join("private.txt"))?, b"outside");
+    Ok(())
+}

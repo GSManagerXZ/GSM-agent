@@ -22,6 +22,7 @@ const NOFOLLOW: u32 = 0x00200000;
 pub(super) struct Client {
     generation: Arc<str>,
     recursive: bool,
+    instance: Option<relative::Instance>,
 }
 impl Client {
     pub(super) fn from_env() -> io::Result<Self> {
@@ -31,6 +32,7 @@ impl Client {
         Ok(Self {
             generation: format!("windows:{node_id}").into(),
             recursive: false,
+            instance: None,
         })
     }
     pub(super) fn recursive(&self) -> Self {
@@ -41,6 +43,20 @@ impl Client {
     }
     pub(super) fn generation(&self) -> io::Result<String> {
         Ok(self.generation.to_string())
+    }
+    pub(super) fn instance_available(&self, generation: &str) -> io::Result<bool> {
+        self.check(generation)?;
+        Ok(true)
+    }
+    pub(super) fn instance(&self, scope: &DirectoryBinding) -> io::Result<Self> {
+        self.check(&scope.generation)?;
+        Ok(Self {
+            instance: Some(relative::Instance::new(scope)?),
+            ..self.clone()
+        })
+    }
+    pub(super) fn is_instance(&self) -> bool {
+        self.instance.is_some()
     }
     fn check(&self, generation: &str) -> io::Result<()> {
         if generation != &*self.generation {
@@ -76,6 +92,9 @@ impl Client {
     }
     pub(super) fn stat(&self, path: &str, generation: &str) -> io::Result<Entry> {
         self.check(generation)?;
+        if let Some(instance) = &self.instance {
+            return instance.stat(path);
+        }
         if self.recursive {
             return relative::stat(path_arg(path)?);
         }
@@ -89,6 +108,9 @@ impl Client {
         limit: usize,
     ) -> io::Result<Vec<Entry>> {
         self.check(generation)?;
+        if let Some(instance) = &self.instance {
+            return instance.list(path, after, limit);
+        }
         if self.recursive {
             return relative::list(path_arg(path)?, after, limit);
         }
@@ -114,6 +136,9 @@ impl Client {
     }
     pub(super) fn open_read(&self, path: &str, generation: &str) -> io::Result<Reader> {
         self.check(generation)?;
+        if let Some(instance) = &self.instance {
+            return instance.read(path);
+        }
         let path = path_arg(path)?;
         if self.recursive {
             return relative::read(path);
@@ -126,7 +151,11 @@ impl Client {
         if metadata.kind != EntryKind::File {
             return Err(invalid("not a regular file"));
         }
-        Ok(Reader { file, metadata })
+        Ok(Reader {
+            file,
+            metadata,
+            pins: vec![],
+        })
     }
     pub(super) fn begin_write(
         &self,
@@ -135,6 +164,9 @@ impl Client {
         mode: WriteMode,
     ) -> io::Result<Writer> {
         self.check(generation)?;
+        if let Some(instance) = &self.instance {
+            return instance.writer(path, mode).map(Writer::Relative);
+        }
         let path = path_arg(path)?;
         if self.recursive {
             if mode != WriteMode::CreateNew {
@@ -149,6 +181,9 @@ impl Client {
         let _guard = PUBLISH
             .lock()
             .map_err(|_| io::Error::other("file publication lock poisoned"))?;
+        if let Some(instance) = &self.instance {
+            return instance.mkdir(path);
+        }
         if self.recursive {
             return relative::mkdir(path_arg(path)?);
         }
@@ -159,6 +194,9 @@ impl Client {
         let _lock = PUBLISH
             .lock()
             .map_err(|_| io::Error::other("file publication lock poisoned"))?;
+        if let Some(instance) = &self.instance {
+            return instance.rename(from, to);
+        }
         if self.recursive {
             return relative::rename(path_arg(from)?, path_arg(to)?);
         }
@@ -172,10 +210,13 @@ impl Client {
         expected: Option<&str>,
     ) -> io::Result<()> {
         self.check(generation)?;
-        let path = path_arg(path)?;
         let _guard = PUBLISH
             .lock()
             .map_err(|_| io::Error::other("file publication lock poisoned"))?;
+        if let Some(instance) = &self.instance {
+            return instance.delete(path, directory, expected);
+        }
+        let path = path_arg(path)?;
         if self.recursive || expected.is_some() {
             return relative::delete(path, directory, expected);
         }
@@ -187,6 +228,9 @@ impl Client {
     }
     pub(super) fn begin_directory(&self, path: &str, generation: &str) -> io::Result<Directory> {
         self.check(generation)?;
+        if let Some(instance) = &self.instance {
+            return instance.directory(path).map(Directory);
+        }
         relative::TreeStage::create(path_arg(path)?).map(Directory)
     }
 }
@@ -328,6 +372,7 @@ fn move_new(source: &Path, dest: &Path) -> io::Result<()> {
 pub(super) struct Reader {
     file: File,
     metadata: Entry,
+    pins: Vec<File>,
 }
 impl Reader {
     pub(super) fn metadata(&self) -> &Entry {
@@ -336,6 +381,9 @@ impl Reader {
 }
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.pins.is_empty() && !relative::unlinked(&self.file, EntryKind::File)? {
+            return Err(denied("在途文件已出现硬链接"));
+        }
         self.file.read(buf)
     }
 }
@@ -357,6 +405,12 @@ impl Writer {
         match self {
             Self::Path(w) => w.commit(),
             Self::Relative(w) => w.commit(),
+        }
+    }
+    pub(super) fn commit_before(self, unix_ms: u64) -> io::Result<Entry> {
+        match self {
+            Self::Relative(w) => w.commit_before(unix_ms),
+            Self::Path(_) => Err(invalid("到期发布仅允许实例上传新文件")),
         }
     }
     pub(super) fn abort(self) -> io::Result<()> {

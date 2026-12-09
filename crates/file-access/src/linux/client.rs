@@ -28,7 +28,10 @@ pub(in crate::linux) struct Connection {
 }
 impl Connection {
     fn binding_version(&self) -> io::Result<bool> {
-        match self.call::<String>(Request::DirectoryBindingVersion {}, false) {
+        self.version(Request::DirectoryBindingVersion {})
+    }
+    fn version(&self, request: Request) -> io::Result<bool> {
+        match self.call::<String>(request, false) {
             Ok(version) => Ok(version == "1"),
             Err(error)
                 if matches!(
@@ -80,6 +83,7 @@ impl Connection {
 #[derive(Clone)]
 pub(crate) struct Client {
     id: String,
+    instance: Option<std::sync::Arc<DirectoryBinding>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,7 +106,7 @@ impl Client {
             .map_err(|_| invalid("invalid node UUID"))?
             .simple()
             .to_string();
-        Ok(Self { id })
+        Ok(Self { id, instance: None })
     }
     pub(crate) fn recursive(&self) -> Self {
         self.clone()
@@ -150,13 +154,45 @@ impl Client {
         }
         Ok(result)
     }
+    pub(crate) fn instance_available(&self, generation: &str) -> io::Result<bool> {
+        self.connect(Some(generation))?
+            .version(Request::InstanceVersion {})
+    }
+    pub(crate) fn instance(&self, scope: &DirectoryBinding) -> io::Result<Self> {
+        if scope.file_path == "/" {
+            return Err(denied("文件授权根不能作为实例文件根"));
+        }
+        let current = self.bind_directory(&scope.file_path, &scope.generation, false, false)?;
+        if &current != scope {
+            return Err(changed());
+        }
+        Ok(Self {
+            instance: Some(Arc::new(scope.clone())),
+            ..self.clone()
+        })
+    }
+    pub(crate) fn is_instance(&self) -> bool {
+        self.instance.is_some()
+    }
+    fn scoped(&self, req: Request, generation: &str) -> io::Result<Request> {
+        match &self.instance {
+            Some(scope) if scope.generation == generation => Ok(Request::Instance {
+                root: scope.file_path.clone(),
+                proof: scope.proof.clone(),
+                request: Box::new(req),
+            }),
+            Some(_) => Err(changed()),
+            None => Ok(req),
+        }
+    }
     fn perform<T: DeserializeOwned>(
         &self,
         generation: &str,
         req: Request,
         mutation: bool,
     ) -> io::Result<T> {
-        self.connect(Some(generation))?.call(req, mutation)
+        self.connect(Some(generation))?
+            .call(self.scoped(req, generation)?, mutation)
     }
     pub(crate) fn bound_cleanup_available(&self, generation: &str) -> io::Result<bool> {
         self.connect(Some(generation))?.binding_version()
@@ -298,7 +334,10 @@ impl Client {
     }
     pub(crate) fn open_read(&self, path: &str, generation: &str) -> io::Result<Reader> {
         let conn = self.connect(Some(generation))?;
-        let metadata = conn.call(Request::OpenRead { path: path.into() }, false)?;
+        let metadata = conn.call(
+            self.scoped(Request::OpenRead { path: path.into() }, generation)?,
+            false,
+        )?;
         Ok(Reader {
             conn,
             metadata,
@@ -313,10 +352,13 @@ impl Client {
     ) -> io::Result<Writer> {
         let conn = self.connect(Some(generation))?;
         conn.call::<()>(
-            Request::BeginWrite {
-                path: path.into(),
-                mode,
-            },
+            self.scoped(
+                Request::BeginWrite {
+                    path: path.into(),
+                    mode,
+                },
+                generation,
+            )?,
             false,
         )?;
         Ok(Writer { conn, done: false })
@@ -353,7 +395,10 @@ impl Client {
     }
     pub(crate) fn begin_directory(&self, path: &str, generation: &str) -> io::Result<Directory> {
         let conn = self.connect(Some(generation))?;
-        conn.call::<()>(Request::BeginDirectory { path: path.into() }, false)?;
+        conn.call::<()>(
+            self.scoped(Request::BeginDirectory { path: path.into() }, generation)?,
+            false,
+        )?;
         Ok(Directory { conn })
     }
 }
@@ -454,6 +499,10 @@ impl Writer {
     pub(crate) fn commit(mut self) -> io::Result<Entry> {
         self.done = true;
         self.conn.call(Request::Commit, true)
+    }
+    pub(crate) fn commit_before(mut self, unix_ms: u64) -> io::Result<Entry> {
+        self.done = true;
+        self.conn.call(Request::CommitBefore { unix_ms }, true)
     }
     pub(crate) fn abort(mut self) -> io::Result<()> {
         self.done = true;

@@ -433,6 +433,7 @@ struct Session {
     reader: Option<File>,
     writer: Option<StagedFile>,
     directory: Option<StagedDirectory>,
+    instance: Option<Arc<Root>>,
 }
 fn session(
     mut stream: UnixStream,
@@ -473,12 +474,60 @@ fn session(
 }
 impl Session {
     fn apply(&mut self, root: &Root, request: Request, peer_uid: u32) -> io::Result<Value> {
+        let request = match request {
+            Request::Instance {
+                root: path,
+                proof,
+                request,
+            } => {
+                if self.instance.is_some()
+                    || self.writer.is_some()
+                    || self.reader.is_some()
+                    || self.directory.is_some()
+                    || !matches!(
+                        *request,
+                        Request::Stat { .. }
+                            | Request::List { .. }
+                            | Request::OpenRead { .. }
+                            | Request::BeginWrite { .. }
+                            | Request::BeginDirectory { .. }
+                            | Request::Mkdir { .. }
+                            | Request::Rename { .. }
+                            | Request::Delete { .. }
+                    )
+                {
+                    return Err(invalid("实例作用域或执行器操作无效"));
+                }
+                self.instance = Some(Arc::new(root.instance(&path, proof, peer_uid)?));
+                *request
+            }
+            other => other,
+        };
+        let scope = self.instance.clone();
+        if let Some(root) = scope.as_deref()
+            && !matches!(request, Request::Abort)
+        {
+            if matches!(
+                request,
+                Request::DirectoryProof { .. }
+                    | Request::CreateBoundDirectory { .. }
+                    | Request::RemoveBoundDirectory { .. }
+            ) {
+                return Err(invalid("实例作用域不支持宿主目录维护"));
+            }
+            root.check()?;
+        }
+        self.apply_at(scope.as_deref().unwrap_or(root), request, peer_uid)
+    }
+
+    fn apply_at(&mut self, root: &Root, request: Request, peer_uid: u32) -> io::Result<Value> {
         if let Some(writer) = &mut self.writer {
             return match request {
                 Request::Write { data } if data.len() <= CHUNK_SIZE => {
                     writer.write(&data).map(|()| Value::Unit(()))
                 }
                 Request::Commit => self.writer.take().unwrap().commit().map(Value::Entry),
+                Request::CommitBefore { unix_ms } if self.instance.is_some() && self.directory.is_none() => self.writer.take().unwrap().commit_before(unix_ms).map(Value::Entry),
                 Request::Abort => self
                     .writer
                     .take()
@@ -516,6 +565,9 @@ impl Session {
         if let Some(reader) = &self.reader {
             return match request {
                 Request::Read { offset, size } if size <= CHUNK_SIZE => {
+                    if self.instance.is_some() && reader.metadata()?.nlink() != 1 {
+                        return Err(denied("在途文件已出现硬链接"));
+                    }
                     let mut bytes = vec![0; size];
                     let n = reader.read_at(&mut bytes, offset)?;
                     bytes.truncate(n);
@@ -525,7 +577,9 @@ impl Session {
             };
         }
         match request {
-            Request::DirectoryBindingVersion {} => Ok(Value::Text("1".into())),
+            Request::DirectoryBindingVersion {} | Request::InstanceVersion {} => {
+                Ok(Value::Text("1".into()))
+            }
             Request::DirectoryProof { path } => root.directory_proof(&path).map(Value::Proof),
             Request::CreateBoundDirectory { path, parent } => root
                 .create_bound_directory(&path, &parent, peer_uid)

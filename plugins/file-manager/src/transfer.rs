@@ -1,8 +1,11 @@
-use gsm_file_access::{Access, EntryKind, WriteMode};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use gsm_file_access::{Access, DirectoryBinding, EntryKind, WriteMode};
+use gsm_plugin_file_manager::instance;
+use gsm_plugin_sdk::{CallCode, CallError, Object};
 use gsm_plugin_sdk::{
     StreamCode, StreamError, StreamMethod, StreamOutput, StreamPeer, file_transfer as wire,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -23,6 +26,7 @@ const TICKET_TTL: Duration = Duration::from_secs(90);
 const HISTORY_TTL: Duration = Duration::from_secs(600);
 const MAX_RECORDS: usize = 1024;
 const AUTH_INTERVAL: Duration = Duration::from_secs(1);
+const SCOPED_LEASE: Duration = Duration::from_secs(20);
 const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 
 pub struct Transfers {
@@ -38,12 +42,26 @@ struct Ticket {
     overwrite: bool,
     limit: Option<NonZeroU64>,
     expires: Instant,
+    scope: Option<DirectoryBinding>,
+    deadline: Option<Instant>,
+    identity: Option<String>,
     state: Mutex<Lifecycle>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ScopedPath {
+    scope: DirectoryBinding,
+    path: String,
+    expires_at: Option<i64>,
 }
 
 struct Lifecycle {
     snapshot: wire::Snapshot,
     last: Instant,
+    lease: Option<Instant>,
+    revoked: bool,
+    publishing: bool,
 }
 
 struct Active {
@@ -90,11 +108,26 @@ impl Transfers {
                         "传输路径、速率或覆盖选项无效",
                     ));
                 }
+                let scoped = decode_path(&path)?;
+                if scoped.is_some() && overwrite {
+                    return Err(error(
+                        StreamCode::InvalidArgument,
+                        "实例上传不能覆盖已有文件",
+                    ));
+                }
+                let path = scoped.as_ref().map_or(path, |spec| spec.path.clone());
                 let access = self.access.clone();
                 let checked = path.clone();
-                let (generation, total_size) = blocking(move || {
-                    let generation = access.generation()?;
-                    let size = if direction == wire::Direction::Download {
+                let scope = scoped.as_ref().map(|spec| spec.scope.clone());
+                let (generation, total_size, identity) = blocking(move || {
+                    let (access, generation) = match &scope {
+                        Some(scope) => (instance::open(&access, scope)?, scope.generation.clone()),
+                        None => {
+                            let generation = access.generation()?;
+                            (access, generation)
+                        }
+                    };
+                    if direction == wire::Direction::Download {
                         let entry = access.stat(&checked, &generation)?;
                         if entry.kind != EntryKind::File {
                             return Err(io::Error::new(
@@ -102,11 +135,24 @@ impl Transfers {
                                 "下载目标必须是普通文件",
                             ));
                         }
-                        Some(entry.size)
+                        Ok((generation, Some(entry.size), scope.map(|_| entry.identity)))
                     } else {
-                        None
-                    };
-                    Ok((generation, size))
+                        if scope.is_some() {
+                            let parent = checked.rsplit_once('/').map_or("", |(prefix, _)| prefix);
+                            match access.stat(&checked, &generation) {
+                                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                                Err(e) => return Err(e),
+                            }
+                            if access.stat(parent, &generation)?.kind != EntryKind::Directory {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "上传父路径不是目录",
+                                ));
+                            }
+                        }
+                        Ok((generation, None, None))
+                    }
                 })
                 .await?;
                 let grant = self.issue(
@@ -116,6 +162,8 @@ impl Transfers {
                     overwrite,
                     max_bytes_per_second,
                     total_size,
+                    scoped,
+                    identity,
                 )?;
                 send(&mut output, &grant).await
             }
@@ -152,6 +200,55 @@ impl Transfers {
         }
     }
 
+    pub fn control(&self, action: &str, input: &Object) -> Result<Object, CallError> {
+        let id = input
+            .get("transferId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| wire::valid_key(id) && input.len() == 1)
+            .ok_or_else(|| CallError::invalid("传输控制需要有效的 transferId"))?;
+        let ticket = match self.find(id) {
+            Ok(ticket) => ticket,
+            Err(_) if action == instance::REVOKE => return Ok(Object::new()),
+            Err(_) => {
+                return Err(CallError {
+                    code: CallCode::NotFound,
+                    message: "实例传输票据不存在或已失效".into(),
+                });
+            }
+        };
+        if ticket.scope.is_none() {
+            return Err(CallError::invalid("不能控制非实例传输票据"));
+        }
+        let now = Instant::now();
+        let mut state = ticket.state.lock().unwrap();
+        ticket.expire(&mut state, now);
+        if action == instance::REVOKE {
+            if matches!(
+                state.snapshot.state,
+                wire::State::Ready | wire::State::InProgress
+            ) && !state.publishing
+            {
+                state.revoked = true;
+                state.snapshot.state = wire::State::Failed;
+                state.snapshot.error = "实例传输已撤销".into();
+                state.last = now;
+            }
+        } else {
+            if !matches!(
+                state.snapshot.state,
+                wire::State::Ready | wire::State::InProgress
+            ) {
+                return Err(CallError {
+                    code: CallCode::NotFound,
+                    message: "实例传输已结束或租期已过，不可续租".into(),
+                });
+            }
+            state.lease = Some(ticket.clamp(now + SCOPED_LEASE));
+        }
+        Ok(Object::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn issue(
         &self,
         path: String,
@@ -160,8 +257,20 @@ impl Transfers {
         overwrite: bool,
         limit: Option<NonZeroU64>,
         total_size: Option<u64>,
+        scoped: Option<ScopedPath>,
+        identity: Option<String>,
     ) -> Result<wire::Grant, StreamError> {
         let now = Instant::now();
+        let wall_now = SystemTime::now();
+        let business = scoped
+            .as_ref()
+            .and_then(|spec| spec.expires_at)
+            .map(|end| deadline(now, wall_now, end))
+            .transpose()?;
+        let expires = business.map_or(now + TICKET_TTL, |end| (now + TICKET_TTL).min(end));
+        let lease = scoped
+            .as_ref()
+            .map(|_| business.map_or(now + SCOPED_LEASE, |end| (now + SCOPED_LEASE).min(end)));
         let mut tickets = self.tickets.lock().unwrap();
         tickets.retain(|_, value| {
             let mut state = value.state.lock().unwrap();
@@ -195,7 +304,7 @@ impl Transfers {
         }
         let id = Uuid::new_v4().simple().to_string();
         let secret = Uuid::new_v4().simple().to_string();
-        let expires_at_unix_seconds = (SystemTime::now() + TICKET_TTL)
+        let expires_at_unix_seconds = (wall_now + expires.duration_since(now))
             .duration_since(UNIX_EPOCH)
             .map_err(|_| error(StreamCode::Internal, "系统时间无效"))?
             .as_secs() as i64;
@@ -208,7 +317,10 @@ impl Transfers {
                 direction,
                 overwrite,
                 limit,
-                expires: now + TICKET_TTL,
+                expires,
+                scope: scoped.map(|spec| spec.scope),
+                deadline: business,
+                identity,
                 state: Mutex::new(Lifecycle {
                     snapshot: wire::Snapshot {
                         state: wire::State::Ready,
@@ -217,6 +329,9 @@ impl Transfers {
                         error: String::new(),
                     },
                     last: now,
+                    lease,
+                    revoked: false,
+                    publishing: false,
                 }),
             }),
         );
@@ -246,7 +361,23 @@ impl Transfers {
     ) -> Result<(), StreamError> {
         let access = self.access.clone();
         let ticket = active.ticket.clone();
-        let mut read = blocking(move || access.open_read(&ticket.path, &ticket.generation)).await?;
+        let mut read = blocking(move || {
+            let access = ticket.access(&access)?;
+            let read = access.open_read(&ticket.path, &ticket.generation)?;
+            if ticket
+                .identity
+                .as_ref()
+                .is_some_and(|id| id != &read.metadata().identity)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "下载目标已更换，请重新申请",
+                ));
+            }
+            Ok(read)
+        })
+        .await?;
+        active.ticket.live()?;
         let size = read.metadata().size;
         let name = read.metadata().name.clone();
         active.total(Some(size));
@@ -262,6 +393,7 @@ impl Transfers {
         let mut expires = Instant::now() + AUTH_INTERVAL;
         let mut pacer = Pacer::new(active.ticket.limit);
         while count < size {
+            active.ticket.live()?;
             let amount = (size - count).min(pacer.chunk() as u64) as usize;
             let (next, data) = blocking(move || {
                 let mut data = vec![0u8; amount];
@@ -294,6 +426,7 @@ impl Transfers {
         data: Vec<u8>,
         expires: &mut Instant,
     ) -> Result<(), StreamError> {
+        ticket.live()?;
         let sending = output.send(data);
         tokio::pin!(sending);
         loop {
@@ -309,8 +442,19 @@ impl Transfers {
     }
 
     async fn check_authorization(&self, ticket: &Ticket) -> Result<(), StreamError> {
+        ticket.live()?;
         let access = self.access.clone();
-        let actual = blocking(move || access.generation()).await?;
+        let scope = ticket.scope.clone();
+        let actual = blocking(move || {
+            if let Some(scope) = &scope {
+                instance::open(&access, scope)?;
+                Ok(scope.generation.clone())
+            } else {
+                access.generation()
+            }
+        })
+        .await?;
+        ticket.live()?;
         if actual != ticket.generation {
             return Err(error(StreamCode::Unavailable, "文件管理授权已换代或撤销"));
         }
@@ -327,7 +471,7 @@ impl Transfers {
         let access = self.access.clone();
         let ticket = active.ticket.clone();
         let mut target = blocking(move || {
-            access.begin_write(
+            ticket.access(&access)?.begin_write(
                 &ticket.path,
                 &ticket.generation,
                 if ticket.overwrite {
@@ -338,6 +482,7 @@ impl Transfers {
             )
         })
         .await?;
+        active.ticket.live()?;
         active.total(length);
         send(
             output,
@@ -349,10 +494,20 @@ impl Transfers {
         .await?;
         let mut count = 0u64;
         loop {
-            let payload = time::timeout(UPLOAD_IDLE, incoming.recv())
-                .await
-                .map_err(|_| error(StreamCode::Unavailable, "上传正文长时间没有进度"))?
-                .ok_or_else(|| error(StreamCode::Unavailable, "上传正文已中断"))?;
+            let receiving = time::timeout(UPLOAD_IDLE, incoming.recv());
+            tokio::pin!(receiving);
+            let payload = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut receiving => break result,
+                    _ = time::sleep(AUTH_INTERVAL), if active.ticket.scope.is_some() => {
+                        self.check_authorization(&active.ticket).await?;
+                    }
+                }
+            }
+            .map_err(|_| error(StreamCode::Unavailable, "上传正文长时间没有进度"))?
+            .ok_or_else(|| error(StreamCode::Unavailable, "上传正文已中断"))?;
+            active.ticket.live()?;
             if payload.is_empty() {
                 break;
             }
@@ -374,7 +529,17 @@ impl Transfers {
             return Err(error(StreamCode::InvalidArgument, "上传正文未达到声明长度"));
         }
         active.committing = true;
-        let committed = spawn_blocking(move || target.commit()).await;
+        let ticket = active.ticket.clone();
+        let access = self.access.clone();
+        let committed = spawn_blocking(move || {
+            if ticket.scope.is_some() {
+                ticket.access(&access)?;
+                target.commit_before(ticket.begin_publish()?)
+            } else {
+                target.commit()
+            }
+        })
+        .await;
         match committed {
             Ok(Ok(_)) => active.complete(),
             Ok(Err(err)) => {
@@ -394,11 +559,52 @@ impl Transfers {
 }
 
 impl Ticket {
+    fn clamp(&self, time: Instant) -> Instant {
+        self.deadline.map_or(time, |deadline| time.min(deadline))
+    }
+    fn access(&self, access: &Access) -> io::Result<Access> {
+        match &self.scope {
+            Some(scope) => instance::open(access, scope),
+            None => Ok(access.clone()),
+        }
+    }
     fn expire(&self, state: &mut Lifecycle, now: Instant) {
-        if state.snapshot.state == wire::State::Ready && now >= self.expires {
+        if !state.publishing
+            && ((state.snapshot.state == wire::State::Ready && now >= self.expires)
+                || (matches!(
+                    state.snapshot.state,
+                    wire::State::Ready | wire::State::InProgress
+                ) && state.lease.is_some_and(|lease| now >= lease)))
+        {
             state.snapshot.state = wire::State::Expired;
             state.last = now;
         }
+    }
+    fn live(&self) -> Result<(), StreamError> {
+        let mut state = self.state.lock().unwrap();
+        self.expire(&mut state, Instant::now());
+        if state.revoked || state.snapshot.state != wire::State::InProgress {
+            return Err(error(StreamCode::NotFound, "实例传输已撤销或租期已过"));
+        }
+        Ok(())
+    }
+    fn begin_publish(&self) -> io::Result<u64> {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        self.expire(&mut state, now);
+        if state.revoked || state.snapshot.state != wire::State::InProgress {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "实例传输已撤销或租期已过，未发布",
+            ));
+        }
+        let until = state.lease.ok_or_else(|| io::Error::other("缺少实例传输租期"))?;
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH)
+            .map_err(|_| io::Error::other("系统时间无效"))?;
+        let cutoff = u64::try_from((wall + until.duration_since(now)).as_millis())
+            .map_err(|_| io::Error::other("租期时间溢出"))?;
+        state.publishing = true;
+        Ok(cutoff)
     }
 
     fn snapshot(&self) -> wire::Snapshot {
@@ -460,9 +666,12 @@ impl Active {
             return;
         }
         let mut current = self.ticket.state.lock().unwrap();
-        current.snapshot.state = state;
-        current.snapshot.error = detail.to_owned();
-        current.last = Instant::now();
+        if current.snapshot.state == wire::State::InProgress {
+            current.snapshot.state = state;
+            current.snapshot.error = detail.to_owned();
+            current.last = Instant::now();
+        }
+        current.publishing = false;
         self.finished = true;
     }
 }
@@ -470,6 +679,27 @@ impl Drop for Active {
     fn drop(&mut self) {
         self.fail("浏览器已断开或提供方已撤销此流");
     }
+}
+
+fn decode_path(path: &str) -> Result<Option<ScopedPath>, StreamError> {
+    let Some(encoded) = path.strip_prefix(instance::TRANSFER_PREFIX) else {
+        return Ok(None);
+    };
+    let invalid = || error(StreamCode::InvalidArgument, "实例传输参数无效");
+    let raw = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
+    let spec: ScopedPath = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+    instance::relative_path(&spec.path, false).map_err(io_stream)?;
+    Ok(Some(spec))
+}
+
+fn deadline(now: Instant, wall: SystemTime, end: i64) -> Result<Instant, StreamError> {
+    u64::try_from(end)
+        .ok()
+        .and_then(|end| UNIX_EPOCH.checked_add(Duration::from_secs(end)))
+        .and_then(|end| end.duration_since(wall).ok())
+        .filter(|duration| !duration.is_zero())
+        .and_then(|duration| now.checked_add(duration))
+        .ok_or_else(|| error(StreamCode::InvalidArgument, "实例传输的业务期限已过或无效"))
 }
 
 struct Pacer {
@@ -558,6 +788,9 @@ mod tests {
             overwrite: false,
             limit: None,
             expires,
+            scope: None,
+            deadline: None,
+            identity: None,
             state: Mutex::new(Lifecycle {
                 snapshot: wire::Snapshot {
                     state: wire::State::Ready,
@@ -566,6 +799,9 @@ mod tests {
                     error: String::new(),
                 },
                 last: Instant::now(),
+                lease: None,
+                revoked: false,
+                publishing: false,
             }),
         })
     }
@@ -591,6 +827,77 @@ mod tests {
         let expired = ticket(Instant::now());
         assert!(expired.claim(&key, wire::Direction::Upload).is_err());
         assert!(matches!(expired.snapshot().state, wire::State::Expired));
+    }
+
+    #[test]
+    fn instance_ticket_renewal_is_bounded_and_revocation_is_irreversible() {
+        let access = Access::for_node(&Uuid::nil().to_string()).unwrap();
+        let transfers = Transfers::new(access);
+        let expiry = (SystemTime::now() + Duration::from_secs(5))
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let payload = serde_json::json!({"scope":{"filePath":"/game","hostPath":"/data/game","generation":"g","proof":{"identity":"i","birth":"b"},"canRemove":true},"path":"a/file","expiresAt":expiry});
+        let envelope = |value: &serde_json::Value| {
+            format!(
+                "{}{}",
+                instance::TRANSFER_PREFIX,
+                URL_SAFE_NO_PAD.encode(value.to_string())
+            )
+        };
+        assert!(decode_path("/ordinary").unwrap().is_none());
+        assert!(decode_path(instance::TRANSFER_PREFIX).is_err());
+        let mut outside = payload.clone();
+        outside["path"] = serde_json::json!("../secret");
+        assert!(decode_path(&envelope(&outside)).is_err());
+        let spec = decode_path(&envelope(&payload)).unwrap().unwrap();
+        let grant = transfers
+            .issue(
+                "a/file".into(),
+                "g".into(),
+                wire::Direction::Upload,
+                false,
+                None,
+                None,
+                Some(spec),
+                None,
+            )
+            .unwrap();
+        assert_eq!(grant.expires_at_unix_seconds, expiry);
+        let params = serde_json::json!({"transferId":grant.id})
+            .as_object()
+            .unwrap()
+            .clone();
+        let t = transfers.find(&grant.id).unwrap();
+        let _active = t.claim(&grant.ticket, wire::Direction::Upload).unwrap();
+        assert!(transfers.control(instance::RENEW, &params).is_ok());
+        assert_eq!(t.state.lock().unwrap().lease, t.deadline);
+        t.live().unwrap();
+        assert!(transfers.control(instance::REVOKE, &params).is_ok());
+        assert!(transfers.control(instance::REVOKE, &params).is_ok());
+        assert!(transfers.control(instance::RENEW, &params).is_err());
+        assert!(t.live().is_err());
+        assert!(t.begin_publish().is_err());
+        assert!(t.snapshot().state == wire::State::Failed);
+
+        let expired = decode_path(&envelope(&payload)).unwrap().unwrap();
+        let grant = transfers
+            .issue(
+                "a/file".into(),
+                "g".into(),
+                wire::Direction::Upload,
+                false,
+                None,
+                None,
+                Some(expired),
+                None,
+            )
+            .unwrap();
+        let t = transfers.find(&grant.id).unwrap();
+        let _active = t.claim(&grant.ticket, wire::Direction::Upload).unwrap();
+        t.state.lock().unwrap().lease = Some(Instant::now());
+        assert!(t.begin_publish().is_err());
+        assert!(t.snapshot().state == wire::State::Expired);
     }
 
     #[test]

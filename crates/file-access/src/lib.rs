@@ -77,6 +77,18 @@ impl Access {
     pub fn generation(&self) -> io::Result<String> {
         self.0.generation()
     }
+    pub fn instance_available(&self, generation: &str) -> io::Result<bool> {
+        self.0.instance_available(generation)
+    }
+    pub fn instance(&self, scope: &DirectoryBinding) -> io::Result<Self> {
+        if scope.proof.birth.as_deref().is_none_or(str::is_empty) {
+            return Err(unsupported("缺少可核实的工作目录创建时间"));
+        }
+        self.0.instance(scope).map(Self)
+    }
+    pub fn is_instance(&self) -> bool {
+        self.0.is_instance()
+    }
     pub fn stat(&self, path: &str, generation: &str) -> io::Result<Entry> {
         self.0.stat(path, generation)
     }
@@ -178,6 +190,9 @@ impl WriteHandle {
     pub fn commit(mut self) -> io::Result<Entry> {
         self.0.take().unwrap().commit()
     }
+    pub fn commit_before(mut self, unix_ms: u64) -> io::Result<Entry> {
+        self.0.take().unwrap().commit_before(unix_ms)
+    }
     pub fn abort(mut self) -> io::Result<()> {
         self.0.take().unwrap().abort()
     }
@@ -211,6 +226,15 @@ impl DirectoryStage {
     }
     pub fn abort(mut self) -> io::Result<()> {
         self.0.take().unwrap().abort()
+    }
+}
+
+fn check_publish_time(unix_ms: u64) -> io::Result<()> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    if SystemTime::now().duration_since(UNIX_EPOCH).is_ok_and(|now| now.as_millis() < u128::from(unix_ms)) {
+        Ok(())
+    } else {
+        Err(denied("实例上传的发布许可已到期，未发布"))
     }
 }
 

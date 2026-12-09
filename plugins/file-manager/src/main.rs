@@ -1,7 +1,7 @@
 mod offline;
 mod transfer;
 
-use gsm_plugin_file_manager::{management, run_decoder};
+use gsm_plugin_file_manager::{instance, management, run_decoder};
 
 use anyhow::Context;
 use gsm_file_access::Access;
@@ -54,6 +54,7 @@ async fn serve() -> anyhow::Result<()> {
     let transfers = Arc::new(transfer::Transfers::new(access.clone()));
     let manager = Arc::new(management::Manager::new(access, node));
     let bridge_manager = Arc::clone(&manager);
+    let transfer_control = Arc::clone(&transfers);
     let mut actions = management::actions();
     actions.push(management::action(
         "file.offline.submit",
@@ -91,8 +92,12 @@ async fn serve() -> anyhow::Result<()> {
         move |call, context| {
             let manager = Arc::clone(&manager);
             let offline = Arc::clone(&offline);
+            let transfer_control = Arc::clone(&transfer_control);
             async move {
                 match call.action.as_str() {
+                    instance::REVOKE | instance::RENEW => {
+                        transfer_control.control(&call.action, &call.input)
+                    }
                     "file.offline.submit" => {
                         offline.submit(context, call.request_id, call.input).await
                     }

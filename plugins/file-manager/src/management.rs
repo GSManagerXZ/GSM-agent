@@ -1,8 +1,9 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use gsm_file_access::{Access, Entry, EntryKind, WriteMode};
+use gsm_file_access::{Access, DirectoryBinding, Entry, EntryKind, WriteMode};
 use gsm_plugin_sdk::{Action, Call, CallCode, CallError, Object, TaskContext, TaskErrorCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read, Write},
     sync::Arc,
@@ -15,6 +16,7 @@ pub const TASKS: &[&str] = &[
     "file.archive.create",
     "file.archive.extract",
     crate::directory::REMOVE,
+    crate::instance::TASK,
 ];
 const MAX_PAGE: usize = 128;
 const MAX_TEXT: usize = 256 * 1024;
@@ -39,6 +41,10 @@ impl Manager {
             bulk: Arc::new(Semaphore::new(1)),
             bridge_io: Arc::new(Semaphore::new(8)),
         }
+    }
+
+    pub(crate) fn node(&self) -> uuid::Uuid {
+        self.node
     }
 
     pub(crate) fn access(&self) -> &Access {
@@ -71,7 +77,13 @@ impl Manager {
     }
 
     pub async fn handle(&self, call: Call, context: TaskContext) -> Reply {
-        use crate::directory;
+        use crate::{directory, instance};
+        if matches!(
+            call.action.as_str(),
+            instance::ACTION | instance::CAPABILITIES | instance::TASK
+        ) {
+            return instance::handle(self, call, context).await;
+        }
         let access = self.access.clone();
         let node = self.node;
         match call.action.as_str() {
@@ -210,7 +222,9 @@ async fn blocking<T: Send + 'static>(
     .await
 }
 
-async fn join<T>(handle: tokio::task::JoinHandle<Result<T, CallError>>) -> Result<T, CallError> {
+pub(crate) async fn join<T>(
+    handle: tokio::task::JoinHandle<Result<T, CallError>>,
+) -> Result<T, CallError> {
     handle.await.map_err(|_| CallError {
         code: CallCode::OutcomeUnknown,
         message: "文件处理已异常停止，无法确认结果".into(),
@@ -234,10 +248,29 @@ pub(crate) fn invoke_at(
     generation: &str,
     internal: bool,
 ) -> Reply {
-    let generation = generation.to_owned();
+    invoke_with_scope(access, action, input, generation, internal, None)
+}
+
+pub(crate) fn invoke_with_scope(
+    access: &Access,
+    action: &str,
+    input: &Object,
+    generation: &str,
+    internal: bool,
+    scope: Option<&DirectoryBinding>,
+) -> Reply {
+    let cursor_generation = scope.map_or_else(
+        || generation.into(),
+        |scope| {
+            URL_SAFE_NO_PAD.encode(Sha256::digest(
+                serde_json::to_vec(scope).expect("binding is serializable"),
+            ))
+        },
+    );
     if action == "file.list" {
         let req: List = parse(input)?;
         let path = match req.path {
+            Some(ref p) if scope.is_some() => p,
             Some(ref p) => valid_path(p)?,
             None if cfg!(target_os = "linux") => "/",
             None => return Err(CallError::invalid("Windows 需要指定绝对目录路径")),
@@ -249,7 +282,7 @@ pub(crate) fn invoke_at(
         }
         let cursor = req.cursor.as_deref().map(decode_cursor).transpose()?;
         if let Some(ref cursor) = cursor
-            && (cursor.generation != generation
+            && (cursor.generation != cursor_generation
                 || cursor.path != path
                 || cursor.revision != dir.revision)
         {
@@ -270,11 +303,11 @@ pub(crate) fn invoke_at(
             ));
         }
         let mut out = response(
-            json!({"entries": entries.iter().take(limit).map(|e| output_entry(e, &crate::tree::join(path, &e.name), internal)).collect::<Vec<_>>(), "generation":generation}),
+            json!({"entries": entries.iter().take(limit).map(|e| output_entry(e, &crate::tree::join(access, path, &e.name), internal)).collect::<Vec<_>>(), "generation":generation}),
         );
         if entries.len() > limit {
             let cursor = Cursor {
-                generation,
+                generation: cursor_generation,
                 path: path.into(),
                 revision: dir.revision,
                 after: entries[limit - 1].name.clone(),
@@ -300,7 +333,11 @@ pub(crate) fn invoke_at(
         return Ok(Object::new());
     }
     let path = required(input, "path", MAX_PATH)?;
-    let path = valid_path(path)?;
+    let path = if scope.is_some() {
+        path
+    } else {
+        valid_path(path)?
+    };
     match action {
         "file.stat" => Ok(response(output_entry(
             &access.stat(path, &generation).map_err(fs_error)?,
@@ -548,7 +585,7 @@ pub fn fs_error(error: io::Error) -> CallError {
     }
 }
 
-fn submission_error(e: gsm_plugin_sdk::TaskError) -> CallError {
+pub(crate) fn submission_error(e: gsm_plugin_sdk::TaskError) -> CallError {
     CallError {
         code: match e.code {
             TaskErrorCode::Unavailable => CallCode::Unavailable,
@@ -673,5 +710,6 @@ pub fn actions() -> Vec<Action> {
         actions.push(action(name, &task_fields, &task_required, json!({})));
     }
     actions.extend(crate::directory::actions());
+    actions.extend(crate::instance::actions());
     actions
 }

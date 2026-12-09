@@ -1,3 +1,5 @@
+mod command_stop;
+
 use crate::{
     PLUGIN_ID,
     engine::{
@@ -273,6 +275,7 @@ impl Service {
         {
             return Err(Fault::invalid("实例及运行代次参数不匹配"));
         }
+        target.validate_stop_input()?;
         let digest = digest(&(kind, &target))?;
         let guard = self.store.lock()?;
         let mut data = guard.read()?;
@@ -378,7 +381,7 @@ impl Service {
         let result = self
             .execute(&guard, &mut data, &engine, task, kind, &target, before)
             .await;
-        if data.operations[task].phase.is_some() {
+        if data.operations[task].phase.is_some() || data.operations[task].result.is_some() {
             return result;
         }
         data.operations.get_mut(task).expect("task exists").result = Some(result.clone());
@@ -403,10 +406,7 @@ impl Service {
         let request = tokio::select! {
             biased;
             reply = &mut stop => {
-                control.receiver.close();
-                if let Ok(request) = control.receiver.try_recv() {
-                    let _ = request.send(Err(Fault::missing("原正常停止等待已结束，未派发强停")));
-                }
+                control.close();
                 return Ok((reply, false));
             },
             request = &mut control.receiver => request,
@@ -414,48 +414,39 @@ impl Service {
         let Ok(request) = request else {
             return Ok((stop.await, false));
         };
-        let (stop_reply, (forced, unclear)) = tokio::join!(stop, async {
-            // 保持原任务的操作锁。重新查原 Engine、完整 ID、标签和精确启动戳。
-            let checked = async {
-                engine.check_identity().await.map_err(unavailable)?;
-                let hit = self
-                    .observe(engine, data, id)
-                    .await?
-                    .ok_or_else(|| Fault::missing("原容器已不存在，未发送强停"))?;
-                if hit.id != container
-                    || !active(&hit)
-                    || hit.state.restarting
-                    || hit.state.dead
-                    || start_time(&hit.state.started_at)?.as_deref() != Some(started_at)
-                {
-                    return Err(Fault::missing("原运行已退出或切换代次，未发送强停"));
-                }
-                Ok(())
+        let (stop_reply, forced) = tokio::join!(stop, async {
+            if let Err(error) = self.check_control_target(engine, data, id, container, started_at).await {
+                let _ = request.send(Err(error));
+                return Ok(false);
             }
-            .await;
-            let (force, unclear) = match checked {
-                Err(error) => (Err(error), false),
-                Ok(()) => match engine.kill(container).await {
-                    Ok(()) => (Ok(()), false),
-                    Err(error) if definitive(&error) => (Err(unavailable(error)), false),
-                    Err(_) => (
-                        Err(Fault::unknown(
-                            "Docker 强停回执不明确；同容器不得启动新代次，请核对原任务",
-                        )),
-                        true,
-                    ),
-                },
-            };
-            let forced = force.is_ok();
-            let _ = request.send(force);
-            (forced, unclear)
+            send_force(engine, container, request).await
         });
-        if unclear {
-            return Err(Fault::unknown(
-                "Docker 强停回执不明确；同容器不得启动新代次，请核对原任务",
-            ));
+        Ok((stop_reply, forced?))
+    }
+
+    async fn check_control_target(
+        &self,
+        engine: &Engine,
+        data: &Data,
+        id: Uuid,
+        container: &str,
+        started_at: &str,
+    ) -> Result<ContainerInspect, Fault> {
+        // 保持原任务的操作锁。重新查原 Engine、完整 ID、标签和精确启动戳。
+        engine.check_identity().await.map_err(unavailable)?;
+        let hit = self
+            .observe(engine, data, id)
+            .await?
+            .ok_or_else(|| Fault::missing("原容器已不存在，未发送控制"))?;
+        if hit.id != container
+            || !active(&hit)
+            || hit.state.restarting
+            || hit.state.dead
+            || start_time(&hit.state.started_at)?.as_deref() != Some(started_at)
+        {
+            return Err(Fault::missing("原运行已退出或切换代次，未发送控制"));
         }
-        Ok((stop_reply, forced))
+        Ok(hit)
     }
 
     async fn execute(
@@ -498,6 +489,18 @@ impl Service {
             if observed.state.restarting || observed.state.dead {
                 return Err(Fault::unavailable("容器正在切换状态，不能停止或重启该代次"));
             }
+            if !target.stop_input.is_empty() {
+                if !active(observed) {
+                    if observed.state.status != "exited" {
+                        return Err(Fault::unknown("未能核实原运行真实退出；未发送停止命令"));
+                    }
+                    return stopped_reply(get(data, id)?, false);
+                }
+                let stamp = run.started_at.clone();
+                return self
+                    .stop_by_command(guard, data, engine, task, target, observed, &stamp)
+                    .await;
+            }
             let mut confirmed_forced = false;
             if active(observed) {
                 let started_at = run.started_at.clone();
@@ -528,6 +531,7 @@ impl Service {
                     task,
                     Some(Phase::Stopping {
                         started_at: started_at.clone(),
+                        command: None,
                     }),
                 )?;
                 Self::verify_engine(engine, data)
@@ -569,9 +573,7 @@ impl Service {
                 }
             }
             if kind == Lifecycle::Stop {
-                let mut reply = value(&get(data, id)?.instance)?;
-                reply["stopMode"] = json!(if confirmed_forced { "forced" } else { "exited" });
-                return Ok(reply);
+                return stopped_reply(get(data, id)?, confirmed_forced);
             }
         }
         if matches!(kind, Lifecycle::Delete | Lifecycle::DeleteOwned) {
@@ -931,7 +933,10 @@ impl Service {
                     "已对账新的真实代次，不能确认它由原请求启动",
                 )))
             }
-            (Some(Phase::Stopping { started_at }), Some(observed))
+            (Some(Phase::Stopping { started_at, command: Some(command) }), hit) => {
+                command_stop::reconcile_command(entry, hit.as_ref(), started_at, command)?
+            }
+            (Some(Phase::Stopping { started_at, command: None }), Some(observed))
                 if !observed.state.restarting
                     && start_time(&observed.state.started_at)?
                         .as_ref()
@@ -1129,6 +1134,31 @@ fn definitive(e: &EngineError) -> bool {
                 ..
             }
     )
+}
+async fn send_force(
+    engine: &Engine,
+    container: &str,
+    request: crate::stop_control::Reply,
+) -> Result<bool, Fault> {
+    let force = match engine.kill(container).await {
+        Ok(()) => Ok(()),
+        Err(error) if definitive(&error) => Err(unavailable(error)),
+        Err(_) => {
+            let fault = Fault::unknown(
+                "Docker 强停回执不明确；同容器不得启动新代次，请核对原任务",
+            );
+            let _ = request.send(Err(fault.clone()));
+            return Err(fault);
+        }
+    };
+    let forced = force.is_ok();
+    let _ = request.send(force);
+    Ok(forced)
+}
+fn stopped_reply(entry: &Entry, forced: bool) -> Result<Value, Fault> {
+    let mut reply = value(&entry.instance)?;
+    reply["stopMode"] = json!(if forced { "forced" } else { "exited" });
+    Ok(reply)
 }
 fn stopped(c: &ContainerInspect) -> bool {
     !active(c) && !c.state.dead && matches!(c.state.status.as_str(), "created" | "exited")
@@ -1363,3 +1393,6 @@ pub(crate) fn observe_run(
 #[cfg(test)]
 #[path = "tests_reconcile.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "tests_stop_command.rs"]
+mod tests_stop_command;

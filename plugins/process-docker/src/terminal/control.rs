@@ -13,7 +13,7 @@ use tokio::{
 const MAX_INPUT: usize = 32 * 1024;
 const MAX_SIZE: u32 = 4096;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-type InputSocket = (ReadHalf<AttachStream>, WriteHalf<AttachStream>);
+pub(crate) type InputSocket = (ReadHalf<AttachStream>, WriteHalf<AttachStream>);
 
 pub(super) async fn serve(
     service: &Service,
@@ -117,6 +117,14 @@ async fn drain_read(read: &mut ReadHalf<AttachStream>, buffer: &mut [u8]) {
     while matches!(read.read(buffer).await, Ok(count) if count > 0) {}
 }
 
+pub(crate) async fn write_input(socket: &mut InputSocket, scratch: &mut [u8], bytes: &[u8]) -> bool {
+    let (read, write) = socket;
+    tokio::select! {
+        result = timeout(WRITE_TIMEOUT, write.write_all(bytes)) => matches!(result, Ok(Ok(()))),
+        () = drain_read(read, scratch) => false,
+    }
+}
+
 async fn input(
     service: &Service,
     run: Run,
@@ -150,13 +158,10 @@ async fn input(
         require_same(&target, &current)?;
         *socket = Some(tokio::io::split(attached));
     }
-    let (read, write) = socket.as_mut().expect("已校验 Docker 输入连接");
+    let socket = socket.as_mut().expect("已校验 Docker 输入连接");
     let uncertain = || unavailable("无法确认输入已完整写入原 Docker 终端；不会重新发送");
-    tokio::select! {
-        result = timeout(WRITE_TIMEOUT, write.write_all(&request.data)) => {
-            result.map_err(|_| uncertain())?.map_err(|_| uncertain())?;
-        }
-        () = drain_read(read, scratch) => return Err(uncertain()),
+    if !write_input(socket, scratch, &request.data).await {
+        return Err(uncertain());
     }
     // 只在实际全部字节成功写入、且检查仍为原启动时回执。任何失败都不重放。
     let current = service

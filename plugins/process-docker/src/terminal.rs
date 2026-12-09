@@ -2,6 +2,8 @@ mod capture;
 mod control;
 mod journal;
 
+pub(crate) use control::write_input;
+
 use crate::reconcile::{Service, TerminalTarget};
 use gsm_node_api::proto::{
     self, terminal_event::Frame as Event, terminal_request::Frame as Client,

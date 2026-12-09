@@ -126,6 +126,33 @@ struct Task {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StopTarget {
+    instance_id: Uuid,
+    run_id: Uuid,
+    #[serde(default)]
+    stop_input: String,
+}
+
+fn lifecycle_target(kind: Lifecycle, input: Value) -> Result<Target, Fault> {
+    match kind {
+        Lifecycle::Stop => {
+            let stop: StopTarget = parse(input)?;
+            Ok(Target {
+                instance_id: stop.instance_id,
+                run_id: Some(stop.run_id),
+                stop_input: stop.stop_input,
+            })
+        }
+        Lifecycle::Restart => parse(input),
+        _ => Ok(Target {
+            instance_id: parse::<Key>(input)?.instance_id,
+            run_id: None,
+            stop_input: String::new(),
+        }),
+    }
+}
 
 async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result<Object, Fault> {
     if ASYNC.contains(&call.action.as_str()) != context.task_id.is_some() {
@@ -178,21 +205,7 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
                 .task_id
                 .as_deref()
                 .ok_or_else(|| Fault::invalid("缺少任务 ID"))?;
-            let target = if matches!(
-                kind,
-                Lifecycle::Start
-                    | Lifecycle::Delete
-                    | Lifecycle::DeleteKeepData
-                    | Lifecycle::DeleteOwned
-            ) {
-                let key: Key = parse(input)?;
-                Target {
-                    instance_id: key.instance_id,
-                    run_id: None,
-                }
-            } else {
-                parse(input)?
-            };
+            let target = lifecycle_target(kind, input)?;
             service
                 .lifecycle(task, kind, target, &context.tasks)
                 .await?
@@ -216,6 +229,10 @@ fn declarations() -> Vec<Action> {
     let targeted = schema(
         &["instanceId", "runId"],
         json!({"instanceId":id,"runId":id}),
+    );
+    let stop = schema(
+        &["instanceId", "runId"],
+        json!({"instanceId":id,"runId":id,"stopInput":{"type":"string","maxLength":4096,"description":"可选主终端输入，UTF-8 不超过 4096 字节且不含空字符；留空使用 Engine 停止。"}}),
     );
     let port = schema(
         &["hostPort", "containerPort"],
@@ -254,7 +271,7 @@ fn declarations() -> Vec<Action> {
         ("instance.save", schema(&["name","config"], json!({"instanceId":id,"name":{"type":"string","minLength":1},"config":config})), instance.clone()),
         ("instance.delete", picked.clone(), deleted.clone()),
         ("instance.start", picked, instance.clone()),
-        ("instance.stop", targeted.clone(), instance.clone()),
+        ("instance.stop", stop, instance.clone()),
         ("instance.forceStop", targeted.clone(), schema(&["accepted"], json!({"accepted":{"const":true}}))),
         ("instance.restart", targeted.clone(), instance.clone()),
         ("instance.deleteKeepData", schema(&["instanceId"], json!({"instanceId":id})), deleted.clone()),
@@ -263,4 +280,44 @@ fn declarations() -> Vec<Action> {
         ("instance.operation", schema(&["taskId"], json!({"taskId":{"type":"string","minLength":1}})), json!({"type":"object","anyOf":[instance,deleted]})),
         ("image.list", schema(&[], json!({})), json!({"type":"object","required":["images"],"properties":{"images":{"type":"array","items":image}}})),
     ].into_iter().map(|(name,input,output)| Action { name: name.into(), input_schema: input.as_object().unwrap().clone(), output_schema: output.as_object().unwrap().clone() }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_stop_accepts_optional_string_input_with_utf8_byte_limit() {
+        let mut params = json!({"instanceId":Uuid::new_v4(),"runId":Uuid::new_v4()});
+        let omitted = lifecycle_target(Lifecycle::Stop, params.clone()).unwrap();
+        params["stopInput"] = json!("");
+        let empty = lifecycle_target(Lifecycle::Stop, params.clone()).unwrap();
+        let legacy = json!({"instanceId":omitted.instance_id,"runId":omitted.run_id});
+        assert_eq!(serde_json::to_value(&omitted).unwrap(), legacy);
+        assert_eq!(serde_json::to_value(&empty).unwrap(), legacy);
+        assert!(lifecycle_target(Lifecycle::Restart, params.clone()).is_err());
+        assert!(parse::<Target>(params.clone()).is_err());
+        params["stopInput"] = json!(null);
+        assert!(lifecycle_target(Lifecycle::Stop, params.clone()).is_err());
+        params["stopInput"] = json!(false);
+        assert!(lifecycle_target(Lifecycle::Stop, params.clone()).is_err());
+        for (input, allowed) in [
+            (format!("{}\r", "中".repeat(1365)), true),
+            (format!("{}\r\r", "中".repeat(1365)), false),
+            ("stop\0\r".into(), false),
+        ] {
+            params["stopInput"] = json!(input);
+            let target = lifecycle_target(Lifecycle::Stop, params.clone()).unwrap();
+            assert_eq!(target.validate_stop_input().is_ok(), allowed);
+        }
+        for action in declarations() {
+            let has_field = action.input_schema["properties"].get("stopInput").is_some();
+            assert_eq!(has_field, action.name == "instance.stop");
+            if has_field {
+                assert!(ASYNC.contains(&action.name.as_str()));
+                assert_eq!(action.input_schema["properties"]["stopInput"]["type"], "string");
+                assert_eq!(action.input_schema["required"], json!(["instanceId","runId"]));
+            }
+        }
+    }
 }

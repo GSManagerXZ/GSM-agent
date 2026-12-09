@@ -132,6 +132,7 @@ async fn complete_start_failure_releases_intent_but_transport_absence_does_not()
     let target = Target {
         instance_id: id,
         run_id: None,
+        stop_input: String::new(),
     };
     let current = service.observe(&engine, &data, id).await.unwrap();
     let error = service
@@ -422,6 +423,7 @@ async fn requested_limits_require_capability_clean_create_and_matching_inspect_b
                 &Target {
                     instance_id: id,
                     run_id: None,
+                    stop_input: String::new(),
                 },
                 None,
             )

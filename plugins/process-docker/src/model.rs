@@ -282,6 +282,9 @@ pub enum Phase {
     },
     Stopping {
         started_at: String,
+        // 旧 Worker 仍可读取这一阶段，只按原停止对账规则处理。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<CommandStop>,
     },
     // 只要原完整容器 ID 仍在，迟到的 Engine 控制就可能命中同 ID 上的新运行。
     StopUnconfirmed {
@@ -291,6 +294,13 @@ pub enum Phase {
         delete_instance: bool,
         container_id: String,
     },
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CommandStop {
+    pub container_id: String,
+    pub run_id: Uuid,
+    pub deadline_ms: i64,
+    pub forced: bool,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum Lifecycle {
@@ -306,6 +316,18 @@ pub enum Lifecycle {
 pub struct Target {
     pub instance_id: Uuid,
     pub run_id: Option<Uuid>,
+    #[serde(skip_deserializing, skip_serializing_if = "String::is_empty")]
+    pub stop_input: String,
+}
+impl Target {
+    pub fn validate_stop_input(&self) -> Result<(), Fault> {
+        if self.stop_input.len() > 4096 || self.stop_input.contains('\0') {
+            return Err(Fault::invalid(
+                "Docker 停止命令不能包含空字符，UTF-8 编码后不能超过 4096 字节；未发送输入",
+            ));
+        }
+        Ok(())
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

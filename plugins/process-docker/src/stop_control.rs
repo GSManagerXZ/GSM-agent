@@ -17,6 +17,14 @@ pub(super) struct Waiting<'a> {
     control: &'a StopControl,
     pub(super) receiver: oneshot::Receiver<Reply>,
 }
+impl Waiting<'_> {
+    pub(super) fn close(&mut self) {
+        self.receiver.close();
+        if let Ok(request) = self.receiver.try_recv() {
+            let _ = request.send(Err(Fault::missing("原正常停止等待已结束，未派发强停")));
+        }
+    }
+}
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         self.control.0.lock().unwrap().take();

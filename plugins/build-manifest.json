@@ -67,7 +67,7 @@
       "id": "process.docker",
       "package": "gsm-plugin-process-docker",
       "binary": "gsm-plugin-process-docker",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "name": "Docker 实例",
       "description": "通过本机 Docker Engine 管理容器，支持终端、资源统计与创建限额。",
       "defaultEnabled": false,

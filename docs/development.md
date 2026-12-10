@@ -10,6 +10,10 @@
 
 Agent 0.8.0 / API 1.8 已交付 Windows、Linux x86_64 离线套件，本轮约定的 Windows 浏览器与 Linux 配置拒绝回退隔离用例通过。使用方式、失败恢复、文件摘要和未实测范围见[统一使用文档](usage.md#plugin-config-verification)。以下既有 R5 事项未在本轮重开或追加验收。
 
+## Linux 独立 PTY 节点重启后恢复
+
+`terminal.pty` 0.1.1 已构建并交付 Linux x86_64 单插件包，未做正式安装或整机重启实测。[升级、回退、制品与验证状态](usage.md#linux-pty-reboot-recovery)。
+
 ## R5：实例资源与节点包维护（既有范围及待验收事项）
 
 ### 1. 实例资源（先交付）

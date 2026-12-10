@@ -1,4 +1,6 @@
 mod activation;
+#[cfg(target_os = "linux")]
+mod boot;
 pub mod ipc;
 mod model;
 mod owner;
@@ -76,6 +78,9 @@ async fn main() -> Result<()> {
 }
 
 async fn run_runner(config: RunnerArgs) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("注册 PTY Runner 的 SIGTERM 监听失败")?;
     let node_id = match config.node_id {
         Some(node_id) => node_id,
         None => activation::read_node_identity(&config.state)?.node_id,
@@ -102,6 +107,13 @@ async fn run_runner(config: RunnerArgs) -> Result<()> {
     let listener =
         ipc::Listener::bind(&config.state, node_id).context("无法安全绑定 PTY Runner 本机 IPC")?;
     ownership.set_running()?;
+    #[cfg(target_os = "linux")]
+    let result = tokio::select! {
+        biased;
+        _ = terminate.recv() => Ok(()),
+        result = listener.run(Arc::clone(&service)) => result,
+    };
+    #[cfg(not(target_os = "linux"))]
     let result = listener.run(Arc::clone(&service)).await;
     let retiring = ownership.set_retiring();
     let shutdown = service.stop_all();

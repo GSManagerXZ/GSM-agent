@@ -17,7 +17,7 @@ pub enum OwnerState {
     Lost,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnerRecord {
     pub protocol: u32,
@@ -26,6 +26,9 @@ pub struct OwnerRecord {
     pub state: OwnerState,
     pub pid: u32,
     pub started_at_unix_ms: u64,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<crate::boot::BootIdentity>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -38,6 +41,9 @@ pub struct LostOwnerDiagnostic {
     pub started_at_unix_ms: u64,
     pub lost_at_unix_ms: u64,
     pub reason: String,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<crate::boot::BootIdentity>,
 }
 
 pub struct RunnerOwnership {
@@ -96,6 +102,16 @@ impl RunnerOwnership {
             state: OwnerState::Starting,
             pid: std::process::id(),
             started_at_unix_ms: now_unix_ms()?,
+            #[cfg(target_os = "linux")]
+            boot: match crate::boot::BootIdentity::current() {
+                Ok(boot) => Some(boot),
+                Err(error) => {
+                    eprintln!(
+                        "WARN 无法记录 PTY Runner 的 Linux 启动身份，不能自动恢复遗失所有者：{error:#}"
+                    );
+                    None
+                }
+            },
         };
         write_record(&directory, &record)?;
         let mut owner = Self {
@@ -193,11 +209,12 @@ pub fn try_lock_runner(state_dir: &Path) -> Result<Option<RunnerLock>> {
 /// 在调用方已持有 activation.lock 和 runner.lock 时，重新核对 owner、激活标记和 IPC 端点后记录遗失。
 pub async fn recover_stale(
     state_dir: &Path,
-    node_id: Uuid,
-    expected_owner_id: Uuid,
+    expected: &OwnerRecord,
     reason: &str,
     runner_lock: RunnerLock,
 ) -> Result<RecoveryProof> {
+    let node_id = expected.node_id;
+    let expected_owner_id = expected.owner_id;
     ensure!(
         !reason.trim().is_empty() && reason.len() <= 1024,
         "恢复原因必须为 1 至 1024 字节"
@@ -205,8 +222,8 @@ pub async fn recover_stale(
     let directory = state_dir.join("terminal-pty");
     let first = read_owner(state_dir)?.context("缺少待恢复的 Runner owner 记录")?;
     ensure!(
-        first.node_id == node_id && first.owner_id == expected_owner_id,
-        "待恢复的 Runner 身份已变化"
+        &first == expected && first.protocol == PROTOCOL_VERSION && !first.owner_id.is_nil(),
+        "待恢复的 Runner 身份已变化或无效"
     );
     ensure!(
         matches!(
@@ -223,15 +240,7 @@ pub async fn recover_stale(
     }
 
     let second = read_owner(state_dir)?.context("二次核对时 Runner owner 记录消失")?;
-    ensure!(
-        second.protocol == first.protocol
-            && second.node_id == first.node_id
-            && second.owner_id == first.owner_id
-            && second.state == first.state
-            && second.pid == first.pid
-            && second.started_at_unix_ms == first.started_at_unix_ms,
-        "锁定后 Runner owner 记录发生变化"
-    );
+    ensure!(second == first, "锁定后 Runner owner 记录发生变化");
     for marker in ["activate.marker", "activate", "activate.dev"] {
         ensure!(
             !path_exists_no_follow(&directory.join(marker))?,
@@ -254,6 +263,8 @@ pub async fn recover_stale(
         started_at_unix_ms: second.started_at_unix_ms,
         lost_at_unix_ms: now_unix_ms()?,
         reason: reason.to_owned(),
+        #[cfg(target_os = "linux")]
+        boot: second.boot.clone(),
     };
     let history_directory = state_dir.join("terminal-pty-owner-history");
     create_private_directory(&history_directory)?;
@@ -415,11 +426,23 @@ fn write_new_diagnostic(
     match fs::hard_link(&temporary, path) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(path)?;
+            ensure!(
+                is_regular_plain_file(&metadata) && metadata.len() <= 8192,
+                "遗失诊断路径不是普通小文件"
+            );
             let existing: LostOwnerDiagnostic = serde_json::from_slice(&fs::read(path)?)?;
             ensure!(
-                existing.owner_id == diagnostic.owner_id && existing.node_id == diagnostic.node_id,
+                existing.owner_id == diagnostic.owner_id
+                    && existing.node_id == diagnostic.node_id
+                    && existing.protocol == diagnostic.protocol
+                    && existing.pid == diagnostic.pid
+                    && existing.started_at_unix_ms == diagnostic.started_at_unix_ms
+                    && !existing.reason.trim().is_empty(),
                 "遗失诊断路径冲突"
             );
+            #[cfg(target_os = "linux")]
+            ensure!(existing.boot == diagnostic.boot, "遗失诊断的启动身份冲突");
         }
         Err(error) => return Err(error.into()),
     }

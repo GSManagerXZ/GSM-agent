@@ -181,6 +181,11 @@ pub(super) fn verify_loss(claim: &owner::OwnerRecord, diagnostic: &Path) -> Resu
             && !proof.reason.trim().is_empty(),
         "保留的旧 Runner 遗失诊断不属于该所有者"
     );
+    #[cfg(target_os = "linux")]
+    ensure!(
+        proof.boot == claim.boot,
+        "旧 Runner 遗失诊断的启动身份不匹配"
+    );
     Ok(())
 }
 

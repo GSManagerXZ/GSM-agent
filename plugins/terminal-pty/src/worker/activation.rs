@@ -1,5 +1,7 @@
 mod files;
 mod platform;
+#[cfg(target_os = "linux")]
+mod recovery;
 
 use super::link::{self, Link};
 use crate::{
@@ -27,8 +29,12 @@ pub(super) async fn start(state: &Path) -> Result<Link> {
     let existing = if pending {
         link::probe_starting(state, identity.node_id, deadline).await?
     } else {
-        // 无启动意图时必须用严格探测；有旧 claim 但端点不可达不能当作无 Runner。
-        link::probe(state, identity.node_id).await?
+        #[cfg(target_os = "linux")]
+        let existing =
+            recovery::probe(state, &directory, identity.node_id, deadline, &guard).await?;
+        #[cfg(not(target_os = "linux"))]
+        let existing = link::probe(state, identity.node_id).await?;
+        existing
     };
     if let Some(link) = existing {
         files::clear_dev_intent(&directory)?;
@@ -131,7 +137,7 @@ pub(super) async fn owner(mode: &str, state: &Path) -> Result<()> {
         let runner = link::lock_previous_runner(state)?;
         let current = owners::read_owner(state)?.context("旧 Runner 遗失状态记录消失")?;
         validate_claim(&current, identity.node_id)?;
-        ensure!(same_claim(claim, &current), "旧 Runner 遗失记录已变化");
+        ensure!(current == *claim, "旧 Runner 遗失记录已变化");
         link::verify_loss(
             &current,
             &owners::lost_diagnostic_path(state, current.owner_id),
@@ -158,7 +164,7 @@ pub(super) async fn owner(mode: &str, state: &Path) -> Result<()> {
             let runner = link::lock_previous_runner(state)?;
             let current = owners::read_owner(state)?.context("启动中的 Runner 身份记录消失")?;
             validate_claim(&current, identity.node_id)?;
-            ensure!(same_claim(claim, &current), "启动中的 Runner 身份发生变化");
+            ensure!(current == *claim, "启动中的 Runner 身份发生变化");
             ensure!(
                 current.state == OwnerState::Starting,
                 "Runner 已离开 Starting 状态，不能按启动残留退役"
@@ -194,10 +200,7 @@ pub(super) async fn owner(mode: &str, state: &Path) -> Result<()> {
             let runner = link::lock_previous_runner(state)?;
             let current = owners::read_owner(state)?.context("旧 Runner 的身份记录消失")?;
             validate_claim(&current, identity.node_id)?;
-            ensure!(
-                same_claim(claim, &current),
-                "退役核对期间 Runner 身份发生变化"
-            );
+            ensure!(current == *claim, "退役核对期间 Runner 身份发生变化");
             ensure!(
                 link::endpoint_absent(state, identity.node_id, deadline).await?,
                 "Runner 端点在核对期间重新出现"
@@ -261,15 +264,6 @@ fn validate_claim(claim: &OwnerRecord, node_id: Uuid) -> Result<()> {
     Ok(())
 }
 
-fn same_claim(previous: &OwnerRecord, current: &OwnerRecord) -> bool {
-    current.owner_id == previous.owner_id
-        && current.state == previous.state
-        && current.protocol == previous.protocol
-        && current.node_id == previous.node_id
-        && current.pid == previous.pid
-        && current.started_at_unix_ms == previous.started_at_unix_ms
-}
-
 async fn recover_stale_owner(
     state: &Path,
     directory: &Path,
@@ -285,7 +279,7 @@ async fn recover_stale_owner(
     let current = owners::read_owner(state)?.context("旧 Runner 的持久身份记录已不存在")?;
     validate_claim(&current, node_id)?;
     ensure!(
-        same_claim(original, &current)
+        &current == original
             && matches!(
                 current.state,
                 OwnerState::Starting | OwnerState::Running | OwnerState::Retiring
@@ -304,7 +298,7 @@ async fn recover_stale_owner(
     // 移交已经独占的旧生命周期锁，在本目录外落盘遗失诊断。
     let proof = tokio::time::timeout_at(
         deadline,
-        owners::recover_stale(state, node_id, original.owner_id, reason, runner),
+        owners::recover_stale(state, &current, reason, runner),
     )
     .await
     .context("核对并记录旧 Runner 遗失超时，未清理状态")??;
@@ -353,6 +347,8 @@ mod tests {
             state: phase,
             pid: 1,
             started_at_unix_ms: 1,
+            #[cfg(target_os = "linux")]
+            boot: None,
         };
         fs::write(
             directory.join("owner.json"),

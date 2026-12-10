@@ -142,7 +142,8 @@ impl Menu {
                 items.push(SelectItem::new("退出"));
 
                 println!();
-                let Some(choice) = select(&self.theme, "安装向导主菜单", &items, 0, false)? else {
+                let Some(choice) = select(&self.theme, "安装向导主菜单", &items, 0, false)?
+                else {
                     return Ok(());
                 };
                 let result = match actions[choice] {
@@ -165,6 +166,7 @@ impl Menu {
                 PluginReload,
                 UpdateFromPackage,
                 Advanced,
+                Credentials,
                 Runtime,
                 Remove,
                 Exit,
@@ -211,6 +213,12 @@ impl Menu {
                     .with_summary("网络监听、HTTPS 证书、Agent 日志与调试客户端"),
             );
 
+            actions.push(ManageAction::Credentials);
+            items.push(
+                SelectItem::new("重置本机凭据")
+                    .with_summary("轮换 Agent 节点令牌或重置面板管理员密码"),
+            );
+
             actions.push(ManageAction::Runtime);
             items.push(
                 SelectItem::new("更新运行环境")
@@ -220,8 +228,7 @@ impl Menu {
             if self.discovered || has_panel {
                 actions.push(ManageAction::Remove);
                 items.push(
-                    SelectItem::new("卸载组件")
-                        .with_summary("卸载指定插件、单组件或全部卸载"),
+                    SelectItem::new("卸载组件").with_summary("卸载指定插件、单组件或全部卸载"),
                 );
             }
 
@@ -240,6 +247,7 @@ impl Menu {
                 ManageAction::PluginReload => self.plugin_operation(true),
                 ManageAction::UpdateFromPackage => self.update(None),
                 ManageAction::Advanced => self.component_advanced(has_agent, has_panel),
+                ManageAction::Credentials => self.reset_local_credentials(has_agent, has_panel),
                 ManageAction::Runtime => self.component_runtime(has_agent, has_panel),
                 ManageAction::Remove => self.component_remove(has_agent, has_panel),
             };
@@ -264,10 +272,8 @@ impl Menu {
     fn render_first_install_header(&self) {
         self.theme
             .banner("GSManager 安装与管理", Some("首次离线安装向导"));
-        self.theme.kv(
-            "离线包目录",
-            visible(&self.source.display().to_string()),
-        );
+        self.theme
+            .kv("离线包目录", visible(&self.source.display().to_string()));
         self.theme.kv(
             "预设 Agent 目录",
             visible(&self.installation.service.root().display().to_string()),
@@ -285,9 +291,7 @@ impl Menu {
                 Ok(status) => self
                     .theme
                     .kv("检测到残留状态", visible(&install::status_text(&status))),
-                Err(error) => self
-                    .theme
-                    .error(format!("无法确认托管状态：{error:#}")),
+                Err(error) => self.theme.error(format!("无法确认托管状态：{error:#}")),
             }
         }
     }
@@ -482,26 +486,57 @@ impl Menu {
                             );
                             self.theme.kv(
                                 "节点凭证状态",
-                                self.theme
-                                    .yellow(format!("暂无法读取运行态接入凭证：{}", visible(&format!("{err:#}")))),
+                                self.theme.yellow(format!(
+                                    "暂无法读取运行态接入凭证：{}",
+                                    visible(&format!("{err:#}"))
+                                )),
                             );
                         }
                     }
                 } else {
-                    self.theme.kv(
-                        "Agent 接入地址",
-                        format!(
-                            "{}  {}",
-                            self.theme.cyan(&configured_endpoint),
-                            self.theme.muted("(配置地址，当前未运行)")
-                        ),
-                    );
-                    self.theme.kv(
-                        "节点凭证状态",
-                        self.theme.muted(
-                            "Agent 当前未运行；启动 Agent 后自动显示已核验的节点 ID、连接令牌与证书指纹",
-                        ),
-                    );
+                    match self.installation.cached_access() {
+                        Ok(access) => {
+                            self.theme.kv(
+                                "Agent 接入地址",
+                                format!(
+                                    "{}  {}",
+                                    self.theme.cyan_bold(visible(&access.endpoint)),
+                                    self.theme.muted("(缓存接入信息，Agent 当前未运行)")
+                                ),
+                            );
+                            let token = if self.theme.terminal {
+                                self.theme.yellow_bold(visible(&access.token))
+                            } else {
+                                self.theme.muted("[非交互终端已自动隐藏令牌]")
+                            };
+                            self.theme.kv("节点连接令牌", token);
+                            self.theme.kv(
+                                "TLS 证书指纹",
+                                access.fingerprint.as_deref().map_or_else(
+                                    || self.theme.muted("无（当前为 HTTP 明文模式）"),
+                                    |fp| self.theme.cyan(visible(fp)),
+                                ),
+                            );
+                            self.theme.kv("节点凭证状态", self.theme.muted("Agent 当前未运行；以上为本机最近保存的接入信息，节点健康状态需启动后核验"));
+                        }
+                        Err(error) => {
+                            self.theme.kv(
+                                "Agent 接入地址",
+                                format!(
+                                    "{}  {}",
+                                    self.theme.cyan(&configured_endpoint),
+                                    self.theme.muted("(配置地址，当前未运行)")
+                                ),
+                            );
+                            self.theme.kv(
+                                "节点凭证状态",
+                                self.theme.yellow(format!(
+                                    "无法读取缓存接入信息：{}",
+                                    visible(&format!("{error:#}"))
+                                )),
+                            );
+                        }
+                    }
                 }
             }
             None => {
@@ -514,7 +549,8 @@ impl Menu {
                 } else {
                     self.theme.kv(
                         "运行状态",
-                        self.theme.muted("未安装（当前仅安装面板；可从同目录离线包增装 Agent）"),
+                        self.theme
+                            .muted("未安装（当前仅安装面板；可从同目录离线包增装 Agent）"),
                     );
                 }
             }
@@ -531,7 +567,8 @@ impl Menu {
                         .with_summary("配置面板网页升级信任公钥并部署面板更新执行器"),
                     SelectItem::new("返回主菜单"),
                 ];
-                match select(&self.theme, "选择要更新运行环境的组件", &items, 0, true)? {
+                match select(&self.theme, "选择要更新运行环境的组件", &items, 0, true)?
+                {
                     Some(0) => self.update_runtime(),
                     Some(1) => self.update_panel_runtime(),
                     _ => Ok(()),
@@ -549,7 +586,8 @@ impl Menu {
             SelectItem::new("撤销网页升级信任公钥（拒绝网页端自升级）"),
             SelectItem::new("返回"),
         ];
-        let Some(choice) = select(&self.theme, "面板网页升级信任设置", &items, 0, true)? else {
+        let Some(choice) = select(&self.theme, "面板网页升级信任设置", &items, 0, true)?
+        else {
             return Ok(());
         };
         let owned_key: String;
@@ -573,7 +611,11 @@ impl Menu {
             2 => Some(None),
             _ => return Ok(()),
         };
-        if !confirm(&self.theme, "部署面板网页更新执行器并应用以上信任设置？", false)? {
+        if !confirm(
+            &self.theme,
+            "部署面板网页更新执行器并应用以上信任设置？",
+            false,
+        )? {
             return Ok(());
         }
         let restart = confirm(
@@ -672,13 +714,81 @@ impl Menu {
         Ok(())
     }
 
+    fn reset_local_credentials(&self, agent: bool, has_panel: bool) -> Result<()> {
+        let mut actions = Vec::new();
+        let mut items = Vec::new();
+        if agent {
+            actions.push("token");
+            items.push(
+                SelectItem::new("轮换 Agent 连接令牌")
+                    .with_summary("保留节点编号与 TLS 证书；运行中的 Agent 将重启验证"),
+            );
+            actions.push("tls");
+            items.push(SelectItem::new("重新签发 Agent TLS 证书").with_summary(
+                if self.installation.service.uses_external_tls() {
+                    "当前使用外部 PEM 证书；请由证书签发方续签后到高级设置导入"
+                } else {
+                    "保留节点编号与连接令牌；重启后需更新面板指纹及浏览器信任"
+                },
+            ));
+        }
+        if has_panel {
+            actions.push("panel");
+            items.push(
+                SelectItem::new("重置面板管理员密码")
+                    .with_summary("交由已校验的面板命令交互选择管理员并输入新密码"),
+            );
+        }
+        items.push(SelectItem::new("返回"));
+        let Some(choice) = select(&self.theme, "选择凭据恢复操作", &items, 0, true)? else {
+            return Ok(());
+        };
+        match actions.get(choice).copied() {
+            Some("token") => {
+                if !confirm(
+                    &self.theme,
+                    "将轮换节点令牌；已登记客户端需更新令牌。继续？",
+                    false,
+                )? {
+                    return Ok(());
+                }
+                self.installation.rotate_token()?;
+                self.theme.success(
+                    "Agent 连接令牌已轮换。请在上方接入信息查看新令牌，并更新面板中原节点的连接凭据；未自动改动面板登记。",
+                );
+            }
+            Some("tls") => {
+                if self.installation.service.uses_external_tls() {
+                    self.theme.warn("Agent 当前配置使用外部 PEM 证书，无法由本机重签替代外部 CA。请续签原证书后到「高级设置」导入新证书对。");
+                    return Ok(());
+                }
+                if !confirm(
+                    &self.theme,
+                    "重新生成 Agent 自签 TLS 证书？HTTPS 客户端需更新指纹，浏览器可能需重新信任新证书。",
+                    false,
+                )? {
+                    return Ok(());
+                }
+                self.installation.resign_tls()?;
+                self.theme.success("Agent 自签 TLS 证书已重新签发；请查看新指纹并更新面板原节点及浏览器信任。连接令牌与节点编号保持不变。");
+            }
+            Some("panel") => {
+                panel::reset_admin_password()?;
+                self.theme.info("面板本机密码恢复命令已正常结束；请按面板提示确认处理结果。取消操作不会修改密码。");
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
     fn component_power(&self, agent: bool, has_panel: bool) -> Result<()> {
         if !has_panel {
             return self.power();
         }
         if agent {
             let items = vec![
-                SelectItem::new("管理 Agent 节点服务").with_summary("启动、重启或停止 Agent 及其进程"),
+                SelectItem::new("管理 Agent 节点服务")
+                    .with_summary("启动、重启或停止 Agent 及其进程"),
                 SelectItem::new("管理面板服务").with_summary("启动、停止或重启 Web 管理面板"),
                 SelectItem::new("返回主菜单"),
             ];
@@ -741,7 +851,8 @@ impl Menu {
                 .with_badge(Badge::Err("不可恢复".into())),
             SelectItem::new("取消并返回"),
         ];
-        let erase = match select(&self.theme, "卸载面板的数据处置方式", &data_items, 0, true)? {
+        let erase = match select(&self.theme, "卸载面板的数据处置方式", &data_items, 0, true)?
+        {
             Some(0) => false,
             Some(1) => true,
             _ => return Ok(()),
@@ -794,7 +905,13 @@ impl Menu {
                     .with_summary("部署或更新用于包直传热升级的独立更新执行器"),
                 SelectItem::new("返回"),
             ];
-            match select(&self.theme, "选择要维护的 Linux 运行环境项", &items, 0, true)? {
+            match select(
+                &self.theme,
+                "选择要维护的 Linux 运行环境项",
+                &items,
+                0,
+                true,
+            )? {
                 Some(0) => {}
                 Some(3) => return self.update_package_updater(),
                 Some(2) => {
@@ -875,11 +992,8 @@ impl Menu {
                                 self.theme.info(
                                     "仅短暂中断文件执行器，保留当前授权根和代次，不停止 Agent 或游戏；请先等待文件任务结束。",
                                 );
-                                if confirm(
-                                    &self.theme,
-                                    "确认用所选离线包更新文件执行器？",
-                                    false,
-                                )? {
+                                if confirm(&self.theme, "确认用所选离线包更新文件执行器？", false)?
+                                {
                                     self.installation.update_file_executor(&package)?;
                                     self.theme.success(
                                         "已核验新版执行器及原授权，刷新节点目录能力后即可使用。",
@@ -983,7 +1097,8 @@ impl Menu {
             2usize
         } else {
             let items = vec![
-                SelectItem::new("卸载单个插件").with_summary("选择已装插件移除其版本文件，保留配置"),
+                SelectItem::new("卸载单个插件")
+                    .with_summary("选择已装插件移除其版本文件，保留配置"),
                 SelectItem::new("仅卸载独立调试客户端")
                     .with_summary("保留 Agent、所有插件及节点身份"),
                 SelectItem::new("全部卸载 Agent 组件")
@@ -991,7 +1106,8 @@ impl Menu {
                     .with_summary("停止后台登记并移除 Agent、插件与节点凭据，保留外部业务数据"),
                 SelectItem::new("返回"),
             ];
-            let Some(choice) = select(&self.theme, "选择 Agent 卸载范围", &items, 0, true)? else {
+            let Some(choice) = select(&self.theme, "选择 Agent 卸载范围", &items, 0, true)?
+            else {
                 return Ok(());
             };
             if choice >= 3 {
@@ -1035,8 +1151,10 @@ impl Menu {
                 "安装目录",
                 visible(&self.installation.service.root().display().to_string()),
             );
-            self.theme
-                .kv("管理 gRPC 传输", self.installation.service.transport().label());
+            self.theme.kv(
+                "管理 gRPC 传输",
+                self.installation.service.transport().label(),
+            );
             self.theme
                 .kv("监听地址", self.installation.service.listen());
             self.theme.kv(
@@ -1083,17 +1201,11 @@ impl Menu {
                         .with_summary("导出用于面板或调试客户端导入的原始接入信息"),
                 );
                 actions.push(AdvAction::ClientCommand);
-                items.push(
-                    SelectItem::new("查看独立调试客户端启动命令"),
-                );
+                items.push(SelectItem::new("查看独立调试客户端启动命令"));
                 actions.push(AdvAction::RunClient);
-                items.push(
-                    SelectItem::new("前台启动独立调试客户端"),
-                );
+                items.push(SelectItem::new("前台启动独立调试客户端"));
                 actions.push(AdvAction::Logs);
-                items.push(
-                    SelectItem::new("查看 Agent 运行日志"),
-                );
+                items.push(SelectItem::new("查看 Agent 运行日志"));
             }
 
             actions.push(AdvAction::Back);
@@ -1219,7 +1331,10 @@ impl Menu {
             self.theme.warn(PLAINTEXT_WARNING);
         }
 
-        let Some(ip) = ask_input(&self.theme, &format!("绑定 IP [回车保持 {}]：", current.ip()))?
+        let Some(ip) = ask_input(
+            &self.theme,
+            &format!("绑定 IP [回车保持 {}]：", current.ip()),
+        )?
         else {
             return Ok(());
         };
@@ -1313,9 +1428,8 @@ impl Menu {
                     else {
                         return Ok(());
                     };
-                    let Some(key) =
-                        ask_input(&self.theme, "对应私钥 PEM 绝对路径（回车取消）：")?
-                            .filter(|s| !s.is_empty())
+                    let Some(key) = ask_input(&self.theme, "对应私钥 PEM 绝对路径（回车取消）：")?
+                        .filter(|s| !s.is_empty())
                     else {
                         return Ok(());
                     };
@@ -1619,11 +1733,27 @@ mod tests {
             problem: None,
         };
         let details = plugins::installed_plugin_details(&installed);
-        assert!(details.iter().any(|(k, v)| k == "插件名称" && v == "节点文件管理"));
-        assert!(details.iter().any(|(k, v)| k == "插件 ID" && v == "file.manager"));
+        assert!(
+            details
+                .iter()
+                .any(|(k, v)| k == "插件名称" && v == "节点文件管理")
+        );
+        assert!(
+            details
+                .iter()
+                .any(|(k, v)| k == "插件 ID" && v == "file.manager")
+        );
         assert!(details.iter().any(|(k, v)| k == "当前代次" && v == "#3"));
-        assert!(details.iter().any(|(k, v)| k == "未确认退出代次" && v == "#1"));
-        assert!(details.iter().any(|(k, v)| k == "要求 Agent 版本" && v == ">=0.7.0"));
+        assert!(
+            details
+                .iter()
+                .any(|(k, v)| k == "未确认退出代次" && v == "#1")
+        );
+        assert!(
+            details
+                .iter()
+                .any(|(k, v)| k == "要求 Agent 版本" && v == ">=0.7.0")
+        );
         let _ = Build {
             version: "0.8.0".into(),
             digest: "a".repeat(64),

@@ -189,6 +189,147 @@ impl Installation {
         }
     }
 
+    pub fn rotate_token(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        self.no_pending()?;
+        let record = self.need_record()?;
+        self.files.verify_build(AGENT, &record.agent)?;
+        let status = self.service.status()?;
+        let previous = match status {
+            Status::Running { .. } => Some(self.health(&record.agent)?),
+            Status::Stopped => None,
+            Status::Missing => anyhow::bail!("Agent 服务登记已不存在，未修改连接令牌"),
+            Status::Starting | Status::Stopping => {
+                anyhow::bail!("Agent 正在切换运行状态；请稍后重试连接令牌轮换")
+            }
+            Status::Failed(reason) => {
+                anyhow::bail!("Agent 运行状态异常（{reason}）；先恢复服务后再轮换令牌")
+            }
+        };
+        if previous.is_some() {
+            self.stop_checked()
+                .context("无法确认 Agent 已停止，未轮换连接令牌")?;
+        }
+        let rotated = self.agent(&record.agent, ["rotate-token"]);
+        if let Err(error) = rotated {
+            if let Some(previous) = &previous {
+                let restored = self
+                    .service
+                    .start()
+                    .and_then(|()| self.wait_ready(&record.agent))
+                    .and_then(|health| {
+                        ensure!(health.node_id == previous.node_id, "恢复后节点身份不匹配");
+                        Ok(())
+                    });
+                return Err(error).context(match restored {
+                    Ok(()) => "Agent 令牌轮换命令失败，原子写入结果待核查；原 Agent 已恢复运行，请查看新接入信息后更新客户端",
+                    Err(_) => "Agent 令牌轮换命令失败，写入与运行状态均待核查；Agent 未能恢复，请勿盲目重试",
+                });
+            }
+            return Err(error).context("Agent 令牌轮换命令失败，原子写入结果待核查；节点保持停止，请从本机接入信息核对后再操作");
+        }
+        if let Some(previous) = &previous {
+            if let Err(error) = self
+                .service
+                .start()
+                .and_then(|()| self.wait_ready(&record.agent))
+            {
+                return Err(error).context(
+                    "连接令牌已轮换，但 Agent 重启健康检查失败；请从安装管理入口查看状态和新接入信息",
+                );
+            }
+            let health = self.health(&record.agent)?;
+            ensure!(
+                health.node_id == previous.node_id,
+                "连接令牌已轮换且 Agent 已启动，但节点编号变化；请勿重新登记，先核查安装状态"
+            );
+        } else {
+            ensure!(
+                matches!(self.service.status()?, Status::Stopped),
+                "连接令牌已轮换，但原已停止的 Agent 状态发生变化；请核查后再操作"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn resign_tls(&self) -> Result<()> {
+        ensure!(
+            !self.service.uses_external_tls(),
+            "当前 Agent 使用外部 PEM 证书，安装器不能代外部 CA 签发；请先续签证书，再到「高级设置」导入新 PEM 证书对"
+        );
+        let _lock = self.lock()?;
+        self.no_pending()?;
+        let record = self.need_record()?;
+        self.files.verify_build(AGENT, &record.agent)?;
+        let (previous, old_fingerprint) = match self.service.status()? {
+            Status::Running { .. } => {
+                let (health, access) = self.access_details()?;
+                (Some(health), access.fingerprint)
+            }
+            Status::Stopped => (None, None),
+            Status::Missing => anyhow::bail!("Agent 服务登记已不存在，未修改 TLS 证书"),
+            Status::Starting | Status::Stopping => {
+                anyhow::bail!("Agent 正在切换运行状态；请稍后重试 TLS 证书签发")
+            }
+            Status::Failed(reason) => {
+                anyhow::bail!("Agent 运行状态异常（{reason}）；先恢复服务后再签发证书")
+            }
+        };
+        if previous.is_some() {
+            self.stop_checked()
+                .context("无法确认 Agent 已停止，未重新签发证书")?;
+        }
+        if let Err(error) = self.agent(&record.agent, ["resign-tls"]) {
+            if let Some(previous) = &previous {
+                let restored = self
+                    .service
+                    .start()
+                    .and_then(|()| self.wait_ready(&record.agent))
+                    .and_then(|health| {
+                        ensure!(health.node_id == previous.node_id, "恢复后节点身份不匹配");
+                        Ok(())
+                    });
+                return Err(error).context(match restored {
+                    Ok(()) => "TLS 证书重签命令失败，原子写入结果待核查；原 Agent 已恢复运行",
+                    Err(_) => "TLS 证书重签写入与运行状态待核查；Agent 未能恢复，请勿盲目重试",
+                });
+            }
+            return Err(error)
+                .context("TLS 证书重签结果待核查；原已停止的 Agent 保持停止，请先核对本机状态");
+        }
+        if let Some(previous) = &previous {
+            let health = self
+                .service
+                .start()
+                .and_then(|()| self.wait_ready(&record.agent))
+                .context("TLS 证书已重签，但 Agent 重启或健康检查失败；请从本机入口核查状态")?;
+            ensure!(
+                health.node_id == previous.node_id,
+                "证书重签后节点编号变化；请勿重新登记，先核查安装状态"
+            );
+            if self.service.transport().is_https() {
+                let access = self.cached_access()?;
+                ensure!(
+                    old_fingerprint.as_deref() != access.fingerprint.as_deref(),
+                    "Agent 已启动但 TLS 指纹未变化；证书结果待核查，请勿更新客户端指纹"
+                );
+            }
+        } else {
+            ensure!(
+                matches!(self.service.status()?, Status::Stopped),
+                "TLS 证书已重签，但原已停止的 Agent 状态发生变化；请核查后再操作"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn cached_access(&self) -> Result<AccessDetails> {
+        let record = self.need_record()?;
+        self.files.verify_build(AGENT, &record.agent)?;
+        let output = self.agent(&record.agent, ["connection-info"])?;
+        serde_json::from_slice(&output).context("Agent 未返回有效的本机接入信息")
+    }
+
     pub fn access_details(&self) -> Result<(Health, AccessDetails)> {
         let record = self.need_record()?;
         ensure!(

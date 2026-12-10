@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
+    io::{IsTerminal, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Output, Stdio},
@@ -165,6 +165,29 @@ fn child_path(name: &str) -> Result<PathBuf> {
 fn binary() -> Result<PathBuf> {
     child_path(&state::executable(ID))
 }
+pub fn reset_admin_password() -> Result<()> {
+    ensure!(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "面板管理员密码恢复需要交互式终端；请从安装管理入口打开终端后重试"
+    );
+    let _lock = platform::installation_lock()?;
+    ensure!(!pending()?, "请先恢复未完成的面板事务");
+    let record = record()?.context("尚未安装受管面板");
+    let record = record?;
+    let executable = binary()?;
+    state::verify_digest(&executable, &record.build.digest).context("受管面板程序摘要校验失败")?;
+    let status = os::command(&executable)?
+        .arg("reset-admin-password")
+        .status()
+        .context("无法启动面板管理员密码恢复命令")?;
+    ensure!(
+        status.success(),
+        "面板未完成管理员密码恢复（退出码 {:?}）。若提示命令不受支持，请先通过新版统一安装入口更新面板；可重试，未报告成功",
+        status.code()
+    );
+    Ok(())
+}
+
 pub fn register_local_node(input: &[u8]) -> Result<Output> {
     let executable = binary()?;
     let record = record()?.context("尚未安装受管面板")?;
@@ -336,14 +359,34 @@ fn finalize_update(tx: &Update) -> Result<()> {
     Ok(())
 }
 
-pub fn apply_locked(candidate: Record, source: &Path) -> Result<()> {
+pub fn apply_locked(
+    candidate: Record,
+    source: &Path,
+    initial_network: Option<Network>,
+) -> Result<()> {
     panel_updater::ensure_idle()?;
-    apply_locked_with(candidate, source, false, panel_updater::deploy_locked)
+    apply_locked_with_network(
+        candidate,
+        source,
+        initial_network,
+        false,
+        panel_updater::deploy_locked,
+    )
 }
 
 pub(super) fn apply_locked_with(
     candidate: Record,
     source: &Path,
+    require_running: bool,
+    before_switch: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    apply_locked_with_network(candidate, source, None, require_running, before_switch)
+}
+
+fn apply_locked_with_network(
+    candidate: Record,
+    source: &Path,
+    initial_network: Option<Network>,
     require_running: bool,
     before_switch: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
@@ -368,10 +411,27 @@ pub(super) fn apply_locked_with(
     os::prepare()?;
     let running = old.is_some() && os::pid()?.is_some();
     ensure!(!require_running || running, "原面板已停止，未执行网页更新");
-    let settings = child_path(SETTINGS)?;
-    if !state::regular(&settings)? {
-        state::write_settings(&settings, &Network::default())?;
+    let settings_path = child_path(SETTINGS)?;
+    let original_settings = if state::regular(&settings_path)? {
+        state::read::<Network>(&settings_path)?
+    } else {
+        None
+    };
+    if let Some(initial) = &initial_network {
+        initial.validate()?;
     }
+    let configured = match (old.is_none(), initial_network, original_settings.clone()) {
+        (true, Some(initial), _) => {
+            state::write_settings(&settings_path, &initial)?;
+            initial
+        }
+        (_, _, Some(existing)) => existing,
+        (_, _, None) => {
+            let default = Network::default();
+            state::write_settings(&settings_path, &default)?;
+            default
+        }
+    };
     network()?;
     let staged = cache(source, &candidate)?;
     if let Err(error) = verify_metadata(&staged, &candidate, require_running) {
@@ -391,6 +451,7 @@ pub(super) fn apply_locked_with(
     let outcome = (|| -> Result<()> {
         os::stop()?;
         install_binary(&tx.next)?;
+        verify_network_with_candidate(&tx.next, &configured)?;
         os::register()?;
         if tx.old.is_none() {
             ensure!(
@@ -412,6 +473,14 @@ pub(super) fn apply_locked_with(
         recover_locked().context(format!(
             "面板安装或更新失败（{error:#}），自动恢复未完成；请重开入口恢复"
         ))?;
+        if tx.old.is_none() {
+            match original_settings {
+                Some(previous) => state::write_settings(&settings_path, &previous)
+                    .context("面板首装失败；原设置未能恢复，请核查面板配置")?,
+                None => state::remove_file(&settings_path)
+                    .context("面板首装失败；临时设置未能清理，请重开入口恢复")?,
+            }
+        }
         return Err(error).context("面板未完成本次切换，已按安装记录恢复");
     }
     println!(
@@ -662,6 +731,25 @@ fn start_build(build: &Record) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(150));
     }
+}
+
+fn verify_network_with_candidate(build: &Record, network: &Network) -> Result<()> {
+    state::verify_digest(&binary()?, &build.build.digest)?;
+    let candidate = child_path("settings-candidate.json")?;
+    state::write_settings(&candidate, network)?;
+    let result = os::command(&binary()?)?
+        .env("GSM_PANEL_SETTINGS", &candidate)
+        .arg("check-network")
+        .output();
+    let cleanup = state::remove_file(&candidate);
+    cleanup.context("面板网络预检完成，但候选设置清理失败")?;
+    let result = result.context("无法运行面板网络与证书预检")?;
+    ensure!(
+        result.status.success(),
+        "面板网络或证书预检失败：{}",
+        String::from_utf8_lossy(&result.stderr).trim()
+    );
+    Ok(())
 }
 
 fn probe(pid: u32, version: &str) -> Result<()> {

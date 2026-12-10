@@ -15,6 +15,12 @@ pub fn open(path: &Path) -> Result<PathBuf> {
             ),
         )?;
     }
+    open_existing(&absolute)
+}
+
+pub fn open_existing(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    anyhow::ensure!(absolute.exists(), "state directory does not exist");
     crate::store::check_dir(&absolute)?;
     let absolute = absolute.canonicalize()?;
     platform::validate(&absolute).with_context(|| {
@@ -24,6 +30,20 @@ pub fn open(path: &Path) -> Result<PathBuf> {
         )
     })?;
     Ok(absolute)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_existing_rejects_missing_directory_without_creating_it() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let state = parent.path().join("not-installed");
+        assert!(open_existing(&state).is_err());
+        assert!(!state.exists());
+        Ok(())
+    }
 }
 
 #[cfg(unix)]

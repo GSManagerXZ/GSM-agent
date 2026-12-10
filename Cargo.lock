@@ -1035,6 +1035,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
@@ -1045,6 +1046,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tower",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -1218,6 +1220,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "fs2",
+ "gsm-node-api",
  "gsm-plugin-manifest",
  "gsm-release-package",
  "http",

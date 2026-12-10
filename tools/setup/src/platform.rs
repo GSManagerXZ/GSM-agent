@@ -152,6 +152,9 @@ impl Service {
     pub fn transport(&self) -> Transport {
         self.transport
     }
+    pub fn uses_external_tls(&self) -> bool {
+        self.https_files.is_some()
+    }
     pub(super) fn state(&self) -> PathBuf {
         self.root.join("state")
     }
@@ -183,6 +186,7 @@ impl Service {
                 cert.clone().into_os_string(),
                 "--tls-key".into(),
                 key.clone().into_os_string(),
+                "--tls-pin".into(),
             ]);
         }
         args
@@ -390,6 +394,25 @@ fn write_anchor(path: &Path, service: &Service) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_tls_service_publishes_a_pinnable_fingerprint() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let service = Service::new(
+            &root.path().join("GSManager"),
+            "[::]:4941".parse()?,
+            Some("https://[::1]:4941"),
+            Transport::Https,
+        )?
+        .with_https_files(Some((
+            root.path().join("fullchain.pem"),
+            root.path().join("privkey.pem"),
+        )))?;
+        let args = service.serve_arguments();
+        assert!(args.iter().any(|arg| arg == "--tls-pin"));
+        assert_eq!(service.listen(), "[::]:4941".parse()?);
+        Ok(())
+    }
 
     #[test]
     fn legacy_anchor_discovery_and_transport_round_trip() -> Result<()> {

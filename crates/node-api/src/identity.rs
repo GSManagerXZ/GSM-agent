@@ -62,6 +62,47 @@ impl Identity {
         Self::load(state_dir, None, false)
     }
 
+    /// 仅轮换连接令牌；保留节点编号和 TLS 证书，并通过原子替换持久化。
+    pub fn rotate_token(state_dir: &Path) -> Result<(), StateError> {
+        state::private_dir(state_dir)?;
+        let path = state_dir.join(IDENTITY_FILE);
+        let mut stored = read_identity(&path)?;
+        let mut token = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *token).map_err(|_| StateError::Random)?;
+        stored.token = URL_SAFE_NO_PAD.encode(token.as_slice());
+        state::write_json(state_dir, &path, &stored, true)?;
+        update_cached_access(state_dir, |access| access.token.clone_from(&stored.token))
+    }
+
+    /// 仅重新生成 Agent 自管自签 TLS 材料，拒绝无本机证书的节点。
+    pub fn resign_self_signed(state_dir: &Path) -> Result<(), StateError> {
+        state::private_dir(state_dir)?;
+        let path = state_dir.join(IDENTITY_FILE);
+        let mut stored = read_identity(&path)?;
+        if stored.certificate_pem.is_some() != stored.private_key_pem.is_some() {
+            return Err(StateError::InvalidIdentity);
+        }
+        stored.generate_certificate()?;
+        let certificate = stored
+            .certificate_pem
+            .as_ref()
+            .ok_or(StateError::InvalidIdentity)?;
+        let private_key = stored
+            .private_key_pem
+            .as_ref()
+            .ok_or(StateError::InvalidIdentity)?;
+        let fingerprint = hex::encode(tls::validate_identity(
+            certificate.as_bytes(),
+            private_key.as_bytes(),
+        )?);
+        state::write_json(state_dir, &path, &stored, true)?;
+        update_cached_access(state_dir, |access| {
+            if access.fingerprint.is_some() {
+                access.fingerprint = Some(fingerprint);
+            }
+        })
+    }
+
     fn load(
         state_dir: &Path,
         configured_tls: Option<ConfiguredTls>,
@@ -188,6 +229,21 @@ impl Identity {
     }
 }
 
+fn update_cached_access(
+    state_dir: &Path,
+    update: impl FnOnce(&mut crate::AccessInfo),
+) -> Result<(), StateError> {
+    let path = state_dir.join(crate::CONNECTION_INFO_FILE);
+    match state::private_file(&path) {
+        Ok(()) => (),
+        Err(StateError::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let mut access = AccessInfo::read(&path)?;
+    update(&mut access);
+    state::write_json(state_dir, &path, &access, true)
+}
+
 impl TlsMaterial {
     fn validate(&self) -> Result<[u8; 32], StateError> {
         tls::validate_identity(&self.certificate, &self.private_key)
@@ -219,8 +275,16 @@ impl StoredIdentity {
             "::1".into(),
         ])
         .map_err(|_| StateError::GenerateCertificate)?;
-        self.certificate_pem = Some(cert.pem());
-        self.private_key_pem = Some(signing_key.serialize_pem());
+        let certificate = cert.pem();
+        let private_key = signing_key.serialize_pem();
+        if let Some(mut old) = self.certificate_pem.replace(certificate) {
+            use zeroize::Zeroize;
+            old.zeroize();
+        }
+        if let Some(mut old) = self.private_key_pem.replace(private_key) {
+            use zeroize::Zeroize;
+            old.zeroize();
+        }
         Ok(())
     }
 }

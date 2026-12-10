@@ -352,6 +352,82 @@ fn identity_is_stable_and_contact_is_replaced() {
 }
 
 #[test]
+fn rotating_identity_token_preserves_node_id_and_tls_material() {
+    let dir = state_dir();
+    let identity = Identity::load_or_create(dir.path(), None).unwrap();
+    let node_id = identity.node_id().to_owned();
+    identity
+        .publish_access(dir.path(), "https://127.0.0.1:2000")
+        .unwrap();
+    let before: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("node-identity.json")).unwrap())
+            .unwrap();
+    let previous = AccessInfo::from_state(dir.path()).unwrap();
+    drop(identity);
+
+    Identity::rotate_token(dir.path()).unwrap();
+    let after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("node-identity.json")).unwrap())
+            .unwrap();
+    assert_eq!(after["nodeId"], before["nodeId"]);
+    assert_eq!(after["certificatePem"], before["certificatePem"]);
+    assert_eq!(after["privateKeyPem"], before["privateKeyPem"]);
+    assert_ne!(after["token"], before["token"]);
+    assert_ne!(
+        AccessInfo::from_state(dir.path()).unwrap().token,
+        previous.token
+    );
+
+    let rotated = Identity::load_or_create(dir.path(), None).unwrap();
+    assert_eq!(rotated.node_id(), node_id);
+    rotated
+        .publish_access(dir.path(), "https://127.0.0.1:2000")
+        .unwrap();
+    let current = AccessInfo::from_state(dir.path()).unwrap();
+    assert_ne!(current.token, previous.token);
+    assert_eq!(current.fingerprint, previous.fingerprint);
+    assert_eq!(current.endpoint, previous.endpoint);
+}
+
+#[test]
+fn resigning_self_signed_tls_preserves_node_id_and_token_and_updates_fingerprint() {
+    let dir = state_dir();
+    let identity = Identity::load_or_create(dir.path(), None).unwrap();
+    let node_id = identity.node_id().to_owned();
+    identity
+        .publish_access(dir.path(), "https://127.0.0.1:2000")
+        .unwrap();
+    let before_access = AccessInfo::from_state(dir.path()).unwrap();
+    let before: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("node-identity.json")).unwrap())
+            .unwrap();
+    drop(identity);
+
+    Identity::resign_self_signed(dir.path()).unwrap();
+    let after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("node-identity.json")).unwrap())
+            .unwrap();
+    assert_eq!(after["nodeId"], before["nodeId"]);
+    assert_eq!(after["token"], before["token"]);
+    assert_ne!(after["certificatePem"], before["certificatePem"]);
+    assert_ne!(after["privateKeyPem"], before["privateKeyPem"]);
+    let after_access = AccessInfo::from_state(dir.path()).unwrap();
+    assert_eq!(after_access.endpoint, before_access.endpoint);
+    assert_eq!(after_access.token, before_access.token);
+    assert_ne!(after_access.fingerprint, before_access.fingerprint);
+
+    let current = Identity::load_or_create(dir.path(), None).unwrap();
+    assert_eq!(current.node_id(), node_id);
+    current
+        .publish_access(dir.path(), "https://127.0.0.1:2000")
+        .unwrap();
+    assert_eq!(
+        AccessInfo::from_state(dir.path()).unwrap().fingerprint,
+        after_access.fingerprint
+    );
+}
+
+#[test]
 fn plaintext_identity_can_switch_to_tls_without_changing_credentials() {
     let dir = state_dir();
     let plain = Identity::load_or_create_plaintext(dir.path()).unwrap();

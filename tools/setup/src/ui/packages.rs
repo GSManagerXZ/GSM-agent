@@ -1,10 +1,11 @@
 #[cfg(target_os = "linux")]
-use super::{DOCKER_ACCESS_WARNING, widgets::ask_input};
+use super::DOCKER_ACCESS_WARNING;
 use super::{
-    Menu, PLAINTEXT_WARNING, compatibility_choice,
+    DEFAULT_PORT, Menu, PLAINTEXT_WARNING, compatibility_choice,
     plugins::{manifest_detail_rows, plugin_desc, plugin_name},
     redact_registration_secrets, should_register_local_node,
     term::{visible, visible_multiline},
+    widgets::ask_input,
     widgets::{Badge, MultiSelectItem, SelectItem, confirm, multi_select, select},
 };
 use crate::{
@@ -13,13 +14,13 @@ use crate::{
     state::{self, AGENT, CLIENT},
     transport::Transport,
 };
-use anyhow::{Context, Result};
-#[cfg(target_os = "linux")]
-use std::path::Path;
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
     env::consts::{ARCH, OS},
-    path::PathBuf,
+    fs,
+    net::{IpAddr, SocketAddr, TcpListener},
+    path::{Path, PathBuf},
 };
 
 impl Menu {
@@ -53,7 +54,11 @@ impl Menu {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| package.path().display().to_string());
                 let target_note = if package.check_target(OS, ARCH).is_ok() {
-                    format!("{}/{}", visible(&package.manifest().os), visible(&package.manifest().arch))
+                    format!(
+                        "{}/{}",
+                        visible(&package.manifest().os),
+                        visible(&package.manifest().arch)
+                    )
                 } else {
                     format!(
                         "{}/{}（非本机目标，仅供查看）",
@@ -73,7 +78,13 @@ impl Menu {
             .collect();
         items.push(SelectItem::new("返回上级菜单"));
 
-        let Some(choice) = select(&self.theme, "检测到多个离线包，请选择要使用的离线包", &items, 0, true)?
+        let Some(choice) = select(
+            &self.theme,
+            "检测到多个离线包，请选择要使用的离线包",
+            &items,
+            0,
+            true,
+        )?
         else {
             return Ok(None);
         };
@@ -140,7 +151,11 @@ impl Menu {
             .filter(|c| only_plugins.is_none() || c.kind == "plugin")
             .collect();
         // 核心组件优先展示（面板 -> Agent -> 调试客户端），随后展示各业务插件
-        listed.sort_by(|a, b| component_rank(a).cmp(&component_rank(b)).then_with(|| a.id.cmp(&b.id)));
+        listed.sort_by(|a, b| {
+            component_rank(a)
+                .cmp(&component_rank(b))
+                .then_with(|| a.id.cmp(&b.id))
+        });
 
         let bundled_framework = package
             .manifest()
@@ -209,7 +224,8 @@ impl Menu {
                         }
                         if !plugins.contains_key(&component.id) {
                             if manifest.default_enabled == Some(false) {
-                                extra_notes.push("首次安装后默认保持禁用，不立即启动 Worker。".into());
+                                extra_notes
+                                    .push("首次安装后默认保持禁用，不立即启动 Worker。".into());
                             } else {
                                 extra_notes.push("安装后按清单默认启用。".into());
                             }
@@ -264,7 +280,11 @@ impl Menu {
                         "已装 {} -> 包内 {}（{}）",
                         old.as_ref().map_or("未安装", |b| b.version.as_str()),
                         visible(&candidate.version),
-                        if selectable { status_text } else { "当前不可选" }
+                        if selectable {
+                            status_text
+                        } else {
+                            "当前不可选"
+                        }
                     ),
                 ),
                 ("包内 SHA-256".into(), candidate.digest.clone()),
@@ -295,7 +315,9 @@ impl Menu {
                 Some(match &old {
                     None => Badge::Info(format!("新装 v{}", visible(&candidate.version))),
                     Some(b) if b == &candidate => Badge::Muted("已是当前版本".into()),
-                    Some(b) => Badge::Warn(format!("{} -> {}", b.version, visible(&candidate.version))),
+                    Some(b) => {
+                        Badge::Warn(format!("{} -> {}", b.version, visible(&candidate.version)))
+                    }
                 })
             } else {
                 None
@@ -321,7 +343,8 @@ impl Menu {
         }
 
         if !any_eligible {
-            self.theme.warn("此离线包没有适用于本机当前状态的可选组件；未作修改。");
+            self.theme
+                .warn("此离线包没有适用于本机当前状态的可选组件；未作修改。");
             return Ok(());
         }
 
@@ -360,11 +383,13 @@ impl Menu {
                 };
                 for id in &chosen {
                     if let Some(manifest) = plugin_manifests.get(id) {
-                        let target_framework =
-                            target_framework.context("未勾选 Agent 节点服务，且本机尚未安装 Agent 框架")?;
+                        let target_framework = target_framework
+                            .context("未勾选 Agent 节点服务，且本机尚未安装 Agent 框架")?;
                         manifest
                             .compatibility(OS, ARCH, target_framework, 1)
-                            .with_context(|| format!("{id} 与选定的 Agent {target_framework} 不兼容"))?;
+                            .with_context(|| {
+                                format!("{id} 与选定的 Agent {target_framework} 不兼容")
+                            })?;
                     }
                 }
                 Ok(())
@@ -396,7 +421,8 @@ impl Menu {
                 "  {} {}  {}",
                 self.theme.green_bold("+"),
                 self.theme.bold(visible(&item.name)),
-                self.theme.muted(format!("- {}", visible(&item.description)))
+                self.theme
+                    .muted(format!("- {}", visible(&item.description)))
             );
         }
         println!();
@@ -483,13 +509,6 @@ impl Menu {
         #[cfg(not(target_os = "linux"))]
         let file_root: Option<PathBuf> = None;
 
-        self.theme
-            .warn("请仅确认来自可信渠道的离线包；载荷 SHA-256 摘要用于完整性核对，不代表发行方签名。");
-        if !confirm(&self.theme, "确认开始安装 / 应用所选变更？", false)? {
-            self.theme.info("已取消，未修改安装。");
-            return Ok(());
-        }
-
         let _lock = platform::installation_lock()?;
         let agent_previously_installed = self.installation.files.record()?.is_some();
         let panel_previously_installed = panel::record()?.is_some();
@@ -499,6 +518,51 @@ impl Menu {
             agent_previously_installed,
             panel_previously_installed,
         );
+        let Some((agent_network, panel_network, reservations)) = self.initial_networks(
+            ids.contains(AGENT) && !agent_previously_installed,
+            ids.contains(panel::ID) && !panel_previously_installed,
+        )?
+        else {
+            self.theme.info("已取消网络首装配置，未修改安装。");
+            return Ok(());
+        };
+        if let Some(service) = agent_network.as_ref() {
+            self.theme.info(format!(
+                "Agent 首装：{}，监听 {}，接入 {}。",
+                if service.transport() == Transport::Plaintext {
+                    "HTTP 明文"
+                } else if service.uses_external_tls() {
+                    "HTTPS（已有 PEM 证书）"
+                } else {
+                    "HTTPS（自动签发自签证书）"
+                },
+                service.listen(),
+                service.advertise().map(str::to_owned).unwrap_or_else(|| {
+                    format!("{}://{}", service.transport().scheme(), service.listen())
+                })
+            ));
+        }
+        if let Some(network) = panel_network.as_ref() {
+            self.theme.info(format!(
+                "面板首装：{}，监听 {}。",
+                if network.tls_cert.is_some() {
+                    "HTTPS（已有 PEM 证书）"
+                } else {
+                    "HTTP"
+                },
+                network.listen
+            ));
+        }
+        self.theme.warn(
+            "请仅确认来自可信渠道的离线包；载荷 SHA-256 摘要用于完整性核对，不代表发行方签名。",
+        );
+        if !confirm(&self.theme, "确认开始安装 / 应用所选变更？", false)? {
+            self.theme.info("已取消，未修改安装。");
+            return Ok(());
+        }
+        if let Some(service) = agent_network {
+            self.installation.service = service;
+        }
         let mut stage_ids: Vec<_> = ids.iter().map(String::as_str).collect();
         #[cfg(target_os = "linux")]
         if ids.contains(install::FILE_PLUGIN) {
@@ -511,6 +575,7 @@ impl Menu {
             .context("选中载荷校验失败，未应用任何组件")?;
         let mut agent_ids = ids.clone();
         let panel_changed = agent_ids.remove(panel::ID);
+        drop(reservations);
         if panel_changed {
             let component = package
                 .manifest()
@@ -521,6 +586,7 @@ impl Menu {
             panel::apply_locked(
                 panel::candidate(component)?,
                 &staged.path().join(&component.path),
+                panel_network,
             )?;
         }
         if !agent_ids.is_empty() {
@@ -543,8 +609,9 @@ impl Menu {
         if register_after_commit {
             self.register_local_node_after_commit();
         }
-        self.theme
-            .success("所选组件已应用完成；返回管理首页后可直接查看面板地址、Agent 地址与连接凭证。");
+        self.theme.success(
+            "所选组件已应用完成；返回管理首页后可直接查看面板地址、Agent 地址与连接凭证。",
+        );
         if agent_first && ids.contains(AGENT) && !panel_changed && !panel_previously_installed {
             self.client_hint();
         }
@@ -556,19 +623,22 @@ impl Menu {
         let status = match self.installation.service.status() {
             Ok(status) => status,
             Err(_) => {
-                self.theme.error(format!("无法确认 Agent 运行状态。{manual}"));
+                self.theme
+                    .error(format!("无法确认 Agent 运行状态。{manual}"));
                 return;
             }
         };
         if !install::running(&status) {
-            self.theme
-                .warn(format!("Agent 当前已停止；安装器未额外启动 Agent。{manual}"));
+            self.theme.warn(format!(
+                "Agent 当前已停止；安装器未额外启动 Agent。{manual}"
+            ));
             return;
         }
         let record = match self.installation.need_record() {
             Ok(record) => record,
             Err(_) => {
-                self.theme.error(format!("无法读取 Agent 安装记录。{manual}"));
+                self.theme
+                    .error(format!("无法读取 Agent 安装记录。{manual}"));
                 return;
             }
         };
@@ -587,19 +657,22 @@ impl Menu {
         {
             Ok(access) => access,
             Err(_) => {
-                self.theme
-                    .error(format!("无法安全读取 Agent 接入信息，未提交节点登记。{manual}"));
+                self.theme.error(format!(
+                    "无法安全读取 Agent 接入信息，未提交节点登记。{manual}"
+                ));
                 return;
             }
         };
         let Some(endpoint) = access.get("endpoint").and_then(serde_json::Value::as_str) else {
-            self.theme
-                .error(format!("Agent 接入信息缺少连接地址，未提交节点登记。{manual}"));
+            self.theme.error(format!(
+                "Agent 接入信息缺少连接地址，未提交节点登记。{manual}"
+            ));
             return;
         };
         let Some(token) = access.get("token").and_then(serde_json::Value::as_str) else {
-            self.theme
-                .error(format!("Agent 接入信息缺少节点令牌，未提交节点登记。{manual}"));
+            self.theme.error(format!(
+                "Agent 接入信息缺少节点令牌，未提交节点登记。{manual}"
+            ));
             return;
         };
         let fingerprint = access
@@ -648,7 +721,8 @@ impl Menu {
                 if !safe_stdout.trim().is_empty() {
                     self.theme.success(safe_stdout.trim());
                 } else {
-                    self.theme.success("已自动将本机 Agent 节点登记至本机面板。");
+                    self.theme
+                        .success("已自动将本机 Agent 节点登记至本机面板。");
                 }
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 if !stderr.trim().is_empty() {
@@ -680,7 +754,227 @@ impl Menu {
                     ));
                 }
             }
-            Err(_) => self.theme.error(format!("无法调用面板本机节点登记命令。{manual}")),
+            Err(_) => self
+                .theme
+                .error(format!("无法调用面板本机节点登记命令。{manual}")),
+        }
+    }
+
+    fn initial_networks(
+        &self,
+        new_agent: bool,
+        new_panel: bool,
+    ) -> Result<
+        Option<(
+            Option<platform::Service>,
+            Option<panel::Network>,
+            Vec<TcpListener>,
+        )>,
+    > {
+        if !new_agent && !new_panel {
+            return Ok(Some((None, None, Vec::new())));
+        }
+        loop {
+            let mut reservations = Vec::new();
+            let mut addresses = Vec::new();
+            let result =
+                (|| -> Result<Option<(Option<platform::Service>, Option<panel::Network>)>> {
+                    let agent = if new_agent {
+                        self.theme.info("配置新装 Agent 的管理监听与客户端接入信息。默认 HTTPS 使用 Agent 自动签发的本机自签证书；HTTP 会明文传输令牌和请求。"
+                    );
+                        let modes = [
+                            SelectItem::new("HTTPS（自动签发自签证书）")
+                                .with_badge(Badge::Ok("默认推荐".into()))
+                                .with_summary("Agent 自动生成 TLS 证书，不需要外部证书"),
+                            SelectItem::new("HTTPS（使用已有证书）")
+                                .with_summary("输入包含标准 PEM 证书与私钥的目录，不复制私钥"),
+                            SelectItem::new("HTTP 明文")
+                                .with_badge(Badge::Warn("明文传输".into()))
+                                .with_summary("仅建议可信内网或加密隧道"),
+                        ];
+                        let Some(mode) =
+                            select(&self.theme, "选择 Agent 管理传输协议", &modes, 0, true)?
+                        else {
+                            return Ok(None);
+                        };
+                        let imported = if mode == 1 {
+                            self.ask_certificate_pair("Agent")?
+                        } else {
+                            None
+                        };
+                        if mode == 1 && imported.is_none() {
+                            return Ok(None);
+                        }
+                        let transport = if mode == 2 {
+                            Transport::Plaintext
+                        } else {
+                            Transport::Https
+                        };
+                        let Some(listen) = ask_listener(&self.theme, "Agent", DEFAULT_PORT)? else {
+                            return Ok(None);
+                        };
+                        ensure!(
+                            addresses
+                                .iter()
+                                .all(|existing| !listener_overlap(*existing, listen)),
+                            "同批安装组件的监听地址 {listen} 与已选地址冲突"
+                        );
+                        addresses.push(listen);
+                        reservations.push(gsm_node_api::bind_tcp_listener(listen).with_context(
+                            || format!("Agent 监听地址 {listen} 无法试绑，可能与本机服务冲突"),
+                        )?);
+                        let Some(advertise) = self.ask_advertise(listen, transport)? else {
+                            return Ok(None);
+                        };
+                        let mut candidate = self.installation.service.with_network(
+                            listen,
+                            advertise.as_deref(),
+                            transport,
+                        )?;
+                        if let Some((cert, key)) = imported {
+                            candidate = candidate.with_https_files(Some((cert, key)))?;
+                        }
+                        if transport == Transport::Plaintext && !listen.ip().is_loopback() {
+                            self.theme.warn(PLAINTEXT_WARNING);
+                        }
+                        Some(candidate)
+                    } else {
+                        None
+                    };
+
+                    let panel_network = if new_panel {
+                        self.theme.info("配置新装面板监听。可选择 HTTP 或使用已有 PEM 证书的 HTTPS；更新和已安装组件增装不会改现有监听。"
+                    );
+                        let modes = [
+                            SelectItem::new("HTTP")
+                                .with_badge(Badge::Ok("默认".into()))
+                                .with_summary("普通 HTTP，不使用 TLS 证书"),
+                            SelectItem::new("HTTPS（使用已有证书）")
+                                .with_summary("输入包含标准 PEM 证书与私钥的目录，不复制私钥"),
+                        ];
+                        let Some(mode) =
+                            select(&self.theme, "选择面板管理传输协议", &modes, 0, true)?
+                        else {
+                            return Ok(None);
+                        };
+                        let imported = if mode == 1 {
+                            self.ask_certificate_pair("面板")?
+                        } else {
+                            None
+                        };
+                        if mode == 1 && imported.is_none() {
+                            return Ok(None);
+                        }
+                        let Some(listen) = ask_listener(
+                            &self.theme,
+                            "面板",
+                            panel::LISTEN.parse::<SocketAddr>()?.port(),
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        ensure!(
+                            addresses
+                                .iter()
+                                .all(|existing| !listener_overlap(*existing, listen)),
+                            "同批安装组件的监听地址 {listen} 与已选地址冲突"
+                        );
+                        addresses.push(listen);
+                        reservations.push(gsm_node_api::bind_tcp_listener(listen).with_context(
+                            || format!("面板监听地址 {listen} 无法试绑，可能与本机服务冲突"),
+                        )?);
+                        let mut network = panel::Network::default();
+                        network.listen = listen;
+                        if let Some((cert, key)) = imported {
+                            network.tls_cert = Some(cert);
+                            network.tls_key = Some(key);
+                        }
+                        if network.tls_cert.is_none() && !listen.ip().is_loopback() {
+                            self.theme.warn("面板监听使用 HTTP，凭据和数据将以明文传输；仅建议可信内网或已部署加密反向代理。 ");
+                        }
+                        Some(network)
+                    } else {
+                        None
+                    };
+                    Ok(Some((agent, panel_network)))
+                })();
+            match result {
+                Ok(Some((agent, panel))) => return Ok(Some((agent, panel, reservations))),
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    self.theme
+                        .warn(format!("监听或证书预检失败：{error:#}。未应用网络配置。"));
+                    if !confirm(&self.theme, "重新填写新装组件的监听和证书信息？", true)?
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn ask_advertise(
+        &self,
+        listen: SocketAddr,
+        transport: Transport,
+    ) -> Result<Option<Option<String>>> {
+        let Some(value) = ask_input(
+            &self.theme,
+            "Agent 客户端接入地址（回车自动按监听生成回环地址）：",
+        )?
+        else {
+            return Ok(None);
+        };
+        if !value.is_empty() {
+            return Ok(Some(Some(value)));
+        }
+        if listen.ip().is_unspecified() {
+            let host = if listen.is_ipv4() {
+                "127.0.0.1"
+            } else {
+                "[::1]"
+            };
+            Ok(Some(Some(format!(
+                "{}://{host}:{}",
+                transport.scheme(),
+                listen.port()
+            ))))
+        } else {
+            Ok(Some(None))
+        }
+    }
+
+    fn ask_certificate_pair(&self, component: &str) -> Result<Option<(PathBuf, PathBuf)>> {
+        self.theme.warn(format!(
+            "{component} HTTPS 需要可读的标准 PEM 证书与私钥文件；请提供证书目录。安装器只引用原文件，不复制或改写私钥。"
+        ));
+        let Some(directory) = ask_input(&self.theme, "证书目录（回车取消）：")? else {
+            return Ok(None);
+        };
+        if directory.is_empty() {
+            return Ok(None);
+        }
+        let pairs = certificate_pairs(Path::new(&directory))?;
+        match pairs.as_slice() {
+            [] => anyhow::bail!(
+                "目录中未找到可读的 fullchain.pem + privkey.pem 或 cert.pem + key.pem 证书对"
+            ),
+            [pair] => Ok(Some(pair.clone())),
+            _ => {
+                let items: Vec<_> = pairs
+                    .iter()
+                    .map(|(cert, key)| {
+                        SelectItem::new(format!(
+                            "{} + {}",
+                            cert.file_name().unwrap().to_string_lossy(),
+                            key.file_name().unwrap().to_string_lossy()
+                        ))
+                        .with_summary("确认完整 PEM 证书与私钥文件")
+                    })
+                    .collect();
+                Ok(select(&self.theme, "选择要使用的证书对", &items, 0, true)?
+                    .map(|choice| pairs[choice].clone()))
+            }
         }
     }
 
@@ -711,6 +1005,105 @@ impl Menu {
     }
 }
 
+fn ask_listener(
+    theme: &super::term::Theme,
+    component: &str,
+    default_port: u16,
+) -> Result<Option<SocketAddr>> {
+    loop {
+        let Some(ip) = ask_input(
+            theme,
+            &format!("{component} 监听 IP [回车默认 :: 双栈通配]："),
+        )?
+        else {
+            return Ok(None);
+        };
+        let ip = if ip.is_empty() {
+            "::".parse::<IpAddr>()?
+        } else {
+            match ip.parse::<IpAddr>() {
+                Ok(ip) => canonical_ip(ip),
+                Err(error) => {
+                    theme.warn(format!("监听 IP 格式无效：{error}；请重试。"));
+                    continue;
+                }
+            }
+        };
+        let Some(port) = ask_input(
+            theme,
+            &format!("{component} 监听端口 [回车默认 {default_port}]："),
+        )?
+        else {
+            return Ok(None);
+        };
+        let port = if port.is_empty() {
+            default_port
+        } else {
+            match port.parse::<u16>() {
+                Ok(port @ 1..=u16::MAX) => port,
+                _ => {
+                    theme.warn("端口须为 1–65535；请重试。");
+                    continue;
+                }
+            }
+        };
+        return Ok(Some(SocketAddr::new(ip, port)));
+    }
+}
+
+fn listener_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() != b.port() {
+        return false;
+    }
+    if a.ip() == b.ip() {
+        return true;
+    }
+    if a.is_ipv4() && b.is_ipv4() && (a.ip().is_unspecified() || b.ip().is_unspecified()) {
+        return true;
+    }
+    (a.is_ipv6() && a.ip().is_unspecified() && (b.is_ipv6() || b.is_ipv4()))
+        || (b.is_ipv6() && b.ip().is_unspecified() && (a.is_ipv6() || a.is_ipv4()))
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(address) => address
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(address)),
+        ip => ip,
+    }
+}
+
+fn certificate_pairs(directory: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let metadata = fs::metadata(directory)
+        .with_context(|| format!("无法读取证书目录 {}", directory.display()))?;
+    anyhow::ensure!(
+        metadata.is_dir(),
+        "证书路径不是目录：{}",
+        directory.display()
+    );
+    let mut pairs = Vec::new();
+    for (certificate_name, key_name) in [("fullchain.pem", "privkey.pem"), ("cert.pem", "key.pem")]
+    {
+        let certificate = directory.join(certificate_name);
+        let key = directory.join(key_name);
+        if !certificate.exists() || !key.exists() {
+            continue;
+        }
+        let cert_meta = fs::metadata(&certificate)
+            .with_context(|| format!("无法读取证书文件 {}", certificate.display()))?;
+        let key_meta =
+            fs::metadata(&key).with_context(|| format!("无法读取私钥文件 {}", key.display()))?;
+        anyhow::ensure!(
+            cert_meta.is_file() && key_meta.is_file(),
+            "证书与私钥必须指向普通文件"
+        );
+        pairs.push((certificate, key));
+    }
+    Ok(pairs)
+}
+
 fn component_rank(component: &Component) -> u8 {
     match component.kind.as_str() {
         "panel" => 0,
@@ -718,6 +1111,75 @@ fn component_rank(component: &Component) -> u8 {
         "devClient" => 2,
         "plugin" => 3,
         _ => 4,
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+
+    #[test]
+    fn canonicalizes_ipv4_mapped_ipv6_without_changing_native_ipv6() {
+        assert_eq!(
+            canonical_ip("::ffff:192.0.2.8".parse().unwrap()),
+            IpAddr::V4("192.0.2.8".parse().unwrap())
+        );
+        assert_eq!(
+            canonical_ip("::".parse().unwrap()),
+            "::".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            canonical_ip("2001:db8::1".parse().unwrap()),
+            "2001:db8::1".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn detects_same_batch_wildcard_conflicts_without_rejecting_specific_cross_family_addresses() {
+        assert!(listener_overlap(
+            "[::]:2080".parse().unwrap(),
+            "192.0.2.4:2080".parse().unwrap()
+        ));
+        assert!(listener_overlap(
+            "0.0.0.0:2080".parse().unwrap(),
+            "127.0.0.1:2080".parse().unwrap()
+        ));
+        assert!(!listener_overlap(
+            "[::1]:2080".parse().unwrap(),
+            "127.0.0.1:2080".parse().unwrap()
+        ));
+        assert!(!listener_overlap(
+            "[::]:2080".parse().unwrap(),
+            "127.0.0.1:2081".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn certificate_pair_detection_requires_complete_standard_names_and_allows_symlinks()
+    -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::write(temp.path().join("fullchain.pem"), b"not parsed here")?;
+        assert!(certificate_pairs(temp.path())?.is_empty());
+        fs::write(temp.path().join("privkey.pem"), b"key file")?;
+        fs::write(temp.path().join("cert.pem"), b"cert file")?;
+        fs::write(temp.path().join("key.pem"), b"key file")?;
+        assert_eq!(certificate_pairs(temp.path())?.len(), 2);
+        #[cfg(unix)]
+        {
+            let links = tempfile::tempdir()?;
+            fs::write(links.path().join("cert-target.pem"), b"cert")?;
+            fs::write(links.path().join("key-target.pem"), b"key")?;
+            std::os::unix::fs::symlink(
+                links.path().join("cert-target.pem"),
+                links.path().join("fullchain.pem"),
+            )?;
+            std::os::unix::fs::symlink(
+                links.path().join("key-target.pem"),
+                links.path().join("privkey.pem"),
+            )?;
+            assert_eq!(certificate_pairs(links.path())?.len(), 1);
+        }
+        Ok(())
     }
 }
 

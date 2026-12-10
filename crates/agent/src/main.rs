@@ -18,7 +18,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
-use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tonic::Request;
 use uuid::Uuid;
@@ -64,6 +63,8 @@ enum Command {
     #[command(hide = true)]
     PackageUpdatePreflight,
     ConnectionInfo,
+    RotateToken,
+    ResignTls,
     Stop {
         #[arg(long)]
         boot_id: Option<String>,
@@ -167,6 +168,26 @@ async fn run(cli: Cli) -> Result<()> {
         return print_json(json!({"handoffVersion":1}));
     }
     let state_path = cli.state.map(Ok).unwrap_or_else(default_state)?;
+    match &cli.command {
+        Command::RotateToken | Command::ResignTls => {
+            let state_path = privacy::open_existing(&state_path)?;
+            let _lease = admin::OfflineLease::acquire(&state_path)?
+                .context("Agent 仍在运行或进程状态无法确认；未修改节点身份")?;
+            match &cli.command {
+                Command::RotateToken => {
+                    Identity::rotate_token(&state_path)?;
+                    println!("Agent 连接令牌已轮换。请从安装管理入口查看新的接入信息。");
+                }
+                Command::ResignTls => {
+                    Identity::resign_self_signed(&state_path)?;
+                    println!("Agent 本机自签 TLS 证书已重新签发。请查看新指纹并更新客户端信任。");
+                }
+                _ => unreachable!(),
+            }
+            return Ok(());
+        }
+        _ => (),
+    }
     if let Command::Plugin {
         command: Plugin::Preflight { packages, snapshot },
     } = cli.command
@@ -236,7 +257,10 @@ async fn run(cli: Cli) -> Result<()> {
             input,
             request_id,
         } => invoke(&state, plugin_id, action, input, request_id).await,
-        Command::Descriptor { .. } | Command::PackageUpdatePreflight => unreachable!(),
+        Command::Descriptor { .. }
+        | Command::PackageUpdatePreflight
+        | Command::RotateToken
+        | Command::ResignTls => unreachable!(),
     }
 }
 
@@ -298,9 +322,10 @@ async fn serve(
     log.info(format!(
         "starting Agent version={VERSION} boot_id={boot_id}"
     ));
-    let listener = TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("bind Agent at {listen}"))?;
+    let listener = tokio::net::TcpListener::from_std(
+        gsm_node_api::bind_tcp_listener(listen)
+            .with_context(|| format!("bind Agent at {listen}"))?,
+    )?;
     let addr = listener.local_addr()?;
     let plaintext = matches!(security, ListenSecurity::Plaintext);
     let scheme = if plaintext { "http" } else { "https" };

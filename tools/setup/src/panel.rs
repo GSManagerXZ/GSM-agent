@@ -8,8 +8,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
+    process::{Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -162,6 +164,33 @@ fn child_path(name: &str) -> Result<PathBuf> {
 }
 fn binary() -> Result<PathBuf> {
     child_path(&state::executable(ID))
+}
+pub fn register_local_node(input: &[u8]) -> Result<Output> {
+    let executable = binary()?;
+    let record = record()?.context("尚未安装受管面板")?;
+    state::verify_digest(&executable, &record.build.digest).context("受管面板程序摘要校验失败")?;
+    let mut child = os::command(&executable)?
+        .arg("register-local-node")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("无法启动受管面板的本机节点登记命令")?;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(anyhow::anyhow!("无法向面板登记命令提供标准输入"));
+    };
+    if let Err(error) = stdin.write_all(input) {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error).context("无法向面板登记命令写入节点接入信息");
+    }
+    drop(stdin);
+    child
+        .wait_with_output()
+        .context("无法读取面板本机节点登记结果")
 }
 fn record_path() -> Result<PathBuf> {
     child_path("install.json")

@@ -41,7 +41,7 @@
       "version": "0.1.0",
       "name": "原生 PTY 终端",
       "description": "独立持有原生交互终端；离开网页或重启 Agent 不等于停止会话。",
-      "defaultEnabled": false,
+      "defaultEnabled": true,
       "agentVersionRequirement": ">=0.4.0",
       "supportedTargets": [
         {"os": "windows", "arch": "x86_64"},
@@ -55,7 +55,7 @@
       "version": "0.3.0",
       "name": "原生进程实例",
       "description": "由独立 Runner 持有实例运行，支持普通进程树的资源统计与启动限额。",
-      "defaultEnabled": false,
+      "defaultEnabled": true,
       "agentVersionRequirement": ">=0.8.0",
       "supportedTargets": [
         {"os": "windows", "arch": "x86_64"},
@@ -70,7 +70,7 @@
       "version": "0.2.1",
       "name": "Docker 实例",
       "description": "通过本机 Docker Engine 管理容器，支持终端、资源统计与创建限额。",
-      "defaultEnabled": false,
+      "defaultEnabled": true,
       "agentVersionRequirement": ">=0.8.0",
       "supportedTargets": [{"os": "linux", "arch": "x86_64"}],
       "probe": {"action": "image.list", "input": {}}
@@ -83,7 +83,7 @@
       "name": "出站联网",
       "description": "为其他本机插件提供出站联网能力，不开放独立监听端口。",
       "defaultSelected": false,
-      "defaultEnabled": false,
+      "defaultEnabled": true,
       "agentVersionRequirement": ">=0.6.0",
       "supportedTargets": [
         {"os": "windows", "arch": "x86_64"},

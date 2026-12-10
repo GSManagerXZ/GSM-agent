@@ -634,20 +634,56 @@ impl Menu {
             );
         }
         #[cfg(target_os = "linux")]
-        let enable_docker = if agent_first && ids.contains(install::DOCKER_PLUGIN) {
-            println!("{DOCKER_ACCESS_WARNING}");
-            confirmed("启用 Docker 插件并自动配置默认 Engine 权限？[y/N]：")?
+        let enable_docker = if ids.contains(install::DOCKER_PLUGIN)
+            && !plugins.contains_key(install::DOCKER_PLUGIN)
+        {
+            if agent_first {
+                println!("{DOCKER_ACCESS_WARNING}");
+                confirmed("启用 Docker 插件并确认可配置默认 Engine 组权限？[y/N]：")?
+            } else {
+                let existing_access = self
+                    .installation
+                    .service
+                    .plan_runtime(true)
+                    .and_then(|plan| {
+                        if !plan.grants_docker() || !self.installation.service.resync_runtime()? {
+                            return Ok(false);
+                        }
+                        self.installation.service.check_runtime(plan, true)
+                    })
+                    .unwrap_or(false);
+                if existing_access {
+                    true
+                } else {
+                    println!(
+                        "无法核实 Agent 已有默认 Docker Engine 组权限；插件将保持禁用，不会在此事务中授予权限。可在菜单 9 更新运行环境后，再从菜单 5 启用插件。"
+                    );
+                    false
+                }
+            }
         } else {
             false
         };
         #[cfg(not(target_os = "linux"))]
         let enable_docker = false;
         #[cfg(target_os = "linux")]
-        let file_root = if agent_first && ids.contains(install::FILE_PLUGIN) {
+        let file_root = if agent_first
+            && ids.contains(install::FILE_PLUGIN)
+            && !plugins.contains_key(install::FILE_PLUGIN)
+        {
             self.ask_file_root()?
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
+        if !agent_first
+            && ids.contains(install::FILE_PLUGIN)
+            && !plugins.contains_key(install::FILE_PLUGIN)
+        {
+            println!(
+                "存量 Agent 的文件授权不在插件安装事务中更改；新装 file.manager 保持禁用。请用菜单 9 设置文件管理授权，授权后再从菜单 5 启用插件。"
+            );
+        }
         #[cfg(not(target_os = "linux"))]
         let file_root: Option<PathBuf> = None;
         println!("只确认你信任来源的离线包；摘要不是发行方签名。");
@@ -656,6 +692,14 @@ impl Menu {
             return Ok(());
         }
         let _lock = platform::installation_lock()?;
+        let agent_previously_installed = self.installation.files.record()?.is_some();
+        let panel_previously_installed = panel::record()?.is_some();
+        let register_after_commit = should_register_local_node(
+            ids.contains(AGENT),
+            ids.contains(panel::ID),
+            agent_previously_installed,
+            panel_previously_installed,
+        );
         let mut stage_ids: Vec<_> = ids.iter().map(String::as_str).collect();
         #[cfg(target_os = "linux")]
         if ids.contains(install::FILE_PLUGIN) {
@@ -697,6 +741,9 @@ impl Menu {
                     }
                 })?;
         }
+        if register_after_commit {
+            self.register_local_node_after_commit();
+        }
         if agent_first && ids.contains(AGENT) {
             println!("接入信息含节点令牌，请勿公开分享。也可在高级设置 3 重新查看。");
             if self.terminal {
@@ -705,6 +752,133 @@ impl Menu {
             self.client_hint();
         }
         Ok(())
+    }
+
+    fn register_local_node_after_commit(&self) {
+        let manual = "双组件已提交；请在面板「节点」核对，或手动登记本机节点。";
+        let status = match self.installation.service.status() {
+            Ok(status) => status,
+            Err(_) => {
+                eprintln!("无法确认 Agent 运行状态。{manual}");
+                return;
+            }
+        };
+        if !install::running(&status) {
+            eprintln!("Agent 当前已停止；安装器未额外启动 Agent。{manual}");
+            return;
+        }
+        let record = match self.installation.need_record() {
+            Ok(record) => record,
+            Err(_) => {
+                eprintln!("无法读取 Agent 安装记录。{manual}");
+                return;
+            }
+        };
+        let health = match self.installation.health(&record.agent) {
+            Ok(health) => health,
+            Err(_) => {
+                eprintln!("Agent 健康检查未通过，未提交节点登记。{manual}");
+                return;
+            }
+        };
+        let access: serde_json::Value = match self
+            .installation
+            .access()
+            .and_then(|text| serde_json::from_str(&text).context("接入信息格式无效"))
+        {
+            Ok(access) => access,
+            Err(_) => {
+                eprintln!("无法安全读取 Agent 接入信息，未提交节点登记。{manual}");
+                return;
+            }
+        };
+        let Some(endpoint) = access.get("endpoint").and_then(serde_json::Value::as_str) else {
+            eprintln!("Agent 接入信息缺少连接地址，未提交节点登记。{manual}");
+            return;
+        };
+        let Some(token) = access.get("token").and_then(serde_json::Value::as_str) else {
+            eprintln!("Agent 接入信息缺少节点令牌，未提交节点登记。{manual}");
+            return;
+        };
+        let fingerprint = access
+            .get("fingerprint")
+            .and_then(serde_json::Value::as_str);
+        let https = endpoint.starts_with("https://");
+        let explicit_http = self.installation.service.transport() == Transport::Plaintext;
+        let valid_fingerprint = fingerprint.is_some_and(|value| {
+            value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+        if endpoint.is_empty()
+            || token.is_empty()
+            || (!https && !endpoint.starts_with("http://"))
+            || https == explicit_http
+            || (https && !valid_fingerprint)
+            || (!https && fingerprint.is_some())
+        {
+            eprintln!("Agent 接入地址与已配置传输或 HTTPS 指纹不匹配，未提交节点登记。{manual}");
+            return;
+        }
+        let mut payload = serde_json::json!({
+            "nodeId": health.node_id,
+            "endpoint": endpoint,
+            "token": token,
+        });
+        if let Some(fingerprint) = fingerprint {
+            payload["fingerprint"] = serde_json::Value::String(fingerprint.into());
+        }
+        let input = match serde_json::to_vec(&payload) {
+            Ok(input) => input,
+            Err(_) => {
+                eprintln!("无法生成本机节点登记输入，未提交登记。{manual}");
+                return;
+            }
+        };
+        match panel::register_local_node(&input) {
+            Ok(output) if output.status.success() => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let safe_stdout = redact_registration_secrets(
+                    &stdout,
+                    &[token, endpoint, fingerprint.unwrap_or_default()],
+                );
+                if safe_stdout.trim().is_empty() {
+                    println!("面板本机节点登记命令已成功返回。");
+                } else {
+                    print!("{}", visible_multiline(&safe_stdout));
+                    if !safe_stdout.ends_with('\n') {
+                        println!();
+                    }
+                }
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if !stderr.trim().is_empty() {
+                    let safe_stderr = redact_registration_secrets(
+                        &stderr,
+                        &[token, endpoint, fingerprint.unwrap_or_default()],
+                    );
+                    eprintln!("面板登记成功时的诊断：{}", visible_multiline(&safe_stderr));
+                }
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let safe_stderr = redact_registration_secrets(
+                    &stderr,
+                    &[token, endpoint, fingerprint.unwrap_or_default()],
+                );
+                let diagnostic = safe_stderr.trim();
+                if diagnostic.is_empty() {
+                    eprintln!(
+                        "面板节点登记失败（退出码 {:?}）。{manual}",
+                        output.status.code()
+                    );
+                } else {
+                    eprintln!(
+                        "面板节点登记失败（退出码 {:?}）：{}。{manual}",
+                        output.status.code(),
+                        visible_multiline(diagnostic)
+                    );
+                }
+            }
+            Err(_) => eprintln!("无法调用面板本机节点登记命令。{manual}"),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1345,6 +1519,23 @@ fn select_transport(input: &str, current: Transport) -> Result<Option<Transport>
     }
 }
 
+fn should_register_local_node(
+    agent_selected: bool,
+    panel_selected: bool,
+    agent_installed: bool,
+    panel_installed: bool,
+) -> bool {
+    agent_selected && panel_selected && (!agent_installed || !panel_installed)
+}
+
+fn redact_registration_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut safe = text.to_owned();
+    for secret in secrets.iter().copied().filter(|secret| !secret.is_empty()) {
+        safe = safe.replace(secret, "[已隐藏]");
+    }
+    safe.chars().take(4096).collect()
+}
+
 fn parse_selection(
     input: &str,
     allowed: &BTreeSet<String>,
@@ -1519,6 +1710,49 @@ mod tests {
             1
         );
         assert!(parse_selection("unknown", &allowed, &update_defaults).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_registration_requires_both_components_and_a_first_install() {
+        assert!(should_register_local_node(true, true, true, false));
+        assert!(should_register_local_node(true, true, false, true));
+        assert!(!should_register_local_node(true, true, true, true));
+        assert!(!should_register_local_node(true, false, false, false));
+        assert!(!should_register_local_node(false, true, false, false));
+    }
+
+    #[test]
+    fn registration_diagnostics_redact_credentials_and_limit_output() {
+        let safe = redact_registration_secrets(
+            "失败 token=secret endpoint=https://node fingerprint=abcdef",
+            &["secret", "https://node", "abcdef"],
+        );
+        assert!(!safe.contains("secret"));
+        assert!(!safe.contains("https://node"));
+        assert!(!safe.contains("abcdef"));
+        assert_eq!(
+            redact_registration_secrets(&"x".repeat(5000), &[]).len(),
+            4096
+        );
+    }
+
+    #[test]
+    fn release_plugins_default_enabled_except_examples_and_keep_privilege_gates() -> Result<()> {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../plugins/build-manifest.json"))?;
+        let plugins = manifest["plugins"].as_array().context("缺少插件清单")?;
+        for plugin in plugins {
+            let id = plugin["id"].as_str().context("插件缺少 ID")?;
+            let enabled = plugin["defaultEnabled"].as_bool();
+            if id.starts_with("demo.") || id == install::FILE_PLUGIN {
+                assert_eq!(enabled, Some(false), "{id}");
+            } else {
+                assert_eq!(enabled, Some(true), "{id}");
+            }
+        }
+        assert_eq!(manifest["plugins"][5]["defaultSelected"], false);
+        assert_eq!(manifest["plugins"][6]["defaultSelected"], false);
         Ok(())
     }
 }

@@ -774,11 +774,8 @@ impl Installation {
             None
         };
         ensure!(
-            !enable_docker
-                || (cfg!(target_os = "linux")
-                    && before_record.is_none()
-                    && ids.contains(DOCKER_PLUGIN)),
-            "仅 Linux 首装可同时启用所选 Docker 插件"
+            !enable_docker || (cfg!(target_os = "linux") && ids.contains(DOCKER_PLUGIN)),
+            "仅 Linux 可启用所选 Docker 插件"
         );
         ensure!(
             manifest.os == std::env::consts::OS && manifest.arch == std::env::consts::ARCH,
@@ -911,15 +908,13 @@ impl Installation {
                 let manifest: Manifest =
                     state::read(&raw.path().join(&c.path).join("plugin.json"))?
                         .context("已核验的暂存包缺少插件清单")?;
-                let enabled = if before_record.is_none() && c.id == DOCKER_PLUGIN {
-                    enable_docker
-                } else if before_record.is_none() && c.id == FILE_PLUGIN {
-                    file_root.is_some()
-                } else {
-                    before
-                        .get(&c.id)
-                        .map_or(manifest.default_enabled.unwrap_or(true), |p| p.enabled)
-                };
+                let enabled = target_plugin_enabled(
+                    &c.id,
+                    manifest.default_enabled.unwrap_or(true),
+                    before.get(&c.id).map(|plugin| plugin.enabled),
+                    enable_docker,
+                    file_root.is_some(),
+                );
                 manifests.insert(c.id.clone(), manifest);
                 Ok((c.id.clone(), (component_build(c)?, enabled)))
             })
@@ -1047,13 +1042,14 @@ impl Installation {
                 }
                 self.agent(&tx.next.agent, args)
                     .context("未能应用选定的插件")?;
-                if tx.old.is_none()
-                    && targets.get(DOCKER_PLUGIN).is_some_and(|(_, enabled)| {
-                        *enabled != manifests[DOCKER_PLUGIN].default_enabled.unwrap_or(true)
-                    })
-                {
-                    let action = if enable_docker { "enable" } else { "disable" };
-                    self.agent(&tx.next.agent, ["plugin", action, "--id", DOCKER_PLUGIN])?;
+                for (id, (_, enabled)) in &targets {
+                    if !before.contains_key(id)
+                        && !(cfg!(target_os = "linux") && id == FILE_PLUGIN)
+                        && *enabled != manifests[id].default_enabled.unwrap_or(true)
+                    {
+                        let action = if *enabled { "enable" } else { "disable" };
+                        self.agent(&tx.next.agent, ["plugin", action, "--id", id])?;
+                    }
                 }
             }
             if matches!(self.service.status()?, Status::Missing) {
@@ -1834,6 +1830,29 @@ fn is_legacy_manifest(m: &Manifest) -> bool {
         && m.agent_version_requirement.is_none()
 }
 
+fn target_plugin_enabled(
+    id: &str,
+    default_enabled: bool,
+    previous: Option<bool>,
+    enable_docker: bool,
+    file_authorized: bool,
+) -> bool {
+    if let Some(enabled) = previous {
+        return enabled;
+    }
+    if id == DOCKER_PLUGIN {
+        return enable_docker;
+    }
+    if id == FILE_PLUGIN {
+        return if cfg!(target_os = "linux") {
+            file_authorized
+        } else {
+            true
+        };
+    }
+    default_enabled
+}
+
 fn check_plugins(
     before: &Plugins,
     after: &Plugins,
@@ -2009,5 +2028,63 @@ mod tests {
         installed.enabled = false;
         assert!(check_plugins(&before, &after, &BTreeMap::new(), true, false, false).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn new_plugins_use_defaults_but_preserve_existing_enablement_and_authorization_gates() {
+        assert!(target_plugin_enabled(
+            "terminal.pty",
+            true,
+            None,
+            false,
+            false
+        ));
+        assert!(!target_plugin_enabled(
+            "demo.echo",
+            false,
+            None,
+            false,
+            false
+        ));
+        assert!(target_plugin_enabled(
+            "plugin",
+            true,
+            Some(true),
+            false,
+            false
+        ));
+        assert!(!target_plugin_enabled(
+            "plugin",
+            true,
+            Some(false),
+            false,
+            false
+        ));
+        assert!(!target_plugin_enabled(
+            DOCKER_PLUGIN,
+            true,
+            None,
+            false,
+            false
+        ));
+        assert!(target_plugin_enabled(
+            DOCKER_PLUGIN,
+            true,
+            None,
+            true,
+            false
+        ));
+        if cfg!(target_os = "linux") {
+            assert!(!target_plugin_enabled(
+                FILE_PLUGIN,
+                true,
+                None,
+                false,
+                false
+            ));
+            assert!(target_plugin_enabled(FILE_PLUGIN, true, None, false, true));
+        } else {
+            assert!(target_plugin_enabled(FILE_PLUGIN, true, None, false, false));
+        }
     }
 }

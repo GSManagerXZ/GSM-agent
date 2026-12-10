@@ -68,7 +68,11 @@ impl Plugin {
             ipc_major: 1,
             name: self.name.clone(),
             description: self.description.clone(),
-            default_enabled: self.default_enabled,
+            default_enabled: if self.id == "file.manager" {
+                Some(os == "windows")
+            } else {
+                self.default_enabled
+            },
             supported_targets: self.supported_targets.clone(),
             dependencies: self.dependencies.clone(),
             agent_version_requirement: self.agent_version_requirement.clone(),
@@ -952,17 +956,18 @@ mod tests {
         if ARCH == "x86_64" {
             let terminal = package.plugin_manifest("terminal.pty")?;
             assert_eq!(terminal.supported_targets.len(), 2);
-            assert_eq!(terminal.default_enabled, Some(false));
+            assert_eq!(terminal.default_enabled, Some(true));
             assert!(terminal.compatibility(OS, ARCH, "0.3.0", 1).is_err());
             terminal.compatibility(OS, ARCH, "0.4.0", 1)?;
             let native = package.plugin_manifest("process.native")?;
             assert_eq!(native.supported_targets.len(), 2);
-            assert_eq!(native.default_enabled, Some(false));
+            assert_eq!(native.default_enabled, Some(true));
             assert_eq!(native.agent_version_requirement.as_deref(), Some(">=0.8.0"));
             assert!(native.compatibility(OS, ARCH, "0.7.0", 1).is_err());
             native.compatibility(OS, ARCH, "0.8.0", 1)?;
             if OS == "linux" {
                 let docker = package.plugin_manifest("process.docker")?;
+                assert_eq!(docker.default_enabled, Some(true));
                 assert!(docker.compatibility(OS, ARCH, "0.7.0", 1).is_err());
                 docker.compatibility(OS, ARCH, "0.8.0", 1)?;
             }
@@ -979,12 +984,12 @@ mod tests {
             );
             assert_eq!(egress.entry, executable("gsm-network-egress"));
             assert_eq!(egress.version, "0.1.0");
-            assert_eq!(egress.default_enabled, Some(false));
+            assert_eq!(egress.default_enabled, Some(true));
             assert!(egress.compatibility(OS, ARCH, "0.5.0", 1).is_err());
             egress.compatibility(OS, ARCH, "0.6.0", 1)?;
             let files = package.plugin_manifest("file.manager")?;
             assert_eq!(files.entry, executable("gsm-plugin-file-manager"));
-            assert_eq!(files.default_enabled, Some(false));
+            assert_eq!(files.default_enabled, Some(OS == "windows"));
             assert!(files.compatibility(OS, ARCH, "0.6.0", 1).is_err());
             files.compatibility(OS, ARCH, "0.7.0", 1)?;
         }

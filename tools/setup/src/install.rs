@@ -97,6 +97,15 @@ pub struct Installation {
     pub files: Files,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessDetails {
+    pub endpoint: String,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    pub token: String,
+}
+
 impl Installation {
     pub fn new(service: Service) -> Self {
         let files = Files::new(service.root());
@@ -178,6 +187,19 @@ impl Installation {
             }
             thread::sleep(Duration::from_millis(200));
         }
+    }
+
+    pub fn access_details(&self) -> Result<(Health, AccessDetails)> {
+        let record = self.need_record()?;
+        ensure!(
+            running(&self.service.status()?),
+            "Agent 未运行，当前没有已验证的接入信息"
+        );
+        let health = self.health(&record.agent)?;
+        let output = self.agent(&record.agent, ["connection-info"])?;
+        let details: AccessDetails =
+            serde_json::from_slice(&output).context("Agent 未返回有效的接入信息")?;
+        Ok((health, details))
     }
 
     pub fn access(&self) -> Result<String> {

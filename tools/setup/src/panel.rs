@@ -488,6 +488,61 @@ fn verify_known_binary(tx: &Update) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub enum PanelState {
+    Running { pid: u32 },
+    Unready { pid: u32, reason: String },
+    Stopped,
+    Broken(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct PanelOverview {
+    pub version: String,
+    pub digest: String,
+    pub root: PathBuf,
+    pub network: Option<Network>,
+    pub network_error: Option<String>,
+    pub pending: bool,
+    pub state: PanelState,
+}
+
+pub fn inspect() -> Result<Option<PanelOverview>> {
+    let pending = recovery_pending()?;
+    let Some(record) = record()? else {
+        return Ok(None);
+    };
+    let root = os::root()?;
+    let (network, network_error) = match network() {
+        Ok(net) => (Some(net), None),
+        Err(err) => (None, Some(format!("{err:#}"))),
+    };
+    let state = match state::verify_digest(&binary()?, &record.build.digest)
+        .context("安装记录存在，但面板载荷缺失或摘要不匹配")
+    {
+        Err(err) => PanelState::Broken(format!("{err:#}")),
+        Ok(()) => match os::pid()? {
+            Some(pid) => match probe(pid, &record.build.version) {
+                Ok(()) => PanelState::Running { pid },
+                Err(error) => PanelState::Unready {
+                    pid,
+                    reason: format!("{error:#}"),
+                },
+            },
+            None => PanelState::Stopped,
+        },
+    };
+    Ok(Some(PanelOverview {
+        version: record.build.version,
+        digest: record.build.digest,
+        root,
+        network,
+        network_error,
+        pending,
+        state,
+    }))
+}
+
 pub fn status() -> Result<()> {
     let Some(record) = record()? else {
         return Ok(());

@@ -102,6 +102,7 @@ pub struct Runtime {
     task_submit: Mutex<()>,
     store: Store,
     log: Log,
+    boot_id: String,
     root: rutis::Ctx,
 }
 
@@ -117,7 +118,16 @@ pub enum StreamRouteError {
 }
 
 impl Runtime {
+    #[cfg(test)]
     pub async fn open(state: &Path, log: Log) -> Result<Arc<Self>> {
+        Self::open_with_boot_id(state, uuid::Uuid::new_v4().to_string(), log).await
+    }
+
+    pub async fn open_with_boot_id(
+        state: &Path,
+        boot_id: String,
+        log: Log,
+    ) -> Result<Arc<Self>> {
         let store = Store::new(state);
         let snapshot = store.load()?;
         let task_store = TaskStore::open(state.join("tasks.sqlite3"))
@@ -142,6 +152,7 @@ impl Runtime {
             task_submit: Mutex::new(()),
             store,
             log,
+            boot_id,
             root,
         });
         let recovery_store = runtime.store.clone();
@@ -224,6 +235,7 @@ impl Runtime {
             store: self.store.clone(),
             private_config,
             tasks: WorkerTasks::new(self, package.manifest.plugin_id.clone(), number),
+            boot_id: self.boot_id.clone(),
         });
         let running = view.running(Duration::from_secs(10)).await;
         let checked = match launch.lock().unwrap().take() {
@@ -922,6 +934,7 @@ struct WorkerAdapter {
     store: Store,
     tasks: WorkerTasks,
     private_config: bool,
+    boot_id: String,
 }
 
 impl rutis::Plugin for WorkerAdapter {
@@ -939,6 +952,7 @@ impl rutis::Plugin for WorkerAdapter {
             self.log.clone(),
             &self.store,
             self.tasks.clone(),
+            &self.boot_id,
         )
         .await
         {

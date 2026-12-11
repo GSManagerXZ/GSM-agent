@@ -288,6 +288,7 @@ mod tests {
                         exited_at_ms: None,
                         exit_code: None,
                         error: None,
+                        oom_killed: false,
                     }),
                     error: None,
                 },
@@ -298,6 +299,10 @@ mod tests {
                     resource_unverified: false,
                 }),
                 history: Default::default(),
+                events: Default::default(),
+                event_state: Default::default(),
+                manual_stop_run_id: None,
+                last_handled_crash_run_id: None,
             },
         );
         guard.write(&data).unwrap();

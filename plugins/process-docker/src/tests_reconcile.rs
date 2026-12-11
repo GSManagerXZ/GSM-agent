@@ -53,6 +53,10 @@ async fn complete_start_failure_releases_intent_but_transport_absence_does_not()
             },
             binding: Some(binding),
             history: Default::default(),
+            events: Default::default(),
+            event_state: Default::default(),
+            manual_stop_run_id: None,
+            last_handled_crash_run_id: None,
         },
     );
     for task in ["first", "explicit-retry", "create-without-reply"] {
@@ -243,6 +247,10 @@ async fn immediate_stop_reaches_exact_container_before_normal_stop_returns() {
             },
             binding: Some(binding),
             history: Default::default(),
+            events: Default::default(),
+            event_state: Default::default(),
+            manual_stop_run_id: None,
+            last_handled_crash_run_id: None,
         },
     );
     let normal_entered = Arc::new(Notify::new());

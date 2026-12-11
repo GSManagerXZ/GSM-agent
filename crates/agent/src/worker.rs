@@ -141,6 +141,7 @@ impl Worker {
         log: Log,
         store: &Store,
         tasks: WorkerTasks,
+        boot_id: &str,
     ) -> Result<Self> {
         let manifest = &package.manifest;
         let source = format!("plugin={} generation={generation}", manifest.plugin_id);
@@ -159,7 +160,8 @@ impl Worker {
                 .kill_on_drop(true)
                 .env_clear()
                 .env("GSM_NODE_STATE_DIRECTORY", store.state_directory())
-                .env(CONFIG_PATH_ENV, &config_path);
+                .env(CONFIG_PATH_ENV, &config_path)
+                .env("GSM_AGENT_BOOT_ID", boot_id);
             for key in [
                 "SystemRoot",
                 "WINDIR",

@@ -62,7 +62,7 @@ pub async fn main() -> Result<()> {
 
 async fn run(state: &Path) -> Result<()> {
     let state = state.to_owned();
-    let service = Arc::new(OnceLock::<Service>::new());
+    let service = Arc::new(OnceLock::<Arc<Service>>::new());
     let initial = service.clone();
     let actions = service.clone();
     let config = PluginConfig::new(Settings::default());
@@ -70,8 +70,11 @@ async fn run(state: &Path) -> Result<()> {
     let hooks = Hooks::default()
         .with_config(config, Settings::validate)
         .on_start(move || async move {
-            let implementation = Service::new(&state, &loaded_config.current())?;
+            let implementation = Arc::new(Service::new(&state, &loaded_config.current())?);
             implementation.startup().await?;
+            // 监督器在服务可用后启动：随 Agent 自启动 + 崩溃重启，不阻塞 Worker 退出。
+            let boot_id = std::env::var("GSM_AGENT_BOOT_ID").unwrap_or_default();
+            crate::supervisor::spawn(Arc::clone(&implementation), boot_id);
             initial
                 .set(implementation)
                 .map_err(|_| anyhow::anyhow!("Docker Worker 已初始化"))
@@ -135,6 +138,15 @@ struct StopTarget {
     stop_input: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EventsSave {
+    instance_id: Uuid,
+    events: crate::events::EventPolicy,
+    #[serde(default)]
+    reset_circuit: bool,
+}
+
 fn lifecycle_target(kind: Lifecycle, input: Value) -> Result<Target, Fault> {
     match kind {
         Lifecycle::Stop => {
@@ -181,11 +193,21 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
         "instance.forceStop" => {
             let target: Target = parse(input)?;
             let run = target.run_id.ok_or_else(|| Fault::invalid("缺少 runId"))?;
+            // 尽可能先持久化手动停止标记，避免崩溃重启复活正被强停的代次。
+            let _ = service.mark_manual_stop(target.instance_id, run);
             service
                 .stop_control
                 .request(target.instance_id, run)
                 .await?;
             json!({"accepted":true})
+        }
+        "instance.events.get" => {
+            let key: Key = parse(input)?;
+            service.events_get(key.instance_id)?
+        }
+        "instance.events.save" => {
+            let save = parse::<EventsSave>(input)?;
+            service.events_save(save.instance_id, save.events, save.reset_circuit)?
         }
         "instance.start"
         | "instance.stop"
@@ -265,9 +287,49 @@ fn declarations() -> Vec<Action> {
     let instance = json!({"type":"object","required":["instanceId","name","revision","state","config"],"properties":{"instanceId":id,"name":{"type":"string"},"revision":{"type":"integer"},"state":state,"config":config,"run":run,"runningLimits":limits}});
     let deleted = json!({"type":"object","required":["instanceId","deleted"],"properties":{"instanceId":id,"deleted":{"type":"boolean"}}});
     let image = json!({"type":"object","required":["id","tags"],"properties":{"id":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}}});
+    let event_policy = schema(
+        &[],
+        json!({
+            "crashRestart": schema(&[], json!({
+                "enabled":{"type":"boolean","default":false},
+                "condition":{"enum":["on_failure","always"],"default":"on_failure"},
+                "delaySeconds":{"type":"integer","minimum":1,"maximum":300,"default":3},
+                "maxRetries":{"type":"integer","minimum":0,"maximum":20,"default":3},
+                "stableWindowSeconds":{"type":"integer","minimum":10,"maximum":3600,"default":60},
+            })),
+            "autoStart": schema(&[], json!({
+                "enabled":{"type":"boolean","default":false},
+                "delaySeconds":{"type":"integer","minimum":0,"maximum":300,"default":0},
+            })),
+        }),
+    );
+    let event_state = schema(
+        &["crashRetries", "circuitOpen"],
+        json!({
+            "crashRetries":{"type":"integer","minimum":0},
+            "circuitOpen":{"type":"boolean"},
+            "circuitReason":{"type":["string","null"]},
+            "pendingRestartAtMs":{"type":["integer","null"]},
+            "lastEvent":{"type":["object","null"],"required":["kind","atMs","outcome","message"],"properties":{
+                "kind":{"enum":["crash_restart","auto_start"]},
+                "atMs":{"type":"integer","minimum":0},
+                "outcome":{"enum":["restarted","started","circuit_open","failed","skipped"]},
+                "attempt":{"type":["integer","null"]},
+                "exitCode":{"type":["integer","null"]},
+                "signal":{"type":["string","null"]},
+                "message":{"type":"string"},
+            }},
+        }),
+    );
+    let event_view = schema(
+        &["instanceId", "events", "eventState"],
+        json!({"instanceId":id,"events":event_policy,"eventState":event_state}),
+    );
     [
         ("instance.list", schema(&[], json!({})), json!({"type":"object","required":["instances"],"properties":{"instances":{"type":"array","items":instance}}})),
         ("instance.get", picked.clone(), instance.clone()),
+        ("instance.events.get", picked.clone(), event_view.clone()),
+        ("instance.events.save", schema(&["instanceId", "events"], json!({"instanceId":id,"events":event_policy,"resetCircuit":{"type":"boolean","default":false}})), event_view),
         ("instance.save", schema(&["name","config"], json!({"instanceId":id,"name":{"type":"string","minLength":1},"config":config})), instance.clone()),
         ("instance.delete", picked.clone(), deleted.clone()),
         ("instance.start", picked, instance.clone()),

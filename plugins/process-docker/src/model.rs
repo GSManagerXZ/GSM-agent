@@ -207,6 +207,8 @@ pub struct Run {
     pub exited_at_ms: Option<i64>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oom_killed: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -240,6 +242,17 @@ pub struct Entry {
     pub instance: Instance,
     pub binding: Option<Binding>,
     pub history: BTreeMap<Uuid, Run>,
+    // 实例事件策略与运行时状态；旧状态文件缺省时保持关闭与归零。
+    #[serde(default)]
+    pub events: crate::events::EventPolicy,
+    #[serde(default)]
+    pub event_state: crate::events::EventRuntimeState,
+    // 用户明确要求停止的运行代次；崩溃重启不得复活它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_stop_run_id: Option<Uuid>,
+    // 已做过一次崩溃判定的退出代次；同一代次不重复触发。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_handled_crash_run_id: Option<Uuid>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Data {
@@ -248,6 +261,8 @@ pub struct Data {
     pub retiring: bool,
     pub instances: BTreeMap<Uuid, Entry>,
     pub operations: BTreeMap<String, Operation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_autostart_boot_id: Option<String>,
 }
 impl Default for Data {
     fn default() -> Self {
@@ -257,6 +272,7 @@ impl Default for Data {
             retiring: false,
             instances: BTreeMap::new(),
             operations: BTreeMap::new(),
+            last_autostart_boot_id: None,
         }
     }
 }

@@ -354,7 +354,8 @@ async fn serve(
         api_minor: 8,
     };
     let build = store::sha256_file(&std::env::current_exe()?)?;
-    let runtime = lifecycle::Runtime::open(state, log.clone()).await?;
+    let runtime = lifecycle::Runtime::open_with_boot_id(state, boot_id.clone(), log.clone())
+        .await?;
     identity.publish_access(state, &endpoint)?;
     let control_dir = admin::publish(state, boot_id.clone(), build.clone(), local_endpoint)?;
     let packages = match package_maintenance::Packages::open(

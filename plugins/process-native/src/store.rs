@@ -1,4 +1,4 @@
-use crate::model::{Instance, Run, State};
+use crate::model::{Instance, Run, State, now_ms};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -15,6 +15,10 @@ pub struct Data {
     pub instances: BTreeMap<Uuid, Instance>,
     pub runs: BTreeMap<Uuid, Vec<Run>>,
     pub operations: BTreeMap<String, Operation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_autostart_boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_host_boot_id: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -41,20 +45,40 @@ impl Data {
     }
 
     pub fn stale(&mut self) {
+        self.stale_with_host_boot(None);
+    }
+
+    /// 把上次仍在运行的代次标记为不可认领。能确认宿主机重启过时，旧进程必然已消失，
+    /// 可以给出确定的已结束状态；否则保留未知，不把失联当成退出。
+    pub fn stale_with_host_boot(&mut self, host_boot_id: Option<&str>) {
+        let host_rebooted = matches!(
+            (self.last_host_boot_id.as_deref(), host_boot_id),
+            (Some(previous), Some(current))
+                if !previous.is_empty() && !current.is_empty() && previous != current
+        );
         let stale: Vec<_> = self
             .instances
             .values()
             .filter(|value| value.state.busy())
             .filter_map(|value| {
                 let mut run = value.run.clone()?;
-                run.state = State::Unknown;
                 run.terminal_capable = false;
-                run.error = Some("无法向原 Runner 核实此运行，未认领进程或重放操作".into());
+                if host_rebooted {
+                    run.state = State::Exited;
+                    run.exited_at_ms = Some(now_ms());
+                    run.error = Some("宿主机已重启，旧运行已结束".into());
+                } else {
+                    run.state = State::Unknown;
+                    run.error = Some("无法向原 Runner 核实此运行，未认领进程或重放操作".into());
+                }
                 Some((value.instance_id, run))
             })
             .collect();
         for (id, run) in stale {
             self.update_run(id, run);
+        }
+        if host_boot_id.is_some() {
+            self.last_host_boot_id = host_boot_id.map(str::to_owned);
         }
     }
 }
@@ -170,5 +194,158 @@ fn redirected(meta: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::EventPolicy;
+    use crate::model::{Config, Mode};
+
+    fn instance(id: Uuid, name: &str, state: State) -> Instance {
+        Instance {
+            instance_id: id,
+            name: name.into(),
+            config: Config {
+                mode: Mode::Native,
+                program: "sample".into(),
+                args: vec![],
+                cwd: None,
+                record_logs: false,
+                limits: Default::default(),
+                cols: None,
+                rows: None,
+                stop_on_stdin_eof: false,
+            },
+            revision: 0,
+            state,
+            run: None,
+            events: EventPolicy::default(),
+            event_state: Default::default(),
+            manual_stop_run_id: None,
+        }
+    }
+
+    fn busy() -> (Data, Uuid) {
+        let mut data = Data::default();
+        let id = Uuid::new_v4();
+        data.instances.insert(id, instance(id, "busy", State::Running));
+        let mut run = Run::starting(&data.instances[&id].config);
+        run.state = State::Running;
+        run.started_at_ms = Some(1);
+        run.pid = Some(1);
+        run.terminal_capable = true;
+        data.update_run(id, run);
+        let settled = Uuid::new_v4();
+        data.instances
+            .insert(settled, instance(settled, "settled", State::Stopped));
+        (data, id)
+    }
+
+    #[test]
+    fn stale_runs_stay_unknown_until_a_different_host_boot_id_is_proven() {
+        let (mut data, id) = busy();
+        let run_id = data.runs[&id][0].run_id;
+        data.stale_with_host_boot(Some("boot-a"));
+        assert_eq!(data.instances[&id].state, State::Unknown);
+        assert_eq!(data.runs[&id][0].state, State::Unknown);
+        assert!(!data.runs[&id][0].terminal_capable);
+        assert_eq!(
+            data.runs[&id][0].error.as_deref(),
+            Some("无法向原 Runner 核实此运行，未认领进程或重放操作")
+        );
+        assert_eq!(data.last_host_boot_id.as_deref(), Some("boot-a"));
+        // 同一开机标识、缺失标识都不证明重启过。
+        for current in [Some("boot-a"), None] {
+            data.stale_with_host_boot(current);
+            assert_eq!(data.instances[&id].state, State::Unknown);
+        }
+        assert_eq!(data.last_host_boot_id.as_deref(), Some("boot-a"));
+        data.stale_with_host_boot(Some("boot-b"));
+        let run = &data.runs[&id][0];
+        assert_eq!(data.instances[&id].state, State::Exited);
+        assert_eq!(run.state, State::Exited);
+        assert!(run.exited_at_ms.is_some());
+        assert!(!run.terminal_capable);
+        assert_eq!(run.error.as_deref(), Some("宿主机已重启，旧运行已结束"));
+        // 只改状态：运行身份与历史字段保留，不伪造退出码或信号。
+        assert_eq!(
+            (run.run_id, run.started_at_ms, run.pid),
+            (run_id, Some(1), Some(1))
+        );
+        assert_eq!(
+            (run.exit_code, run.signal, run.signal_name.as_deref()),
+            (None, None, None)
+        );
+        assert_eq!(data.last_host_boot_id.as_deref(), Some("boot-b"));
+        assert_eq!(data.runs[&id].len(), 1);
+        // 已停止的实例不受影响。
+        assert_eq!(
+            data.instances
+                .values()
+                .filter(|instance| instance.state == State::Stopped)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn empty_or_unchanged_host_boot_ids_never_claim_a_reboot() {
+        let (mut data, id) = busy();
+        data.last_host_boot_id = Some(String::new());
+        data.stale_with_host_boot(Some("boot-b"));
+        assert_eq!(data.instances[&id].state, State::Unknown);
+        // 兼容入口等价于不带宿主开机标识。
+        data.stale();
+        assert_eq!(data.instances[&id].state, State::Unknown);
+        assert_eq!(data.last_host_boot_id.as_deref(), Some("boot-b"));
+        data.stale_with_host_boot(Some(""));
+        assert_eq!(data.instances[&id].state, State::Unknown);
+        assert_eq!(data.last_host_boot_id.as_deref(), Some(""));
+        data.stale_with_host_boot(Some("boot-c"));
+        assert_eq!(
+            data.instances[&id].state,
+            State::Unknown,
+            "空的旧标识不能证明重启"
+        );
+        data.stale_with_host_boot(Some("boot-d"));
+        assert_eq!(data.instances[&id].state, State::Exited);
+    }
+
+    #[test]
+    fn boot_ids_round_trip_and_legacy_files_keep_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(directory(root.path())).unwrap();
+        let (data, id) = busy();
+        persist(root.path(), &data).unwrap();
+        let path = directory(root.path()).join("instances.json");
+        let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(raw.get("last_host_boot_id").is_none());
+        assert!(raw.get("last_autostart_boot_id").is_none());
+        let mut data = data;
+        data.stale_with_host_boot(Some("boot-a"));
+        data.last_autostart_boot_id = Some("agent-1".into());
+        persist(root.path(), &data).unwrap();
+        let loaded = read_data(root.path()).unwrap();
+        assert_eq!(loaded.last_host_boot_id.as_deref(), Some("boot-a"));
+        assert_eq!(
+            loaded.last_autostart_boot_id.as_deref(),
+            Some("agent-1")
+        );
+        assert_eq!(loaded.runs[&id][0].state, State::Unknown);
+        // 旧版本文件没有事件字段。
+        let mut legacy = raw;
+        for instance in legacy["instances"].as_object_mut().unwrap().values_mut() {
+            let instance = instance.as_object_mut().unwrap();
+            instance.remove("events");
+            instance.remove("eventState");
+        }
+        let loaded: Data = serde_json::from_value(legacy).unwrap();
+        assert_eq!(loaded.last_host_boot_id, None);
+        assert_eq!(loaded.last_autostart_boot_id, None);
+        assert!(loaded.instances.values().all(|instance| {
+            instance.events == EventPolicy::default() && instance.manual_stop_run_id.is_none()
+        }));
     }
 }

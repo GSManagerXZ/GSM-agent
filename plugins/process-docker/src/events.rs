@@ -19,6 +19,18 @@ fn default_stable_window() -> u32 {
     60
 }
 
+fn deserialize_u32<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let value = f64::deserialize(deserializer)?;
+    if value.is_finite()
+        && value.fract() == 0.0
+        && (0.0..=f64::from(u32::MAX)).contains(&value)
+    {
+        Ok(value as u32)
+    } else {
+        Err(serde::de::Error::custom("必须是非负整数"))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CrashRestartPolicy {
@@ -26,11 +38,11 @@ pub struct CrashRestartPolicy {
     pub enabled: bool,
     #[serde(default)]
     pub condition: CrashCondition,
-    #[serde(default = "default_crash_delay")]
+    #[serde(default = "default_crash_delay", deserialize_with = "deserialize_u32")]
     pub delay_seconds: u32,
-    #[serde(default = "default_max_retries")]
+    #[serde(default = "default_max_retries", deserialize_with = "deserialize_u32")]
     pub max_retries: u32,
-    #[serde(default = "default_stable_window")]
+    #[serde(default = "default_stable_window", deserialize_with = "deserialize_u32")]
     pub stable_window_seconds: u32,
 }
 
@@ -51,7 +63,7 @@ impl Default for CrashRestartPolicy {
 pub struct AutoStartPolicy {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u32")]
     pub delay_seconds: u32,
 }
 
@@ -421,5 +433,34 @@ mod tests {
                 "attempt":null,"exitCode":null,"signal":null,"message":"实例已在运行"
             })
         );
+    }
+
+    #[test]
+    fn policy_accepts_protobuf_struct_float_integers_and_rejects_fractions() {
+        let parsed: EventPolicy = serde_json::from_value(serde_json::json!({
+            "crashRestart": {
+                "enabled": true,
+                "condition": "on_failure",
+                "delaySeconds": 1.0,
+                "maxRetries": 2.0,
+                "stableWindowSeconds": 60.0
+            },
+            "autoStart": {
+                "enabled": true,
+                "delaySeconds": 0.0
+            }
+        }))
+        .expect("whole-number floats from protobuf Struct must deserialize");
+        assert_eq!(parsed.crash_restart.delay_seconds, 1);
+        assert_eq!(parsed.crash_restart.max_retries, 2);
+        assert_eq!(parsed.crash_restart.stable_window_seconds, 60);
+        assert_eq!(parsed.auto_start.delay_seconds, 0);
+
+        for invalid in [
+            serde_json::json!({"crashRestart": {"delaySeconds": 1.5}}),
+            serde_json::json!({"autoStart": {"delaySeconds": -1.0}}),
+        ] {
+            assert!(serde_json::from_value::<EventPolicy>(invalid).is_err());
+        }
     }
 }

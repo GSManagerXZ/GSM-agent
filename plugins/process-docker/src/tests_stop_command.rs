@@ -32,6 +32,9 @@ struct Mock {
     swap_on_attach: bool,
     drop_attach: bool,
     drop_kill_reply: bool,
+    hold_kill: bool,
+    kill_seen: Notify,
+    release_kill: Notify,
     observed: Notify,
     attached: Notify,
     written: Notify,
@@ -120,6 +123,9 @@ impl Fixture {
         }
     }
     async fn execute(&self) -> Result<Value, Fault> {
+        self.execute_kind(Lifecycle::Stop).await
+    }
+    async fn execute_kind(&self, kind: Lifecycle) -> Result<Value, Fault> {
         let guard = self.service.store.lock()?;
         let mut data = guard.read()?;
         let (engine, _) = self.service.engine(&data).await?;
@@ -128,15 +134,7 @@ impl Fixture {
             .refresh(&engine, &guard, &mut data, self.target.instance_id)
             .await?;
         self.service
-            .execute(
-                &guard,
-                &mut data,
-                &engine,
-                TASK,
-                Lifecycle::Stop,
-                &self.target,
-                hit,
-            )
+            .execute(&guard, &mut data, &engine, TASK, kind, &self.target, hit)
             .await
     }
     async fn recover(&self) -> Result<Value, Fault> {
@@ -209,6 +207,8 @@ async fn serve(listener: UnixListener, mock: Arc<Mock>, labels: BTreeMap<String,
                 }
                 p if p == format!("/v1.44/containers/{CID}/kill?signal=SIGKILL") => {
                     mock.kills.fetch_add(1, SeqCst);
+                    mock.kill_seen.notify_one();
+                    if mock.hold_kill { mock.release_kill.notified().await; }
                     mock.exited.store(1, SeqCst);
                     if mock.drop_kill_reply { return; }
                     ("204 No Content", "", String::new())
@@ -222,6 +222,114 @@ async fn serve(listener: UnixListener, mock: Arc<Mock>, labels: BTreeMap<String,
             }
         });
     }
+}
+
+#[tokio::test]
+async fn direct_kill_persists_intent_before_engine_and_excludes_concurrent_control() {
+    let f = Fixture::new(
+        Mock {
+            hold_kill: true,
+            ..Mock::default()
+        },
+        "",
+    );
+    let competing = async {
+        f.mock.kill_seen.notified().await;
+        let snapshot = f.service.store.snapshot().unwrap();
+        assert!(
+            matches!(snapshot.operations[TASK].phase, Some(Phase::StopUnconfirmed { ref container_id }) if container_id == CID)
+        );
+        assert_eq!(
+            snapshot.instances[&f.target.instance_id].manual_stop_run_id,
+            f.target.run_id
+        );
+        assert!(f.service.store.lock().err().unwrap().is_unavailable());
+        assert!(
+            f.service
+                .stop_control
+                .request(f.target.instance_id, f.target.run_id.unwrap())
+                .await
+                .is_err()
+        );
+        f.mock.release_kill.notify_one();
+    };
+    let (answer, ()) = timeout(Duration::from_secs(4), async {
+        tokio::join!(f.execute_kind(Lifecycle::Kill), competing)
+    })
+    .await
+    .unwrap();
+    let answer = answer.unwrap();
+    assert_eq!(answer["stopMode"], "forced");
+    assert_eq!(answer["run"]["runId"], json!(f.target.run_id.unwrap()));
+    assert_eq!(answer["run"]["state"], "exited");
+    assert_eq!(f.recover().await.unwrap(), answer);
+    f.assert_calls(0, 0, 0, 1);
+}
+
+#[tokio::test]
+async fn lost_kill_ack_does_not_become_success_on_worker_replacement() {
+    let f = Fixture::new(
+        Mock {
+            drop_kill_reply: true,
+            ..Mock::default()
+        },
+        "",
+    );
+    assert!(
+        f.execute_kind(Lifecycle::Kill)
+            .await
+            .unwrap_err()
+            .message
+            .contains("终止回执不明确")
+    );
+    let replacement = Service::new(
+        f._root.path(),
+        &Settings {
+            socket_path: f.service.socket.clone(),
+        },
+    )
+    .unwrap();
+    let snapshot = replacement.query(Some(f.target.instance_id)).await.unwrap();
+    assert_eq!(snapshot["state"], "unknown");
+    assert_eq!(
+        replacement
+            .store
+            .snapshot()
+            .unwrap()
+            .pending_for(f.target.instance_id),
+        Some(TASK)
+    );
+    assert!(f.recover().await.is_err());
+    f.assert_calls(0, 0, 0, 1);
+}
+
+#[tokio::test]
+async fn direct_kill_does_not_target_a_replaced_run() {
+    let mut f = Fixture::new(Mock::default(), "");
+    let original = f.target.run_id;
+    f.target.run_id = Some(Uuid::new_v4());
+    assert!(
+        f.execute_kind(Lifecycle::Kill)
+            .await
+            .unwrap_err()
+            .message
+            .contains("不是当前代次")
+    );
+    let snapshot = f.service.store.snapshot().unwrap();
+    assert!(snapshot.operations[TASK].phase.is_none());
+    assert_eq!(
+        snapshot.instances[&f.target.instance_id].manual_stop_run_id,
+        None
+    );
+    assert_eq!(
+        snapshot.instances[&f.target.instance_id]
+            .instance
+            .run
+            .as_ref()
+            .map(|run| run.run_id),
+        original
+    );
+    f.assert_calls(0, 0, 0, 0);
 }
 
 #[tokio::test]
@@ -412,6 +520,7 @@ fn old_stop_digest_and_phase_wire_shape_are_unchanged() {
             deadline_ms: 0,
             forced: false,
         }),
+        kill_run_id: None,
     };
     let OldPhase::Stopping { started_at } =
         serde_json::from_value(serde_json::to_value(current).unwrap()).unwrap();
@@ -435,6 +544,7 @@ async fn recovery_expires_command_intent_but_reads_legacy_stopping_normally() {
                 deadline_ms: 0,
                 forced: false,
             }),
+            kill_run_id: None,
         }),
     )
     .unwrap();

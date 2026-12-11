@@ -1,3 +1,5 @@
+mod stdin;
+
 use crate::{
     events::{
         AUTO_START_EVENT, CRASH_RESTART_EVENT, CrashDecision, EventRecord, evaluate_crash,
@@ -99,6 +101,7 @@ impl Service {
 
     pub fn dispatch(self: &Arc<Self>, command: Command, peer_resources: bool) -> Answer {
         match command {
+            Command::WriteStdin { .. } => Err(Fault::invalid("受管输入需要专用 Runner 调用")),
             Command::Check | Command::Retire => {
                 let mut inner = self.inner.lock().unwrap();
                 if !inner.active.is_empty()
@@ -240,14 +243,17 @@ impl Service {
                     })?;
                 Ok(json!({"instanceId":id,"logFilesRemoved":logs}))
             }
-            "instance.start" | "instance.stop" | "instance.restart" | "instance.stopGracefully" => {
-                let key = task_id
-                    .filter(|key| !key.is_empty() && key.len() <= 128)
-                    .ok_or_else(|| Fault::invalid("生命周期操作必须从宿主持久任务派发"))?;
+            "instance.start"
+            | "instance.stop"
+            | "instance.restart"
+            | "instance.stopGracefully"
+            | "instance.kill" => {
+                let key = task_key(task_id)?;
                 let operation = match action {
                     "instance.start" => Lifecycle::Start,
                     "instance.stop" => Lifecycle::Stop,
                     "instance.stopGracefully" => Lifecycle::StopGracefully,
+                    "instance.kill" => Lifecycle::Kill,
                     _ => Lifecycle::Restart,
                 };
                 self.lifecycle(key, operation, parse(input)?)
@@ -293,6 +299,11 @@ impl Service {
     fn save(&self, input: Save, peer_resources: bool) -> Answer {
         input.config.validate_dimensions().map_err(Fault::invalid)?;
         input.config.validate_limits().map_err(Fault::invalid)?;
+        if input.config.managed_stdin == Some(true) && input.config.mode != model::Mode::Native {
+            return Err(Fault::invalid(
+                "受管 stdin 只适用于普通原生进程，PTY 继续使用终端",
+            ));
+        }
         if input.config.stop_on_stdin_eof
             && (!cfg!(windows) || input.config.mode != model::Mode::Native)
         {
@@ -341,8 +352,13 @@ impl Service {
                 .verify_limits(&input.config.limits)
                 .map_err(limit_unavailable)?;
         }
+        let managed_stdin = input.config.managed_stdin.or(instance.config.managed_stdin);
         instance.name = input.name;
         instance.config = input.config;
+        instance.config.managed_stdin = managed_stdin.filter(|enabled| *enabled);
+        if instance.config.mode == model::Mode::Pty && instance.config.managed_stdin.is_some() {
+            return Err(Fault::invalid("改为 PTY 前请明确关闭受管 stdin"));
+        }
         instance.revision = instance
             .revision
             .checked_add(1)
@@ -369,9 +385,7 @@ impl Service {
 
     fn lifecycle(self: &Arc<Self>, key: String, kind: Lifecycle, input: LifecycleInput) -> Answer {
         let id = input.instance_id;
-        let fingerprint = hex::encode(Sha256::digest(
-            serde_json::to_vec(&(kind, &input)).map_err(Fault::internal)?,
-        ));
+        let fingerprint = fingerprint(&(kind, &input))?;
         let config = {
             let mut inner = self.inner.lock().unwrap();
             if let Some(operation) = inner.data.operations.get(&key) {
@@ -399,6 +413,28 @@ impl Service {
                 ));
             }
             match kind {
+                Lifecycle::Kill => {
+                    let run_id = input
+                        .run_id
+                        .filter(|id| !id.is_nil())
+                        .ok_or_else(|| Fault::invalid("直接终止需要非空 runId"))?;
+                    let run = instance
+                        .run
+                        .as_ref()
+                        .filter(|run| run.run_id == run_id && run.state == State::Running)
+                        .ok_or_else(|| {
+                            Fault::missing("原代次不在运行；正常停机等待请使用其原任务及立即终止")
+                        })?;
+                    if match run.mode {
+                        model::Mode::Native => !inner.active.contains_key(&id),
+                        model::Mode::Pty => !self
+                            .terminals
+                            .session(&terminal::reference(id, run_id))?
+                            .is_live(),
+                    } {
+                        return Err(Fault::missing("没有原代次活动句柄，未发送终止"));
+                    }
+                }
                 Lifecycle::Start if input.run_id.is_some() => {
                     return Err(Fault::invalid("开始动作不接受 runId"));
                 }
@@ -432,7 +468,7 @@ impl Service {
                 ));
             }
             let config = instance.config.clone();
-            if !matches!(kind, Lifecycle::Stop | Lifecycle::StopGracefully) {
+            if matches!(kind, Lifecycle::Start | Lifecycle::Restart) {
                 config.validate_limits().map_err(Fault::invalid)?;
                 if kind == Lifecycle::Restart && !config.limits.is_empty() {
                     // 限额不可用时保留原运行；实际新运行仍在 exec 前再次设置核验。
@@ -473,21 +509,18 @@ impl Service {
         let answer = (|| {
             if matches!(
                 kind,
-                Lifecycle::Stop | Lifecycle::Restart | Lifecycle::StopGracefully
+                Lifecycle::Stop | Lifecycle::Restart | Lifecycle::StopGracefully | Lifecycle::Kill
             ) {
-                self.stop(
-                    id,
-                    kind == Lifecycle::StopGracefully,
-                    input.stop_input.as_deref(),
-                )?;
+                self.stop(id, kind, input.stop_input.as_deref())?;
             }
             if matches!(kind, Lifecycle::Start | Lifecycle::Restart) {
                 self.start(id, config)?;
             }
             let inner = self.inner.lock().unwrap();
             let mut reply = value(find(&inner.data, id)?.clone())?;
-            if kind == Lifecycle::StopGracefully {
-                let forced = input.run_id.is_some_and(|run| inner.forced.contains(&run));
+            if matches!(kind, Lifecycle::StopGracefully | Lifecycle::Kill) {
+                let forced = kind == Lifecycle::Kill
+                    || input.run_id.is_some_and(|run| inner.forced.contains(&run));
                 reply["stopMode"] = json!(if forced { "forced" } else { "exited" });
             }
             Ok(reply)
@@ -534,6 +567,7 @@ impl Service {
         let drain_result = capture.spawn_drains(spawned.stdout, spawned.stderr);
         let process = Arc::new(Mutex::new(spawned.process));
         run.state = State::Running;
+        run.managed_stdin = config.managed_stdin == Some(true);
         run.pid = Some(spawned.pid);
         run.started_at_ms = Some(model::now_ms());
         let mut inner = self.inner.lock().unwrap();
@@ -735,12 +769,18 @@ impl Service {
         Ok(json!({"accepted":true}))
     }
 
-    fn stop(&self, id: Uuid, graceful: bool, stop_input: Option<&str>) -> Result<(), Fault> {
+    fn stop(&self, id: Uuid, kind: Lifecycle, stop_input: Option<&str>) -> Result<(), Fault> {
         let deadline = Instant::now() + STOP_LIMIT;
+        let graceful = kind == Lifecycle::StopGracefully;
+        let direct_kill = kind == Lifecycle::Kill;
         let mut inner = self.inner.lock().unwrap();
         let mut run = find(&inner.data, id)?.run.clone().expect("已校验运行");
         if !run.state.busy() {
-            return Ok(());
+            return if direct_kill {
+                Err(Fault::missing("原运行已退出，未发送直接终止"))
+            } else {
+                Ok(())
+            };
         }
         let process = if run.mode == model::Mode::Native {
             Some(
@@ -785,6 +825,17 @@ impl Service {
             };
             if run.error.is_some() {
                 self.monitor_update(&mut inner, id, run.clone());
+            }
+        } else if direct_kill {
+            let sent = match (process, session) {
+                (Some(process), _) => process.lock().unwrap().force_stop(),
+                (_, Some(session)) => session
+                    .force_stop()
+                    .map_err(|error| Fault::unknown(format!("未确认原 PTY 直接终止：{error:#}")))?,
+                _ => false,
+            };
+            if !sent {
+                return Err(Fault::missing("原运行已退出或句柄已关闭，未发送直接终止"));
             }
         } else {
             if let Some(process) = process {
@@ -911,6 +962,7 @@ impl Service {
             State::Exited
         };
         run.exited_at_ms = Some(exited_at);
+        run.managed_stdin = false;
         run.exit_code = exit.code;
         run.signal = exit.signal;
         run.error = None;
@@ -990,12 +1042,8 @@ impl Service {
                 event_state.circuit_open = true;
                 event_state.circuit_reason = Some(reason.clone());
                 event_state.pending_restart_at_ms = None;
-                event_state.last_event = Some(crash_record(
-                    retries,
-                    &exited_run,
-                    "circuit_open",
-                    reason,
-                ));
+                event_state.last_event =
+                    Some(crash_record(retries, &exited_run, "circuit_open", reason));
                 None
             }
             CrashDecision::ScheduleRestart {
@@ -1026,8 +1074,12 @@ impl Service {
                 let mut inner = self.inner.lock().unwrap();
                 self.update_events(&mut inner, id, |instance| {
                     instance.event_state.pending_restart_at_ms = None;
-                    instance.event_state.last_event =
-                        Some(crash_record(attempt, &exited_run, "failed", message.clone()));
+                    instance.event_state.last_event = Some(crash_record(
+                        attempt,
+                        &exited_run,
+                        "failed",
+                        message.clone(),
+                    ));
                 });
             }
         }
@@ -1050,15 +1102,23 @@ impl Service {
                 && inner.data.instances.get(&id).is_some_and(|instance| {
                     instance.events.crash_restart.enabled
                         && instance.state == State::Exited
-                        && instance.run.as_ref().is_some_and(|run| run.run_id == crashed.run_id)
+                        && instance
+                            .run
+                            .as_ref()
+                            .is_some_and(|run| run.run_id == crashed.run_id)
                         && instance.manual_stop_run_id != Some(crashed.run_id)
                 });
             if !ready {
                 return;
             }
             inner.busy.insert(id);
-            inner.data.instances.get_mut(&id).expect("已核验实例").event_state.pending_restart_at_ms =
-                None;
+            inner
+                .data
+                .instances
+                .get_mut(&id)
+                .expect("已核验实例")
+                .event_state
+                .pending_restart_at_ms = None;
             inner.data.instances[&id].config.clone()
         };
         let outcome = self.start(id, config);
@@ -1069,7 +1129,11 @@ impl Service {
             Ok(()) => format!("异常退出后第 {attempt} 次自动重启已启动"),
             Err(error) => format!("异常退出后第 {attempt} 次自动重启失败：{}", error.message),
         };
-        let result = if outcome.is_ok() { "restarted" } else { "failed" };
+        let result = if outcome.is_ok() {
+            "restarted"
+        } else {
+            "failed"
+        };
         self.update_events(&mut inner, id, |instance| {
             instance.event_state.crash_retries = attempt;
             instance.event_state.circuit_open = false;
@@ -1113,8 +1177,11 @@ impl Service {
             // 去重标识与跳过记录一次提交：回执丢失后同一 boot_id 也不会重复启动。
             self.commit(&mut inner, |data| {
                 for (id, reason) in &skipped {
-                    data.instances.get_mut(id).expect("已核验实例").event_state.last_event =
-                        Some(auto_start_record("skipped", (*reason).into()));
+                    data.instances
+                        .get_mut(id)
+                        .expect("已核验实例")
+                        .event_state
+                        .last_event = Some(auto_start_record("skipped", (*reason).into()));
                 }
                 data.last_autostart_boot_id = Some(boot_id.to_owned());
             })?;
@@ -1187,9 +1254,7 @@ impl Service {
             update(instance);
         }
         if let Err(error) = store::persist(&self.path, &next) {
-            eprintln!(
-                "WARN process-native 实例 {id} 的事件状态未能持久化：{error:#}",
-            );
+            eprintln!("WARN process-native 实例 {id} 的事件状态未能持久化：{error:#}",);
         }
         inner.data = next;
     }
@@ -1236,6 +1301,15 @@ fn find(data: &Data, id: Uuid) -> Result<&Instance, Fault> {
     data.instances
         .get(&id)
         .ok_or_else(|| Fault::missing("实例不存在"))
+}
+pub fn fingerprint(input: &impl serde::Serialize) -> Result<String, Fault> {
+    Ok(hex::encode(Sha256::digest(
+        serde_json::to_vec(input).map_err(Fault::internal)?,
+    )))
+}
+fn task_key(key: Option<String>) -> Result<String, Fault> {
+    key.filter(|key| !key.is_empty() && key.len() <= 128)
+        .ok_or_else(|| Fault::invalid("此操作必须从宿主持久任务派发"))
 }
 fn result(operation: &Operation) -> Answer {
     operation
@@ -1338,6 +1412,7 @@ mod tests {
             cols: None,
             rows: None,
             stop_on_stdin_eof: false,
+            managed_stdin: None,
         };
         let saved = service
             .save(

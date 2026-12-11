@@ -2,7 +2,7 @@ use crate::model::Config;
 use anyhow::{Context, Result, ensure};
 use gsm_plugin_sdk::resource::{ResourceLimits, ResourceSample};
 use std::{
-    io::Read,
+    io::{self, Read},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -65,6 +65,13 @@ impl Process {
 
     pub fn stopping(&self) -> bool {
         self.backend.stopping()
+    }
+
+    pub fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.ended || self.stopping() {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        }
+        self.backend.write_stdin(bytes)
     }
 
     pub fn poll(&mut self) -> Result<Option<Exit>> {

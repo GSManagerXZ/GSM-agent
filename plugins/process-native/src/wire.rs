@@ -19,6 +19,8 @@ pub struct Hello {
     pub stop_control: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub event_policy: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scheduled_control: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -44,6 +46,10 @@ pub enum Command {
         action: String,
         input: Value,
         task_id: Option<String>,
+    },
+    WriteStdin {
+        task_id: String,
+        input: crate::model::SendCommandInput,
     },
     ApplyConfig {
         config: crate::run_logs::LogConfig,
@@ -126,6 +132,7 @@ mod tests {
         let mut hello: Hello = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(hello.resource_protocol, 0);
         assert!(!hello.event_policy);
+        assert!(!hello.scheduled_control);
         assert_eq!(serde_json::to_value(&hello).unwrap(), legacy);
         hello.resource_protocol = RESOURCE_PROTOCOL;
         assert_eq!(serde_json::to_value(hello).unwrap()["resourceProtocol"], 1);

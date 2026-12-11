@@ -156,6 +156,7 @@ fn command_phase(started_at: &str, command: &CommandStop) -> Phase {
     Phase::Stopping {
         started_at: started_at.to_owned(),
         command: Some(command.clone()),
+        kill_run_id: None,
     }
 }
 

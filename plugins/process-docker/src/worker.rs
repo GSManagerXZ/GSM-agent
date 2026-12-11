@@ -22,6 +22,7 @@ use uuid::Uuid;
 const ASYNC: &[&str] = &[
     "instance.start",
     "instance.stop",
+    "instance.kill",
     "instance.restart",
     "instance.delete",
     "instance.deleteKeepData",
@@ -157,7 +158,7 @@ fn lifecycle_target(kind: Lifecycle, input: Value) -> Result<Target, Fault> {
                 stop_input: stop.stop_input,
             })
         }
-        Lifecycle::Restart => parse(input),
+        Lifecycle::Restart | Lifecycle::Kill => parse(input),
         _ => Ok(Target {
             instance_id: parse::<Key>(input)?.instance_id,
             run_id: None,
@@ -193,8 +194,7 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
         "instance.forceStop" => {
             let target: Target = parse(input)?;
             let run = target.run_id.ok_or_else(|| Fault::invalid("缺少 runId"))?;
-            // 尽可能先持久化手动停止标记，避免崩溃重启复活正被强停的代次。
-            let _ = service.mark_manual_stop(target.instance_id, run);
+            // 原正常停机任务已经保存手动停止意图；短控制不能改动其他代次。
             service
                 .stop_control
                 .request(target.instance_id, run)
@@ -211,6 +211,7 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
         }
         "instance.start"
         | "instance.stop"
+        | "instance.kill"
         | "instance.restart"
         | "instance.delete"
         | "instance.deleteKeepData"
@@ -218,6 +219,7 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
             let kind = match call.action.as_str() {
                 "instance.start" => Lifecycle::Start,
                 "instance.stop" => Lifecycle::Stop,
+                "instance.kill" => Lifecycle::Kill,
                 "instance.restart" => Lifecycle::Restart,
                 "instance.deleteKeepData" => Lifecycle::DeleteKeepData,
                 "instance.deleteOwned" => Lifecycle::DeleteOwned,
@@ -308,7 +310,7 @@ fn declarations() -> Vec<Action> {
     );
     let state = json!({"enum":["stopped","starting","running","stopping","exited","unknown"]});
     let run = json!({"type":"object","required":["runId","mode","state","containerId"],"properties":{"runId":id,"mode":{"enum":["docker"]},"state":state,"containerId":{"type":"string"}}});
-    let instance = json!({"type":"object","required":["instanceId","name","revision","state","config"],"properties":{"instanceId":id,"name":{"type":"string"},"revision":{"type":"integer"},"state":state,"config":config,"run":run,"runningLimits":limits}});
+    let instance = json!({"type":"object","required":["instanceId","name","revision","state","config"],"properties":{"instanceId":id,"name":{"type":"string"},"revision":{"type":"integer"},"state":state,"config":config,"run":run,"runningLimits":limits,"stopMode":{"enum":["forced","exited"]}}});
     let deleted = json!({"type":"object","required":["instanceId","deleted"],"properties":{"instanceId":id,"deleted":{"type":"boolean"}}});
     let image = json!({"type":"object","required":["id","tags"],"properties":{"id":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}}});
     let event_policy = schema(
@@ -358,6 +360,7 @@ fn declarations() -> Vec<Action> {
         ("instance.delete", picked.clone(), deleted.clone()),
         ("instance.start", picked, instance.clone()),
         ("instance.stop", stop, instance.clone()),
+        ("instance.kill", targeted.clone(), instance.clone()),
         ("instance.forceStop", targeted.clone(), schema(&["accepted"], json!({"accepted":{"const":true}}))),
         ("instance.restart", targeted.clone(), instance.clone()),
         ("instance.deleteKeepData", schema(&["instanceId"], json!({"instanceId":id})), deleted.clone()),
@@ -452,8 +455,14 @@ mod tests {
             assert_eq!(has_field, action.name == "instance.stop");
             if has_field {
                 assert!(ASYNC.contains(&action.name.as_str()));
-                assert_eq!(action.input_schema["properties"]["stopInput"]["type"], "string");
-                assert_eq!(action.input_schema["required"], json!(["instanceId","runId"]));
+                assert_eq!(
+                    action.input_schema["properties"]["stopInput"]["type"],
+                    "string"
+                );
+                assert_eq!(
+                    action.input_schema["required"],
+                    json!(["instanceId", "runId"])
+                );
             }
         }
     }

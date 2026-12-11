@@ -23,6 +23,13 @@ use security::{PipeSecurity, verify_non_inheritable};
 
 const PREFIX: &str = r"\\.\pipe\";
 
+pub(crate) fn with_private_pipe_attributes<T>(
+    create: impl FnOnce(windows_sys::Win32::Security::SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
+    let descriptor = PipeSecurity::current()?.descriptor()?;
+    create(descriptor.attributes())
+}
+
 pub(super) fn pipe_name(state_dir: &Path, node_id: &str) -> io::Result<String> {
     if node_id.len() != 32 || !node_id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(io::Error::new(

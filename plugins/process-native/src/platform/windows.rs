@@ -20,20 +20,30 @@ use std::{
 use uuid::Uuid;
 use windows_sys::Win32::{
     Foundation::{
-        GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
-        WAIT_OBJECT_0,
+        ERROR_PIPE_CONNECTED, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        SetHandleInformation, WAIT_OBJECT_0,
     },
     Security::SECURITY_ATTRIBUTES,
     Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_OUTBOUND, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT, WriteFile,
     },
-    System::{JobObjects::*, Pipes::CreatePipe, Threading::*},
+    System::{
+        JobObjects::*,
+        Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, CreatePipe, GetNamedPipeClientProcessId,
+            PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS,
+        },
+        Threading::*,
+    },
 };
 
 pub struct Process {
     process: OwnedHandle,
     job: OwnedHandle,
     stop_input: Option<OwnedHandle>,
+    stop_on_stdin_eof: bool,
     notified: bool,
     force: bool,
     terminated: bool,
@@ -43,7 +53,7 @@ pub fn spawn(
     config: &Config,
     default_dir: &Path,
     resources: &Resources,
-    _run: Uuid,
+    run: Uuid,
 ) -> Result<Spawned> {
     let mut in_job = 0;
     check(
@@ -58,12 +68,15 @@ pub fn spawn(
     let mut command = command_line(OsStr::new(&config.program), &config.args)?;
     let job = owned(unsafe { CreateJobObjectW(null(), null()) }).context("无法创建进程树 Job")?;
     resources.configure(raw(&job), &config.limits)?;
-    let mut access = SECURITY_ATTRIBUTES {
+    let access = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: null_mut(),
         bInheritHandle: 1,
     };
-    let (input, stop_input) = if config.stop_on_stdin_eof {
+    let (input, stop_input) = if config.managed_stdin == Some(true) {
+        let (reader, writer) = managed_pipe(&access, run)?;
+        (reader, Some(writer))
+    } else if config.stop_on_stdin_eof {
         let (reader, writer) = pipe(&access, true)?;
         (reader, Some(writer))
     } else {
@@ -73,7 +86,7 @@ pub fn spawn(
                     wide(OsStr::new("NUL")).as_ptr(),
                     GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    &mut access,
+                    &access,
                     OPEN_EXISTING,
                     FILE_ATTRIBUTE_NORMAL,
                     null_mut(),
@@ -137,6 +150,7 @@ pub fn spawn(
                 process,
                 job,
                 stop_input,
+                stop_on_stdin_eof: config.stop_on_stdin_eof,
                 notified: false,
                 force: false,
                 terminated: false,
@@ -156,8 +170,18 @@ impl Process {
     }
 
     pub fn begin_graceful_stop(&mut self) -> Result<bool> {
-        self.notified |= self.stop_input.take().is_some();
+        if self.stop_on_stdin_eof {
+            self.notified |= self.stop_input.take().is_some();
+        }
         Ok(self.notified)
+    }
+
+    pub fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let handle = self
+            .stop_input
+            .as_ref()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        write_pipe(handle, bytes)
     }
 
     pub fn force_stop(&mut self) {
@@ -243,6 +267,71 @@ impl Drop for Attributes {
     fn drop(&mut self) {
         unsafe { DeleteProcThreadAttributeList(self.raw()) };
     }
+}
+
+fn write_pipe(handle: &OwnedHandle, bytes: &[u8]) -> io::Result<usize> {
+    let mut written = 0;
+    if unsafe {
+        WriteFile(
+            raw(handle),
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            &mut written,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(written as usize)
+}
+
+fn managed_pipe(inherit: &SECURITY_ATTRIBUTES, run: Uuid) -> Result<(OwnedHandle, OwnedHandle)> {
+    let name = wide(OsStr::new(&format!(r"\\.\pipe\gsm-process-input-{run}")));
+    // 只让写端非阻塞；程序仍以普通阻塞句柄读取 stdin。
+    let writer = crate::ipc::with_private_pipe_attributes(|access| {
+        owned(unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                4096,
+                0,
+                0,
+                &access,
+            )
+        })
+    })
+    .context("无法创建受管标准输入管道")?;
+    let reader = owned(unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ,
+            0,
+            inherit,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT,
+            null_mut(),
+        )
+    })
+    .context("无法打开受管标准输入读端")?;
+    if unsafe { ConnectNamedPipe(raw(&writer), null_mut()) } == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32) {
+            return Err(error).context("无法确认受管标准输入连接");
+        }
+    }
+    let mut client_pid = 0;
+    check(
+        unsafe { GetNamedPipeClientProcessId(raw(&writer), &mut client_pid) },
+        "无法核实受管输入读端身份",
+    )?;
+    ensure!(
+        client_pid == std::process::id(),
+        "受管输入读端未连接到本 Runner"
+    );
+    Ok((reader, writer))
 }
 
 fn pipe(access: &SECURITY_ATTRIBUTES, stdin: bool) -> Result<(OwnedHandle, OwnedHandle)> {
@@ -384,6 +473,36 @@ fn command_line(program: &OsStr, args: &[String]) -> Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_pipe_sends_utf8_and_does_not_block_when_reader_stops() {
+        use std::io::Read;
+        let access = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            bInheritHandle: 1,
+            ..Default::default()
+        };
+        let (reader, writer) = managed_pipe(&access, Uuid::new_v4()).unwrap();
+        let mut reader = File::from(reader);
+        let command = " 你好\n".as_bytes();
+        assert_eq!(write_pipe(&writer, command).unwrap(), command.len());
+        let mut observed = vec![0; command.len()];
+        reader.read_exact(&mut observed).unwrap();
+        assert_eq!(observed, command);
+        let slow_reader = std::thread::spawn(move || {
+            let block = [b'a'; 4096];
+            (0..64).any(|_| write_pipe(&writer, &block).unwrap() < block.len())
+        });
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !slow_reader.is_finished() && std::time::Instant::now() < limit {
+            std::thread::yield_now();
+        }
+        let bounded = slow_reader.is_finished();
+        // 即使回归为阻塞写，关闭读端也会释放夹具线程。
+        drop(reader);
+        assert!(bounded && slow_reader.join().unwrap());
+    }
+
     #[test]
     #[ignore = "需在不受外部 Job 约束的独立 Windows 测试终端显式运行"]
     fn real_job_reports_child_cpu_and_private_commit_and_enforces_active_limit() {
@@ -407,6 +526,7 @@ mod tests {
                 cols: None,
                 rows: None,
                 stop_on_stdin_eof: false,
+                managed_stdin: None,
                 limits: ResourceLimits {
                     cpu_millicores: Some(500),
                     memory_bytes: Some(128 * 1024 * 1024),

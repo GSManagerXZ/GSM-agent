@@ -115,14 +115,8 @@ pub struct EventRuntimeState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CrashDecision {
     Ignore,
-    CircuitOpen {
-        retries: u32,
-        reason: String,
-    },
-    ScheduleRestart {
-        attempt: u32,
-        delay_seconds: u32,
-    },
+    CircuitOpen { retries: u32, reason: String },
+    ScheduleRestart { attempt: u32, delay_seconds: u32 },
 }
 
 /// 纯判定：只依据策略、累计次数和已核实的退出运行，不做任何读写。
@@ -143,7 +137,10 @@ pub fn evaluate_crash(
     if policy.condition == CrashCondition::OnFailure && exited_cleanly {
         return CrashDecision::Ignore;
     }
-    let ran_ms = run.exited_at_ms.unwrap_or(now_ms).saturating_sub(started_at_ms);
+    let ran_ms = run
+        .exited_at_ms
+        .unwrap_or(now_ms)
+        .saturating_sub(started_at_ms);
     // 稳定运行足够久之后的退出视为新一轮故障，不继承上一轮累计次数。
     let stable = ran_ms >= u64::from(policy.stable_window_seconds) * 1000;
     let effective_retries = if stable { 0 } else { state.crash_retries };
@@ -212,6 +209,7 @@ mod tests {
             signal: None,
             signal_name: None,
             terminal_capable: false,
+            managed_stdin: false,
             cols: None,
             rows: None,
             pid: Some(1),
@@ -369,8 +367,10 @@ mod tests {
             })
         );
         assert!(
-            serde_json::from_value::<EventPolicy>(serde_json::json!({"crashRestart": {"delaySecond": 1}}))
-                .is_err(),
+            serde_json::from_value::<EventPolicy>(
+                serde_json::json!({"crashRestart": {"delaySecond": 1}})
+            )
+            .is_err(),
             "未知字段必须拒绝"
         );
         for (delay, ok) in [(0, false), (1, true), (300, true), (301, false)] {
@@ -386,16 +386,16 @@ mod tests {
         for (window, ok) in [(9, false), (10, true), (3600, true), (3601, false)] {
             let mut value = EventPolicy::default();
             value.crash_restart.stable_window_seconds = window;
-            assert_eq!(
-                value.validate().is_ok(),
-                ok,
-                "stableWindowSeconds={window}"
-            );
+            assert_eq!(value.validate().is_ok(), ok, "stableWindowSeconds={window}");
         }
         for (delay, ok) in [(0, true), (300, true), (301, false)] {
             let mut value = EventPolicy::default();
             value.auto_start.delay_seconds = delay;
-            assert_eq!(value.validate().is_ok(), ok, "autoStart.delaySeconds={delay}");
+            assert_eq!(
+                value.validate().is_ok(),
+                ok,
+                "autoStart.delaySeconds={delay}"
+            );
         }
     }
 

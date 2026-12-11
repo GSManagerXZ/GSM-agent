@@ -35,6 +35,8 @@ pub struct Config {
     pub rows: Option<u16>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_on_stdin_eof: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_stdin: Option<bool>,
 }
 
 fn dimension<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<u16>, D::Error> {
@@ -112,6 +114,8 @@ pub struct Run {
     pub signal_name: Option<String>,
     #[serde(default)]
     pub terminal_capable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_stdin: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cols: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +137,7 @@ impl Run {
             signal: None,
             signal_name: None,
             terminal_capable: false,
+            managed_stdin: false,
             cols: None,
             rows: None,
             pid: None,
@@ -173,6 +178,31 @@ pub enum Lifecycle {
     Stop,
     Restart,
     StopGracefully,
+    Kill,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SendCommandInput {
+    pub instance_id: Uuid,
+    pub run_id: Uuid,
+    pub text: String,
+}
+
+impl SendCommandInput {
+    pub fn line(&self) -> Result<Vec<u8>, crate::wire::Fault> {
+        if self.instance_id.is_nil() || self.run_id.is_nil() {
+            return Err(crate::wire::Fault::invalid("输入需要非空实例 ID 和运行 ID"));
+        }
+        if !(1..=4095).contains(&self.text.len()) || self.text.contains(['\0', '\r', '\n']) {
+            return Err(crate::wire::Fault::invalid(
+                "命令须为不含 NUL、CR、LF 的 1 到 4095 个 UTF-8 字节；未写入",
+            ));
+        }
+        let mut bytes = self.text.as_bytes().to_vec();
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

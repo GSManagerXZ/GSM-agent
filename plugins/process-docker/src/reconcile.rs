@@ -28,6 +28,7 @@ const INSTANCE: &str = "io.gsm.instance";
 pub(crate) const NONCE: &str = "io.gsm.create";
 const CONFIG: &str = "io.gsm.config";
 const STOP_SECS: u32 = 10;
+const KILL_CONFIRM_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub struct Service {
     pub(crate) store: Store,
@@ -295,7 +296,8 @@ impl Service {
     ) -> Result<Value, Fault> {
         if target.instance_id.is_nil()
             || target.run_id.is_some_and(|id| id.is_nil())
-            || matches!(kind, Lifecycle::Stop | Lifecycle::Restart) != target.run_id.is_some()
+            || matches!(kind, Lifecycle::Stop | Lifecycle::Restart | Lifecycle::Kill)
+                != target.run_id.is_some()
         {
             return Err(Fault::invalid("实例及运行代次参数不匹配"));
         }
@@ -402,7 +404,9 @@ impl Service {
             },
         );
         guard.write(&data)?;
-        self.mark_intent(&guard, &mut data, kind, &target)?;
+        if kind != Lifecycle::Kill {
+            self.mark_intent(&guard, &mut data, kind, &target)?;
+        }
         let result = self
             .execute(&guard, &mut data, &engine, task, kind, &target, before)
             .await;
@@ -448,7 +452,7 @@ impl Service {
             .map_err(|e| Fault::unknown(format!("无法持久化生命周期意图：{}", e.message)))
     }
 
-    /// 强停受理也可能先于原停止任务结束容器；尽可能先持久化手动停止标记。
+    #[cfg(test)]
     pub fn mark_manual_stop(&self, id: Uuid, run_id: Uuid) -> Result<(), Fault> {
         let guard = self.store.lock()?;
         let mut data = guard.read()?;
@@ -546,7 +550,15 @@ impl Service {
             self.mark_intent(&guard, &mut data, Lifecycle::Start, &target)?;
         }
         let result = self
-            .execute(&guard, &mut data, &engine, &key, Lifecycle::Start, &target, before)
+            .execute(
+                &guard,
+                &mut data,
+                &engine,
+                &key,
+                Lifecycle::Start,
+                &target,
+                before,
+            )
             .await;
         if data
             .operations
@@ -585,7 +597,10 @@ impl Service {
             return Ok((stop.await, false));
         };
         let (stop_reply, forced) = tokio::join!(stop, async {
-            if let Err(error) = self.check_control_target(engine, data, id, container, started_at).await {
+            if let Err(error) = self
+                .check_control_target(engine, data, id, container, started_at)
+                .await
+            {
                 let _ = request.send(Err(error));
                 return Ok(false);
             }
@@ -659,6 +674,74 @@ impl Service {
             if observed.state.restarting || observed.state.dead {
                 return Err(Fault::unavailable("容器正在切换状态，不能停止或重启该代次"));
             }
+            if kind == Lifecycle::Kill {
+                let stamp = run.started_at.clone();
+                let container = observed.id.clone();
+                self.check_control_target(engine, data, id, &container, &stamp)
+                    .await?;
+                {
+                    let entry = get_mut(data, id)?;
+                    entry.manual_stop_run_id = Some(run_id);
+                    entry.event_state.pending_restart_at_ms = None;
+                }
+                phase(
+                    guard,
+                    data,
+                    task,
+                    Some(Phase::StopUnconfirmed {
+                        container_id: container.clone(),
+                    }),
+                )?;
+                self.bump_schedule(id);
+                match engine.kill(&container).await {
+                    Ok(()) => (),
+                    Err(
+                        error @ (EngineError::Invalid(_)
+                        | EngineError::Connect(_)
+                        | EngineError::Http {
+                            status: 400..=499, ..
+                        }),
+                    ) => {
+                        return rejection(guard, data, task, error);
+                    }
+                    Err(_) => {
+                        return Err(Fault::unknown(
+                            "Docker 终止回执不明确；同容器不得启动新代次，请核对原任务",
+                        ));
+                    }
+                }
+                phase(
+                    guard,
+                    data,
+                    task,
+                    Some(Phase::Stopping {
+                        started_at: stamp,
+                        command: None,
+                        kill_run_id: Some(run_id),
+                    }),
+                )?;
+                return tokio::time::timeout(KILL_CONFIRM_LIMIT, async {
+                    loop {
+                        engine
+                            .check_identity()
+                            .await
+                            .map_err(|error| as_unknown(unavailable(error)))?;
+                        self.refresh(engine, guard, data, id)
+                            .await
+                            .map_err(as_unknown)?;
+                        if data.operations[task].phase.is_none() {
+                            return operation_result(&data.operations[task]);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Fault::unknown(
+                        "Docker 已受理终止，尚未确认原代次退出；请查询原任务，不要重发",
+                    ))
+                });
+            }
             if !target.stop_input.is_empty() {
                 if !active(observed) {
                     if observed.state.status != "exited" {
@@ -702,6 +785,7 @@ impl Service {
                     Some(Phase::Stopping {
                         started_at: started_at.clone(),
                         command: None,
+                        kill_run_id: None,
                     }),
                 )?;
                 Self::verify_engine(engine, data)
@@ -1082,51 +1166,92 @@ impl Service {
             .and_then(|k| data.operations[k].phase.clone());
         let entry = get_mut(data, id)?;
         let changed = observe_run(entry, hit.as_ref())?;
-        let resolved = match (&phase, &hit) {
-            (Some(Phase::Creating), Some(observed)) => {
-                entry
-                    .binding
-                    .as_mut()
-                    .expect("in-flight binding")
-                    .container_id = Some(observed.id.clone());
-                Some(Err(Fault::unknown(
-                    "找到了原创建容器，但原启动任务未确认；未重发",
-                )))
-            }
-            (Some(Phase::Starting { before }), Some(observed))
-                if !observed.state.restarting
-                    && start_time(&observed.state.started_at)?
-                        .as_ref()
-                        .is_some_and(|stamp| Some(stamp) != before.as_ref()) =>
-            {
-                Some(Err(Fault::unknown(
-                    "已对账新的真实代次，不能确认它由原请求启动",
-                )))
-            }
-            (Some(Phase::Stopping { started_at, command: Some(command) }), hit) => {
-                command_stop::reconcile_command(entry, hit.as_ref(), started_at, command)?
-            }
-            (Some(Phase::Stopping { started_at, command: None }), Some(observed))
-                if !observed.state.restarting
+        let resolved =
+            match (&phase, &hit) {
+                (Some(Phase::Creating), Some(observed)) => {
+                    entry
+                        .binding
+                        .as_mut()
+                        .expect("in-flight binding")
+                        .container_id = Some(observed.id.clone());
+                    Some(Err(Fault::unknown(
+                        "找到了原创建容器，但原启动任务未确认；未重发",
+                    )))
+                }
+                (Some(Phase::Starting { before }), Some(observed))
+                    if !observed.state.restarting
+                        && start_time(&observed.state.started_at)?
+                            .as_ref()
+                            .is_some_and(|stamp| Some(stamp) != before.as_ref()) =>
+                {
+                    Some(Err(Fault::unknown(
+                        "已对账新的真实代次，不能确认它由原请求启动",
+                    )))
+                }
+                (
+                    Some(Phase::Stopping {
+                        started_at,
+                        kill_run_id: Some(run_id),
+                        ..
+                    }),
+                    hit,
+                ) => match hit {
+                    Some(observed) if !observed.state.restarting => {
+                        if start_time(&observed.state.started_at)?.as_deref() != Some(started_at) {
+                            Some(Err(Fault::unknown(
+                                "原容器已换代，不能确认原终止结果；未重发",
+                            )))
+                        } else if stopped(observed)
+                            && observed.state.status == "exited"
+                            && entry.instance.run.as_ref().is_some_and(|run| {
+                                run.run_id == *run_id && run.state == State::Exited
+                            })
+                        {
+                            Some(stopped_reply(entry, true))
+                        } else {
+                            None
+                        }
+                    }
+                    None => Some(Err(Fault::unknown(
+                        "原容器已不存在，不能确认原终止结果；未重发",
+                    ))),
+                    _ => None,
+                },
+                (
+                    Some(Phase::Stopping {
+                        started_at,
+                        command: Some(command),
+                        ..
+                    }),
+                    hit,
+                ) => command_stop::reconcile_command(entry, hit.as_ref(), started_at, command)?,
+                (
+                    Some(Phase::Stopping {
+                        started_at,
+                        command: None,
+                        ..
+                    }),
+                    Some(observed),
+                ) if !observed.state.restarting
                     && start_time(&observed.state.started_at)?
                         .as_ref()
                         .is_some_and(|stamp| !active(observed) || stamp != started_at) =>
-            {
-                Some(Err(Fault::unknown(
-                    "旧代次已结束或切换，不能确认由原请求停止",
-                )))
-            }
-            (Some(Phase::StopUnconfirmed { container_id }), None)
-                if entry.binding.as_ref().and_then(|b| b.container_id.as_ref())
-                    == Some(container_id) =>
-            {
-                // 只有原完整容器 ID 已不存在，迟到的控制才不能伤及新运行。
-                Some(Err(Fault::unknown(
-                    "原容器已不存在，仍无法确认旧停止请求的结果",
-                )))
-            }
-            _ => None,
-        };
+                {
+                    Some(Err(Fault::unknown(
+                        "旧代次已结束或切换，不能确认由原请求停止",
+                    )))
+                }
+                (Some(Phase::StopUnconfirmed { container_id }), None)
+                    if entry.binding.as_ref().and_then(|b| b.container_id.as_ref())
+                        == Some(container_id) =>
+                {
+                    // 只有原完整容器 ID 已不存在，迟到的控制才不能伤及新运行。
+                    Some(Err(Fault::unknown(
+                        "原容器已不存在，仍无法确认旧停止请求的结果",
+                    )))
+                }
+                _ => None,
+            };
         if let (Some(key), Some(result)) = (pending, resolved) {
             let op = data.operations.get_mut(&key).expect("pending operation");
             op.phase = None;
@@ -1314,9 +1439,7 @@ async fn send_force(
         Ok(()) => Ok(()),
         Err(error) if definitive(&error) => Err(unavailable(error)),
         Err(_) => {
-            let fault = Fault::unknown(
-                "Docker 强停回执不明确；同容器不得启动新代次，请核对原任务",
-            );
+            let fault = Fault::unknown("Docker 强停回执不明确；同容器不得启动新代次，请核对原任务");
             let _ = request.send(Err(fault.clone()));
             return Err(fault);
         }

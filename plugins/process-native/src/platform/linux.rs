@@ -6,7 +6,8 @@ use crate::model::Config;
 use anyhow::{Context, Result, ensure};
 use gsm_plugin_sdk::resource::ResourceSample;
 use std::{
-    fs, io,
+    fs,
+    io::{self, PipeWriter, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
@@ -23,6 +24,7 @@ use uuid::Uuid;
 pub struct Process {
     child: Child,
     leader: OwnedFd,
+    stdin: Option<PipeWriter>,
     sid: i32,
     stop_at: Option<Instant>,
     graceful_only: bool,
@@ -66,12 +68,23 @@ pub fn spawn(
     let program = found
         .ok_or_else(|| denied.unwrap_or_else(|| io::Error::from(io::ErrorKind::NotFound)))
         .with_context(|| format!("无法定位程序 {:?}", config.program))?;
+    let (input, stdin) = if config.managed_stdin == Some(true) {
+        let (reader, writer) = io::pipe().context("无法创建受管标准输入管道")?;
+        let fd = writer.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error()).context("无法设置受管标准输入为非阻塞写入");
+        }
+        (Stdio::from(reader), Some(writer))
+    } else {
+        (Stdio::null(), None)
+    };
     let mut command = Command::new(program);
     command
         .arg0(&config.program)
         .args(&config.args)
         .current_dir(cwd)
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let group = resources.group(&config.limits, run)?;
@@ -113,6 +126,7 @@ pub fn spawn(
             Process {
                 child,
                 leader,
+                stdin,
                 sid: pid as i32,
                 stop_at: None,
                 graceful_only: false,
@@ -130,6 +144,13 @@ pub fn spawn(
 }
 
 impl Process {
+    pub fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?
+            .write(bytes)
+    }
+
     pub fn request_stop(&mut self) {
         self.graceful_only = false;
         self.stop_at.get_or_insert_with(Instant::now);

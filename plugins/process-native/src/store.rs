@@ -63,6 +63,7 @@ impl Data {
             .filter_map(|value| {
                 let mut run = value.run.clone()?;
                 run.terminal_capable = false;
+                run.managed_stdin = false;
                 if host_rebooted {
                     run.state = State::Exited;
                     run.exited_at_ms = Some(now_ms());
@@ -217,6 +218,7 @@ mod tests {
                 cols: None,
                 rows: None,
                 stop_on_stdin_eof: false,
+                managed_stdin: None,
             },
             revision: 0,
             state,
@@ -230,7 +232,8 @@ mod tests {
     fn busy() -> (Data, Uuid) {
         let mut data = Data::default();
         let id = Uuid::new_v4();
-        data.instances.insert(id, instance(id, "busy", State::Running));
+        data.instances
+            .insert(id, instance(id, "busy", State::Running));
         let mut run = Run::starting(&data.instances[&id].config);
         run.state = State::Running;
         run.started_at_ms = Some(1);
@@ -329,10 +332,7 @@ mod tests {
         persist(root.path(), &data).unwrap();
         let loaded = read_data(root.path()).unwrap();
         assert_eq!(loaded.last_host_boot_id.as_deref(), Some("boot-a"));
-        assert_eq!(
-            loaded.last_autostart_boot_id.as_deref(),
-            Some("agent-1")
-        );
+        assert_eq!(loaded.last_autostart_boot_id.as_deref(), Some("agent-1"));
         assert_eq!(loaded.runs[&id][0].state, State::Unknown);
         // 旧版本文件没有事件字段。
         let mut legacy = raw;

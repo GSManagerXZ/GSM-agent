@@ -4,7 +4,15 @@ use crate::{
     wire::{Command, Hello, RESOURCE_PROTOCOL, Reply, Request},
 };
 use serde::{Serialize, de::DeserializeOwned};
-use std::{io, path::Path, sync::Arc, time::Duration};
+use std::{
+    io,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     task::JoinSet,
@@ -16,6 +24,8 @@ use uuid::Uuid;
 mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::with_private_pipe_attributes;
 #[cfg(unix)]
 type Client = tokio::net::UnixStream;
 #[cfg(windows)]
@@ -90,6 +100,7 @@ async fn handle(
                     resource_environment: service.resource_environment(),
                     stop_control: true,
                     event_policy: true,
+                    scheduled_control: true,
                     ..hello
                 },
             )
@@ -106,10 +117,28 @@ async fn handle(
         return false;
     };
     let retiring = matches!(request.command, Command::Retire);
-    let Ok(result) =
-        tokio::task::spawn_blocking(move || service.dispatch(request.command, peer_resources))
-            .await
-    else {
+    let result = match request.command {
+        Command::WriteStdin { task_id, input } => {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let signal = cancel.clone();
+            let mut dispatch =
+                tokio::task::spawn_blocking(move || service.send_command(task_id, input, &signal));
+            tokio::select! {
+                result = &mut dispatch => result,
+                signal = stream.read_u8() => {
+                    // 仅原连接上的显式取消字节可中止；IPC 断线不是取消，也不触发重发。
+                    if matches!(signal, Ok(1)) {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    dispatch.await
+                }
+            }
+        }
+        command => {
+            tokio::task::spawn_blocking(move || service.dispatch(command, peer_resources)).await
+        }
+    };
+    let Ok(result) = result else {
         return false;
     };
     let retired = retiring && result.is_ok();
@@ -189,6 +218,7 @@ async fn open(state: &Path, node: Uuid, owner: Uuid) -> io::Result<(Client, Hell
                     resource_environment: false,
                     stop_control: true,
                     event_policy: true,
+                    scheduled_control: false,
                 },
             )
             .await?;
@@ -222,6 +252,17 @@ pub async fn request(
     command: Command,
     limit: Duration,
 ) -> Result<crate::wire::Answer, TransportError> {
+    request_with_cancel(state, node, owner, command, limit, std::future::pending()).await
+}
+
+pub async fn request_with_cancel(
+    state: &Path,
+    node: Uuid,
+    owner: Uuid,
+    command: Command,
+    limit: Duration,
+    cancellation: impl Future<Output = ()>,
+) -> Result<crate::wire::Answer, TransportError> {
     let (mut stream, hello) = open(state, node, owner)
         .await
         .map_err(|source| TransportError {
@@ -239,6 +280,18 @@ pub async fn request(
             ),
         });
     }
+    let sends_input = matches!(command, Command::WriteStdin { .. });
+    let needs_control = sends_input
+        || matches!(&command, Command::Invoke { action, .. } if action == "instance.kill");
+    if needs_control && !hello.scheduled_control {
+        return Err(TransportError {
+            after_dispatch: false,
+            source: io::Error::new(
+                io::ErrorKind::Unsupported,
+                "现有原生 Runner 不支持定时任务终止或受管输入；排空后重新加载插件",
+            ),
+        });
+    }
     let request_id = Uuid::new_v4();
     let body = encode(&Request {
         request_id,
@@ -251,7 +304,22 @@ pub async fn request(
     bounded(
         async {
             send(&mut stream, &body).await?;
-            let reply: Reply = read(&mut stream).await?;
+            let reply: Reply = if sends_input {
+                let (mut reader, mut writer) = tokio::io::split(&mut stream);
+                let reply = read(&mut reader);
+                tokio::pin!(reply);
+                // 取消不得丢弃已读取的部分回执；无论发送是否成功都继续等原结果。
+                tokio::select! {
+                    biased;
+                    result = &mut reply => result?,
+                    _ = cancellation => {
+                        let _ = bounded(async { writer.write_u8(1).await?; writer.flush().await }, IO_LIMIT).await;
+                        reply.await?
+                    }
+                }
+            } else {
+                read(&mut stream).await?
+            };
             if reply.request_id != request_id {
                 return Err(invalid("Runner 回执与请求编号不匹配"));
             }

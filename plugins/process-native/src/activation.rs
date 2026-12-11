@@ -54,6 +54,7 @@ pub struct Link {
     resource_protocol: u32,
     pub stop_control: bool,
     pub event_policy: bool,
+    pub scheduled_control: bool,
 }
 impl Link {
     pub fn supports_resources(&self) -> bool {
@@ -66,6 +67,23 @@ impl Link {
         timeout: Duration,
     ) -> Result<Answer, ipc::TransportError> {
         ipc::request(&self.state, self.node, self.owner, command, timeout).await
+    }
+
+    pub async fn request_with_cancel(
+        &self,
+        command: Command,
+        timeout: Duration,
+        cancellation: impl Future<Output = ()>,
+    ) -> Result<Answer, ipc::TransportError> {
+        ipc::request_with_cancel(
+            &self.state,
+            self.node,
+            self.owner,
+            command,
+            timeout,
+            cancellation,
+        )
+        .await
     }
 }
 
@@ -289,7 +307,11 @@ pub async fn start(state: &Path) -> Result<Link> {
             && resources_registered(&state)
             && hello.resource_protocol == crate::wire::RESOURCE_PROTOCOL
             && !hello.resource_environment;
-        let retired = if hello.resource_protocol == 0 || update_environment || !hello.stop_control {
+        let retired = if hello.resource_protocol == 0
+            || update_environment
+            || !hello.stop_control
+            || !hello.scheduled_control
+        {
             // 只在 Worker 激活时尝试一次。旧版 Retire 原子核对活运行与在途操作；不得强制退出。
             match ipc::request(
                 &state,
@@ -322,6 +344,7 @@ pub async fn start(state: &Path) -> Result<Link> {
                 resource_protocol: hello.resource_protocol,
                 stop_control: hello.stop_control,
                 event_policy: hello.event_policy,
+                scheduled_control: hello.scheduled_control,
             });
         }
         wait_retired(&state, &dir, node, owner.owner_id, Instant::now() + CONTROL).await?;
@@ -392,6 +415,7 @@ pub async fn start(state: &Path) -> Result<Link> {
                 resource_protocol: hello.resource_protocol,
                 stop_control: hello.stop_control,
                 event_policy: hello.event_policy,
+                scheduled_control: hello.scheduled_control,
             });
         }
         ensure!(

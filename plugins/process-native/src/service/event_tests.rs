@@ -23,6 +23,7 @@ fn command(mode: Mode, program: &str, args: &[&str]) -> model::Config {
         cols: None,
         rows: None,
         stop_on_stdin_eof: false,
+        managed_stdin: None,
     }
 }
 
@@ -223,7 +224,9 @@ fn assert_circuit_open(service: &Service, id: Uuid, retries: u32, exit_code: i64
     assert_eq!(history.len(), retries as usize + 1);
     assert!(history.iter().all(|run| run.exit_code == Some(exit_code)));
     assert!(
-        history.windows(2).all(|pair| pair[0].run_id != pair[1].run_id),
+        history
+            .windows(2)
+            .all(|pair| pair[0].run_id != pair[1].run_id),
         "每次重启都是新的运行代次"
     );
     let stored = store::read_data(&service.path).unwrap();
@@ -237,12 +240,7 @@ fn event_actions_validate_persist_and_reset_the_circuit() {
     let service = Arc::new(Service::open(root.path(), Uuid::new_v4(), false).unwrap());
     let policy = crash_policy(CrashCondition::Always, 3);
     let id = create(&service, shell(Mode::Native, "exit 0"), policy.clone());
-    let read = invoke(
-        &service,
-        "instance.events.get",
-        json!({"instanceId": id}),
-    )
-    .unwrap();
+    let read = invoke(&service, "instance.events.get", json!({"instanceId": id})).unwrap();
     assert_eq!(
         read,
         json!({
@@ -258,8 +256,15 @@ fn event_actions_validate_persist_and_reset_the_circuit() {
         pending_restart_at_ms: Some(5),
         last_event: None,
     };
-    service.inner.lock().unwrap().data.instances.get_mut(&id).unwrap().event_state =
-        limited.clone();
+    service
+        .inner
+        .lock()
+        .unwrap()
+        .data
+        .instances
+        .get_mut(&id)
+        .unwrap()
+        .event_state = limited.clone();
     // 越界策略或未知字段被拒绝，已保存的策略与运行状态不变。
     let mut invalid = crash_policy(CrashCondition::Always, 21);
     invalid.crash_restart.stable_window_seconds = 9;
@@ -269,16 +274,13 @@ fn event_actions_validate_persist_and_reset_the_circuit() {
         json!({"instanceId": id, "events": policy, "resetCircuit": true, "extra": 1}),
     ] {
         assert!(matches!(
-            invoke(&service, "instance.events.save", bad).unwrap_err().code,
+            invoke(&service, "instance.events.save", bad)
+                .unwrap_err()
+                .code,
             CallCode::InvalidArgument
         ));
     }
-    let unchanged = invoke(
-        &service,
-        "instance.events.get",
-        json!({"instanceId": id}),
-    )
-    .unwrap();
+    let unchanged = invoke(&service, "instance.events.get", json!({"instanceId": id})).unwrap();
     assert_eq!(unchanged["events"], serde_json::to_value(&policy).unwrap());
     assert_eq!(
         unchanged["eventState"],
@@ -385,7 +387,11 @@ fn native_abnormal_exit_restarts_until_the_circuit_opens_and_manual_start_resets
         })
         .unwrap();
     std::thread::sleep(WINDOW);
-    assert_eq!(runs(&service, id).len(), 5, "首次 3 代，复位后再启动并重启 1 代");
+    assert_eq!(
+        runs(&service, id).len(),
+        5,
+        "首次 3 代，复位后再启动并重启 1 代"
+    );
     assert_eq!(current(&service, id).state, State::Exited);
 }
 
@@ -398,12 +404,13 @@ fn pty_abnormal_exit_restarts_until_the_circuit_opens() {
         shell(Mode::Pty, "exit 3"),
         crash_policy(CrashCondition::OnFailure, 1),
     );
-    assert_eq!(start(&service, "pty-events-start", id)["run"]["mode"], "pty");
-    eventually(
-        Duration::from_secs(10),
-        "PTY 自动重启后熔断",
-        || current(&service, id).event_state.circuit_open,
+    assert_eq!(
+        start(&service, "pty-events-start", id)["run"]["mode"],
+        "pty"
     );
+    eventually(Duration::from_secs(10), "PTY 自动重启后熔断", || {
+        current(&service, id).event_state.circuit_open
+    });
     assert_circuit_open(&service, id, 1, 3);
     std::thread::sleep(WINDOW);
     assert_circuit_open(&service, id, 1, 3);
@@ -452,11 +459,9 @@ fn clean_exit_is_ignored_on_failure_but_restarts_with_always_in_both_modes() {
     assert_circuit_open(&service, loud_native, 1, 0);
     assert_circuit_open(&service, loud_pty, 1, 0);
     for id in [quiet_native, quiet_pty] {
-        eventually(
-            Duration::from_secs(5),
-            "正常退出",
-            || current(&service, id).state == State::Exited,
-        );
+        eventually(Duration::from_secs(5), "正常退出", || {
+            current(&service, id).state == State::Exited
+        });
     }
     // 延迟窗口过去后仍未调度，才说明 on_failure 确实忽略了退出码 0。
     std::thread::sleep(WINDOW);
@@ -596,11 +601,9 @@ fn force_stop_during_a_graceful_stop_suppresses_the_crash_restart() {
                 None,
             )
         });
-        eventually(
-            Duration::from_secs(3),
-            "进入正常停止等待",
-            || service.inner.lock().unwrap().graceful.contains(&run),
-        );
+        eventually(Duration::from_secs(3), "进入正常停止等待", || {
+            service.inner.lock().unwrap().graceful.contains(&run)
+        });
         assert_eq!(
             service
                 .force_stop(LifecycleInput {
@@ -687,11 +690,9 @@ fn a_failed_automatic_restart_is_recorded_and_not_retried() {
         crash_policy(CrashCondition::OnFailure, 3),
     );
     start(&service, "start", id);
-    eventually(
-        Duration::from_secs(5),
-        "待重启",
-        || pending_restart(&service, id),
-    );
+    eventually(Duration::from_secs(5), "待重启", || {
+        pending_restart(&service, id)
+    });
     // 待执行期间改掉配置：自动重启按最新配置进行，这次无法启动程序。
     let mut config = shell(Mode::Native, "exit 3");
     config.program = "/nonexistent/events-probe".into();
@@ -705,17 +706,13 @@ fn a_failed_automatic_restart_is_recorded_and_not_retried() {
             true,
         )
         .unwrap();
-    eventually(
-        Duration::from_secs(5),
-        "记录重启失败",
-        || {
-            current(&service, id)
-                .event_state
-                .last_event
-                .as_ref()
-                .is_some_and(|event| event.outcome == "failed")
-        },
-    );
+    eventually(Duration::from_secs(5), "记录重启失败", || {
+        current(&service, id)
+            .event_state
+            .last_event
+            .as_ref()
+            .is_some_and(|event| event.outcome == "failed")
+    });
     let instance = current(&service, id);
     assert_eq!(instance.event_state.crash_retries, 1);
     assert_eq!(instance.event_state.pending_restart_at_ms, None);
@@ -758,15 +755,11 @@ fn agent_boot_autostarts_eligible_instances_once_per_boot_id() {
             .as_deref(),
         Some("boot-1")
     );
-    eventually(
-        Duration::from_secs(5),
-        "两类实例自启动",
-        || {
-            [native, pty]
-                .iter()
-                .all(|id| current(&service, *id).event_state.last_event.is_some())
-        },
-    );
+    eventually(Duration::from_secs(5), "两类实例自启动", || {
+        [native, pty]
+            .iter()
+            .all(|id| current(&service, *id).event_state.last_event.is_some())
+    });
     for id in [native, pty] {
         let instance = current(&service, id);
         assert_eq!(instance.state, State::Running);
@@ -777,16 +770,16 @@ fn agent_boot_autostarts_eligible_instances_once_per_boot_id() {
             "{id}"
         );
     }
-    assert!(current(&service, off).run.is_none(), "未启用自启动的实例不动");
+    assert!(
+        current(&service, off).run.is_none(),
+        "未启用自启动的实例不动"
+    );
     // 同一标识或空标识重复上报不再触发。
     assert_eq!(
         boot(&service, "boot-1").unwrap(),
         json!({"triggered": false})
     );
-    assert_eq!(
-        boot(&service, "   ").unwrap(),
-        json!({"triggered": false})
-    );
+    assert_eq!(boot(&service, "   ").unwrap(), json!({"triggered": false}));
     // 新标识触发新一轮，已在运行的实例只记录跳过。
     assert_eq!(
         boot(&service, "boot-2").unwrap(),
@@ -846,14 +839,16 @@ fn delayed_autostart_waits_for_its_delay_and_yields_to_a_manual_start() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    eventually(
-        Duration::from_secs(5),
-        "延迟自启动",
-        || current(&service, delayed).state == State::Running,
-    );
+    eventually(Duration::from_secs(5), "延迟自启动", || {
+        current(&service, delayed).state == State::Running
+    });
     assert!(Instant::now() >= began + DELAY, "自启动早于其延迟");
     assert_eq!(
-        current(&service, delayed).event_state.last_event.unwrap().outcome,
+        current(&service, delayed)
+            .event_state
+            .last_event
+            .unwrap()
+            .outcome,
         "started"
     );
     std::thread::sleep(WINDOW);

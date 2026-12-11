@@ -301,6 +301,8 @@ pub enum Phase {
         // 旧 Worker 仍可读取这一阶段，只按原停止对账规则处理。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<CommandStop>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kill_run_id: Option<Uuid>,
     },
     // 只要原完整容器 ID 仍在，迟到的 Engine 控制就可能命中同 ID 上的新运行。
     StopUnconfirmed {
@@ -322,6 +324,7 @@ pub struct CommandStop {
 pub enum Lifecycle {
     Start,
     Stop,
+    Kill,
     Restart,
     Delete,
     DeleteKeepData,

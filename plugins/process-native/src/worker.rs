@@ -1,7 +1,7 @@
 use crate::{
     PLUGIN_ID,
     activation::{self, Link},
-    model::{Lifecycle, LifecycleInput, Save},
+    model::{Lifecycle, LifecycleInput, Save, SendCommandInput},
     resource,
     run_logs::LogConfig,
     service,
@@ -13,7 +13,6 @@ use gsm_plugin_sdk::{
     TaskContext, resource::RESOURCE_GET_ACTION, serve_with_streams,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
     sync::{Arc, RwLock},
@@ -27,6 +26,8 @@ const ASYNC: &[&str] = &[
     "instance.stop",
     "instance.restart",
     "instance.stopGracefully",
+    "instance.kill",
+    "instance.sendCommand",
     "instance.purgeLocalData",
 ];
 
@@ -42,6 +43,7 @@ pub async fn run() -> Result<()> {
     let config = PluginConfig::new(LogConfig::default());
     let initial = config.clone();
     let hooks = Hooks::default()
+        .with_cooperative_task_cancellation(["instance.sendCommand"])
         .on_start(move || async move {
             let connection = activation::start(&path).await?;
             apply(&connection, *initial.current()).await?;
@@ -310,8 +312,35 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
             return Err(CallError::invalid("控制能力查询不接受参数"));
         }
         return as_object(
-            json!({"gracefulStop":link.stop_control,"forceStop":link.stop_control,"stopOnStdinEof":link.stop_control && cfg!(windows),"eventPolicy":link.event_policy}),
+            json!({"gracefulStop":link.stop_control,"forceStop":link.stop_control,"stopOnStdinEof":link.stop_control && cfg!(windows),"eventPolicy":link.event_policy,"kill":link.scheduled_control,"managedStdin":link.scheduled_control}),
         );
+    }
+    if !link.scheduled_control {
+        if matches!(action.as_str(), "instance.kill" | "instance.sendCommand")
+            || input
+                .pointer("/config/managedStdin")
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            return Err(Fault::unavailable(
+                "现有原生 Runner 不支持直接终止或受管 stdin；排空后重新加载插件，再启动实例",
+            )
+            .into());
+        }
+        if action == "instance.save"
+            && input
+                .pointer("/config/managedStdin")
+                .and_then(Value::as_bool)
+                == Some(false)
+        {
+            input["config"]
+                .as_object_mut()
+                .expect("已核实配置")
+                .remove("managedStdin");
+        }
+    }
+    if action == "instance.sendCommand" {
+        return send_command(link, input, task).await;
     }
     if matches!(
         action.as_str(),
@@ -384,13 +413,12 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
                 "instance.start" => Lifecycle::Start,
                 "instance.stop" => Lifecycle::Stop,
                 "instance.stopGracefully" => Lifecycle::StopGracefully,
+                "instance.kill" => Lifecycle::Kill,
                 _ => Lifecycle::Restart,
             };
             let checked: LifecycleInput = serde_json::from_value(input)
                 .map_err(|error| CallError::invalid(error.to_string()))?;
-            let fingerprint = hex::encode(Sha256::digest(
-                serde_json::to_vec(&(kind, checked)).map_err(Fault::internal)?,
-            ));
+            let fingerprint = service::fingerprint(&(kind, checked))?;
             match link
                 .request(
                     Command::FindOperation {
@@ -428,6 +456,54 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
         ))),
     }?;
     as_object(result)
+}
+
+async fn send_command(link: &Link, input: Value, task: TaskContext) -> Result<Object, CallError> {
+    let input: SendCommandInput =
+        serde_json::from_value(input).map_err(|error| CallError::invalid(error.to_string()))?;
+    input.line()?;
+    if task.is_cancellation_requested() {
+        return Err(task.complete_cancelled());
+    }
+    let task_id = task.task_id.clone().expect("已核对宿主持久任务");
+    let fingerprint = service::fingerprint(&("instance.sendCommand", &input))?;
+    let reply = match link
+        .request_with_cancel(
+            Command::WriteStdin {
+                task_id: task_id.clone(),
+                input,
+            },
+            TASK,
+            task.cancelled(),
+        )
+        .await
+    {
+        Ok(answer) => answer,
+        Err(error) if !error.after_dispatch => {
+            return Err(
+                Fault::unavailable(format!("未向原生 Runner 派发命令：{}", error.source)).into(),
+            );
+        }
+        Err(_) => match link
+            .request(
+                Command::FindOperation {
+                    task_id: task_id.clone(),
+                    fingerprint,
+                },
+                SHORT,
+            )
+            .await
+        {
+            Ok(answer) => answer,
+            Err(_) => Err(Fault::unknown(format!(
+                "原输入任务 {task_id} 的回执未确认，不要重新发送"
+            ))),
+        },
+    }?;
+    if reply.get("cancelled").and_then(Value::as_bool) == Some(true) {
+        return Err(task.complete_cancelled());
+    }
+    as_object(reply)
 }
 
 fn events_save_input(mut input: Value) -> Result<Value, Fault> {
@@ -522,14 +598,18 @@ fn declarations() -> Vec<Action> {
     );
     let config = schema(
         &["mode", "program", "args"],
-        json!({"mode":{"enum":["native","pty"]},"program":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"recordLogs":{"type":"boolean","default":true},"cols":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_COLS},"rows":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_ROWS},"limits":limits,"stopOnStdinEof":{"type":"boolean","default":false}}),
+        json!({"mode":{"enum":["native","pty"]},"program":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"recordLogs":{"type":"boolean","default":true},"cols":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_COLS},"rows":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_ROWS},"limits":limits,"stopOnStdinEof":{"type":"boolean","default":false},"managedStdin":{"type":"boolean","default":false}}),
     );
     let sample = schema(
         &["sampledAtUnixMs"],
         json!({"sampledAtUnixMs":decimal,"cpuPercent":{"type":"number","minimum":0},"memoryBytes":decimal,"memoryKind":{"type":"string"},"taskCount":decimal,"taskKind":{"type":"string"},"rxBytes":decimal,"txBytes":decimal,"readBytes":decimal,"writeBytes":decimal,"limits":limits}),
     );
-    let run = json!({"type":"object","required":["runId","mode","state","recordLogs"],"properties":{"runId":id,"mode":{"enum":["native","pty"]},"state":{"enum":["starting","running","stopping","stopped","exited","unknown"]},"recordLogs":{"type":"boolean"}}});
+    let run = json!({"type":"object","required":["runId","mode","state","recordLogs"],"properties":{"runId":id,"mode":{"enum":["native","pty"]},"state":{"enum":["starting","running","stopping","stopped","exited","unknown"]},"recordLogs":{"type":"boolean"},"managedStdin":{"type":"boolean","default":false}}});
     let instance = json!({"type":"object","required":["instanceId","name","config","revision","state"],"properties":{"instanceId":id,"name":{"type":"string"},"config":config,"revision":{"type":"integer"},"state":{"enum":["starting","running","stopping","stopped","exited","unknown"]},"run":run,"stopMode":{"enum":["exited","forced"]}}});
+    let delivery = schema(
+        &["instanceId", "runId", "delivery", "bytesWritten"],
+        json!({"instanceId":id,"runId":id,"delivery":{"enum":["written","not_written","partial"]},"bytesWritten":{"type":"integer","minimum":0,"maximum":4096},"reason":{"type":"string"},"cancelled":{"const":true}}),
+    );
     let event_policy = schema(
         &[],
         json!({
@@ -575,11 +655,7 @@ fn declarations() -> Vec<Action> {
             json!({"type":"object","required":["instances"],"properties":{"instances":{"type":"array","items":instance}}}),
         ),
         ("instance.get", picked.clone(), instance.clone()),
-        (
-            "instance.events.get",
-            picked.clone(),
-            event_view.clone(),
-        ),
+        ("instance.events.get", picked.clone(), event_view.clone()),
         (
             "instance.events.save",
             schema(
@@ -612,6 +688,15 @@ fn declarations() -> Vec<Action> {
         ),
         ("instance.start", picked, instance.clone()),
         ("instance.stop", targeted.clone(), instance.clone()),
+        ("instance.kill", targeted.clone(), instance.clone()),
+        (
+            "instance.sendCommand",
+            schema(
+                &["instanceId", "runId", "text"],
+                json!({"instanceId":id,"runId":id,"text":{"type":"string","minLength":1,"maxLength":4095}}),
+            ),
+            delivery.clone(),
+        ),
         (
             "instance.stopGracefully",
             schema(
@@ -629,8 +714,14 @@ fn declarations() -> Vec<Action> {
             "instance.controlCapabilities",
             schema(&[], json!({})),
             schema(
-                &["gracefulStop", "forceStop", "stopOnStdinEof"],
-                json!({"gracefulStop":{"type":"boolean"},"forceStop":{"type":"boolean"},"stopOnStdinEof":{"type":"boolean"}}),
+                &[
+                    "gracefulStop",
+                    "forceStop",
+                    "stopOnStdinEof",
+                    "kill",
+                    "managedStdin",
+                ],
+                json!({"gracefulStop":{"type":"boolean"},"forceStop":{"type":"boolean"},"stopOnStdinEof":{"type":"boolean"},"eventPolicy":{"type":"boolean"},"kill":{"type":"boolean"},"managedStdin":{"type":"boolean"}}),
             ),
         ),
         ("instance.restart", targeted, instance.clone()),
@@ -648,7 +739,7 @@ fn declarations() -> Vec<Action> {
                 &["taskId"],
                 json!({"taskId":{"type":"string","minLength":1}}),
             ),
-            instance,
+            json!({"type":"object","anyOf":[instance,delivery]}),
         ),
     ];
     specs

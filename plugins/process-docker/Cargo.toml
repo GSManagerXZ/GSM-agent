@@ -1,6 +1,6 @@
 [package]
 name = "gsm-plugin-process-docker"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -19,7 +19,8 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 prost.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# 在 Worker 的 JSON IPC 解码时保留 Struct 浮点数的精确值。
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

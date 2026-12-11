@@ -313,12 +313,18 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
             json!({"gracefulStop":link.stop_control,"forceStop":link.stop_control,"stopOnStdinEof":link.stop_control && cfg!(windows),"eventPolicy":link.event_policy}),
         );
     }
-    if !link.event_policy
-        && matches!(action.as_str(), "instance.events.get" | "instance.events.save")
-    {
-        return Err(
-            Fault::unavailable("现有原生 Runner 不支持事件策略；排空后重新加载插件").into(),
-        );
+    if matches!(
+        action.as_str(),
+        "instance.events.get" | "instance.events.save"
+    ) {
+        if !link.event_policy {
+            return Err(
+                Fault::unavailable("现有原生 Runner 不支持事件策略；排空后重新加载插件").into(),
+            );
+        }
+        if action == "instance.events.save" {
+            input = events_save_input(input)?;
+        }
     }
     if !link.stop_control
         && (matches!(
@@ -422,6 +428,77 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
         ))),
     }?;
     as_object(result)
+}
+
+fn events_save_input(mut input: Value) -> Result<Value, Fault> {
+    // Struct 数字全是浮点；发给原生 Runner 的四个事件策略数值仍用整数。
+    for field in [
+        "/events/crashRestart/delaySeconds",
+        "/events/crashRestart/maxRetries",
+        "/events/crashRestart/stableWindowSeconds",
+        "/events/autoStart/delaySeconds",
+    ] {
+        if let Some(value) = input.pointer_mut(field) {
+            let number = value
+                .as_f64()
+                .filter(|n| (0.0..=f64::from(u32::MAX)).contains(n) && n.fract() == 0.0)
+                .ok_or_else(|| {
+                    Fault::invalid(format!(
+                        "事件策略字段 {field} 须为非负整数且不超过 {}",
+                        u32::MAX
+                    ))
+                })?;
+            *value = Value::from(number as u32);
+        }
+    }
+    Ok(input)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn event_save_decoder_forwards_only_exact_integers_to_runner() {
+    use gsm_plugin_sdk::{HostFrame, read_frame, write_frame};
+
+    async fn decode(input: Value) -> Result<Value, Fault> {
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        write_frame(
+            &mut tx,
+            &HostFrame::Call {
+                sequence: 1,
+                request_id: "events".into(),
+                action: "instance.events.save".into(),
+                input: input.as_object().unwrap().clone(),
+                task_id: None,
+                task_generation: None,
+            },
+        )
+        .await
+        .unwrap();
+        let Some(HostFrame::Call { input, .. }) = read_frame(&mut rx).await.unwrap() else {
+            panic!("缺少事件调用帧");
+        };
+        events_save_input(Value::Object(input))
+    }
+
+    let mut input = json!({"events":{
+        "crashRestart":{"delaySeconds":3.0,"maxRetries":3.0,"stableWindowSeconds":60.0},
+        "autoStart":{"delaySeconds":0.0}
+    }});
+    let integer = json!({"events":{"crashRestart":{"delaySeconds":3,"maxRetries":3,
+        "stableWindowSeconds":60},"autoStart":{"delaySeconds":0}}});
+    assert_eq!(decode(input.clone()).await.unwrap(), integer);
+    for invalid in [
+        json!(1.0_f64.next_down()),
+        json!(3.5),
+        json!(-1.0),
+        json!("3"),
+        json!(null),
+        json!(f64::from(u32::MAX) + 1.0),
+    ] {
+        input["events"]["crashRestart"]["delaySeconds"] = invalid;
+        assert!(decode(input.clone()).await.is_err());
+    }
+    assert_eq!(decode(integer.clone()).await.unwrap(), integer);
 }
 
 fn as_object(result: Value) -> Result<Object, CallError> {

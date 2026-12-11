@@ -206,7 +206,7 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
             service.events_get(key.instance_id)?
         }
         "instance.events.save" => {
-            let save = parse::<EventsSave>(input)?;
+            let save: EventsSave = parse(events_save_input(input)?)?;
             service.events_save(save.instance_id, save.events, save.reset_circuit)?
         }
         "instance.start"
@@ -239,6 +239,30 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
         .cloned()
         .ok_or_else(|| Fault::internal("Docker 操作回执不是对象"))
 }
+fn events_save_input(mut input: Value) -> Result<Value, Fault> {
+    // Struct 数字全是浮点；只归一化事件请求中的四个整数字段。
+    for field in [
+        "/events/crashRestart/delaySeconds",
+        "/events/crashRestart/maxRetries",
+        "/events/crashRestart/stableWindowSeconds",
+        "/events/autoStart/delaySeconds",
+    ] {
+        if let Some(value) = input.pointer_mut(field) {
+            let number = value
+                .as_f64()
+                .filter(|n| (0.0..=f64::from(u32::MAX)).contains(n) && n.fract() == 0.0)
+                .ok_or_else(|| {
+                    Fault::invalid(format!(
+                        "事件策略字段 {field} 须为非负整数且不超过 {}",
+                        u32::MAX
+                    ))
+                })?;
+            *value = Value::from(number as u32);
+        }
+    }
+    Ok(input)
+}
+
 fn parse<T: DeserializeOwned>(value: Value) -> Result<T, Fault> {
     serde_json::from_value(value).map_err(|e| Fault::invalid(format!("Docker 参数无效：{e}")))
 }
@@ -347,6 +371,57 @@ fn declarations() -> Vec<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn event_save_decoder_accepts_exact_wire_integers() {
+        use gsm_plugin_sdk::{HostFrame, read_frame, write_frame};
+
+        async fn decode(input: Value) -> Result<EventsSave, Fault> {
+            let (mut tx, mut rx) = tokio::io::duplex(4096);
+            write_frame(
+                &mut tx,
+                &HostFrame::Call {
+                    sequence: 1,
+                    request_id: "events".into(),
+                    action: "instance.events.save".into(),
+                    input: input.as_object().unwrap().clone(),
+                    task_id: None,
+                    task_generation: None,
+                },
+            )
+            .await
+            .unwrap();
+            let Some(HostFrame::Call { input, .. }) = read_frame(&mut rx).await.unwrap() else {
+                panic!("缺少事件调用帧");
+            };
+            parse(events_save_input(Value::Object(input))?)
+        }
+
+        let mut input = json!({"instanceId":Uuid::new_v4(),"events":{
+            "crashRestart":{"delaySeconds":3.0,"maxRetries":3.0,"stableWindowSeconds":60.0},
+            "autoStart":{"delaySeconds":0.0}
+        }});
+        let integer = json!({"crashRestart":{"enabled":false,"condition":"on_failure",
+            "delaySeconds":3,"maxRetries":3,"stableWindowSeconds":60},
+            "autoStart":{"enabled":false,"delaySeconds":0}});
+        assert_eq!(
+            serde_json::to_value(decode(input.clone()).await.unwrap().events).unwrap(),
+            integer
+        );
+        for invalid in [
+            json!(1.0_f64.next_down()),
+            json!(3.5),
+            json!(-1.0),
+            json!("3"),
+            json!(null),
+            json!(f64::from(u32::MAX) + 1.0),
+        ] {
+            input["events"]["crashRestart"]["delaySeconds"] = invalid;
+            assert!(decode(input.clone()).await.is_err());
+        }
+        input["events"] = integer;
+        assert!(decode(input).await.unwrap().events.validate().is_ok());
+    }
 
     #[test]
     fn only_stop_accepts_optional_string_input_with_utf8_byte_limit() {

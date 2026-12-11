@@ -25,7 +25,7 @@ use uuid::Uuid;
 const NODE: &str = "io.gsm.node";
 const PLUGIN: &str = "io.gsm.provider";
 const INSTANCE: &str = "io.gsm.instance";
-const NONCE: &str = "io.gsm.create";
+pub(crate) const NONCE: &str = "io.gsm.create";
 const CONFIG: &str = "io.gsm.config";
 const STOP_SECS: u32 = 10;
 
@@ -35,6 +35,8 @@ pub struct Service {
     pub(crate) socket: PathBuf,
     pub(crate) resource_permits: tokio::sync::Semaphore,
     pub(crate) stop_control: StopControl,
+    // 内部调度代数：手动启动/停止与事件保存都会递增，使旧的延迟任务失效。
+    pub(crate) schedule_epochs: std::sync::Mutex<BTreeMap<Uuid, u64>>,
 }
 
 // 仅在读取到当前容器时返回，不写入持久记录，也不从保存配置推断。
@@ -66,7 +68,25 @@ impl Service {
             socket: settings.socket_path.clone(),
             resource_permits: tokio::sync::Semaphore::new(crate::resources::MAX_SAMPLERS),
             stop_control: StopControl::default(),
+            schedule_epochs: std::sync::Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// 递增实例的内部调度代数，使先前派发的延迟启动/重启任务失效。
+    pub(crate) fn bump_schedule(&self, id: Uuid) -> u64 {
+        let mut epochs = self.schedule_epochs.lock().expect("schedule epochs");
+        let epoch = epochs.entry(id).or_insert(0);
+        *epoch = epoch.checked_add(1).expect("调度代数耗尽");
+        *epoch
+    }
+
+    pub(crate) fn schedule_epoch(&self, id: Uuid) -> u64 {
+        self.schedule_epochs
+            .lock()
+            .expect("schedule epochs")
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
     }
     pub async fn startup(&self) -> Result<(), Fault> {
         let guard = self.store.lock()?;
@@ -108,7 +128,7 @@ impl Service {
         }
         Ok(info)
     }
-    async fn engine(&self, data: &Data) -> Result<(Engine, String), Fault> {
+    pub(crate) async fn engine(&self, data: &Data) -> Result<(Engine, String), Fault> {
         if data
             .engine
             .as_ref()
@@ -169,6 +189,10 @@ impl Service {
                     },
                     binding: None,
                     history: BTreeMap::new(),
+                    events: Default::default(),
+                    event_state: Default::default(),
+                    manual_stop_run_id: None,
+                    last_handled_crash_run_id: None,
                 },
             );
             id
@@ -378,6 +402,7 @@ impl Service {
             },
         );
         guard.write(&data)?;
+        self.mark_intent(&guard, &mut data, kind, &target)?;
         let result = self
             .execute(&guard, &mut data, &engine, task, kind, &target, before)
             .await;
@@ -388,6 +413,151 @@ impl Service {
         guard
             .write(&data)
             .map_err(|e| Fault::unknown(format!("无法持久化原任务结果：{}", e.message)))?;
+        result
+    }
+
+    /// 在发出任何停止信号之前登记生命周期意图：非 Start（含重启的停止段与删除）
+    /// 标记手动停止的运行代次并作废待重启调度；Start 复位手动停止标记与事件状态。
+    fn mark_intent(
+        &self,
+        guard: &Guard,
+        data: &mut Data,
+        kind: Lifecycle,
+        target: &Target,
+    ) -> Result<(), Fault> {
+        let id = target.instance_id;
+        {
+            let entry = get_mut(data, id)?;
+            if kind == Lifecycle::Start {
+                entry.manual_stop_run_id = None;
+                let state = &mut entry.event_state;
+                state.crash_retries = 0;
+                state.circuit_open = false;
+                state.circuit_reason = None;
+                state.pending_restart_at_ms = None;
+            } else {
+                if let Some(run_id) = target.run_id {
+                    entry.manual_stop_run_id = Some(run_id);
+                }
+                entry.event_state.pending_restart_at_ms = None;
+            }
+        }
+        self.bump_schedule(id);
+        guard
+            .write(data)
+            .map_err(|e| Fault::unknown(format!("无法持久化生命周期意图：{}", e.message)))
+    }
+
+    /// 强停受理也可能先于原停止任务结束容器；尽可能先持久化手动停止标记。
+    pub fn mark_manual_stop(&self, id: Uuid, run_id: Uuid) -> Result<(), Fault> {
+        let guard = self.store.lock()?;
+        let mut data = guard.read()?;
+        {
+            let entry = get_mut(&mut data, id)?;
+            entry.manual_stop_run_id = Some(run_id);
+            entry.event_state.pending_restart_at_ms = None;
+        }
+        self.bump_schedule(id);
+        guard.write(&data)?;
+        Ok(())
+    }
+
+    pub fn events_get(&self, id: Uuid) -> Result<Value, Fault> {
+        let guard = self.store.lock()?;
+        let data = guard.read()?;
+        let entry = get(&data, id)?;
+        Ok(json!({
+            "instanceId": id,
+            "events": entry.events,
+            "eventState": entry.event_state,
+        }))
+    }
+
+    pub fn events_save(
+        &self,
+        id: Uuid,
+        events: crate::events::EventPolicy,
+        reset_circuit: bool,
+    ) -> Result<Value, Fault> {
+        events.validate().map_err(Fault::invalid)?;
+        let guard = self.store.lock()?;
+        let mut data = guard.read()?;
+        writable(&data)?;
+        let event_state = {
+            let mut state = get(&data, id)?.event_state.clone();
+            if reset_circuit {
+                state.crash_retries = 0;
+                state.circuit_open = false;
+                state.circuit_reason = None;
+            }
+            // 新策略取代旧的待执行调度；已退出的实例保持现状，是否启动由使用方决定。
+            state.pending_restart_at_ms = None;
+            state
+        };
+        {
+            let entry = get_mut(&mut data, id)?;
+            entry.events = events.clone();
+            entry.event_state = event_state.clone();
+        }
+        guard.write(&data)?;
+        self.bump_schedule(id);
+        Ok(json!({"instanceId":id,"events":events,"eventState":event_state}))
+    }
+
+    /// 事件后台任务专用的内部启动：复用容器创建+启动核心路径（含限额与标签校验），
+    /// 不绕过在途操作互斥；结果登记在临时操作记录上并在返回前移除。
+    pub(crate) async fn start_internal(
+        &self,
+        id: Uuid,
+        reset_events: bool,
+    ) -> Result<Value, Fault> {
+        let guard = self.store.lock()?;
+        let mut data = guard.read()?;
+        writable(&data)?;
+        let (engine, engine_id) = self.engine(&data).await?;
+        let before = self.refresh(&engine, &guard, &mut data, id).await?;
+        if data.pending_for(id).is_some() {
+            return Err(Fault::unknown("原操作尚未核实；未启动新容器"));
+        }
+        self.store.ensure_marker().map_err(Fault::internal)?;
+        if data.engine.is_none() {
+            data.engine = Some(EngineBinding {
+                socket_path: self.socket.clone(),
+                id: engine_id,
+            });
+        }
+        let key = format!("events-start-{}", Uuid::new_v4());
+        data.operations.insert(
+            key.clone(),
+            Operation {
+                instance_id: id,
+                digest: key.clone(),
+                phase: None,
+                result: None,
+            },
+        );
+        guard.write(&data)?;
+        let target = Target {
+            instance_id: id,
+            run_id: None,
+            stop_input: String::new(),
+        };
+        if reset_events {
+            self.mark_intent(&guard, &mut data, Lifecycle::Start, &target)?;
+        }
+        let result = self
+            .execute(&guard, &mut data, &engine, &key, Lifecycle::Start, &target, before)
+            .await;
+        if data
+            .operations
+            .get(&key)
+            .is_some_and(|op| op.phase.is_none())
+        {
+            data.operations.remove(&key);
+            guard
+                .write(&data)
+                .map_err(|e| Fault::unknown(format!("无法清理临时操作记录：{}", e.message)))?;
+        }
         result
     }
 
@@ -895,7 +1065,7 @@ impl Service {
         }
     }
 
-    async fn refresh(
+    pub(crate) async fn refresh(
         &self,
         engine: &Engine,
         guard: &Guard,
@@ -1058,17 +1228,17 @@ impl Service {
 pub(crate) fn active(c: &ContainerInspect) -> bool {
     c.state.running || c.state.restarting || c.state.paused
 }
-fn get(data: &Data, id: Uuid) -> Result<&Entry, Fault> {
+pub(crate) fn get(data: &Data, id: Uuid) -> Result<&Entry, Fault> {
     data.instances
         .get(&id)
         .ok_or_else(|| Fault::missing("实例不存在"))
 }
-fn get_mut(data: &mut Data, id: Uuid) -> Result<&mut Entry, Fault> {
+pub(crate) fn get_mut(data: &mut Data, id: Uuid) -> Result<&mut Entry, Fault> {
     data.instances
         .get_mut(&id)
         .ok_or_else(|| Fault::missing("实例不存在"))
 }
-fn writable(data: &Data) -> Result<(), Fault> {
+pub(crate) fn writable(data: &Data) -> Result<(), Fault> {
     if data.retiring {
         Err(Fault::unavailable("Docker 插件正在退役，不能修改实例"))
     } else {
@@ -1113,7 +1283,7 @@ fn snapshot_view(data: Data, selected: Option<Uuid>) -> Result<Value, Fault> {
         None => Ok(json!({"instances": data.instances.values().map(view).collect::<Vec<_>>()})),
     }
 }
-fn digest(v: &impl serde::Serialize) -> Result<String, Fault> {
+pub(crate) fn digest(v: &impl serde::Serialize) -> Result<String, Fault> {
     Ok(hex::encode(Sha256::digest(
         serde_json::to_vec(v).map_err(Fault::internal)?,
     )))
@@ -1212,7 +1382,7 @@ fn same_receipt(op: &Operation, snapshot: &TaskSnapshot) -> bool {
         _ => false,
     }
 }
-fn labels(node: Uuid, id: Uuid, binding: &Binding) -> BTreeMap<String, String> {
+pub(crate) fn labels(node: Uuid, id: Uuid, binding: &Binding) -> BTreeMap<String, String> {
     [
         (PLUGIN, PLUGIN_ID.to_owned()),
         (NODE, node.to_string()),
@@ -1347,6 +1517,7 @@ pub(crate) fn observe_run(
                         i32::try_from(c.state.exit_code).ok()
                     },
                     error: (!c.state.error.is_empty()).then(|| c.state.error.clone()),
+                    oom_killed: !is_active && c.state.oom_killed,
                 })
             }
             None if active(c) => return Err(Fault::unknown("运行中容器没有可核验的启动身份")),

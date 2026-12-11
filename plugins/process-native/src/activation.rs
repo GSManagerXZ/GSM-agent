@@ -53,6 +53,7 @@ pub struct Link {
     owner: Uuid,
     resource_protocol: u32,
     pub stop_control: bool,
+    pub event_policy: bool,
 }
 impl Link {
     pub fn supports_resources(&self) -> bool {
@@ -320,6 +321,7 @@ pub async fn start(state: &Path) -> Result<Link> {
                 owner: owner.owner_id,
                 resource_protocol: hello.resource_protocol,
                 stop_control: hello.stop_control,
+                event_policy: hello.event_policy,
             });
         }
         wait_retired(&state, &dir, node, owner.owner_id, Instant::now() + CONTROL).await?;
@@ -389,6 +391,7 @@ pub async fn start(state: &Path) -> Result<Link> {
                 owner: current.owner_id,
                 resource_protocol: hello.resource_protocol,
                 stop_control: hello.stop_control,
+                event_policy: hello.event_policy,
             });
         }
         ensure!(

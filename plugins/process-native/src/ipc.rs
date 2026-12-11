@@ -89,6 +89,7 @@ async fn handle(
                     resource_protocol: RESOURCE_PROTOCOL,
                     resource_environment: service.resource_environment(),
                     stop_control: true,
+                    event_policy: true,
                     ..hello
                 },
             )
@@ -187,6 +188,7 @@ async fn open(state: &Path, node: Uuid, owner: Uuid) -> io::Result<(Client, Hell
                     resource_protocol: RESOURCE_PROTOCOL,
                     resource_environment: false,
                     stop_control: true,
+                    event_policy: true,
                 },
             )
             .await?;

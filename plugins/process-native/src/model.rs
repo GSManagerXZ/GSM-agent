@@ -151,6 +151,12 @@ pub struct Instance {
     pub state: State,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<Run>,
+    #[serde(default)]
+    pub events: crate::events::EventPolicy,
+    #[serde(default)]
+    pub event_state: crate::events::EventRuntimeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_stop_run_id: Option<Uuid>,
 }
 
 impl Instance {
@@ -210,6 +216,26 @@ mod tests {
         )
         .unwrap();
         assert!(zero.validate_limits().is_err());
+    }
+
+    #[test]
+    fn legacy_instances_gain_default_event_policy_and_runtime_state() {
+        use crate::events::{EventPolicy, EventRuntimeState};
+        let legacy = json!({"instanceId":Uuid::new_v4(),"name":"old","config":{"mode":"native","program":"test","args":[]},"revision":1,"state":"stopped"});
+        let instance: Instance = serde_json::from_value(legacy).unwrap();
+        assert_eq!(instance.events, EventPolicy::default());
+        assert_eq!(instance.event_state, EventRuntimeState::default());
+        assert_eq!(instance.manual_stop_run_id, None);
+        let saved = serde_json::to_value(&instance).unwrap();
+        assert_eq!(
+            saved["events"],
+            serde_json::to_value(EventPolicy::default()).unwrap()
+        );
+        assert_eq!(
+            saved["eventState"],
+            serde_json::to_value(EventRuntimeState::default()).unwrap()
+        );
+        assert!(saved.get("manualStopRunId").is_none());
     }
 
     #[test]

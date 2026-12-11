@@ -167,6 +167,10 @@ fn reconnect_keeps_run_id_but_external_restart_replaces_it() {
         },
         binding: None,
         history: Default::default(),
+        events: Default::default(),
+        event_state: Default::default(),
+        manual_stop_run_id: None,
+        last_handled_crash_run_id: None,
     };
     let mut observed = crate::engine::ContainerInspect {
         id: "a".repeat(64),

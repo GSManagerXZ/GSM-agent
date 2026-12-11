@@ -1,4 +1,8 @@
 use crate::{
+    events::{
+        AUTO_START_EVENT, CRASH_RESTART_EVENT, CrashDecision, EventRecord, evaluate_crash,
+        signal_label,
+    },
     model::{self, Instance, Lifecycle, LifecycleInput, Run, Save, State},
     platform,
     run_logs::{LogConfig, RunLogs},
@@ -28,6 +32,8 @@ struct Inner {
     graceful: BTreeSet<Uuid>,
     forced: BTreeSet<Uuid>,
     retiring: bool,
+    // 每个实例的延迟调度代次；使待执行的延迟崩溃重启或自启动作废的变更都会递增它。
+    schedule_epochs: BTreeMap<Uuid, u64>,
 }
 
 pub struct Service {
@@ -47,7 +53,7 @@ impl Service {
         let directory = store::directory(path);
         crate::activation::private_directory(&directory)?;
         let mut data = store::read_data(path)?;
-        data.stale();
+        data.stale_with_host_boot(crate::events::current_host_boot_id().as_deref());
         let policy = directory.join("log-policy.json");
         // 先恢复配额再打开存储；拿不到有效快照时，不能按默认容量误删旧记录。
         let conservative = LogConfig {
@@ -76,6 +82,7 @@ impl Service {
                 graceful: BTreeSet::new(),
                 forced: BTreeSet::new(),
                 retiring: false,
+                schedule_epochs: BTreeMap::new(),
             }),
             changed: Condvar::new(),
             logs,
@@ -135,6 +142,7 @@ impl Service {
             Command::Terminal { operation } => self.terminals.dispatch(operation),
             Command::ResourceSample { query } if peer_resources => self.resource_sample(query),
             Command::ResourceSample { .. } => Err(Fault::unavailable("请求方未协商当前资源协议")),
+            Command::AgentBoot { boot_id } => self.handle_agent_boot(&boot_id),
             Command::Invoke {
                 action,
                 input,
@@ -194,6 +202,17 @@ impl Service {
             }
             RESOURCE_GET_ACTION if peer_resources => self.resource_sample(parse(input)?),
             RESOURCE_GET_ACTION => Err(Fault::unavailable("请求方未协商当前资源协议")),
+            "instance.events.get" => {
+                let id = parse::<InstanceInput>(input)?.instance_id;
+                let inner = self.inner.lock().unwrap();
+                let instance = find(&inner.data, id)?;
+                Ok(json!({
+                    "instanceId": instance.instance_id,
+                    "events": instance.events,
+                    "eventState": instance.event_state,
+                }))
+            }
+            "instance.events.save" => self.save_events(parse(input)?),
             "instance.save" => self.save(parse(input)?, peer_resources),
             "instance.delete" => self.delete(parse::<InstanceInput>(input)?.instance_id),
             "instance.forceStop" if task_id.is_none() => self.force_stop(parse(input)?),
@@ -305,6 +324,9 @@ impl Service {
                 revision: 0,
                 state: State::Stopped,
                 run: None,
+                events: Default::default(),
+                event_state: Default::default(),
+                manual_stop_run_id: None,
             }
         };
         if !peer_resources
@@ -419,6 +441,7 @@ impl Service {
                         .map_err(limit_unavailable)?;
                 }
             }
+            let starts = kind == Lifecycle::Start;
             self.commit(&mut inner, |data| {
                 data.operations.insert(
                     key.clone(),
@@ -429,7 +452,21 @@ impl Service {
                         result: None,
                     },
                 );
+                let instance = data.instances.get_mut(&id).expect("已校验实例");
+                // 手动操作使尚未执行的延迟崩溃重启作废。
+                instance.event_state.pending_restart_at_ms = None;
+                if starts {
+                    // 手动启动开启新一轮运行：清除停止抑制，并复位熔断与累计次数。
+                    instance.manual_stop_run_id = None;
+                    instance.event_state.crash_retries = 0;
+                    instance.event_state.circuit_open = false;
+                    instance.event_state.circuit_reason = None;
+                } else if let Some(run_id) = input.run_id {
+                    // 显式停止（含重启的停止阶段）优先于该代次的延迟崩溃重启。
+                    instance.manual_stop_run_id = Some(run_id);
+                }
             })?;
+            bump_schedule(&mut inner, id);
             inner.busy.insert(id);
             config
         };
@@ -464,6 +501,8 @@ impl Service {
             inner.graceful.remove(&run_id);
             inner.forced.remove(&run_id);
         }
+        // 等待在途操作结束的退出监控据此继续判定崩溃重启。
+        self.changed.notify_all();
         committed.map_err(|error| {
             Fault::unknown(format!("不能持久保存原操作结果：{}", error.message))
         })?;
@@ -518,7 +557,7 @@ impl Service {
             process.lock().unwrap().request_stop();
             // 请求线程接管停止确认；不会把无监控进程当成已启动成功。
             drop(inner);
-            self.watch(id, run_id, process, capture);
+            self.wait_exit(id, run_id, &process, capture);
             return Err(Fault::internal(error));
         }
         drop(inner);
@@ -587,7 +626,7 @@ impl Service {
             .spawn(move || service.watch_pty(id, &watched))
         {
             if session.stop().is_ok() {
-                self.watch_pty(id, &session);
+                self.wait_pty_exit(id, &session);
             }
             return Err(Fault::unknown(format!(
                 "PTY 已启动但监控线程不可用：{error}"
@@ -601,7 +640,12 @@ impl Service {
         })
     }
 
-    fn watch_pty(&self, id: Uuid, session: &gsm_pty_runtime::Session) {
+    fn watch_pty(self: &Arc<Self>, id: Uuid, session: &gsm_pty_runtime::Session) {
+        let run = self.wait_pty_exit(id, session);
+        self.maybe_schedule_crash_restart(id, run);
+    }
+
+    fn wait_pty_exit(&self, id: Uuid, session: &gsm_pty_runtime::Session) -> Run {
         let info = loop {
             if !session.is_live() {
                 break session.info();
@@ -629,8 +673,9 @@ impl Service {
                 .output_drain_unavailable()
                 .then(|| "PTY 尾部输出无法确认完整".into());
         }
-        self.monitor_update(&mut inner, id, run);
+        self.monitor_update(&mut inner, id, run.clone());
         self.changed.notify_all();
+        run
     }
 
     fn force_stop(&self, input: LifecycleInput) -> Answer {
@@ -675,6 +720,18 @@ impl Service {
             return Err(Fault::missing("原运行已经退出，未发送立即终止"));
         }
         inner.forced.insert(run_id);
+        // 立即终止是显式停止意图的延续：同样确保该代次不会被延迟崩溃重启拉起。
+        self.commit(&mut inner, |data| {
+            let instance = data.instances.get_mut(&id).expect("已校验实例");
+            instance.manual_stop_run_id = Some(run_id);
+            instance.event_state.pending_restart_at_ms = None;
+        })
+        .map_err(|error| {
+            Fault::unknown(format!(
+                "已发送立即终止，但未能持久保存停止意图：{}",
+                error.message
+            ))
+        })?;
         Ok(json!({"accepted":true}))
     }
 
@@ -787,12 +844,23 @@ impl Service {
     }
 
     fn watch(
-        &self,
+        self: &Arc<Self>,
         id: Uuid,
         run_id: Uuid,
         process: Arc<Mutex<platform::Process>>,
         capture: crate::run_logs::RunCapture,
     ) {
+        let run = self.wait_exit(id, run_id, &process, capture);
+        self.maybe_schedule_crash_restart(id, run);
+    }
+
+    fn wait_exit(
+        &self,
+        id: Uuid,
+        run_id: Uuid,
+        process: &Arc<Mutex<platform::Process>>,
+        capture: crate::run_logs::RunCapture,
+    ) -> Run {
         let mut last_error = None;
         let (exit, exited_at) = loop {
             let state = process.lock().unwrap().poll();
@@ -846,9 +914,10 @@ impl Service {
         run.exit_code = exit.code;
         run.signal = exit.signal;
         run.error = None;
-        self.monitor_update(&mut inner, id, run);
+        self.monitor_update(&mut inner, id, run.clone());
         inner.active.remove(&id);
         self.changed.notify_all();
+        run
     }
 
     fn monitor_update(&self, inner: &mut Inner, id: Uuid, mut run: Run) {
@@ -856,6 +925,273 @@ impl Service {
             run.error = Some(format!("实际状态已核实，但持久化失败：{}", error.message));
             inner.data.update_run(id, run);
         }
+    }
+
+    fn save_events(&self, input: EventsSaveInput) -> Answer {
+        let id = input.instance_id;
+        input.events.validate().map_err(Fault::invalid)?;
+        let mut inner = self.inner.lock().unwrap();
+        writable(&inner)?;
+        find(&inner.data, id)?;
+        let mut event_state = inner.data.instances[&id].event_state.clone();
+        if input.reset_circuit {
+            event_state.crash_retries = 0;
+            event_state.circuit_open = false;
+            event_state.circuit_reason = None;
+        }
+        // 新策略取代旧的待执行调度；已退出的实例保持现状，是否启动由使用方决定。
+        event_state.pending_restart_at_ms = None;
+        self.commit(&mut inner, |data| {
+            let instance = data.instances.get_mut(&id).expect("已校验实例");
+            instance.events = input.events.clone();
+            instance.event_state = event_state.clone();
+        })?;
+        bump_schedule(&mut inner, id);
+        Ok(json!({"instanceId":id,"events":input.events,"eventState":event_state}))
+    }
+
+    /// 运行已核实退出后判定一次崩溃重启。在途生命周期操作（含正在拉起下一代的重启线程）
+    /// 持有 busy 期间不判定，等它记录完本次结果再按最新状态决定。
+    fn maybe_schedule_crash_restart(self: &Arc<Self>, id: Uuid, exited_run: Run) {
+        if exited_run.state != State::Exited {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let deadline = Instant::now() + STOP_LIMIT;
+        while inner.busy.contains(&id) && !inner.retiring {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                eprintln!("WARN process-native 实例 {id} 的在途操作未结束，未判定崩溃重启");
+                return;
+            }
+            inner = self.changed.wait_timeout(inner, remaining).unwrap().0;
+        }
+        if inner.retiring {
+            return;
+        }
+        let Some(instance) = inner.data.instances.get(&id) else {
+            return;
+        };
+        // 显式停止（含立即终止）优先于该代次的任何延迟重启。
+        if instance.manual_stop_run_id == Some(exited_run.run_id) {
+            return;
+        }
+        let now = model::now_ms();
+        let decision = evaluate_crash(
+            &instance.events.crash_restart,
+            &instance.event_state,
+            &exited_run,
+            now,
+        );
+        let mut event_state = instance.event_state.clone();
+        let scheduled = match decision {
+            CrashDecision::Ignore => return,
+            CrashDecision::CircuitOpen { retries, reason } => {
+                event_state.circuit_open = true;
+                event_state.circuit_reason = Some(reason.clone());
+                event_state.pending_restart_at_ms = None;
+                event_state.last_event = Some(crash_record(
+                    retries,
+                    &exited_run,
+                    "circuit_open",
+                    reason,
+                ));
+                None
+            }
+            CrashDecision::ScheduleRestart {
+                attempt,
+                delay_seconds,
+            } => {
+                let epoch = bump_schedule(&mut inner, id);
+                event_state.pending_restart_at_ms = Some(now + u64::from(delay_seconds) * 1000);
+                Some((
+                    epoch,
+                    attempt,
+                    Duration::from_secs(u64::from(delay_seconds)),
+                ))
+            }
+        };
+        self.update_events(&mut inner, id, |instance| {
+            instance.event_state = event_state.clone();
+        });
+        drop(inner);
+        if let Some((epoch, attempt, delay)) = scheduled {
+            let service = Arc::clone(self);
+            let crashed = exited_run.clone();
+            let spawned = std::thread::Builder::new()
+                .name("native-crash-restart".into())
+                .spawn(move || service.crash_restart(id, crashed, epoch, attempt, delay));
+            if let Err(error) = spawned {
+                let message = format!("崩溃重启线程不可用：{error}");
+                let mut inner = self.inner.lock().unwrap();
+                self.update_events(&mut inner, id, |instance| {
+                    instance.event_state.pending_restart_at_ms = None;
+                    instance.event_state.last_event =
+                        Some(crash_record(attempt, &exited_run, "failed", message.clone()));
+                });
+            }
+        }
+    }
+
+    fn crash_restart(
+        self: &Arc<Self>,
+        id: Uuid,
+        crashed: Run,
+        epoch: u64,
+        attempt: u32,
+        delay: Duration,
+    ) {
+        std::thread::sleep(delay);
+        let config = {
+            let mut inner = self.inner.lock().unwrap();
+            let ready = inner.schedule_epochs.get(&id) == Some(&epoch)
+                && !inner.retiring
+                && !inner.busy.contains(&id)
+                && inner.data.instances.get(&id).is_some_and(|instance| {
+                    instance.events.crash_restart.enabled
+                        && instance.state == State::Exited
+                        && instance.run.as_ref().is_some_and(|run| run.run_id == crashed.run_id)
+                        && instance.manual_stop_run_id != Some(crashed.run_id)
+                });
+            if !ready {
+                return;
+            }
+            inner.busy.insert(id);
+            inner.data.instances.get_mut(&id).expect("已核验实例").event_state.pending_restart_at_ms =
+                None;
+            inner.data.instances[&id].config.clone()
+        };
+        let outcome = self.start(id, config);
+        let mut inner = self.inner.lock().unwrap();
+        // 先登记本次次数再放行退出监控：下一代若立即退出，会按更新后的次数判定。
+        inner.busy.remove(&id);
+        let message = match &outcome {
+            Ok(()) => format!("异常退出后第 {attempt} 次自动重启已启动"),
+            Err(error) => format!("异常退出后第 {attempt} 次自动重启失败：{}", error.message),
+        };
+        let result = if outcome.is_ok() { "restarted" } else { "failed" };
+        self.update_events(&mut inner, id, |instance| {
+            instance.event_state.crash_retries = attempt;
+            instance.event_state.circuit_open = false;
+            instance.event_state.circuit_reason = None;
+            instance.event_state.last_event =
+                Some(crash_record(attempt, &crashed, result, message.clone()));
+        });
+        self.changed.notify_all();
+    }
+
+    /// Worker 在 Agent 启动后上报 boot_id；同一标识只触发一轮自启动，重复上报直接返回。
+    fn handle_agent_boot(self: &Arc<Self>, boot_id: &str) -> Answer {
+        let boot_id = boot_id.trim();
+        if boot_id.is_empty() {
+            return Ok(json!({"triggered":false}));
+        }
+        let pending = {
+            let mut inner = self.inner.lock().unwrap();
+            writable(&inner)?;
+            if inner.data.last_autostart_boot_id.as_deref() == Some(boot_id) {
+                return Ok(json!({"triggered":false}));
+            }
+            let (mut skipped, mut candidates) = (Vec::new(), Vec::new());
+            for instance in inner.data.instances.values() {
+                if !instance.events.auto_start.enabled {
+                    continue;
+                }
+                if matches!(instance.state, State::Stopped | State::Exited)
+                    && !inner.busy.contains(&instance.instance_id)
+                {
+                    candidates.push(instance.instance_id);
+                } else {
+                    let reason = if instance.state == State::Unknown {
+                        "实例当前状态未知，未自动启动"
+                    } else {
+                        "实例已在运行或有在途操作，未重复启动"
+                    };
+                    skipped.push((instance.instance_id, reason));
+                }
+            }
+            // 去重标识与跳过记录一次提交：回执丢失后同一 boot_id 也不会重复启动。
+            self.commit(&mut inner, |data| {
+                for (id, reason) in &skipped {
+                    data.instances.get_mut(id).expect("已核验实例").event_state.last_event =
+                        Some(auto_start_record("skipped", (*reason).into()));
+                }
+                data.last_autostart_boot_id = Some(boot_id.to_owned());
+            })?;
+            let mut pending = Vec::new();
+            for id in candidates {
+                let instance = &inner.data.instances[&id];
+                let delay =
+                    Duration::from_secs(u64::from(instance.events.auto_start.delay_seconds));
+                let epoch = bump_schedule(&mut inner, id);
+                pending.push((id, delay, epoch));
+            }
+            pending
+        };
+        let scheduled = pending.len();
+        for (id, delay, epoch) in pending {
+            let service = Arc::clone(self);
+            let spawned = std::thread::Builder::new()
+                .name("native-auto-start".into())
+                .spawn(move || service.auto_start(id, epoch, delay));
+            if let Err(error) = spawned {
+                let message = format!("自启动线程不可用：{error}");
+                let mut inner = self.inner.lock().unwrap();
+                self.update_events(&mut inner, id, |instance| {
+                    instance.event_state.last_event =
+                        Some(auto_start_record("failed", message.clone()));
+                });
+            }
+        }
+        Ok(json!({"triggered":true,"scheduled":scheduled}))
+    }
+
+    fn auto_start(self: &Arc<Self>, id: Uuid, epoch: u64, delay: Duration) {
+        std::thread::sleep(delay);
+        let config = {
+            let mut inner = self.inner.lock().unwrap();
+            let ready = inner.schedule_epochs.get(&id) == Some(&epoch)
+                && !inner.retiring
+                && !inner.busy.contains(&id)
+                && inner.data.instances.get(&id).is_some_and(|instance| {
+                    instance.events.auto_start.enabled
+                        && matches!(instance.state, State::Stopped | State::Exited)
+                });
+            if !ready {
+                return;
+            }
+            inner.busy.insert(id);
+            inner.data.instances[&id].config.clone()
+        };
+        let outcome = self.start(id, config);
+        let mut inner = self.inner.lock().unwrap();
+        inner.busy.remove(&id);
+        let record = match &outcome {
+            Ok(()) => auto_start_record("started", "Agent 启动后已自动启动".into()),
+            Err(error) => auto_start_record(
+                "failed",
+                format!("Agent 启动后自动启动失败：{}", error.message),
+            ),
+        };
+        self.update_events(&mut inner, id, |instance| {
+            instance.event_state.last_event = Some(record);
+        });
+        self.changed.notify_all();
+    }
+
+    /// 后台调度没有调用方可回执：事件状态写盘失败时保留内存中的最新判定并告警，
+    /// 下一次成功提交会一并落盘。
+    fn update_events(&self, inner: &mut Inner, id: Uuid, update: impl FnOnce(&mut Instance)) {
+        let mut next = inner.data.clone();
+        if let Some(instance) = next.instances.get_mut(&id) {
+            update(instance);
+        }
+        if let Err(error) = store::persist(&self.path, &next) {
+            eprintln!(
+                "WARN process-native 实例 {id} 的事件状态未能持久化：{error:#}",
+            );
+        }
+        inner.data = next;
     }
 }
 
@@ -868,6 +1204,33 @@ fn writable(inner: &Inner) -> Result<(), Fault> {
         return Err(Fault::unavailable("Runner 正在退役"));
     }
     Ok(())
+}
+fn bump_schedule(inner: &mut Inner, id: Uuid) -> u64 {
+    let epoch = inner.schedule_epochs.entry(id).or_insert(0);
+    *epoch += 1;
+    *epoch
+}
+fn crash_record(attempt: u32, exited: &Run, outcome: &str, message: String) -> EventRecord {
+    EventRecord {
+        kind: CRASH_RESTART_EVENT.into(),
+        at_ms: model::now_ms(),
+        outcome: outcome.into(),
+        attempt: Some(attempt),
+        exit_code: exited.exit_code,
+        signal: signal_label(exited),
+        message,
+    }
+}
+fn auto_start_record(outcome: &str, message: String) -> EventRecord {
+    EventRecord {
+        kind: AUTO_START_EVENT.into(),
+        at_ms: model::now_ms(),
+        outcome: outcome.into(),
+        attempt: None,
+        exit_code: None,
+        signal: None,
+        message,
+    }
 }
 fn find(data: &Data, id: Uuid) -> Result<&Instance, Fault> {
     data.instances
@@ -942,6 +1305,14 @@ struct OperationInput {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EventsSaveInput {
+    instance_id: Uuid,
+    events: crate::events::EventPolicy,
+    #[serde(default)]
+    reset_circuit: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LogInput {
     instance_id: Uuid,
     run_id: Option<Uuid>,
@@ -949,6 +1320,8 @@ struct LogInput {
     limit: Option<f64>,
 }
 
+#[cfg(test)]
+mod event_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

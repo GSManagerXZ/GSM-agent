@@ -1,0 +1,417 @@
+use crate::model::Run;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CrashCondition {
+    #[default]
+    OnFailure,
+    Always,
+}
+
+fn default_crash_delay() -> u32 {
+    3
+}
+fn default_max_retries() -> u32 {
+    3
+}
+fn default_stable_window() -> u32 {
+    60
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CrashRestartPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub condition: CrashCondition,
+    #[serde(default = "default_crash_delay")]
+    pub delay_seconds: u32,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    #[serde(default = "default_stable_window")]
+    pub stable_window_seconds: u32,
+}
+
+impl Default for CrashRestartPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            condition: CrashCondition::OnFailure,
+            delay_seconds: default_crash_delay(),
+            max_retries: default_max_retries(),
+            stable_window_seconds: default_stable_window(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutoStartPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub delay_seconds: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventPolicy {
+    #[serde(default)]
+    pub crash_restart: CrashRestartPolicy,
+    #[serde(default)]
+    pub auto_start: AutoStartPolicy,
+}
+
+impl EventPolicy {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(1..=300).contains(&self.crash_restart.delay_seconds) {
+            return Err("crashRestart.delaySeconds 须在 1 到 300 秒之间");
+        }
+        if self.crash_restart.max_retries > 20 {
+            return Err("crashRestart.maxRetries 须在 0 到 20 之间");
+        }
+        if !(10..=3600).contains(&self.crash_restart.stable_window_seconds) {
+            return Err("crashRestart.stableWindowSeconds 须在 10 到 3600 秒之间");
+        }
+        if self.auto_start.delay_seconds > 300 {
+            return Err("autoStart.delaySeconds 须在 0 到 300 秒之间");
+        }
+        Ok(())
+    }
+}
+
+pub const CRASH_RESTART_EVENT: &str = "crash_restart";
+pub const AUTO_START_EVENT: &str = "auto_start";
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EventRecord {
+    pub kind: String,
+    pub at_ms: u64,
+    pub outcome: String,
+    pub attempt: Option<u32>,
+    pub exit_code: Option<i64>,
+    pub signal: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EventRuntimeState {
+    #[serde(default)]
+    pub crash_retries: u32,
+    #[serde(default)]
+    pub circuit_open: bool,
+    #[serde(default)]
+    pub circuit_reason: Option<String>,
+    #[serde(default)]
+    pub pending_restart_at_ms: Option<u64>,
+    #[serde(default)]
+    pub last_event: Option<EventRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CrashDecision {
+    Ignore,
+    CircuitOpen {
+        retries: u32,
+        reason: String,
+    },
+    ScheduleRestart {
+        attempt: u32,
+        delay_seconds: u32,
+    },
+}
+
+/// 纯判定：只依据策略、累计次数和已核实的退出运行，不做任何读写。
+pub fn evaluate_crash(
+    policy: &CrashRestartPolicy,
+    state: &EventRuntimeState,
+    run: &Run,
+    now_ms: u64,
+) -> CrashDecision {
+    if !policy.enabled {
+        return CrashDecision::Ignore;
+    }
+    let Some(started_at_ms) = run.started_at_ms else {
+        return CrashDecision::Ignore;
+    };
+    let exited_cleanly =
+        run.exit_code == Some(0) && run.signal.is_none() && run.signal_name.is_none();
+    if policy.condition == CrashCondition::OnFailure && exited_cleanly {
+        return CrashDecision::Ignore;
+    }
+    let ran_ms = run.exited_at_ms.unwrap_or(now_ms).saturating_sub(started_at_ms);
+    // 稳定运行足够久之后的退出视为新一轮故障，不继承上一轮累计次数。
+    let stable = ran_ms >= u64::from(policy.stable_window_seconds) * 1000;
+    let effective_retries = if stable { 0 } else { state.crash_retries };
+    if policy.max_retries > 0 && effective_retries >= policy.max_retries {
+        return CrashDecision::CircuitOpen {
+            retries: effective_retries,
+            reason: format!(
+                "连续异常退出后的自动重启已达 {effective_retries} 次（上限 {} 次）；已暂停自动重启，手动启动后复位",
+                policy.max_retries
+            ),
+        };
+    }
+    CrashDecision::ScheduleRestart {
+        attempt: effective_retries + 1,
+        delay_seconds: policy.delay_seconds,
+    }
+}
+
+/// PTY 只给出信号名，普通进程只给出信号编号；事件记录统一保存可读文本。
+pub fn signal_label(run: &Run) -> Option<String> {
+    run.signal_name
+        .clone()
+        .or_else(|| run.signal.map(|number| number.to_string()))
+}
+
+/// 宿主机本次开机的标识；无法读取（非 Linux 或文件缺失）时返回 None。
+pub fn current_host_boot_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Mode, State};
+    use uuid::Uuid;
+
+    fn policy() -> CrashRestartPolicy {
+        CrashRestartPolicy {
+            enabled: true,
+            condition: CrashCondition::OnFailure,
+            delay_seconds: 3,
+            max_retries: 3,
+            stable_window_seconds: 60,
+        }
+    }
+
+    fn run(started_at_ms: u64, exited_at_ms: Option<u64>) -> Run {
+        Run {
+            run_id: Uuid::new_v4(),
+            mode: Mode::Native,
+            state: State::Exited,
+            record_logs: false,
+            started_at_ms: Some(started_at_ms),
+            exited_at_ms,
+            exit_code: Some(0),
+            signal: None,
+            signal_name: None,
+            terminal_capable: false,
+            cols: None,
+            rows: None,
+            pid: Some(1),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn disabled_or_unstarted_runs_are_ignored() {
+        let mut disabled = policy();
+        disabled.enabled = false;
+        assert_eq!(
+            evaluate_crash(&disabled, &Default::default(), &run(0, Some(1)), 1),
+            CrashDecision::Ignore
+        );
+        let mut unstarted = run(0, Some(1));
+        unstarted.started_at_ms = None;
+        assert_eq!(
+            evaluate_crash(&policy(), &Default::default(), &unstarted, 1),
+            CrashDecision::Ignore
+        );
+    }
+
+    #[test]
+    fn on_failure_restarts_only_abnormal_exits_while_always_restarts_clean_exits() {
+        let clean = run(1_000, Some(2_000));
+        assert_eq!(
+            evaluate_crash(&policy(), &Default::default(), &clean, 2_000),
+            CrashDecision::Ignore
+        );
+        let mut always = policy();
+        always.condition = CrashCondition::Always;
+        assert_eq!(
+            evaluate_crash(&always, &Default::default(), &clean, 2_000),
+            CrashDecision::ScheduleRestart {
+                attempt: 1,
+                delay_seconds: 3
+            }
+        );
+        let mut failed = run(1_000, Some(2_000));
+        failed.exit_code = Some(3);
+        assert_eq!(
+            evaluate_crash(&policy(), &Default::default(), &failed, 2_000),
+            CrashDecision::ScheduleRestart {
+                attempt: 1,
+                delay_seconds: 3
+            }
+        );
+        let mut signalled = run(1_000, Some(2_000));
+        signalled.exit_code = None;
+        signalled.signal = Some(9);
+        assert_eq!(
+            evaluate_crash(&policy(), &Default::default(), &signalled, 2_000),
+            CrashDecision::ScheduleRestart {
+                attempt: 1,
+                delay_seconds: 3
+            }
+        );
+        signalled.signal = None;
+        signalled.signal_name = Some("SIGTERM".into());
+        assert_eq!(
+            evaluate_crash(&policy(), &Default::default(), &signalled, 2_000),
+            CrashDecision::ScheduleRestart {
+                attempt: 1,
+                delay_seconds: 3
+            }
+        );
+    }
+
+    #[test]
+    fn stable_runs_forget_previous_retries_and_short_runs_keep_them() {
+        let mut state = EventRuntimeState::default();
+        state.crash_retries = 2;
+        let mut failed = run(1_000, Some(2_000));
+        failed.exit_code = Some(1);
+        assert_eq!(
+            evaluate_crash(&policy(), &state, &failed, 2_000),
+            CrashDecision::ScheduleRestart {
+                attempt: 3,
+                delay_seconds: 3
+            }
+        );
+        // 恰好达到稳定窗口即归零。
+        let mut stable = run(1_000, Some(1_000 + 60_000));
+        stable.exit_code = Some(1);
+        assert_eq!(
+            evaluate_crash(&policy(), &state, &stable, 0),
+            CrashDecision::ScheduleRestart {
+                attempt: 1,
+                delay_seconds: 3
+            }
+        );
+        // 尚无退出时间的运行按当前时间计算运行时长。
+        let mut missing = run(1_000, None);
+        missing.exit_code = Some(1);
+        assert_eq!(
+            evaluate_crash(&policy(), &state, &missing, 1_000 + 59_999),
+            CrashDecision::ScheduleRestart {
+                attempt: 3,
+                delay_seconds: 3
+            }
+        );
+    }
+
+    #[test]
+    fn circuit_opens_at_the_limit_and_zero_means_unlimited() {
+        let mut state = EventRuntimeState::default();
+        state.crash_retries = 3;
+        let mut failed = run(1_000, Some(2_000));
+        failed.exit_code = Some(1);
+        let decision = evaluate_crash(&policy(), &state, &failed, 2_000);
+        assert!(matches!(
+            decision,
+            CrashDecision::CircuitOpen { retries: 3, .. }
+        ));
+        let mut unlimited = policy();
+        unlimited.max_retries = 0;
+        state.crash_retries = 50;
+        assert_eq!(
+            evaluate_crash(&unlimited, &state, &failed, 2_000),
+            CrashDecision::ScheduleRestart {
+                attempt: 51,
+                delay_seconds: 3
+            }
+        );
+        // 已熔断的运行时状态本身不改变纯判定；是否复位由手动启动决定。
+        state.crash_retries = 2;
+        state.circuit_open = true;
+        assert_eq!(
+            evaluate_crash(&policy(), &state, &failed, 2_000),
+            CrashDecision::ScheduleRestart {
+                attempt: 3,
+                delay_seconds: 3
+            }
+        );
+    }
+
+    #[test]
+    fn policy_defaults_round_trip_and_validate_every_bound() {
+        let empty: EventPolicy = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(empty, EventPolicy::default());
+        assert!(!empty.crash_restart.enabled);
+        assert_eq!(empty.crash_restart.condition, CrashCondition::OnFailure);
+        assert_eq!(empty.crash_restart.delay_seconds, 3);
+        assert_eq!(empty.crash_restart.max_retries, 3);
+        assert_eq!(empty.crash_restart.stable_window_seconds, 60);
+        assert!(!empty.auto_start.enabled);
+        assert_eq!(empty.auto_start.delay_seconds, 0);
+        assert!(empty.validate().is_ok());
+        assert_eq!(
+            serde_json::to_value(&empty).unwrap(),
+            serde_json::json!({
+                "crashRestart": {"enabled":false,"condition":"on_failure","delaySeconds":3,"maxRetries":3,"stableWindowSeconds":60},
+                "autoStart": {"enabled":false,"delaySeconds":0}
+            })
+        );
+        assert!(
+            serde_json::from_value::<EventPolicy>(serde_json::json!({"crashRestart": {"delaySecond": 1}}))
+                .is_err(),
+            "未知字段必须拒绝"
+        );
+        for (delay, ok) in [(0, false), (1, true), (300, true), (301, false)] {
+            let mut value = EventPolicy::default();
+            value.crash_restart.delay_seconds = delay;
+            assert_eq!(value.validate().is_ok(), ok, "delaySeconds={delay}");
+        }
+        for (retries, ok) in [(0, true), (20, true), (21, false)] {
+            let mut value = EventPolicy::default();
+            value.crash_restart.max_retries = retries;
+            assert_eq!(value.validate().is_ok(), ok, "maxRetries={retries}");
+        }
+        for (window, ok) in [(9, false), (10, true), (3600, true), (3601, false)] {
+            let mut value = EventPolicy::default();
+            value.crash_restart.stable_window_seconds = window;
+            assert_eq!(
+                value.validate().is_ok(),
+                ok,
+                "stableWindowSeconds={window}"
+            );
+        }
+        for (delay, ok) in [(0, true), (300, true), (301, false)] {
+            let mut value = EventPolicy::default();
+            value.auto_start.delay_seconds = delay;
+            assert_eq!(value.validate().is_ok(), ok, "autoStart.delaySeconds={delay}");
+        }
+    }
+
+    #[test]
+    fn signal_label_prefers_the_name_and_falls_back_to_the_number() {
+        let mut value = run(0, Some(1));
+        value.signal = Some(9);
+        assert_eq!(signal_label(&value).as_deref(), Some("9"));
+        value.signal_name = Some("SIGHUP".into());
+        assert_eq!(signal_label(&value).as_deref(), Some("SIGHUP"));
+        value.signal = None;
+        value.signal_name = None;
+        assert_eq!(signal_label(&value), None);
+        #[cfg(target_os = "linux")]
+        assert!(current_host_boot_id().is_some_and(|id| !id.is_empty()));
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(current_host_boot_id(), None);
+    }
+}

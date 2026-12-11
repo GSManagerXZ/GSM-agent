@@ -45,7 +45,9 @@ pub async fn run() -> Result<()> {
         .on_start(move || async move {
             let connection = activation::start(&path).await?;
             apply(&connection, *initial.current()).await?;
-            replace(&start, Some(connection))
+            replace(&start, Some(connection.clone()))?;
+            announce_boot(&connection).await;
+            Ok(())
         })
         .with_config_reload(
             config,
@@ -275,6 +277,27 @@ async fn apply_checked(link: &Link, config: LogConfig) -> Result<()> {
     Ok(())
 }
 
+/// Agent 每次启动上报自己的 boot_id，由 Runner 对同一标识只触发一轮自启动。
+async fn announce_boot(link: &Link) {
+    let Some(boot_id) = std::env::var("GSM_AGENT_BOOT_ID")
+        .ok()
+        .filter(|boot_id| !boot_id.is_empty())
+    else {
+        return;
+    };
+    if !link.event_policy {
+        return;
+    }
+    let reported = match link.request(Command::AgentBoot { boot_id }, SHORT).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(fault)) => Err(fault.message),
+        Err(error) => Err(error.source.to_string()),
+    };
+    if let Err(message) = reported {
+        eprintln!("WARN process-native 上报 Agent 启动标识未成功，本轮不自动启动：{message}");
+    }
+}
+
 async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, CallError> {
     let action = call.action;
     let mut input = Value::Object(call.input);
@@ -287,7 +310,14 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
             return Err(CallError::invalid("控制能力查询不接受参数"));
         }
         return as_object(
-            json!({"gracefulStop":link.stop_control,"forceStop":link.stop_control,"stopOnStdinEof":link.stop_control && cfg!(windows)}),
+            json!({"gracefulStop":link.stop_control,"forceStop":link.stop_control,"stopOnStdinEof":link.stop_control && cfg!(windows),"eventPolicy":link.event_policy}),
+        );
+    }
+    if !link.event_policy
+        && matches!(action.as_str(), "instance.events.get" | "instance.events.save")
+    {
+        return Err(
+            Fault::unavailable("现有原生 Runner 不支持事件策略；排空后重新加载插件").into(),
         );
     }
     if !link.stop_control
@@ -423,6 +453,44 @@ fn declarations() -> Vec<Action> {
     );
     let run = json!({"type":"object","required":["runId","mode","state","recordLogs"],"properties":{"runId":id,"mode":{"enum":["native","pty"]},"state":{"enum":["starting","running","stopping","stopped","exited","unknown"]},"recordLogs":{"type":"boolean"}}});
     let instance = json!({"type":"object","required":["instanceId","name","config","revision","state"],"properties":{"instanceId":id,"name":{"type":"string"},"config":config,"revision":{"type":"integer"},"state":{"enum":["starting","running","stopping","stopped","exited","unknown"]},"run":run,"stopMode":{"enum":["exited","forced"]}}});
+    let event_policy = schema(
+        &[],
+        json!({
+            "crashRestart": schema(&[], json!({
+                "enabled":{"type":"boolean","default":false},
+                "condition":{"enum":["on_failure","always"],"default":"on_failure"},
+                "delaySeconds":{"type":"integer","minimum":1,"maximum":300,"default":3},
+                "maxRetries":{"type":"integer","minimum":0,"maximum":20,"default":3},
+                "stableWindowSeconds":{"type":"integer","minimum":10,"maximum":3600,"default":60},
+            })),
+            "autoStart": schema(&[], json!({
+                "enabled":{"type":"boolean","default":false},
+                "delaySeconds":{"type":"integer","minimum":0,"maximum":300,"default":0},
+            })),
+        }),
+    );
+    let event_state = schema(
+        &["crashRetries", "circuitOpen"],
+        json!({
+            "crashRetries":{"type":"integer","minimum":0},
+            "circuitOpen":{"type":"boolean"},
+            "circuitReason":{"type":["string","null"]},
+            "pendingRestartAtMs":{"type":["integer","null"]},
+            "lastEvent":{"type":["object","null"],"required":["kind","atMs","outcome","message"],"properties":{
+                "kind":{"enum":["crash_restart","auto_start"]},
+                "atMs":{"type":"integer","minimum":0},
+                "outcome":{"enum":["restarted","started","circuit_open","failed","skipped"]},
+                "attempt":{"type":["integer","null"]},
+                "exitCode":{"type":["integer","null"]},
+                "signal":{"type":["string","null"]},
+                "message":{"type":"string"},
+            }},
+        }),
+    );
+    let event_view = schema(
+        &["instanceId", "events", "eventState"],
+        json!({"instanceId":id,"events":event_policy,"eventState":event_state}),
+    );
     let specs = [
         (
             "instance.list",
@@ -430,6 +498,19 @@ fn declarations() -> Vec<Action> {
             json!({"type":"object","required":["instances"],"properties":{"instances":{"type":"array","items":instance}}}),
         ),
         ("instance.get", picked.clone(), instance.clone()),
+        (
+            "instance.events.get",
+            picked.clone(),
+            event_view.clone(),
+        ),
+        (
+            "instance.events.save",
+            schema(
+                &["instanceId", "events"],
+                json!({"instanceId":id,"events":event_policy,"resetCircuit":{"type":"boolean","default":false}}),
+            ),
+            event_view,
+        ),
         (RESOURCE_GET_ACTION, targeted.clone(), sample),
         (
             "instance.save",

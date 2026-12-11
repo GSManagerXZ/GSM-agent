@@ -1,4 +1,5 @@
 mod activation;
+mod events;
 mod ipc;
 mod model;
 mod platform;

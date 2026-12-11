@@ -17,6 +17,8 @@ pub struct Hello {
     pub resource_environment: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub stop_control: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub event_policy: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -59,6 +61,10 @@ pub enum Command {
     },
     Check,
     Retire,
+    /// Worker 在 Agent 启动后上报宿主 Agent 的 boot_id；Runner 对同一标识只触发一轮自启动。
+    AgentBoot {
+        boot_id: String,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -119,9 +125,28 @@ mod tests {
         let legacy = json!({"protocol":1,"nodeId":Uuid::new_v4(),"ownerId":Uuid::new_v4(),"terminalAttach":true});
         let mut hello: Hello = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(hello.resource_protocol, 0);
+        assert!(!hello.event_policy);
         assert_eq!(serde_json::to_value(&hello).unwrap(), legacy);
         hello.resource_protocol = RESOURCE_PROTOCOL;
         assert_eq!(serde_json::to_value(hello).unwrap()["resourceProtocol"], 1);
+    }
+
+    #[test]
+    fn agent_boot_command_round_trips_with_a_tagged_kind() {
+        let request = Request {
+            request_id: Uuid::new_v4(),
+            command: Command::AgentBoot {
+                boot_id: "boot-1".into(),
+            },
+        };
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(encoded["command"]["kind"], "agent_boot");
+        assert_eq!(encoded["command"]["boot_id"], "boot-1");
+        let decoded: Request = serde_json::from_value(encoded).unwrap();
+        assert!(matches!(
+            decoded.command,
+            Command::AgentBoot { boot_id } if boot_id == "boot-1"
+        ));
     }
 }
 

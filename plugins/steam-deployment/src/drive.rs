@@ -54,10 +54,43 @@ fn rejected(reason: Rejection, cached: bool) -> CallError {
             Rejection::Unsupported => {
                 "[STEAM_PROMPT_UNSUPPORTED] 无法安全识别 SteamCMD 当前提示；已停止应答，请检查工具版本后重新认证"
             }
-            _ if cached => "[STEAM_AUTH_REQUIRED] Steam 拒绝缓存登录；请重新认证此账号",
-            _ => "[STEAM_AUTH_REJECTED] SteamCMD 未确认登录成功；请核对账号与本次挑战后重新认证",
+            Rejection::Authentication if cached => {
+                "[STEAM_AUTH_REQUIRED] SteamCMD 无法使用缓存免交互登录；请重新认证此账号"
+            }
+            Rejection::Authentication => {
+                "[STEAM_AUTH_REJECTED] SteamCMD 未接受本次认证；请重新认证，不要重发原输入"
+            }
+            _ => {
+                "[STEAM_AUTH_PROCESS_FAILED] SteamCMD 认证阶段报告非认证错误；请查询原任务与节点状态"
+            }
         },
     )
+}
+
+fn authentication_result(
+    output: &mut LoginOutput,
+    exit: i32,
+    pending: bool,
+    cached: bool,
+) -> Result<(), CallError> {
+    if output.authenticated(exit) && !pending {
+        return Ok(());
+    }
+    if let Some(reason) = output.failure {
+        return Err(rejected(reason, cached));
+    }
+    if exit == 0 {
+        return Err(error(
+            CallCode::OutcomeUnknown,
+            "SteamCMD 正常退出但未提供可核实的登录终态；请查询原任务，不要重放认证",
+        ));
+    }
+    Err(error(
+        CallCode::Unavailable,
+        format!(
+            "[STEAM_AUTH_PROCESS_FAILED] SteamCMD 认证进程以退出码 {exit} 结束，日志未证实具体拒绝原因；请检查工具与节点后重新认证"
+        ),
+    ))
 }
 
 pub(crate) fn error(code: CallCode, message: impl Into<String>) -> CallError {
@@ -179,14 +212,7 @@ pub(crate) async fn authenticate(
                 "未收到原 SteamCMD 认证进程退出回执",
             )
         })?;
-        if output.authenticated(exit) && pending.is_none() {
-            Ok(())
-        } else {
-            Err(rejected(
-                output.failure.unwrap_or(Rejection::Authentication),
-                session.is_none(),
-            ))
-        }
+        authentication_result(&mut output, exit, pending.is_some(), session.is_none())
     };
     let result = until_cancelled(authentication, context.cancelled()).await;
     if let Some(session) = session {
@@ -300,6 +326,34 @@ async fn report(context: &TaskContext, sample: TaskProgress) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authentication_requires_a_terminal_marker_and_classifies_only_proven_refusals() {
+        for cached in [false, true] {
+            let mut output = LoginOutput::default();
+            output.read(b"Waiting for confirmation...OK\r\n");
+            let unknown = authentication_result(&mut output, 0, false, cached).unwrap_err();
+            assert!(matches!(unknown.code, CallCode::OutcomeUnknown));
+            output.read(
+                b"Waiting for user info...Waiting for compat in post-logon took: 0.050591sOK\r\n",
+            );
+            assert!(authentication_result(&mut output, 0, false, cached).is_ok());
+            assert!(authentication_result(&mut output, 0, true, cached).is_err());
+            let failed = authentication_result(&mut output, 8, false, cached).unwrap_err();
+            assert!(failed.message.starts_with("[STEAM_AUTH_PROCESS_FAILED]"));
+            assert!(failed.message.contains("退出码 8"));
+
+            let mut refusal = LoginOutput::default();
+            refusal.read(b"FAILED (Invalid Login Auth Code)\r\n");
+            let rejected = authentication_result(&mut refusal, 0, false, cached).unwrap_err();
+            assert!(matches!(rejected.code, CallCode::Unavailable));
+            assert!(rejected.message.starts_with(if cached {
+                "[STEAM_AUTH_REQUIRED]"
+            } else {
+                "[STEAM_AUTH_REJECTED]"
+            }));
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn long_running_work_has_no_execution_deadline_and_can_still_be_cancelled() {

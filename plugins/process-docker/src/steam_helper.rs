@@ -292,12 +292,14 @@ async fn run(service: &Service, request: RunRequest, stream: &mut BridgeStream) 
         record.load()?.is_none(),
         "同一 Steam helper 已有原记录，不能重新创建"
     );
+    let install_dir = match request.stage {
+        Stage::Login | Stage::VerifyLogin => Some(Path::new("/var/lib/gsm-steam")),
+        Stage::Download { .. } => work_dir.as_ref().map(|_| Path::new("/data/server")),
+        Stage::Probe => None,
+    };
     let args = request
         .stage
-        .args(
-            work_dir.as_ref().map(|_| Path::new("/data/server")),
-            request.login_name.as_deref(),
-        )
+        .args(install_dir, request.login_name.as_deref())
         .context("不能构造 SteamCMD 参数")?;
     let mut journal = Journal {
         node: service.node,

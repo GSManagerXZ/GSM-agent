@@ -1,0 +1,8 @@
+Logging in user 'fixture_account' to Steam Public...
+This account is protected by a Steam Guard mobile authenticator.
+Please confirm the login in your Steam Mobile app.
+Waiting for confirmation...OK
+Waiting for client config...OK
+Waiting for user info...Waiting for compat in post-logon took: 0.050591sOK
+Please use force_install_dir before logon!
+Unloading Steam API...OK

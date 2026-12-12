@@ -470,22 +470,25 @@ mod tests {
             Path::new("/data/server")
         };
         let id = app_id("232250").unwrap();
-        let args = install_args(id, Action::Update, path, None).unwrap();
-        assert_eq!(
-            &args[4..],
-            &[
-                "+force_install_dir",
-                path.to_str().unwrap(),
-                "+login",
-                "anonymous",
-                "+app_update",
-                "232250",
-                "+quit"
-            ]
-        );
-        let args = install_args(id, Action::Validate, path, Some("Account_2")).unwrap();
-        assert_eq!(args[7], "Account_2");
-        assert_eq!(&args[8..], &["+app_update", "232250", "validate", "+quit"]);
+        for (action, account, validates) in [
+            (Action::Install, None, true),
+            (Action::Update, None, false),
+            (Action::Validate, Some("Account_2"), true),
+            (Action::Reinstall, Some("Account_2"), true),
+        ] {
+            let args = install_args(id, action, path, account).unwrap();
+            let directory = args
+                .iter()
+                .position(|arg| arg == "+force_install_dir")
+                .unwrap();
+            let login = args.iter().position(|arg| arg == "+login").unwrap();
+            let update = args.iter().position(|arg| arg == "+app_update").unwrap();
+            assert!(directory < login && login < update);
+            assert_eq!(args[directory + 1], path.to_str().unwrap());
+            assert_eq!(args[login + 1], account.unwrap_or("anonymous"));
+            assert_eq!(args[update + 1], "232250");
+            assert_eq!(args.iter().any(|arg| arg == "validate"), validates);
+        }
         assert!(install_args(id, Action::Install, path, Some("name +quit")).is_none());
         assert!(install_args(id, Action::Reinstall, Path::new("relative"), None).is_none());
         for invalid in ["0", "+1", "01", "1.0", "4294967296", "1 +quit"] {

@@ -745,7 +745,11 @@ async fn start(
     #[cfg(windows)]
     {
         let _ = context;
-        let target = target.map(crate::windows::tool_path);
+        let target = match request.stage {
+            Stage::Login | Stage::VerifyLogin => Some(profile),
+            Stage::Probe | Stage::Download { .. } => target,
+        }
+        .map(crate::windows::tool_path);
         let args = request
             .stage
             .args(target.as_deref(), request.login_name.as_deref())

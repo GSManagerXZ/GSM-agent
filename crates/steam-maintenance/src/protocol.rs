@@ -49,24 +49,24 @@ impl Stage {
         if self != Stage::Login {
             args.extend(["+@NoPromptForPassword".into(), "1".into()]);
         }
-        match self {
-            Stage::Probe => (),
-            Stage::Login | Stage::VerifyLogin => args.extend(["+login".into(), account?.into()]),
-            Stage::Download { app_id, validate } => {
-                let target = target?;
-                let text = target.to_str()?;
-                if !target.is_absolute() || text.contains('"') || text.chars().any(char::is_control)
-                {
-                    return None;
-                }
-                args.extend([
-                    "+force_install_dir".into(),
-                    text.into(),
-                    "+login".into(),
-                    account.unwrap_or("anonymous").into(),
-                    "+app_update".into(),
-                    app_id.to_string(),
-                ]);
+        if self != Stage::Probe {
+            let target = target?;
+            let text = target.to_str()?;
+            if !target.is_absolute() || text.contains('"') || text.chars().any(char::is_control) {
+                return None;
+            }
+            let login = match self {
+                Stage::Download { .. } => account.unwrap_or("anonymous"),
+                _ => account?,
+            };
+            args.extend([
+                "+force_install_dir".into(),
+                text.into(),
+                "+login".into(),
+                login.into(),
+            ]);
+            if let Stage::Download { app_id, validate } = self {
+                args.extend(["+app_update".into(), app_id.to_string()]);
                 if validate {
                     args.push("validate".into());
                 }
@@ -124,4 +124,35 @@ pub enum HelperEvent {
 #[serde(rename_all = "camelCase", tag = "type", deny_unknown_fields)]
 pub enum HelperControl {
     Cancel,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_and_cache_check_set_private_directory_before_login_without_downloading() {
+        let target = if cfg!(windows) {
+            r"C:\Steam Private\account"
+        } else {
+            "/var/lib/gsm-steam"
+        };
+        let account = Some("fixture_account");
+        for stage in [Stage::Login, Stage::VerifyLogin] {
+            let args = stage.args(Some(Path::new(target)), account).unwrap();
+            let start = if stage == Stage::Login { 2 } else { 4 };
+            assert_eq!(
+                &args[start..],
+                &[
+                    "+force_install_dir",
+                    target,
+                    "+login",
+                    "fixture_account",
+                    "+quit"
+                ]
+            );
+            assert!(stage.args(None, account).is_none());
+            assert!(stage.args(Some(Path::new(target)), None).is_none());
+        }
+    }
 }

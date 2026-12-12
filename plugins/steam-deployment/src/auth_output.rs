@@ -84,7 +84,7 @@ impl LoginOutput {
         }
         let line = std::str::from_utf8(&self.line).ok()?.trim();
         self.phase = startup_phase(line).or(self.phase);
-        if complete && matches!(line, "Waiting for user info...OK" | "Logged in OK") {
+        if complete && login_success(line) {
             self.login_seen = true;
         } else if complete
             || line.ends_with([')', '.'])
@@ -147,6 +147,22 @@ impl LoginOutput {
     }
 }
 
+fn login_success(line: &str) -> bool {
+    matches!(line, "Waiting for user info...OK" | "Logged in OK")
+        || line
+            .strip_prefix("Waiting for user info...Waiting for compat in post-logon took: ")
+            .and_then(|duration| duration.strip_suffix("sOK"))
+            .and_then(|duration| duration.split_once('.'))
+            .is_some_and(|(seconds, fraction)| {
+                !seconds.is_empty()
+                    && !fraction.is_empty()
+                    && seconds
+                        .bytes()
+                        .chain(fraction.bytes())
+                        .all(|b| b.is_ascii_digit())
+            })
+}
+
 impl Drop for LoginOutput {
     fn drop(&mut self) {
         self.line.zeroize();
@@ -204,6 +220,34 @@ mod tests {
         );
         assert_eq!(output.failure, Some(Rejection::Expired));
         assert!(!output.authenticated(0));
+    }
+
+    #[test]
+    fn mobile_approval_log_fixture_requires_the_post_logon_terminal_marker() {
+        let log = include_bytes!("../tests/fixtures/steam-mobile-approval.log");
+        let mut output = LoginOutput::default();
+        let mut approval = false;
+        for chunk in log.chunks(11) {
+            if output.read(chunk) == Some(Kind::DeviceApproval) {
+                approval = true;
+                assert!(!output.logged_in());
+            }
+        }
+        assert!(approval);
+        assert!(output.authenticated(0));
+
+        assert!(!output.authenticated(8));
+        let mut refused = LoginOutput::default();
+        refused.read(b"Waiting for confirmation...FAILED (Account Logon Denied)\r\n");
+        refused.read(log);
+        assert_eq!(refused.failure, Some(Rejection::Authentication));
+        assert!(!refused.authenticated(0));
+
+        for invalid in ["NaNsOK", "-0.1sOK", "1.0s", "1.0sOK extra", "0.1e2sOK"] {
+            let line =
+                format!("Waiting for user info...Waiting for compat in post-logon took: {invalid}");
+            assert!(!login_success(&line));
+        }
     }
 
     #[test]

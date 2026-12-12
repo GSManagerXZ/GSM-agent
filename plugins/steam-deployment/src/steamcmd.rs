@@ -51,6 +51,7 @@ pub(crate) enum Rejection {
     DiskFull,
     DiskWrite,
     AccessDenied,
+    MissingConfiguration,
     Install,
 }
 
@@ -58,10 +59,11 @@ fn install_rejection(line: &str, app: Option<NonZeroU32>) -> Option<Rejection> {
     let (id, reason) = line
         .strip_prefix("ERROR! Failed to install app '")?
         .split_once("' (")?;
-    if app_id(id) != app {
+    if app.is_none() || app_id(id) != app {
         return Some(Rejection::Install);
     }
     Some(match reason.strip_suffix(')')? {
+        "Missing configuration" => Rejection::MissingConfiguration,
         "No subscription" => Rejection::NoSubscription,
         "Disk Full" => Rejection::DiskFull,
         "Disk write failure" => Rejection::DiskWrite,
@@ -146,6 +148,7 @@ impl Escape {
 
 pub(crate) struct Output {
     app: Option<NonZeroU32>,
+    pub(crate) verification_pass: bool,
     loaded: bool,
     escape: Escape,
     completed: bool,
@@ -164,6 +167,7 @@ impl Output {
     pub(crate) fn probe() -> Self {
         Self {
             app: None,
+            verification_pass: false,
             loaded: false,
             escape: Escape::Text,
             completed: false,
@@ -196,8 +200,16 @@ impl Output {
         }
         progress.or_else(|| {
             let line = std::str::from_utf8(&self.partial).ok()?.trim();
-            startup_phase(line).map(sample)
+            self.startup_progress(line)
         })
+    }
+
+    fn startup_progress(&self, line: &str) -> Option<TaskProgress> {
+        // 第二段逐行忽略通用启动提示，避免覆盖同一块中更早到达的校验或修复进度。
+        if self.verification_pass {
+            return None;
+        }
+        startup_phase(line).map(sample)
     }
 
     fn line_end(&mut self) -> Option<TaskProgress> {
@@ -233,8 +245,7 @@ impl Output {
         {
             self.completed = true;
         }
-        startup_phase(line)
-            .map(sample)
+        self.startup_progress(line)
             .or_else(|| self.app.and_then(|_| progress(line)))
     }
 
@@ -440,6 +451,26 @@ mod tests {
             (
                 "ERROR! Failed to install app '123' (Access Denied)",
                 Rejection::AccessDenied,
+            ),
+            (
+                "ERROR! Failed to install app '123' (Missing configuration)",
+                Rejection::MissingConfiguration,
+            ),
+            (
+                "ERROR! Failed to install app '1230' (Missing configuration)",
+                Rejection::Install,
+            ),
+            (
+                "ERROR! Failed to install app '0123' (Missing configuration)",
+                Rejection::Install,
+            ),
+            (
+                "ERROR! Failed to install app '123' (Missing configuration extra)",
+                Rejection::Install,
+            ),
+            (
+                "ERROR! Failed to install app '123' (Missing configuration) https://example.invalid",
+                Rejection::Install,
             ),
             (
                 "ERROR! Failed to install app '124' (Disk Full)",

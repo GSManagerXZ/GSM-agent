@@ -234,23 +234,42 @@ async fn next_secret(
     }
 }
 
+fn download_progress(
+    output: &mut Output,
+    login: &mut LoginOutput,
+    bytes: &[u8],
+) -> Result<Option<TaskProgress>, CallError> {
+    let connected = login.logged_in();
+    if !connected && login.read(bytes).is_some() {
+        return Err(rejected(Rejection::Authentication, true));
+    }
+    let progress = output.read(bytes);
+    if !output.verification_pass {
+        return Ok(progress);
+    }
+    if !login.logged_in() {
+        return Ok(None);
+    }
+    // 只在确认登录的这一刻补等待提示，之后的静默和未知输出不覆盖实际进度。
+    Ok(progress.or_else(|| (!connected).then(|| sample("waitingForVerification"))))
+}
+
 pub(crate) async fn download(
     run: &mut Run,
     app_id: NonZeroU32,
     context: &TaskContext,
+    verification_pass: bool,
 ) -> Result<(), CallError> {
     let work = async {
         let mut previous = None;
-        report_change(context, &mut previous, Some(sample("connecting"))).await;
         let mut output = Output::new(app_id);
+        output.verification_pass = verification_pass;
         let mut login = LoginOutput::default();
         loop {
             match run.read().await {
                 Ok(Some(bytes)) => {
-                    if !login.logged_in() && login.read(&bytes).is_some() {
-                        return Err(rejected(Rejection::Authentication, true));
-                    }
-                    report_change(context, &mut previous, output.read(&bytes)).await;
+                    let progress = download_progress(&mut output, &mut login, &bytes)?;
+                    report_change(context, &mut previous, progress).await;
                 }
                 Ok(None) => break,
                 Err(_) => {
@@ -267,53 +286,63 @@ pub(crate) async fn download(
                 "未收到原 SteamCMD 下载进程退出回执",
             )
         })?;
-        match output.finish(exit == 0) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(error(
-                CallCode::OutcomeUnknown,
-                "SteamCMD 已退出，但没有目标 AppID 的完成证据；请核对原安装目录",
-            )),
-            Err(Rejection::NoSubscription) => Err(error(
-                CallCode::Unavailable,
-                format!(
-                    "[STEAM_NO_SUBSCRIPTION] 当前 Steam 登录对该 AppID 没有下载权限；请显式选择有权账号（退出码 {exit}）"
-                ),
-            )),
-            Err(Rejection::DiskFull) => Err(error(
-                CallCode::Unavailable,
-                format!(
-                    "[STEAM_DISK_FULL] SteamCMD 报告磁盘空间不足；请检查工具和游戏目录所在存储（退出码 {exit}）"
-                ),
-            )),
-            Err(Rejection::DiskWrite) => Err(error(
-                CallCode::Unavailable,
-                format!(
-                    "[STEAM_DISK_WRITE] SteamCMD 报告磁盘写入失败；请检查节点存储后重试（退出码 {exit}）"
-                ),
-            )),
-            Err(Rejection::AccessDenied) => Err(error(
-                CallCode::Unavailable,
-                format!(
-                    "[STEAM_ACCESS_DENIED] SteamCMD 报告访问被拒绝；请检查工具及游戏目录权限（退出码 {exit}）"
-                ),
-            )),
-            Err(Rejection::Install) => Err(error(
-                CallCode::Internal,
-                format!(
-                    "[STEAM_INSTALL_FAILED] SteamCMD 下载或校验失败（退出码 {exit}），部分文件已保留"
-                ),
-            )),
-            Err(reason) => {
-                let mut failure = rejected(reason, true);
-                failure.message.push_str(&format!("（退出码 {exit}）"));
-                Err(failure)
-            }
-        }
+        download_result(output, exit)
     };
     match until_cancelled(work, context.cancelled()).await {
         Some(Ok(())) => Ok(()),
         Some(Err(failure)) => Err(stop(run, failure).await),
         None => Err(stop(run, context.complete_cancelled()).await),
+    }
+}
+
+fn download_result(output: Output, exit: i32) -> Result<(), CallError> {
+    match output.finish(exit == 0) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(error(
+            CallCode::OutcomeUnknown,
+            "SteamCMD 已退出，但没有目标 AppID 的完成证据；请核对原安装目录",
+        )),
+        Err(Rejection::NoSubscription) => Err(error(
+            CallCode::Unavailable,
+            format!(
+                "[STEAM_NO_SUBSCRIPTION] 当前 Steam 登录对该 AppID 没有下载权限；请显式选择有权账号（退出码 {exit}）"
+            ),
+        )),
+        Err(Rejection::DiskFull) => Err(error(
+            CallCode::Unavailable,
+            format!(
+                "[STEAM_DISK_FULL] SteamCMD 报告磁盘空间不足；请检查工具和游戏目录所在存储（退出码 {exit}）"
+            ),
+        )),
+        Err(Rejection::DiskWrite) => Err(error(
+            CallCode::Unavailable,
+            format!(
+                "[STEAM_DISK_WRITE] SteamCMD 报告磁盘写入失败；请检查节点存储后重试（退出码 {exit}）"
+            ),
+        )),
+        Err(Rejection::AccessDenied) => Err(error(
+            CallCode::Unavailable,
+            format!(
+                "[STEAM_ACCESS_DENIED] SteamCMD 报告访问被拒绝；请检查工具及游戏目录权限（退出码 {exit}）"
+            ),
+        )),
+        Err(Rejection::MissingConfiguration) => Err(error(
+            CallCode::Unavailable,
+            format!(
+                "[STEAM_MISSING_CONFIGURATION] SteamCMD 报告目标应用缺少配置；文件已保留，请核对原任务后再决定是否重试（退出码 {exit}）"
+            ),
+        )),
+        Err(Rejection::Install) => Err(error(
+            CallCode::Internal,
+            format!(
+                "[STEAM_INSTALL_FAILED] SteamCMD 下载或校验失败（退出码 {exit}），部分文件已保留"
+            ),
+        )),
+        Err(reason) => {
+            let mut failure = rejected(reason, true);
+            failure.message.push_str(&format!("（退出码 {exit}）"));
+            Err(failure)
+        }
     }
 }
 
@@ -326,6 +355,92 @@ async fn report(context: &TaskContext, sample: TaskProgress) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ANONYMOUS: &[u8] = b"Connecting anonymously to Steam Public...\x1b[0mOK\r\n\x1b[0mWaiting for client config...\x1b[0mOK\r\n\x1b[0mWaiting for user info...\x1b[0mOK\r\n\x1b[0m";
+
+    #[test]
+    fn verification_waits_for_complete_login_and_does_not_invent_progress() {
+        for chunk_size in [1, 7, ANONYMOUS.len()] {
+            let mut output = Output::new(NonZeroU32::new(2394010).unwrap());
+            output.verification_pass = true;
+            let mut login = LoginOutput::default();
+            let mut read = |bytes: &[u8]| {
+                download_progress(&mut output, &mut login, bytes)
+                    .ok()
+                    .unwrap()
+            };
+            assert_eq!(read(b"[  0%] Verifying installation...\r\n"), None);
+            assert_eq!(read(b"Waiting for client config...OK\r\nOK\r\n"), None);
+            let events: Vec<_> = ANONYMOUS.chunks(chunk_size).filter_map(&mut read).collect();
+            assert_eq!(events, [sample("waitingForVerification")]);
+            assert_eq!(read(b"Suspended\r\nWaiting for user info...OK\r\n"), None);
+            assert_eq!(
+                read(b" Update state (0x3) reconfiguring, progress: 0.00 (0 / 0)\r"),
+                Some(sample("preparing"))
+            );
+            assert_eq!(output.finish(true), Ok(false));
+        }
+    }
+
+    #[test]
+    fn verification_keeps_work_counts_over_merged_or_later_startup_lines() {
+        let mut output = Output::new(NonZeroU32::new(2394010).unwrap());
+        output.verification_pass = true;
+        let mut login = LoginOutput::default();
+        let mut read = |bytes: &[u8]| {
+            download_progress(&mut output, &mut login, bytes)
+                .ok()
+                .unwrap()
+        };
+        assert_eq!(
+            read(b"Waiting for user info...Waiting for compat in post-logon took: 0.012sOK"),
+            None
+        );
+        let actual = read(b"\r\n Update state (0x5) verifying install, progress: 15.00 (15 / 100)\r\nLoading Steam API...OK\n").unwrap();
+        assert_eq!(actual.phase, "verifying");
+        assert_eq!(
+            (actual.bytes_transferred, actual.total_bytes),
+            (15, Some(100))
+        );
+        assert_eq!(read(b"Connecting anonymously to Steam Public..."), None);
+        let repair =
+            read(b"OK\n Update state (0x61) downloading, progress: 20.00 (5 / 25)\r").unwrap();
+        assert_eq!(repair.phase, "downloading");
+        assert_eq!(
+            (repair.bytes_transferred, repair.total_bytes),
+            (5, Some(25))
+        );
+        assert_eq!(read(b"Unloading Steam API...OK\n"), None);
+    }
+
+    #[test]
+    fn ordinary_downloads_keep_the_existing_startup_phases() {
+        let mut output = Output::new(NonZeroU32::new(2394010).unwrap());
+        let mut login = LoginOutput::default();
+        let mut read = |bytes: &[u8]| {
+            download_progress(&mut output, &mut login, bytes)
+                .ok()
+                .unwrap()
+        };
+        assert_eq!(read(ANONYMOUS), Some(sample("connecting")));
+        assert_eq!(
+            read(b"Loading Steam API...OK\r\n"),
+            Some(sample("loadingSteamAPI"))
+        );
+    }
+
+    #[test]
+    fn missing_configuration_reports_only_the_fixed_reason_and_exit_code() {
+        let mut output = Output::new(NonZeroU32::new(2394010).unwrap());
+        output
+            .read(b"https://example.invalid/private\r\nSuccess! App '2394010' fully installed.\n");
+        output.read(b"ERROR! Failed to install app '2394010' (Missing configuration)");
+        let error = download_result(output, 8).unwrap_err();
+        assert!(error.message.starts_with("[STEAM_MISSING_CONFIGURATION]"));
+        assert!(error.message.ends_with("（退出码 8）"));
+        assert!(!error.message.contains("example.invalid"));
+        assert!(!error.message.contains("2394010"));
+    }
 
     #[test]
     fn authentication_requires_a_terminal_marker_and_classifies_only_proven_refusals() {

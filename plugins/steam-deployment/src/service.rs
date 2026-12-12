@@ -16,6 +16,7 @@ use gsm_steam_maintenance::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    num::NonZeroU32,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -299,7 +300,6 @@ impl Service {
         let task = task_id(context)?;
         game.validate()?;
         let app = steamcmd::app_id(&game.app_id).expect("经过参数校验的 AppID");
-        let nonce = Uuid::new_v4();
         let account = self.resolve_login(login, context).await?;
         drive::phase(context, "checkingInstances").await;
         let mut scope = Scope::capture(&game.directory).map_err(|e| directory_error("解析", e))?;
@@ -426,40 +426,37 @@ impl Service {
                 return Err(failure);
             }
         };
-        let (profile, account_id, login_name) = match &account {
-            Some((guard, account)) => (
-                guard.runtime.clone(),
-                Some(account.account_id),
-                Some(account.login_name.clone()),
-            ),
-            None => (
-                self.storage.transient(nonce).map_err(unknown_error)?,
-                None,
-                None,
-            ),
-        };
-        let launch = RunRequest {
-            task_id: task,
-            nonce,
-            account_id,
-            login_name,
-            stage: game.action.downloads(app),
-        };
-        let result = match start(context, &environment, launch, &profile, Some(scope.path())).await
-        {
-            Ok(mut run) => drive::download(&mut run, app, context).await,
-            Err(failure) => Err(failure),
-        };
-        if unknown(&result) {
-            return result.map(|()| unreachable!());
-        }
+        let account_id = account.as_ref().map(|(_, details)| details.account_id);
+        let result = download_stages(
+            &self.storage,
+            task,
+            account.as_ref(),
+            game.action,
+            app,
+            cfg!(target_os = "linux"),
+            |launch, profile, verifying| {
+                let (environment, scope, game, proof) = (&environment, &scope, &game, &proof);
+                async move {
+                    let phase = if verifying {
+                        "connectingForVerification"
+                    } else {
+                        "connecting"
+                    };
+                    drive::phase(context, phase).await;
+                    if context.is_cancellation_requested() {
+                        return Err(context.complete_cancelled());
+                    }
+                    let mut run =
+                        start(context, environment, launch, &profile, Some(scope.path())).await?;
+                    drive::download(&mut run, app, context, verifying).await?;
+                    verify_install(scope, game, proof)
+                }
+            },
+        )
+        .await;
         let receipt = result.and_then(|()| {
-            verify_install(&scope, &game)?;
-            if host_directory_proof(scope.path()).map_err(unknown_error)? != proof {
-                return Err(error(
-                    CallCode::OutcomeUnknown,
-                    "安装后目录身份已改变，不能保存部署归属",
-                ));
+            if context.is_cancellation_requested() {
+                return Err(context.complete_cancelled());
             }
             self.storage
                 .record_deployment(&DeploymentReceipt {
@@ -472,9 +469,6 @@ impl Service {
                 .map_err(unknown_error)
         });
         if !unknown(&receipt) {
-            if account_id.is_none() {
-                self.storage.clear_transient(nonce).map_err(unknown_error)?;
-            }
             maintenance
                 .lock()
                 .and_then(|mut guard| guard.release(task, &scope))
@@ -556,6 +550,43 @@ impl Service {
     }
 }
 
+async fn download_stages<F: Future<Output = Result<()>>>(
+    storage: &Storage,
+    task: Uuid,
+    account: Option<&(AccountLease, Account)>,
+    action: Action,
+    app: NonZeroU32,
+    linux: bool,
+    mut execute: impl FnMut(RunRequest, PathBuf, bool) -> F,
+) -> Result<()> {
+    let stages = if linux && action == Action::Install {
+        &[Action::Update, Action::Validate][..]
+    } else {
+        std::slice::from_ref(&action)
+    };
+    for (index, stage) in stages.iter().enumerate() {
+        // 目录占用和账号租约属于整个任务，helper 与匿名缓存则按每次调用隔离。
+        let nonce = Uuid::new_v4();
+        let profile = match account {
+            Some((guard, _)) => guard.runtime.clone(),
+            None => storage.transient(nonce).map_err(unknown_error)?,
+        };
+        let launch = RunRequest {
+            task_id: task,
+            nonce,
+            account_id: account.map(|(_, details)| details.account_id),
+            login_name: account.map(|(_, details)| details.login_name.clone()),
+            stage: stage.downloads(app),
+        };
+        let result = execute(launch, profile, index > 0).await;
+        if account.is_none() && !unknown(&result) {
+            storage.clear_transient(nonce).map_err(unknown_error)?;
+        }
+        result?;
+    }
+    Ok(())
+}
+
 fn directory_error(step: &str, cause: impl Into<anyhow::Error>) -> CallError {
     let cause = cause.into();
     if cause
@@ -572,9 +603,11 @@ fn directory_error(step: &str, cause: impl Into<anyhow::Error>) -> CallError {
     unavailable(format!("{step}部署目录失败：{cause:#}"))
 }
 
-fn verify_install(scope: &Scope, game: &Game) -> Result<()> {
+fn verify_install(scope: &Scope, game: &Game, proof: &DirectoryProof) -> Result<()> {
     let current = Scope::capture(scope.path()).map_err(unknown_error)?;
-    if !scope.matches_directory(&current) {
+    if !scope.matches_directory(&current)
+        || host_directory_proof(scope.path()).map_err(unknown_error)? != *proof
+    {
         return Err(error(
             CallCode::OutcomeUnknown,
             "SteamCMD 完成后目标目录身份已改变；请核对原任务",
@@ -803,6 +836,156 @@ fn unknown<T>(result: &Result<T>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn private_state() -> (tempfile::TempDir, Storage) {
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let storage = Storage::open(temp.path()).unwrap();
+        (temp, storage)
+    }
+
+    #[tokio::test]
+    async fn only_linux_install_runs_two_helpers_and_cleans_between_them() {
+        let (_temp, storage) = private_state();
+        let app = steamcmd::app_id("2394010").unwrap();
+        for linux in [false, true] {
+            for action in [
+                Action::Install,
+                Action::Update,
+                Action::Validate,
+                Action::Reinstall,
+            ] {
+                let task = Uuid::new_v4();
+                let mut stages = Vec::new();
+                let mut last = None::<PathBuf>;
+                let result = download_stages(
+                    &storage,
+                    task,
+                    None,
+                    action,
+                    app,
+                    linux,
+                    |request, profile, verifying| {
+                        assert!(request.validate() && request.account_id.is_none());
+                        assert_eq!(request.task_id, task);
+                        assert!(profile.is_dir() && profile.ends_with(request.nonce.to_string()));
+                        assert!(last.as_ref().is_none_or(|path| !path.exists()));
+                        last = Some(profile);
+                        assert_eq!(verifying, !stages.is_empty());
+                        let Stage::Download { app_id, validate } = request.stage else {
+                            panic!()
+                        };
+                        assert_eq!(app_id, app);
+                        stages.push(validate);
+                        std::future::ready(Ok(()))
+                    },
+                )
+                .await;
+                assert!(result.is_ok());
+                assert!(!last.unwrap().exists());
+                match action {
+                    Action::Install if linux => assert_eq!(stages, [false, true]),
+                    Action::Update => assert_eq!(stages, [false]),
+                    _ => assert_eq!(stages, [true]),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn either_stage_stops_on_failure_cancellation_or_unknown_without_replay() {
+        let (_temp, storage) = private_state();
+        let app = steamcmd::app_id("2394010").unwrap();
+        for fail_at in [1, 2] {
+            for code in [
+                CallCode::Unavailable,
+                CallCode::Cancelled,
+                CallCode::OutcomeUnknown,
+            ] {
+                let mut profiles = Vec::new();
+                let result = download_stages(
+                    &storage,
+                    Uuid::new_v4(),
+                    None,
+                    Action::Install,
+                    app,
+                    true,
+                    |_, profile, _| {
+                        profiles.push(profile);
+                        std::future::ready(if profiles.len() == fail_at {
+                            Err(error(code, "阶段未完成"))
+                        } else {
+                            Ok(())
+                        })
+                    },
+                )
+                .await;
+                assert_eq!(profiles.len(), fail_at);
+                assert_eq!(
+                    std::mem::discriminant(&result.unwrap_err().code),
+                    std::mem::discriminant(&code)
+                );
+                assert_eq!(
+                    profiles.last().unwrap().exists(),
+                    matches!(code, CallCode::OutcomeUnknown)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_keeps_the_bound_cache_exclusive_against_account_deletion() {
+        let (_temp, storage) = private_state();
+        let account_id = Uuid::new_v4();
+        let lease = storage.lock_account(account_id).unwrap();
+        lease.prepare().unwrap();
+        let account = (
+            lease,
+            Account {
+                account_id,
+                login_name: "fixture".into(),
+                authenticated_at_ms: 1,
+            },
+        );
+        let app = steamcmd::app_id("2394010").unwrap();
+        let verifying = std::cell::Cell::new(false);
+        let deployment = async {
+            let result = download_stages(
+                &storage,
+                Uuid::new_v4(),
+                Some(&account),
+                Action::Install,
+                app,
+                true,
+                |request, profile, second| {
+                    assert_eq!(request.account_id, Some(account_id));
+                    assert_eq!(request.login_name.as_deref(), Some("fixture"));
+                    assert_eq!(profile, account.0.runtime);
+                    verifying.set(second);
+                    async move {
+                        if second {
+                            tokio::task::yield_now().await;
+                        }
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+            drop(account);
+            result
+        };
+        let delete = async {
+            assert!(verifying.get());
+            assert!(storage.lock_account(account_id).is_err());
+        };
+        let (result, ()) = tokio::join!(biased; deployment, delete);
+        assert!(result.is_ok());
+        assert!(storage.lock_account(account_id).unwrap().runtime.is_dir());
+    }
 
     #[test]
     fn access_denied_is_distinct_from_a_missing_directory() {

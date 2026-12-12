@@ -783,9 +783,11 @@ async fn start(
             Stage::Probe | Stage::Download { .. } => target,
         }
         .map(crate::windows::tool_path);
-        let args = request
-            .stage
-            .args(target.as_deref(), request.login_name.as_deref())
+        let args = crate::windows::arguments(
+            request.stage,
+            target.as_deref(),
+            request.login_name.as_deref(),
+        )
             .ok_or_else(|| CallError::invalid("SteamCMD 参数、路径或登录名无效"))?;
         tool(environment)?
             .run(request.nonce, profile, args)

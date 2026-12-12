@@ -1,5 +1,16 @@
 # GSM-agent 使用文档
 
+## Windows SteamCMD 空缓存安装修复（2026-12-12）
+
+本次构建以 `82b4f22` 为基线，`steam.deployment` 仍为 0.1.2，以包摘要区分新旧构建。Windows 私有 SteamCMD 首次运行缺少目标应用元数据时，Soldat 638500 可复现 `Missing configuration` 并以 8 退出。下载参数在登录后增加 `+app_info_update 1 +app_info_print <AppID>`，先取得目标配置，再执行 `+app_update`。不修改 Linux helper、登录挑战或成功判断，不自动重放失败任务。
+
+验证：Windows x86_64 Release 构建通过；局部测试 23 项通过。另显式运行真实联网测试 `soldat_cold_profile_downloads_with_private_console`，全新私有 profile、ConPTY 和独立下载目录在 134.42 秒完成安装，SteamCMD 退出码 0、成功输出与 `soldatserver.exe` 均已核对。测试临时目录由夹具清理，未启动游戏。全新缓存只加 `app_info_update` 仍返回 8，加目标 `app_info_print` 后成功。账号下载、Valheim、Linux、面板端到端尚未验证，不承诺消除其他原因的非零退出。
+
+交付使用开发菜单「2 → 2 指定插件 → steam.deployment」。更新时将重新构建的离线包与同目录入口一起保存，只选择 Steam 插件，或从面板统一升级入口上传该包。先核对在途任务终态再更新；失败任务不自动重试，更新后重新发起安装。回退用旧插件包，不删除游戏目录或账号缓存。
+
+本轮测试产物、下载目录、开发节点状态及缓存已按负责人要求清理，不随源码提交；使用前须重新构建并初始化开发节点。历史构建摘要仅作追溯：Windows 插件包 SHA-256 `95AE77DB6C82AE4447C791110EE60DFAC909C8DDC6931AB351A033152DE52B33`；安装入口 SHA-256 `E44879F960142D4EAA49101A51312C5EC67D6297513CE731D6112F7BFA28C16E`。没有更改正式安装。
+
+
 从这里安装节点、管理插件、连接调试客户端、使用实例、终端和文件管理。Windows 与 Linux 使用相同的菜单编号。各功能的可用范围以相应版本和实际验证为准，R4a 出站联网的验收不替代 R4b 文件管理或浏览器直传验收。
 
 [首次安装](#install) · [更新、启停和卸载](#update) · [插件管理](#manage-plugins) · [Steam 游戏部署](#steam-deployment) · [连接调试节点](#client) · [进程实例](#instances) · [原生终端](#terminal) · [异步任务](#async-tasks) · [文件管理](#file-manager) · [出站联网与传输 SDK](#network-egress) · [底层 CLI](#manual-cli) · [开发菜单](#development-menu) · [验证范围](#verification)

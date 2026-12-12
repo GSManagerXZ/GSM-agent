@@ -331,6 +331,7 @@ fn tar(input: impl Read, mut records: Records<impl Write>) -> anyhow::Result<()>
 fn zip(mut input: impl Read + Seek, mut records: Records<impl Write>) -> anyhow::Result<()> {
     {
         let mut archive = zip::ZipArchive::new(&mut input)?;
+        archive.validate_header_consistency()?;
         anyhow::ensure!(archive.len() <= MAX_ITEMS, "ZIP 条目过多");
         let start = archive.central_directory_start();
         let offsets = (0..archive.len())
@@ -358,6 +359,7 @@ fn zip(mut input: impl Read + Seek, mut records: Records<impl Write>) -> anyhow:
     }
     input.rewind()?;
     let mut archive = zip::ZipArchive::new(input)?;
+    archive.validate_header_consistency()?;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
         let directory = file.is_dir();
@@ -370,7 +372,7 @@ fn zip(mut input: impl Read + Seek, mut records: Records<impl Write>) -> anyhow:
                 && !(mode == 0o040000 && !directory),
             "ZIP 含加密、链接、特殊条目或类型矛盾"
         );
-        let name = file.name().to_owned();
+        let name = file.name()?.into_owned();
         anyhow::ensure!(
             !name.contains('\u{fffd}') || std::str::from_utf8(file.name_raw()).is_ok(),
             "ZIP 条目名称不能无损解码"

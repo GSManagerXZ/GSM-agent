@@ -978,7 +978,7 @@ fn walk(
 
 type Visitor<'a> = dyn FnMut(&str, u64, &mut dyn Read) -> Result<()> + 'a;
 
-// zip 4 会在中央目录索引中覆盖同名记录。先约束 R1 的单卷 ZIP32 结构、逐项核对本地头，
+// ZIP crate 会在中央目录索引中覆盖同名记录。先约束 R1 的单卷 ZIP32 结构、逐项核对本地头，
 // 再检查原始计数与库可见条目数量，防止重复名、额外/交叠数据被库静默隐藏。
 fn zip_index(file: &mut File) -> Result<(usize, u64)> {
     let length = file.seek(SeekFrom::End(0))?;

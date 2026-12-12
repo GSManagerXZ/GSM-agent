@@ -109,6 +109,10 @@ fn single_volume_rar_verifies_stored_payload() {
 
 #[test]
 fn malformed_footer_and_duplicate_zip_are_rejected() {
+    let mut cloaked = zip(&["aaa"]);
+    cloaked[30..33].copy_from_slice(b"bbb");
+    assert!(decode(Cursor::new(cloaked), Format::Zip, &mut Vec::new()).is_err());
+
     let mut bytes = zip(&["aaa", "bbb"]);
     let entries: Vec<_> = bytes
         .windows(4)

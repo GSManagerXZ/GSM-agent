@@ -82,7 +82,26 @@
 
 更新不加 `validate`；首次安装、校验、重装加 `validate`。SteamCMD 参数独立传递，并按 [Valve 的顺序](https://developer.valvesoftware.com/wiki/SteamCMD#Downloading_an_App)先设置安装目录再登录。重装只接受有首次部署证明且最初为空的独占目录；先核对原运行停止、目录身份和认证，再清理其内容，保留目录本身。遇到链接、子挂载、目录替换或无法核实共享关系时拒绝或保留未决记录；不能把部分清理报成成功。任务未知时保留已下载内容与原任务号，不重新创建实例。禁用/卸载 Steam 插件不会撤销 Valve 授权，也不会停止正常游戏。回退先结束 Steam 任务、核对占用及遗留 helper，再从同一安装入口移除 Steam 插件或安装可信旧包；不要先换回不认识维护占用的实例提供方。
 
-### 本次 Agent 交付和验证
+### Windows 冷缓存配置预取与 Linux 首装阶段提示（`steam.deployment` 0.1.6）
+
+本地合入 [PR #2](https://github.com/GSManagerXZ/GSM-agent/pull/2) 的 Windows 修复；上游 PR 目前仍为开放状态，本次未操作 GitHub 合并或推送。Windows 首次下载在登录后、`app_update` 前依次请求 `app_info_update 1` 和 `app_info_print <AppID>`，再执行原下载或带校验下载，处理私有 SteamCMD 缓存缺少应用配置时的 `Missing configuration`。仅作用于 Windows 下载阶段，认证、登录缓存核验、探测、Linux helper、成功判定及任务重试策略不变。
+
+Windows 冷缓存历史复现使用 Soldat AppID 638500：仅预取索引仍返回退出码 8；加入目标应用配置打印后，原 PR 记录的隔离 ConPTY 联网测试于 134.42 秒结束，SteamCMD 退出码为 0，并核对成功输出和 `soldatserver.exe`，未启动游戏。此为原 PR 在旧版 0.1.2 上的历史证据，不代表本次 0.1.6 实测，也不保证其它退出码 8 原因均被消除。
+
+`app_info_print` 的引号包裹元数据行可能包含类似 `FAILED (Invalid Password)` 的普通文本。Windows 下载输出会忽略完整引号行作为错误或成功信号；独立认证错误、目标 App 的 `Missing configuration` 和安装成功仍按原解析处理。没有引入通用 VDF 解析器；未知或跨行输出格式不在本修复范围。
+
+Linux 首次部署仍先下载，再以独立 SteamCMD helper 校验；任务 ID 与目录占用沿用原任务，两阶段均成功后才保存实例。校验阶段会区分等待连接、登录完成后等待校验输出、实际校验进度，不以连接提示或 `0 / 0` 冒充进度。此项仅改善状态报告，不改部署行为、超时或当前任务。
+
+使用同平台同次构建的离线插件包及安装入口，在 **4 从同目录离线包安装**中仅选择 `steam.deployment` 更新；不会安装到当前开发节点或正式节点。更新前核对在途任务终态；如需回退，先结束 Steam 任务并核对占用，再从同一入口安装可信的 0.1.5 插件包，不删除游戏目录或账号缓存。
+
+验证：Windows Steam 插件 33 项、维护协议 2 项通过；1 项需要真实 SteamCMD 和联网的 Soldat 测试保持忽略。Linux x86_64 GNU `cargo check --tests`、Windows Rust 格式检查及 `git diff --check` 通过。双平台仅构建和校验清单、架构及摘要，未运行真实 SteamCMD、未安装、未启停节点。包内 README 是构建时快照，最终 SHA-256 以本表和本次交付为准。未知格式元数据处理、其它 Steam 侧失败原因以及真实部署均未验证。
+
+| 平台/架构 | 离线插件包 | SHA-256 | 同目录安装入口 | SHA-256 |
+| --- | --- | --- | --- | --- |
+| Windows x86_64 | [ZIP](../.gsm-dev/delivery/steam-deployment-0.1.6-20261212/windows-x86_64/gsm-agent-windows-x86_64.zip) | `1f4dc843ba960a4b5998f308a029483f398d992db64a557f4aec9a7ca23ae8c5` | [EXE](../.gsm-dev/delivery/steam-deployment-0.1.6-20261212/windows-x86_64/gsm-setup.exe) | `dee86ecdc541a6390b1af0b9c465907b0d1e489320ce2644fe6dc0fd11dfe94f` |
+| Linux x86_64 | [TAR.GZ](../.gsm-dev/delivery/steam-deployment-0.1.6-20261212/linux-x86_64/gsm-agent-linux-x86_64.tar.gz) | `910150c4e5943ff6d4c30ebfd7a31affcf97a8b733d1bb249148db8d51010093` | [安装脚本](../.gsm-dev/delivery/steam-deployment-0.1.6-20261212/linux-x86_64/gsm-setup.sh) | `5a1f8a98e547bde1327eacfc5b5e62a26d98e78e0ca196b65c829c610b3002bc` |
+
+### 历史交付和验证（`steam.deployment` 0.1.0）
 
 `steam.deployment` **0.1.0**，配套 `process.native` **0.3.3**；Linux 另含 `process.docker` **0.2.4**。两个包均不含 Agent 本体、调试客户端或 Panel；应用到已有的兼容节点即可。按上文将同一平台两件文件放在同一目录，用 Windows EXE 或 Linux 脚本的 **4 安装/更新**入口明确选择组件。
 

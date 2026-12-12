@@ -1,6 +1,7 @@
 use crate::challenge::Secret;
 use anyhow::{Context, Result, ensure};
 use gsm_pty_runtime::{CreateSpec, PrivateSession};
+use gsm_steam_maintenance::protocol::Stage;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -13,6 +14,28 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub(crate) struct Tool(PathBuf);
+
+pub(crate) fn arguments(
+    stage: Stage,
+    target: Option<&Path>,
+    account: Option<&str>,
+) -> Option<Vec<String>> {
+    let mut args = stage.args(target, account)?;
+    if let Stage::Download { app_id, .. } = stage {
+        // 私有缓存为空时仅更新索引仍可能缺少配置，安装前显式读取目标应用。
+        let index = args.iter().position(|arg| arg == "+app_update")?;
+        args.splice(
+            index..index,
+            [
+                "+app_info_update".into(),
+                "1".into(),
+                "+app_info_print".into(),
+                app_id.to_string(),
+            ],
+        );
+    }
+    Some(args)
+}
 
 // SteamCMD 的工作目录、用户目录和 force_install_dir 使用 Win32 写法。
 // 只有普通路径仍指向同一规范对象时才能去掉扩展前缀。
@@ -237,6 +260,50 @@ impl Run {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cold_cache_download_fetches_target_configuration_after_login() {
+        let directory = r"D:\Game Servers\Soldat";
+        let target = Some(Path::new(directory));
+        let account = Some("Account_2");
+        for login in [None, account] {
+            for validate in [false, true] {
+                let stage = Stage::Download {
+                    app_id: 638500.try_into().unwrap(),
+                    validate,
+                };
+                let args = arguments(stage, target, login).unwrap();
+                let mut expected = vec![
+                    "+force_install_dir",
+                    directory,
+                    "+login",
+                    login.unwrap_or("anonymous"),
+                    "+app_info_update",
+                    "1",
+                    "+app_info_print",
+                    "638500",
+                    "+app_update",
+                    "638500",
+                ];
+                if validate {
+                    expected.push("validate");
+                }
+                expected.push("+quit");
+                assert_eq!(&args[4..], expected);
+                assert!(arguments(stage, Some(Path::new("relative")), login).is_none());
+            }
+        }
+        for stage in [Stage::Login, Stage::VerifyLogin] {
+            assert_eq!(
+                arguments(stage, target, account),
+                stage.args(target, account)
+            );
+        }
+        assert_eq!(
+            arguments(Stage::Probe, None, None),
+            Stage::Probe.args(None, None)
+        );
+    }
+
     #[tokio::test]
     async fn private_console_drains_and_confirms_exit_without_steam() -> Result<()> {
         let temp = tempfile::Builder::new().prefix("gsm private ").tempdir()?;
@@ -253,6 +320,54 @@ mod tests {
             }
             assert!(seen);
             assert_eq!(run.wait().await?, 0);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "需要真实 SteamCMD、联网及独立下载目录"]
+    async fn soldat_cold_profile_downloads_with_private_console() -> Result<()> {
+        let source = std::env::var_os("GSM_STEAM_TEST_TOOL")
+            .context("需要 GSM_STEAM_TEST_TOOL 指向 SteamCMD 安装目录")?;
+        let root = std::env::var_os("GSM_STEAM_TEST_ROOT")
+            .context("需要 GSM_STEAM_TEST_ROOT 指向独立测试目录")?;
+        let test = tempfile::Builder::new()
+            .prefix("soldat-cold-")
+            .tempdir_in(root)?;
+        let profile = test.path().join("profile");
+        let target = test.path().join("server");
+        fs::create_dir_all(&profile)?;
+        fs::create_dir_all(&target)?;
+        let id = 638500.try_into().unwrap();
+        let args = arguments(
+            Stage::Download {
+                app_id: id,
+                validate: true,
+            },
+            Some(&target),
+            None,
+        )
+        .context("构建测试参数失败")?;
+        let mut run = Tool::locate(Path::new(&source))?.run(Uuid::new_v4(), &profile, args)?;
+        tokio::time::timeout(std::time::Duration::from_secs(900), async {
+            let mut output = crate::steamcmd::Output::new(id);
+            while let Some(bytes) = run.read().await? {
+                output.read(&bytes);
+            }
+            let exit = run.wait().await?;
+            println!("Soldat SteamCMD 退出码：{exit}");
+            ensure!(exit == 0, "真实 SteamCMD 安装失败：退出码 {exit}");
+            ensure!(
+                output.finish(true) == Ok(true),
+                "未收到目标 App 的成功安装输出"
+            );
+            ensure!(
+                target.join("soldatserver.exe").is_file(),
+                "缺少 Soldat 服务端程序"
+            );
+            println!("Soldat 638500：成功输出、退出码及服务端文件均已验证");
             Ok::<_, anyhow::Error>(())
         })
         .await??;

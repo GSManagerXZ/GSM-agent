@@ -227,6 +227,10 @@ impl Output {
     }
 
     fn observe(&mut self, line: &str) -> Option<TaskProgress> {
+        // Windows 下载时 app_info_print 的引号内可能含有 FAILED (...) 等普通文本。
+        if cfg!(windows) && self.app.is_some() && line.starts_with('"') && line.ends_with('"') {
+            return None;
+        }
         if let Some(error) = install_rejection(line, self.app).or_else(|| rejection(line)) {
             if self.error.is_none_or(|error| error == Rejection::Install) {
                 self.error = Some(error);
@@ -430,6 +434,33 @@ mod tests {
                 log.read(chunk);
             }
             assert_eq!(log.finish(true), expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn app_info_values_are_not_download_signals() {
+        let info = b"\"638500\"\r\n{\r\n\
+            \t\"name\"\t\"FAILED (Invalid Password)\"\r\n\
+            \t\"description\"\t\"Success! App '638500' fully installed.\"\r\n}\r\n";
+        for (next, expected) in [
+            ("", Ok(false)),
+            ("Success! App '638500' fully installed.", Ok(true)),
+            (
+                "Logging in user...FAILED (Invalid Password)",
+                Err(Rejection::Authentication),
+            ),
+            (
+                "ERROR! Failed to install app '638500' (Missing configuration)",
+                Err(Rejection::MissingConfiguration),
+            ),
+        ] {
+            let mut output = Output::new(app_id("638500").unwrap());
+            for chunk in info.chunks(3) {
+                assert!(output.read(chunk).is_none());
+            }
+            output.read(next.as_bytes());
+            assert_eq!(output.finish(true), expected);
         }
     }
 

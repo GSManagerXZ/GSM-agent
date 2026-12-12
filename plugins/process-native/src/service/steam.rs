@@ -140,6 +140,7 @@ mod tests {
             cwd: Some(original.to_string_lossy().into_owned()),
             record_logs: false,
             limits: Default::default(),
+            cpu_cores: None,
             cols: None,
             rows: None,
             stop_on_stdin_eof: false,

@@ -206,6 +206,7 @@ mod tests {
             pids_limit: Some(25),
         };
         let capabilities = ResourceCapabilities {
+            cpu_set: true,
             cpu_period: true,
             cpu_quota: true,
             memory_limit: true,

@@ -310,9 +310,8 @@ impl Service {
         Ok(())
     }
 
-    fn save(&self, input: Save, peer_resources: bool) -> Answer {
+    fn save(&self, mut input: Save, peer_resources: bool) -> Answer {
         input.config.validate_dimensions().map_err(Fault::invalid)?;
-        input.config.validate_limits().map_err(Fault::invalid)?;
         if input.config.managed_stdin == Some(true) && input.config.mode != model::Mode::Native {
             return Err(Fault::invalid(
                 "受管 stdin 只适用于普通原生进程，PTY 继续使用终端",
@@ -364,6 +363,12 @@ impl Service {
                 manual_stop_run_id: None,
             }
         };
+        input.config.cpu_cores = input
+            .config
+            .cpu_cores
+            .or_else(|| instance.config.cpu_cores.clone())
+            .filter(|cores| !cores.is_empty());
+        verify_resources(&input.config)?;
         if !peer_resources
             && (!input.config.limits.is_empty() || !instance.config.limits.is_empty())
         {
@@ -501,7 +506,7 @@ impl Service {
             }
             let config = instance.config.clone();
             if matches!(kind, Lifecycle::Start | Lifecycle::Restart) {
-                config.validate_limits().map_err(Fault::invalid)?;
+                verify_resources(&config)?;
                 if kind == Lifecycle::Restart && !config.limits.is_empty() {
                     // 限额不可用时保留原运行；实际新运行仍在 exec 前再次设置核验。
                     self.resources
@@ -575,6 +580,8 @@ impl Service {
     }
 
     fn start(self: &Arc<Self>, id: Uuid, config: model::Config) -> Result<(), Fault> {
+        // 监督器直接调用此处，不能只在手动生命周期入口核对当前 CPU 集合。
+        verify_resources(&config)?;
         let mut run = Run::starting(&config);
         {
             let mut inner = self.inner.lock().unwrap();
@@ -1295,6 +1302,15 @@ impl Service {
     }
 }
 
+fn verify_resources(config: &model::Config) -> Result<(), Fault> {
+    config.validate_limits().map_err(Fault::invalid)?;
+    if let Some(cores) = &config.cpu_cores {
+        platform::verify_cpu_cores(cores)
+            .map_err(|error| Fault::unavailable(format!("无法绑定 CPU：{error:#}")))?;
+    }
+    Ok(())
+}
+
 fn limit_unavailable(error: anyhow::Error) -> Fault {
     Fault::unavailable(format!("无法应用限额：{error:#}"))
 }
@@ -1444,6 +1460,7 @@ mod tests {
             cwd: None,
             record_logs: false,
             limits: Default::default(),
+            cpu_cores: None,
             cols: None,
             rows: None,
             stop_on_stdin_eof: false,
@@ -1548,6 +1565,38 @@ mod tests {
         let edited = invoke("instance.save", old).unwrap();
         assert_eq!(edited["instanceId"], generated["instanceId"]);
         assert_eq!(edited["revision"], 2);
+    }
+
+    #[test]
+    fn cpu_cores_preserved_across_concurrent_legacy_edit_until_explicit_clear() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Arc::new(Service::open(root.path(), Uuid::new_v4(), false).unwrap());
+        let (id, config) = sample(&service);
+        let mut request = json!({"name":"draft","instanceId":id,"config":config});
+        let save = |input| service.invoke("instance.save", input, None, true);
+        let mut invalid = request.clone();
+        invalid["config"]["cpuCores"] = json!([model::MAX_CORE + 1]);
+        assert!(matches!(save(invalid).unwrap_err().code, CallCode::InvalidArgument));
+        let Some(core) = (0..=model::MAX_CORE).find(|&core| platform::verify_cpu_cores(&[core]).is_ok()) else {
+            request["config"]["cpuCores"] = json!([0]);
+            assert!(matches!(save(request).unwrap_err().code, CallCode::Unavailable));
+            return;
+        };
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for bind in [true, false] {
+                let mut edit = request.clone();
+                if bind { edit["config"]["cpuCores"] = json!([f64::from(core)]); }
+                let ready = &ready;
+                scope.spawn(move || { ready.wait(); save(edit).unwrap(); });
+            }
+        });
+        let stored = store::read_data(root.path()).unwrap();
+        assert_eq!(stored.instances[&id].config.cpu_cores, Some(vec![core]));
+        request["config"]["mode"] = json!("pty");
+        assert!(matches!(save(request.clone()).unwrap_err().code, CallCode::InvalidArgument));
+        request["config"]["cpuCores"] = json!([]);
+        assert!(save(request).unwrap()["config"].get("cpuCores").is_none());
     }
 
     #[test]

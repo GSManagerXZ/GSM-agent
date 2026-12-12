@@ -215,6 +215,7 @@ mod tests {
                 cwd: None,
                 record_logs: false,
                 limits: Default::default(),
+                cpu_cores: None,
                 cols: None,
                 rows: None,
                 stop_on_stdin_eof: false,

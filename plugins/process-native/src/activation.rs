@@ -55,6 +55,7 @@ pub struct Link {
     pub stop_control: bool,
     pub event_policy: bool,
     pub scheduled_control: bool,
+    pub cpu_cores: bool,
 }
 impl Link {
     pub fn supports_resources(&self) -> bool {
@@ -312,6 +313,7 @@ pub async fn start(state: &Path) -> Result<Link> {
             || !hello.stop_control
             || !hello.scheduled_control
             || !hello.create_id
+            || !hello.cpu_cores
         {
             // 只在 Worker 激活时尝试一次。旧版 Retire 原子核对活运行与在途操作；不得强制退出。
             match ipc::request(
@@ -346,6 +348,7 @@ pub async fn start(state: &Path) -> Result<Link> {
                 stop_control: hello.stop_control,
                 event_policy: hello.event_policy,
                 scheduled_control: hello.scheduled_control,
+                cpu_cores: hello.cpu_cores,
             });
         }
         wait_retired(&state, &dir, node, owner.owner_id, Instant::now() + CONTROL).await?;
@@ -417,6 +420,7 @@ pub async fn start(state: &Path) -> Result<Link> {
                 stop_control: hello.stop_control,
                 event_policy: hello.event_policy,
                 scheduled_control: hello.scheduled_control,
+                cpu_cores: hello.cpu_cores,
             });
         }
         ensure!(

@@ -29,14 +29,23 @@ impl Resources {
     pub fn verify_limits(&self, limits: &ResourceLimits) -> Result<()> {
         let job = owned(unsafe { CreateJobObjectW(null(), null()) })
             .context("无法探测 Windows Job 限额")?;
-        self.configure(raw(&job), limits)
+        self.configure(raw(&job), limits, None)
     }
 
-    pub fn configure(&self, job: HANDLE, limits: &ResourceLimits) -> Result<()> {
+    pub fn configure(
+        &self,
+        job: HANDLE,
+        limits: &ResourceLimits,
+        affinity: Option<usize>,
+    ) -> Result<()> {
         limits.validate().map_err(anyhow::Error::msg)?;
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         let basic = &mut info.BasicLimitInformation;
         basic.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Some(mask) = affinity {
+            basic.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
+            basic.Affinity = mask;
+        }
         if let Some(tasks) = limits.task_limit {
             basic.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
             basic.ActiveProcessLimit = tasks;
@@ -57,13 +66,14 @@ impl Resources {
             job,
             JobObjectExtendedLimitInformation,
             &info,
-            "无法设置 Windows Job 进程数或提交内存上限",
+            "无法设置 Windows Job CPU 绑定、进程数或提交内存上限",
         )?;
         let applied: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
             query(job, JobObjectExtendedLimitInformation)?;
         ensure!(
             applied.BasicLimitInformation.LimitFlags & info.BasicLimitInformation.LimitFlags
                 == info.BasicLimitInformation.LimitFlags
+                && affinity.is_none_or(|mask| applied.BasicLimitInformation.Affinity == mask)
                 && limits
                     .task_limit
                     .is_none_or(|count| applied.BasicLimitInformation.ActiveProcessLimit == count)
@@ -265,6 +275,16 @@ mod tests {
                 memory_bytes: Some(128 * 1024 * 1024),
                 task_limit: Some(2),
             })
+            .unwrap();
+    }
+
+    #[test]
+    fn cpu_cores_job_mask_round_trips_before_any_child() {
+        assert_eq!(super::super::affinity_mask(&[0, 2, 4]).unwrap(), 21);
+        assert!(super::super::affinity_mask(&[64]).is_err());
+        let job = owned(unsafe { CreateJobObjectW(null(), null()) }).unwrap();
+        Resources
+            .configure(raw(&job), &ResourceLimits::default(), Some(1))
             .unwrap();
     }
 

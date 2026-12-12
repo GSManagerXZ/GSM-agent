@@ -34,6 +34,38 @@ pub struct Process {
     group_stop_signalled: bool,
 }
 
+fn affinity_mask(cores: &[u16]) -> Result<libc::cpu_set_t> {
+    let mut mask = unsafe { std::mem::zeroed() };
+    for &core in cores {
+        ensure!(
+            core <= crate::model::MAX_CORE,
+            "CPU 编号超出 Linux 亲和性掩码范围：{core}"
+        );
+        unsafe { libc::CPU_SET(usize::from(core), &mut mask) };
+    }
+    Ok(mask)
+}
+
+fn current_affinity() -> io::Result<libc::cpu_set_t> {
+    let mut mask = unsafe { std::mem::zeroed() };
+    if unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut mask) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(mask)
+}
+
+pub fn verify_cpu_cores(cores: &[u16]) -> Result<()> {
+    let available = current_affinity().context("无法核实 Linux Runner 可用 CPU")?;
+    for &core in cores {
+        ensure!(
+            core <= crate::model::MAX_CORE
+                && unsafe { libc::CPU_ISSET(usize::from(core), &available) },
+            "Linux Runner 无法使用 CPU {core}，请检查在线核心与可用集合后重试"
+        );
+    }
+    Ok(())
+}
+
 pub fn spawn(
     config: &Config,
     default_dir: &Path,
@@ -87,6 +119,7 @@ pub fn spawn(
         .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let affinity = config.cpu_cores.as_deref().map(affinity_mask).transpose()?;
     let group = resources.group(&config.limits, run)?;
     let entry = group.as_ref().map(cgroup::Group::entry).transpose()?;
     unsafe {
@@ -97,12 +130,21 @@ pub fn spawn(
             if let Some(entry) = &entry {
                 cgroup::enter_current(entry)?;
             }
+            // 仅设置 fork 出的子进程；内核可能静默截去离线或 cgroup 不允许的核心。
+            if let Some(mask) = &affinity {
+                if libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), mask) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if !libc::CPU_EQUAL(mask, &current_affinity()?) {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+            }
             Ok(())
         });
     }
     let mut child = command
         .spawn()
-        .context("原生程序启动失败（含 exec 前入组）")?;
+        .context("原生程序启动失败（含 exec 前入组与 CPU 绑定核验）")?;
     drop(command);
     let pid = child.id();
     let leader = match pidfd(pid as i32) {

@@ -180,6 +180,8 @@ fn reconnect_keeps_run_id_but_external_restart_replaces_it() {
         open_stdin: true,
         stdin_once: false,
         auto_remove: false,
+        network_mode: "bridge".into(),
+        cpuset_cpus: String::new(),
         limits: Default::default(),
         mounts: None,
         state: serde_json::from_value(serde_json::json!({

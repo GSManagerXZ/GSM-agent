@@ -19,7 +19,7 @@ use tokio::{
 const CID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const STAMP: &str = "2026-12-06T00:00:00.000000000Z";
 const NEXT_STAMP: &str = "2026-12-06T00:00:01.000000000Z";
-const TEXT: &str = "save\r停止\r";
+const TEXT: &str = "save\r停止\r\u{3}";
 const TASK: &str = "original-stop";
 
 #[derive(Default)]

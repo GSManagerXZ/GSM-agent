@@ -149,7 +149,7 @@ async fn fixture(image: &str) -> Fixture {
                         let body = serde_json::json!({
                             "Id":cid,"Image":"fixture-image",
                             "Config":{"Labels":labels,"Tty":true,"OpenStdin":true,"StdinOnce":false},
-                            "HostConfig":{"AutoRemove":false},
+                            "HostConfig":{"AutoRemove":false,"NetworkMode":"default"},
                             "State":{
                                 "Status":if state.running {"running"} else {"exited"},
                                 "Running":state.running,"Restarting":false,"Paused":false,"Dead":false,

@@ -116,7 +116,7 @@ async fn complete_start_failure_releases_intent_but_transport_absence_does_not()
                     let running = starts.load(Ordering::Relaxed) >= 2;
                     let info = json!({"Id":listener_cid,"Image":"fixture-image",
                         "Config":{"Labels":expected_labels,"Tty":true,"OpenStdin":true,"StdinOnce":false},
-                        "HostConfig":{"AutoRemove":false},
+                        "HostConfig":{"AutoRemove":false,"NetworkMode":"bridge"},
                         "State":{"Status":if running {"running"} else {"created"},"Running":running,"Restarting":false,
                             "Paused":false,"Dead":false,"OOMKilled":false,"ExitCode":0,"Error":"",
                             "StartedAt":if running {"2026-12-06T00:00:00Z"} else {"0001-01-01T00:00:00Z"},
@@ -279,7 +279,7 @@ async fn immediate_stop_reaches_exact_container_before_normal_stop_returns() {
                         "/version" => ("200 OK", "", json!({"Version":"fixture","ApiVersion":"1.44","MinAPIVersion":"1.43","Os":"linux"}).to_string()),
                         "/v1.44/info" => ("200 OK", "", json!({"ID":"fixture-engine","OSType":"linux","ServerVersion":"fixture"}).to_string()),
                         p if p.contains("/containers/json?") => ("200 OK", "", json!([{"Id":cid,"Labels":labels}]).to_string()),
-                        p if p == format!("/v1.44/containers/{cid}/json") => ("200 OK", "", json!({"Id":cid,"Image":"fixture","Config":{"Labels":labels,"Tty":true,"OpenStdin":true,"StdinOnce":false},"HostConfig":{"AutoRemove":false},"State":{"Status":"running","Running":true,"Restarting":false,"Paused":false,"Dead":false,"OOMKilled":false,"ExitCode":0,"Error":"","StartedAt":stamp,"FinishedAt":"0001-01-01T00:00:00Z"}}).to_string()),
+                        p if p == format!("/v1.44/containers/{cid}/json") => ("200 OK", "", json!({"Id":cid,"Image":"fixture","Config":{"Labels":labels,"Tty":true,"OpenStdin":true,"StdinOnce":false},"HostConfig":{"AutoRemove":false,"NetworkMode":"bridge"},"State":{"Status":"running","Running":true,"Restarting":false,"Paused":false,"Dead":false,"OOMKilled":false,"ExitCode":0,"Error":"","StartedAt":stamp,"FinishedAt":"0001-01-01T00:00:00Z"}}).to_string()),
                         p if p == format!("/v1.44/containers/{cid}/stop?t={STOP_SECS}") => { normal_entered.notify_one(); complete_normal.notified().await; ("204 No Content", "", String::new()) },
                         p if p == format!("/v1.44/containers/{cid}/kill?signal=SIGKILL") => ("204 No Content", "", String::new()),
                         _ => panic!("unexpected API path {path}"),
@@ -316,16 +316,22 @@ async fn immediate_stop_reaches_exact_container_before_normal_stop_returns() {
 #[tokio::test]
 async fn requested_limits_require_capability_clean_create_and_matching_inspect_before_start() {
     use std::{fs, os::unix::fs::PermissionsExt};
-    for (cpu_support, warnings, inspected_cpu, should_start) in [
-        (false, json!([]), 250_000_000, false),
+    for (cpu_support, cpuset_support, warnings, inspected_cpu, cpuset, network, should_start) in [
+        (false, true, json!([]), 250_000_000, "0,2,4", "host", false),
+        (true, false, json!([]), 250_000_000, "0,2,4", "host", false),
         (
+            true,
             true,
             json!(["CFS quota cannot be used"]),
             250_000_000,
+            "0,2,4",
+            "host",
             false,
         ),
-        (true, json!([]), 0, false),
-        (true, json!(null), 250_000_000, true),
+        (true, true, json!([]), 0, "0,2,4", "host", false),
+        (true, true, json!([]), 250_000_000, "0,2", "host", false),
+        (true, true, json!([]), 250_000_000, "0,2,4", "bridge", false),
+        (true, true, json!(null), 250_000_000, "0,2,4", "host", true),
     ] {
         let root = tempfile::tempdir().unwrap();
         let node = Uuid::new_v4();
@@ -341,7 +347,7 @@ async fn requested_limits_require_capability_clean_create_and_matching_inspect_b
             },
         )
         .unwrap();
-        let saved = service.save(serde_json::from_value(json!({"name":"probe","config":{"mode":"docker","image":"test:local","limits":{"cpuMillicores":250}}})).unwrap()).unwrap();
+        let saved = service.save(serde_json::from_value(json!({"name":"probe","config":{"mode":"docker","image":"test:local","cpuCores":[0.0,2,4],"networkMode":"host","limits":{"cpuMillicores":250}}})).unwrap()).unwrap();
         let id = saved["instanceId"].as_str().unwrap().parse().unwrap();
         let guard = service.store.lock().unwrap();
         let mut data = guard.read().unwrap();
@@ -389,11 +395,13 @@ async fn requested_limits_require_capability_clean_create_and_matching_inspect_b
                 let (status, api, body) = match path.as_str() {
                     "/_ping" => ("200 OK", "API-Version: 1.44\r\n", "OK".into()),
                     "/version" => ("200 OK", "", json!({"Version":"fixture","ApiVersion":"1.44","MinAPIVersion":"1.43","Os":"linux"}).to_string()),
-                    "/v1.44/info" => ("200 OK", "", json!({"ID":"quota-engine","OSType":"linux","ServerVersion":"fixture","CpuCfsPeriod":true,"CpuCfsQuota":cpu_support}).to_string()),
+                    "/v1.44/info" => ("200 OK", "", json!({"ID":"quota-engine","OSType":"linux","ServerVersion":"fixture","CpuCfsPeriod":true,"CpuCfsQuota":cpu_support,"CPUSet":cpuset_support}).to_string()),
                     s if s.contains("/containers/create?") => {
                         counts.fetch_or(1, Ordering::Relaxed);
                         let request: Value = serde_json::from_slice(&body).unwrap();
                         assert_eq!(request["HostConfig"]["NanoCpus"], 250_000_000);
+                        assert_eq!(request["HostConfig"]["CpusetCpus"], "0,2,4");
+                        assert_eq!(request["HostConfig"]["NetworkMode"], "host");
                         labels = request["Labels"].clone();
                         ("201 Created", "", json!({"Id":cid,"Warnings":warnings}).to_string())
                     }
@@ -406,7 +414,7 @@ async fn requested_limits_require_capability_clean_create_and_matching_inspect_b
                     s if s.ends_with("/json") => ("200 OK", "", json!({
                         "Id":cid,"Image":"fixture-image",
                         "Config":{"Labels":labels,"Tty":true,"OpenStdin":true,"StdinOnce":false},
-                        "HostConfig":{"AutoRemove":false,"NanoCpus":inspected_cpu},
+                        "HostConfig":{"AutoRemove":false,"NanoCpus":inspected_cpu,"CpusetCpus":cpuset,"NetworkMode":network},
                         "State":{"Status":if running {"running"} else {"created"},"Running":running,
                         "Restarting":false,"Paused":false,"Dead":false,"OOMKilled":false,"ExitCode":0,"Error":"",
                         "StartedAt":if running {"2026-12-06T00:00:00Z"} else {"0001-01-01T00:00:00Z"},
@@ -441,7 +449,7 @@ async fn requested_limits_require_capability_clean_create_and_matching_inspect_b
             if should_start {
                 3
             } else {
-                usize::from(cpu_support)
+                usize::from(cpu_support && cpuset_support)
             }
         );
         if should_start {
@@ -462,11 +470,13 @@ async fn requested_limits_require_capability_clean_create_and_matching_inspect_b
             service.save(next_config).unwrap();
             let view = service.query(Some(id)).await.unwrap();
             assert_eq!(view["config"]["limits"]["cpuMillicores"], 500);
+            assert_eq!(view["config"]["cpuCores"], json!([0, 2, 4]));
+            assert_eq!(view["config"]["networkMode"], "host");
             assert_eq!(view["runningLimits"], json!({"cpuMillicores":250}));
             assert_eq!(service.query(None).await.unwrap()["instances"][0], view);
         } else {
             assert!(result.unwrap_err().is_unavailable());
-            if cpu_support {
+            if cpu_support && cpuset_support {
                 assert!(
                     guard.read().unwrap().instances[&id]
                         .binding

@@ -239,7 +239,7 @@ async fn full_ids_only_and_typed_requests_keep_parameters_literal() {
                 "Image":"image:local","Cmd":["hello world", "\"quoted\"", "a&b"],
                 "Env":["EMPTY=", "PATH_LABEL=a=b"],"WorkingDir":"/app/game files",
                 "Tty":true,"OpenStdin":true,"StdinOnce":false,"Labels":{"gsm.instance":"mine"},
-                "ExposedPorts":{"3010/udp":{}},"HostConfig":{"AutoRemove":false,
+                "ExposedPorts":{"3010/udp":{}},"HostConfig":{"AutoRemove":false,"NetworkMode":"bridge",
                     "PortBindings":{"3010/udp":[{"HostIp":"::1","HostPort":"3000"}]},
                     "Mounts":[{"Type":"bind","Source":"/opt/game files:/data","Target":"/app/game files","ReadOnly":true}]}
             })
@@ -331,7 +331,7 @@ async fn full_ids_only_and_typed_requests_keep_parameters_literal() {
                                 target: "/app/game files".into(),
                                 read_only: true
                             }],
-                            limits: HostLimits::default(),
+                            ..Default::default()
                         },
                     }
                 )
@@ -613,7 +613,7 @@ async fn limited_create_uses_exact_host_fields_and_preserves_warning_presence() 
             let request: Value = serde_json::from_slice(&data).unwrap();
             assert_eq!(
                 request["HostConfig"],
-                json!({"AutoRemove":false,"NanoCpus":125_000_000,"Memory":8_388_608,"PidsLimit":32,"PortBindings":{},"Mounts":[]})
+                json!({"AutoRemove":false,"NetworkMode":"bridge","NanoCpus":125_000_000,"Memory":8_388_608,"PidsLimit":32,"PortBindings":{},"Mounts":[]})
             );
             assert_eq!(request["Tty"], true);
             assert_eq!(request["OpenStdin"], true);

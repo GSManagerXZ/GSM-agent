@@ -40,6 +40,23 @@ pub enum Mode {
     Docker,
 }
 
+#[path = "../../instance_cpu.rs"]
+pub mod cpu;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkMode {
+    #[default]
+    Bridge,
+    Host,
+}
+
+impl NetworkMode {
+    fn decode<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Self>, D::Error> {
+        Self::deserialize(de).map(Some)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
@@ -57,14 +74,54 @@ pub struct Config {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "cpu::decode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cpu_cores: Option<Vec<u16>>,
+    #[serde(
+        default,
+        deserialize_with = "NetworkMode::decode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub network_mode: Option<NetworkMode>,
 }
 impl Config {
+    pub fn merge_placement(&mut self, previous: Option<&Self>) {
+        self.cpu_cores = self
+            .cpu_cores
+            .take()
+            .or_else(|| previous?.cpu_cores.clone())
+            .filter(|cores| !cores.is_empty());
+        // bridge 与旧默认完全等价；不改变旧摘要，也让显式回退后旧插件仍能读定义。
+        self.network_mode = self
+            .network_mode
+            .or_else(|| previous?.network_mode)
+            .filter(|mode| *mode != NetworkMode::Bridge);
+    }
+
+    pub fn cpuset(&self) -> String {
+        self.cpu_cores
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     pub fn validate(&self) -> Result<(), Fault> {
         if self.image.trim().is_empty()
             || self.image.contains('\0')
             || self.args.iter().any(|v| v.contains('\0'))
         {
             return Err(Fault::invalid("镜像不能为空，镜像和参数不能包含空字符"));
+        }
+        if self.network_mode == Some(NetworkMode::Host) && !self.ports.is_empty() {
+            return Err(Fault::invalid(
+                "host 网络不支持端口映射，请清空端口映射或改用 bridge 后重试",
+            ));
         }
         if self.ports.iter().any(|port| {
             port.host_port == 0
@@ -105,6 +162,35 @@ impl Config {
         }
         self.limits.validate().map_err(Fault::invalid)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cpu_cores_network_mode_merge_preserves_legacy_digest_and_host() {
+    use serde_json::json;
+    let legacy = json!({"mode":"docker","image":"local","ports":[],"mounts":[],"args":[]});
+    let mut source = legacy.clone();
+    source["cpuCores"] = json!([4.0, 0, 2]);
+    source["networkMode"] = json!("host");
+    let host: Config = serde_json::from_value(source.clone()).unwrap();
+    assert!(host.validate().is_ok());
+    assert_eq!(host.cpuset(), "0,2,4");
+    let mut edit: Config = serde_json::from_value(legacy.clone()).unwrap();
+    edit.merge_placement(Some(&host));
+    assert_eq!(edit, host);
+    edit.ports
+        .push(serde_json::from_value(json!({"hostPort":1,"containerPort":1})).unwrap());
+    assert!(edit.validate().is_err());
+    edit.network_mode = Some(NetworkMode::Bridge);
+    edit.cpu_cores = Some(vec![]);
+    edit.merge_placement(Some(&host));
+    assert!(edit.validate().is_ok());
+    edit.ports.clear();
+    assert_eq!(serde_json::to_value(edit).unwrap(), legacy);
+    for bad in [json!("none"), json!("HOST"), json!(null)] {
+        source["networkMode"] = bad;
+        assert!(serde_json::from_value::<Config>(source.clone()).is_err());
     }
 }
 

@@ -49,6 +49,38 @@ pub struct Process {
     terminated: bool,
 }
 
+fn affinity_mask(cores: &[u16]) -> Result<usize> {
+    cores.iter().try_fold(0usize, |mask, &core| {
+        let bit = 1usize
+            .checked_shl(u32::from(core))
+            .context("CPU 编号超出 Windows 单组掩码范围")?;
+        Ok(mask | bit)
+    })
+}
+
+fn process_affinity(process: HANDLE) -> Result<usize> {
+    let (mut mask, mut system) = (0, 0);
+    check(
+        unsafe { GetProcessAffinityMask(process, &mut mask, &mut system) },
+        "无法查询 Windows 进程 CPU 亲和性",
+    )?;
+    Ok(mask)
+}
+
+pub fn verify_cpu_cores(cores: &[u16]) -> Result<()> {
+    ensure!(
+        unsafe { GetActiveProcessorGroupCount() } == 1,
+        "Windows CPU 绑定只支持单处理器组；请解除绑定后重试"
+    );
+    let mask = affinity_mask(cores)?;
+    let available = process_affinity(unsafe { GetCurrentProcess() })?;
+    ensure!(
+        mask != 0 && available & mask == mask,
+        "请求的 CPU 不在 Windows Runner 可用集合内，请检查编号后重试"
+    );
+    Ok(())
+}
+
 pub fn spawn(
     config: &Config,
     default_dir: &Path,
@@ -67,7 +99,8 @@ pub fn spawn(
     let directory = wide(win32_path(directory).as_os_str());
     let mut command = command_line(OsStr::new(&config.program), &config.args)?;
     let job = owned(unsafe { CreateJobObjectW(null(), null()) }).context("无法创建进程树 Job")?;
-    resources.configure(raw(&job), &config.limits)?;
+    let affinity = config.cpu_cores.as_deref().map(affinity_mask).transpose()?;
+    resources.configure(raw(&job), &config.limits, affinity)?;
     let access = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: null_mut(),
@@ -132,6 +165,12 @@ pub fn spawn(
             unsafe { AssignProcessToJobObject(raw(&job), raw(&process)) },
             "无法将暂停的进程加入独立 Job",
         )?;
+        if let Some(mask) = affinity {
+            ensure!(
+                process_affinity(raw(&process))? == mask,
+                "Windows 子进程未确认请求的 CPU 绑定，未恢复运行"
+            );
+        }
         if unsafe { ResumeThread(raw(&thread)) } != 1 {
             return Err(io::Error::last_os_error()).context("无法恢复已入组的进程");
         }
@@ -527,6 +566,7 @@ mod tests {
                 rows: None,
                 stop_on_stdin_eof: false,
                 managed_stdin: None,
+                cpu_cores: None,
                 limits: ResourceLimits {
                     cpu_millicores: Some(500),
                     memory_bytes: Some(128 * 1024 * 1024),

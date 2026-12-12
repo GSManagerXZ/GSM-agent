@@ -28,6 +28,8 @@ pub(super) struct InfoReply {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 pub(crate) struct ResourceCapabilities {
+    #[serde(rename = "CPUSet", default)]
+    pub(crate) cpu_set: bool,
     #[serde(rename = "CpuCfsPeriod", default)]
     pub(crate) cpu_period: bool,
     #[serde(rename = "CpuCfsQuota", default)]
@@ -96,9 +98,35 @@ pub(crate) struct ContainerInspect {
     pub(crate) open_stdin: bool,
     pub(crate) stdin_once: bool,
     pub(crate) auto_remove: bool,
+    pub(crate) cpuset_cpus: String,
+    pub(crate) network_mode: String,
     pub(crate) limits: HostLimits,
     pub(crate) mounts: Option<Vec<InspectMount>>,
     pub(crate) state: ContainerState,
+}
+
+impl ContainerInspect {
+    pub(crate) fn verify_placement(
+        &self,
+        config: &crate::model::Config,
+    ) -> Result<(), crate::model::Fault> {
+        use crate::model::{Fault, NetworkMode};
+        let network_ok = match config.network_mode.unwrap_or_default() {
+            NetworkMode::Bridge => matches!(self.network_mode.as_str(), "bridge" | "default"),
+            NetworkMode::Host => self.network_mode == "host",
+        };
+        if !network_ok {
+            return Err(Fault::unavailable(
+                "Docker Inspect 未确认所需网络模式；未派发启动，请核对容器配置后重试",
+            ));
+        }
+        if self.cpuset_cpus != config.cpuset() {
+            return Err(Fault::unavailable(
+                "Docker Inspect 的 CpusetCpus 与请求的 CPU 绑定不符；未派发启动，请核对容器配置后重试",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -151,6 +179,10 @@ struct InspectConfig {
 #[serde(rename_all = "PascalCase")]
 struct InspectHostConfig {
     auto_remove: bool,
+    #[serde(default)]
+    cpuset_cpus: String,
+    #[serde(default)]
+    network_mode: String,
     #[serde(flatten)]
     limits: HostLimits,
 }
@@ -165,6 +197,8 @@ impl From<InspectReply> for ContainerInspect {
             open_stdin: wire.config.open_stdin,
             stdin_once: wire.config.stdin_once,
             auto_remove: wire.host_config.auto_remove,
+            cpuset_cpus: wire.host_config.cpuset_cpus,
+            network_mode: wire.host_config.network_mode,
             limits: wire.host_config.limits,
             mounts: wire.mounts,
             state: wire.state,
@@ -184,6 +218,8 @@ pub(crate) struct CreateConfig {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CreateHostConfig {
+    pub(crate) network_mode: crate::model::NetworkMode,
+    pub(crate) cpuset_cpus: String,
     pub(crate) port_bindings: BTreeMap<String, Vec<PortBinding>>,
     pub(crate) mounts: Vec<BindMount>,
     pub(crate) limits: HostLimits,
@@ -228,6 +264,9 @@ struct Empty {}
 #[serde(rename_all = "PascalCase")]
 struct HostConfig<'a> {
     auto_remove: bool,
+    network_mode: crate::model::NetworkMode,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    cpuset_cpus: &'a str,
     port_bindings: &'a BTreeMap<String, Vec<PortBinding>>,
     mounts: Vec<Mount<'a>>,
     #[serde(flatten)]
@@ -242,6 +281,35 @@ struct Mount<'a> {
     source: &'a str,
     target: &'a str,
     read_only: bool,
+}
+
+#[cfg(test)]
+#[test]
+fn cpu_cores_create_and_inspect_verify_exact_placement() {
+    use serde_json::json;
+    let config: crate::model::Config = serde_json::from_value(
+        json!({"mode":"docker","image":"local","networkMode":"host","cpuCores":[0,2,4]}),
+    )
+    .unwrap();
+    let mut request = CreateConfig::default();
+    request.host_config.network_mode = config.network_mode.unwrap();
+    request.host_config.cpuset_cpus = config.cpuset();
+    let wire = serde_json::to_value(CreateRequest::from(&request)).unwrap();
+    assert_eq!(wire["HostConfig"]["NetworkMode"], "host");
+    assert_eq!(wire["HostConfig"]["CpusetCpus"], "0,2,4");
+    assert_eq!(wire["HostConfig"]["PortBindings"], json!({}));
+    let capabilities: ResourceCapabilities =
+        serde_json::from_value(json!({"CPUSet":true})).unwrap();
+    assert!(capabilities.cpu_set);
+    let inspect: InspectReply = serde_json::from_value(json!({"Id":"fixture","Image":"local","Config":wire,"HostConfig":wire["HostConfig"],
+        "State":{"Status":"created","Running":false,"Restarting":false,"Paused":false,"Dead":false,"OOMKilled":false,"StartedAt":"","FinishedAt":"","Error":"","ExitCode":0}})).unwrap();
+    let mut seen = ContainerInspect::from(inspect);
+    seen.verify_placement(&config).unwrap();
+    seen.network_mode = "bridge".into();
+    assert!(seen.verify_placement(&config).is_err());
+    seen.network_mode = "host".into();
+    seen.cpuset_cpus.clear();
+    assert!(seen.verify_placement(&config).is_err());
 }
 
 impl<'a> From<&'a CreateConfig> for CreateRequest<'a> {
@@ -263,6 +331,8 @@ impl<'a> From<&'a CreateConfig> for CreateRequest<'a> {
                 .collect(),
             host_config: HostConfig {
                 auto_remove: false,
+                network_mode: config.host_config.network_mode,
+                cpuset_cpus: &config.host_config.cpuset_cpus,
                 port_bindings: &config.host_config.port_bindings,
                 mounts: config
                     .host_config

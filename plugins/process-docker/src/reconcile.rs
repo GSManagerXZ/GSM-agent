@@ -156,8 +156,7 @@ impl Service {
             .collect();
         Ok(json!({"images":images}))
     }
-    pub fn save(&self, input: Save) -> Result<Value, Fault> {
-        input.config.validate()?;
+    pub fn save(&self, mut input: Save) -> Result<Value, Fault> {
         HostLimits::requested(&input.config.limits)?;
         if input.name.trim().is_empty() || input.name.len() > 512 {
             return Err(Fault::invalid("实例名称不能为空且不能超过 512 字节"));
@@ -179,6 +178,8 @@ impl Service {
             .instance_id
             .and_then(|id| data.instances.get(&id))
             .map(|entry| &entry.instance.config);
+        input.config.merge_placement(previous);
+        input.config.validate()?;
         let _maintenance = self.steam_allowed(
             input.instance_id.or(input.create_id),
             previous.into_iter().chain(std::iter::once(&input.config)),
@@ -667,11 +668,18 @@ impl Service {
     ) -> Result<Value, Fault> {
         let id = target.instance_id;
         let config = get(data, id)?.instance.config.clone();
+        let verify_limits = !config.limits.is_empty() || config.cpu_cores.is_some();
         let requested = if matches!(kind, Lifecycle::Start | Lifecycle::Restart) {
+            config.validate()?;
             let requested = HostLimits::requested(&config.limits)?;
-            if !config.limits.is_empty() {
+            if verify_limits {
                 // 重启先检查目标限额，避免停服后才发现新配额无法部署。
                 let info = Self::probe_engine(engine, data).await?;
+                if config.cpu_cores.is_some() && !info.resource_capabilities.cpu_set {
+                    return Err(Fault::unavailable(
+                        "Docker Engine 未确认 CPUSet 支持，未启动或重启；请检查节点配置后重试",
+                    ));
+                }
                 requested.require_support(info.resource_capabilities)?;
             }
             requested
@@ -903,7 +911,8 @@ impl Service {
                     return Err(Fault::unavailable("容器正在重启，尚无可确认的新代次"));
                 }
                 let entry = get(data, id)?;
-                if !config.limits.is_empty() {
+                observed.verify_placement(&config)?;
+                if verify_limits {
                     if entry
                         .binding
                         .as_ref()
@@ -941,7 +950,7 @@ impl Service {
                 nonce: Uuid::new_v4(),
                 digest: config_digest,
                 container_id: None,
-                resource_unverified: !config.limits.is_empty(),
+                resource_unverified: verify_limits,
             };
             let labels = labels(self.node, id, &binding);
             let name = format!("gsm-{}-{}", self.node.simple(), id.simple());
@@ -994,23 +1003,20 @@ impl Service {
                 .container_id = Some(created.id.clone());
             current = Some(observed);
             phase(guard, data, task, None)?;
-            if !config.limits.is_empty() {
+            if verify_limits {
                 check_create_warnings(created.warnings.as_deref())?;
             }
             created.id
         };
-        let prior = current
+        let observed = current
             .as_ref()
-            .map(|c| start_time(&c.state.started_at))
-            .transpose()?
-            .flatten();
-        if current.as_ref().is_some_and(active) {
+            .ok_or_else(|| Fault::unknown("未取得启动前的容器配置"))?;
+        let prior = start_time(&observed.state.started_at)?;
+        if active(observed) {
             return Err(Fault::unknown("启动前容器被其他操作者启动，未继续操作"));
         }
-        if !config.limits.is_empty() {
-            let observed = current
-                .as_ref()
-                .ok_or_else(|| Fault::unknown("未取得启动前的容器限额"))?;
+        observed.verify_placement(&config)?;
+        if verify_limits {
             requested.verify(observed.limits)?;
             get_mut(data, id)?
                 .binding
@@ -1036,6 +1042,11 @@ impl Service {
             if let (Ok(()), Some(new)) = (&reply, &new) {
                 if Some(new) != prior.as_ref() && !observed.state.restarting {
                     phase(guard, data, task, None)?;
+                    if observed.verify_placement(&config).is_err() {
+                        return Err(Fault::unknown(
+                            "已观察到容器新代次，但 CPU 绑定或网络模式与启动请求不符；请核对原容器，不要重发启动",
+                        ));
+                    }
                     return value(&get(data, id)?.instance);
                 }
             }
@@ -1595,6 +1606,8 @@ fn create_config(
         working_dir: config.working_dir.clone(),
         labels,
         host_config: CreateHostConfig {
+            cpuset_cpus: config.cpuset(),
+            network_mode: config.network_mode.unwrap_or_default(),
             port_bindings,
             mounts,
             limits,

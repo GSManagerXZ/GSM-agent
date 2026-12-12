@@ -357,8 +357,15 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
             return Err(CallError::invalid("控制能力查询不接受参数"));
         }
         return as_object(
-            json!({"gracefulStop":link.stop_control,"forceStop":link.stop_control,"stopOnStdinEof":link.stop_control && cfg!(windows),"eventPolicy":link.event_policy,"kill":link.scheduled_control,"managedStdin":link.scheduled_control}),
+            json!({"gracefulStop":link.stop_control,"forceStop":link.stop_control,"stopOnStdinEof":link.stop_control && cfg!(windows),"eventPolicy":link.event_policy,"kill":link.scheduled_control,"managedStdin":link.scheduled_control,"cpuCores":link.cpu_cores}),
         );
+    }
+    if action == "instance.save" && !link.cpu_cores
+        && let Some(cores) = input.pointer("/config/cpuCores") {
+        if !cores.as_array().is_some_and(Vec::is_empty) {
+            return Err(Fault::unavailable("现有原生 Runner 不支持 CPU 绑定；请排空原运行并重载插件后重试，未保存实例").into());
+        }
+        input["config"].as_object_mut().expect("已核实配置").remove("cpuCores");
     }
     if !link.scheduled_control {
         if matches!(action.as_str(), "instance.kill" | "instance.sendCommand")
@@ -641,6 +648,19 @@ fn as_object(result: Value) -> Result<Object, CallError> {
         .ok_or_else(|| Fault::internal("Runner 回执不是对象").into())
 }
 
+#[cfg(test)]
+#[test]
+fn cpu_cores_schema_and_pty_stop_bytes() {
+    let actions = declarations();
+    let save = actions.iter().find(|a| a.name == "instance.save").unwrap();
+    let schema = &save.input_schema["properties"]["config"]["properties"]["cpuCores"];
+    assert_eq!(schema["items"]["maximum"], crate::model::MAX_CORE);
+    assert_eq!(schema["uniqueItems"], true);
+    let input: LifecycleInput = serde_json::from_value(json!({"instanceId":uuid::Uuid::new_v4(),"runId":uuid::Uuid::new_v4(),"stopInput":"\u{3}"})).unwrap();
+    let decoded: LifecycleInput = serde_json::from_slice(&serde_json::to_vec(&input).unwrap()).unwrap();
+    assert_eq!(decoded.stop_input.unwrap().as_bytes(), &[3]);
+}
+
 fn declarations() -> Vec<Action> {
     let id = json!({"type":"string","format":"uuid"});
     let picked = schema(&["instanceId"], json!({"instanceId":id}));
@@ -655,7 +675,7 @@ fn declarations() -> Vec<Action> {
     );
     let config = schema(
         &["mode", "program", "args"],
-        json!({"mode":{"enum":["native","pty"]},"program":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"recordLogs":{"type":"boolean","default":true},"cols":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_COLS},"rows":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_ROWS},"limits":limits,"stopOnStdinEof":{"type":"boolean","default":false},"managedStdin":{"type":"boolean","default":false}}),
+        json!({"mode":{"enum":["native","pty"]},"program":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"recordLogs":{"type":"boolean","default":true},"cols":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_COLS},"rows":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_ROWS},"limits":limits,"cpuCores":crate::model::cpu::schema(crate::model::MAX_CORE),"stopOnStdinEof":{"type":"boolean","default":false},"managedStdin":{"type":"boolean","default":false}}),
     );
     let sample = schema(
         &["sampledAtUnixMs"],
@@ -756,7 +776,7 @@ fn declarations() -> Vec<Action> {
             "instance.stopGracefully",
             schema(
                 &["instanceId", "runId"],
-                json!({"instanceId":id,"runId":id,"stopInput":{"type":"string","maxLength":4096}}),
+                json!({"instanceId":id,"runId":id,"stopInput":{"type":"string","maxLength":4096,"description":"仅原生 PTY，按 UTF-8 原样发送；Ctrl+C 传单字节 0x03，不附加回车。"}}),
             ),
             instance.clone(),
         ),
@@ -776,7 +796,7 @@ fn declarations() -> Vec<Action> {
                     "kill",
                     "managedStdin",
                 ],
-                json!({"gracefulStop":{"type":"boolean"},"forceStop":{"type":"boolean"},"stopOnStdinEof":{"type":"boolean"},"eventPolicy":{"type":"boolean"},"kill":{"type":"boolean"},"managedStdin":{"type":"boolean"}}),
+                json!({"gracefulStop":{"type":"boolean"},"forceStop":{"type":"boolean"},"stopOnStdinEof":{"type":"boolean"},"eventPolicy":{"type":"boolean"},"kill":{"type":"boolean"},"managedStdin":{"type":"boolean"},"cpuCores":{"type":"boolean"}}),
             ),
         ),
         ("instance.restart", targeted, instance.clone()),

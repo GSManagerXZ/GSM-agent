@@ -17,7 +17,7 @@ use linux as backend;
 #[cfg(windows)]
 use windows as backend;
 
-pub use backend::Resources;
+pub use backend::{Resources, verify_cpu_cores};
 
 pub fn spawn(
     config: &Config,

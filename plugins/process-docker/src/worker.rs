@@ -326,7 +326,7 @@ fn declarations() -> Vec<Action> {
     );
     let stop = schema(
         &["instanceId", "runId"],
-        json!({"instanceId":id,"runId":id,"stopInput":{"type":"string","maxLength":4096,"description":"可选主终端输入，UTF-8 不超过 4096 字节且不含空字符；留空使用 Engine 停止。"}}),
+        json!({"instanceId":id,"runId":id,"stopInput":{"type":"string","maxLength":4096,"description":"主终端原样输入，UTF-8 不超过 4096 字节且不含空字符；Ctrl+C 传单字节 0x03，不附加回车。留空使用 Engine 停止。"}}),
     );
     let port = schema(
         &["hostPort", "containerPort"],
@@ -344,7 +344,7 @@ fn declarations() -> Vec<Action> {
     );
     let config = schema(
         &["mode", "image"],
-        json!({"mode":{"enum":["docker"]},"image":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"mounts":{"type":"array","items":mount},"ports":{"type":"array","items":port},"limits":limits,"env":{"type":"object","propertyNames":{"minLength":1},"additionalProperties":{"type":"string"}},"workingDir":{"type":"string","minLength":1}}),
+        json!({"mode":{"enum":["docker"]},"image":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"mounts":{"type":"array","items":mount},"ports":{"type":"array","items":port},"limits":limits,"cpuCores":crate::model::cpu::schema(u16::MAX),"networkMode":{"type":"string","enum":["bridge","host"],"default":"bridge","description":"编辑省略保留原模式；host 不允许端口映射。"},"env":{"type":"object","propertyNames":{"minLength":1},"additionalProperties":{"type":"string"}},"workingDir":{"type":"string","minLength":1}}),
     );
     let sample = schema(
         &["sampledAtUnixMs"],
@@ -585,6 +585,8 @@ mod tests {
         assert_eq!(serde_json::to_value(&empty).unwrap(), legacy);
         assert!(lifecycle_target(Lifecycle::Restart, params.clone()).is_err());
         assert!(parse::<Target>(params.clone()).is_err());
+        params["stopInput"] = json!("\u{3}");
+        assert_eq!(lifecycle_target(Lifecycle::Stop, params.clone()).unwrap().stop_input.as_bytes(), &[3]);
         params["stopInput"] = json!(null);
         assert!(lifecycle_target(Lifecycle::Stop, params.clone()).is_err());
         params["stopInput"] = json!(false);
@@ -599,6 +601,11 @@ mod tests {
             assert_eq!(target.validate_stop_input().is_ok(), allowed);
         }
         for action in declarations() {
+            if action.name == "instance.save" {
+                let schema = &action.input_schema["properties"]["config"]["properties"];
+                assert_eq!(schema["cpuCores"]["items"]["type"], "integer");
+                assert_eq!(schema["networkMode"]["enum"], json!(["bridge", "host"]));
+            }
             let has_field = action.input_schema["properties"].get("stopInput").is_some();
             assert_eq!(has_field, action.name == "instance.stop");
             if has_field {

@@ -2,6 +2,13 @@ use gsm_plugin_sdk::resource::ResourceLimits;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[path = "../../instance_cpu.rs"]
+pub mod cpu;
+#[cfg(windows)]
+pub const MAX_CORE: u16 = usize::BITS as u16 - 1;
+#[cfg(target_os = "linux")]
+pub const MAX_CORE: u16 = libc::CPU_SETSIZE as u16 - 1;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -21,6 +28,12 @@ pub struct Config {
     pub record_logs: bool,
     #[serde(default, skip_serializing_if = "ResourceLimits::is_empty")]
     pub limits: ResourceLimits,
+    #[serde(
+        default,
+        deserialize_with = "cpu::decode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cpu_cores: Option<Vec<u16>>,
     #[serde(
         default,
         deserialize_with = "dimension",
@@ -51,6 +64,18 @@ fn dimension<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<u16>
 impl Config {
     pub fn validate_limits(&self) -> Result<(), &'static str> {
         self.limits.validate()?;
+        if let Some(cores) = &self.cpu_cores {
+            if !cores.is_empty() && self.mode == Mode::Pty {
+                return Err("PTY 不支持 CPU 绑定；切换前请用空数组解除绑定");
+            }
+            if cores.iter().any(|&core| core > MAX_CORE) {
+                return Err(if cfg!(windows) {
+                    "Windows 单处理器组的 CPU 编号须为 0 至 63"
+                } else {
+                    "当前 Linux 亲和性掩码支持的 CPU 编号为 0 至 1023"
+                });
+            }
+        }
         if self.mode == Mode::Pty && !self.limits.is_empty() {
             return Err("PTY 不支持普通进程资源限额");
         }

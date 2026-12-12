@@ -968,6 +968,7 @@ impl Workspace {
         release: &Release,
         explicit_plugins: bool,
         confirm: impl FnOnce() -> Result<bool>,
+        confirm_enable: impl FnMut(&str, bool) -> Result<bool>,
     ) -> Result<()> {
         let _lock = self.lock()?;
         let old = self.config()?;
@@ -1002,7 +1003,7 @@ impl Workspace {
         let before = self.plugins(control)?;
         let restarting = running.is_some() && changed(&old.agent, &next.agent);
         let client_changed = changed(&old.client, &next.client);
-        let plan = select_plugins(
+        let mut plan = select_plugins(
             selection,
             release,
             &before,
@@ -1040,6 +1041,7 @@ impl Workspace {
             println!("未应用更新；压缩包已保留。");
             return Ok(());
         }
+        plan.confirm_new_workers(running.is_some(), confirm_enable)?;
         if repair_agent {
             self.ensure_agent_stopped_for_repair()?;
         }
@@ -1335,6 +1337,23 @@ type Targets<'a> = BTreeMap<&'a str, &'a release::Component>;
 struct Plan<'a> {
     targets: Targets<'a>,
     summary: Vec<(&'a str, &'static str)>,
+    new_workers: Vec<&'a str>,
+}
+
+impl Plan<'_> {
+    fn confirm_new_workers(
+        &mut self,
+        running: bool,
+        mut confirm: impl FnMut(&str, bool) -> Result<bool>,
+    ) -> Result<()> {
+        for id in self.new_workers.drain(..) {
+            if !confirm(id, running)? {
+                self.targets.remove(id);
+                println!("  {id}：未同意启用；不补装，离线包已保留。");
+            }
+        }
+        Ok(())
+    }
 }
 
 fn select_plugins<'a>(
@@ -1348,6 +1367,7 @@ fn select_plugins<'a>(
     let mut plan = Plan {
         targets: BTreeMap::new(),
         summary: vec![],
+        new_workers: vec![],
     };
     for candidate in &selection.plugins {
         let id = candidate.id.as_str();
@@ -1369,6 +1389,15 @@ fn select_plugins<'a>(
                         "更新下次启动使用的插件"
                     }
                 }
+                None if explicit_plugins => {
+                    plan.targets.insert(id, c);
+                    if default_enabled(c) {
+                        plan.new_workers.push(id);
+                        "补装时将按清单启用；需要单独确认"
+                    } else {
+                        "补装但保持禁用；请从高级设置单独启用"
+                    }
+                }
                 None if first => {
                     plan.targets.insert(id, c);
                     if default_enabled(c) {
@@ -1376,13 +1405,6 @@ fn select_plugins<'a>(
                     } else {
                         "初次配置，安装但保持禁用"
                     }
-                }
-                None if explicit_plugins && !default_enabled(c) => {
-                    plan.targets.insert(id, c);
-                    "补装但保持禁用；请从高级设置单独启用"
-                }
-                None if explicit_plugins => {
-                    "当前未安装，载荷默认启用；为保留启用选择，只保留离线包"
                 }
                 None => "当前未安装，只保留离线包；可从指定插件明确补装",
             };
@@ -1500,6 +1522,111 @@ fn verify_restored(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn windows_steam_sideload_requires_separate_enable_consent() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let available = release::available(&root)?;
+        let selected: Vec<_> = ["steam.deployment", "network.egress", "demo.echo"]
+            .into_iter()
+            .map(|id| {
+                available
+                    .iter()
+                    .find(|plugin| plugin.id == id)
+                    .unwrap()
+                    .clone()
+            })
+            .collect();
+        let release = Release {
+            setup_entry: PathBuf::new(),
+            archive: PathBuf::new(),
+            stage: PathBuf::new(),
+            components: selected
+                .iter()
+                .map(|plugin| release::Component {
+                    id: plugin.id.clone(),
+                    kind: "plugin".into(),
+                    version: plugin.version.clone(),
+                    path: plugin.id.clone(),
+                    package_digest: Some("candidate".into()),
+                    panel_schema: None,
+                    plugin_manifest: Some(gsm_plugin_manifest::Manifest {
+                        default_enabled: plugin.default_enabled,
+                        ..Default::default()
+                    }),
+                    default_selected: None,
+                    dependencies: vec![],
+                    files: vec![],
+                })
+                .collect(),
+        };
+        let selection = Selection {
+            agent: false,
+            client: false,
+            plugins: selected,
+        };
+        let native = PluginState {
+            plugin_id: "process.native".into(),
+            plugin_version: "0.3.4".into(),
+            digest: "native".into(),
+            generation: Some(1),
+            ready: true,
+            enabled: true,
+            problem: None,
+        };
+        let before = Plugins::from([(native.plugin_id.clone(), native)]);
+        let broad = select_plugins(&selection, &release, &before, true, false, false);
+        assert!(broad.targets.is_empty());
+        assert!(broad.new_workers.is_empty());
+
+        let mut plan = select_plugins(&selection, &release, &before, true, false, true);
+        let mut asked = Vec::new();
+        plan.confirm_new_workers(true, |id, running| {
+            assert!(running);
+            asked.push(id.to_owned());
+            Ok(id == "steam.deployment")
+        })?;
+        assert_eq!(asked, ["steam.deployment", "network.egress"]);
+        assert_eq!(
+            plan.targets.keys().copied().collect::<Vec<_>>(),
+            ["demo.echo", "steam.deployment"]
+        );
+        let steam = plan.targets["steam.deployment"];
+        let ready = PluginState {
+            plugin_id: steam.id.clone(),
+            plugin_version: steam.version.clone(),
+            digest: "candidate".into(),
+            generation: Some(2),
+            ready: true,
+            enabled: true,
+            problem: None,
+        };
+        let steam_only = Targets::from([("steam.deployment", steam)]);
+        let mut after = before.clone();
+        after.insert(ready.plugin_id.clone(), ready);
+        verify_plugins(&before, &after, &steam_only, true, false)?;
+        assert!(verify_restored(&before, &after, &steam_only, true, false).is_err());
+        verify_restored(&before, &before, &steam_only, true, false)?;
+
+        let mut stopped = select_plugins(&selection, &release, &before, false, false, true);
+        stopped.confirm_new_workers(false, |_, running| {
+            assert!(!running);
+            Ok(false)
+        })?;
+        assert_eq!(
+            stopped.targets.keys().copied().collect::<Vec<_>>(),
+            ["demo.echo"]
+        );
+
+        let mut rejected = select_plugins(&selection, &release, &before, true, false, true);
+        assert!(
+            rejected
+                .confirm_new_workers(true, |_, _| anyhow::bail!("无法读取确认"))
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn updates_disabled_plugins_without_starting_them_and_keeps_unselected_ones() -> Result<()> {

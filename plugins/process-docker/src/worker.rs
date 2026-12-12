@@ -7,9 +7,13 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use gsm_plugin_sdk::{
-    Action, Call, Hooks, Object, PluginConfig, StreamCode, StreamError, StreamMethod, TaskContext,
+    Action, BridgeCapability, BridgeError, Call, Hooks, Object, PluginConfig, StreamCode,
+    StreamError, StreamMethod, TaskContext,
     resource::{RESOURCE_GET_ACTION, ResourceQuery},
     serve_with_streams,
+};
+use gsm_steam_maintenance::protocol::{
+    HELPER, HELPER_OPERATIONS, MAINTENANCE, MAINTENANCE_OPERATIONS, VERSION,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -66,9 +70,40 @@ async fn run(state: &Path) -> Result<()> {
     let service = Arc::new(OnceLock::<Arc<Service>>::new());
     let initial = service.clone();
     let actions = service.clone();
+    let bridge_service = service.clone();
     let config = PluginConfig::new(Settings::default());
     let loaded_config = config.clone();
     let hooks = Hooks::default()
+        .with_bridge_exports(
+            [
+                (HELPER, HELPER_OPERATIONS),
+                (MAINTENANCE, MAINTENANCE_OPERATIONS),
+            ]
+            .into_iter()
+            .map(|(contract, operations)| BridgeCapability {
+                provider_id: PLUGIN_ID.into(),
+                contract: contract.into(),
+                version: VERSION,
+                operations: operations
+                    .iter()
+                    .map(|operation| (*operation).into())
+                    .collect(),
+            })
+            .collect(),
+            move |operation, input, stream| {
+                let bridge_service = bridge_service.clone();
+                async move {
+                    let service = bridge_service
+                        .get()
+                        .ok_or_else(|| BridgeError::new("unavailable", "Docker Worker 未初始化"))?;
+                    if operation == "check" {
+                        service.steam_bridge(&operation, input, stream).await
+                    } else {
+                        crate::steam_helper::bridge(service, &operation, input, stream).await
+                    }
+                }
+            },
+        )
         .with_config(config, Settings::validate)
         .on_start(move || async move {
             let implementation = Arc::new(Service::new(&state, &loaded_config.current())?);
@@ -181,7 +216,7 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
             let key: Key = parse(input)?;
             service.query(Some(key.instance_id)).await?
         }
-        "instance.save" => service.save(parse::<Save>(input)?)?,
+        "instance.save" => service.save(save_input(input)?)?,
         RESOURCE_GET_ACTION => service.resources(parse::<ResourceQuery>(input)?).await?,
         "image.list" => {
             let _: Empty = parse(input)?;
@@ -240,6 +275,17 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
         .as_object()
         .cloned()
         .ok_or_else(|| Fault::internal("Docker 操作回执不是对象"))
+}
+fn save_input(input: Value) -> Result<Save, Fault> {
+    if input
+        .get("createId")
+        .is_some_and(|id| !id.is_string() || input.get("instanceId").is_some())
+    {
+        return Err(Fault::invalid(
+            "createId 必须为 UUID 字符串且不能与 instanceId 同时提交",
+        ));
+    }
+    parse(input)
 }
 fn events_save_input(mut input: Value) -> Result<Value, Fault> {
     // Struct 数字全是浮点；只归一化事件请求中的四个整数字段。
@@ -351,12 +397,17 @@ fn declarations() -> Vec<Action> {
         &["instanceId", "events", "eventState"],
         json!({"instanceId":id,"events":event_policy,"eventState":event_state}),
     );
+    let mut save_schema = schema(
+        &["name", "config"],
+        json!({"instanceId":id,"createId":{"type":"string","format":"uuid","not":{"const":"00000000-0000-0000-0000-000000000000"},"description":"仅创建：指定未使用的非全零实例 ID，不可与 instanceId 同传。"},"name":{"type":"string","minLength":1},"config":config}),
+    );
+    save_schema["not"] = json!({"required":["instanceId","createId"]});
     [
         ("instance.list", schema(&[], json!({})), json!({"type":"object","required":["instances"],"properties":{"instances":{"type":"array","items":instance}}})),
         ("instance.get", picked.clone(), instance.clone()),
         ("instance.events.get", picked.clone(), event_view.clone()),
         ("instance.events.save", schema(&["instanceId", "events"], json!({"instanceId":id,"events":event_policy,"resetCircuit":{"type":"boolean","default":false}})), event_view),
-        ("instance.save", schema(&["name","config"], json!({"instanceId":id,"name":{"type":"string","minLength":1},"config":config})), instance.clone()),
+        ("instance.save", save_schema, instance.clone()),
         ("instance.delete", picked.clone(), deleted.clone()),
         ("instance.start", picked, instance.clone()),
         ("instance.stop", stop, instance.clone()),
@@ -374,6 +425,103 @@ fn declarations() -> Vec<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_id_is_advertised_by_sync_save() {
+        let action = declarations().into_iter().find(|action| action.name == "instance.save").unwrap();
+        assert!(!ASYNC.contains(&action.name.as_str()));
+        assert_eq!(action.input_schema["properties"]["createId"]["type"], "string");
+        assert_eq!(action.input_schema["properties"]["createId"]["format"], "uuid");
+        assert_eq!(action.input_schema["required"], json!(["name", "config"]));
+        assert_eq!(action.input_schema["not"]["required"], json!(["instanceId", "createId"]));
+    }
+
+    #[tokio::test]
+    async fn create_id_is_create_only_and_reconciles_by_instance_get() {
+        use gsm_plugin_sdk::{CallCode, CallError};
+        use gsm_steam_maintenance::{Lease, Scope, Store};
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let node_file = root.path().join("node-identity.json");
+        std::fs::write(&node_file, json!({"nodeId":Uuid::new_v4()}).to_string()).unwrap();
+        std::fs::set_permissions(&node_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let settings = Settings {
+            socket_path: root.path().join("unused.sock"),
+        };
+        let service = Service::new(root.path(), &settings).unwrap();
+        let other = Service::new(root.path(), &settings).unwrap();
+        let save = |input| service.save(save_input(input)?);
+        let invalid = |input| assert!(matches!(CallError::from(save(input).unwrap_err()).code, CallCode::InvalidArgument));
+        let id = Uuid::new_v4();
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let separate = root.path().join("other");
+        std::fs::create_dir(&separate).unwrap();
+        let legacy = json!({"name":"legacy","config":{"mode":"docker","image":"fixture","mounts":[{"source":work,"target":"/data","readOnly":false}]}});
+        let mut request = legacy.clone();
+        for bad in [json!(Uuid::nil()), json!("bad"), json!(null), json!(17)] {
+            request["createId"] = bad;
+            invalid(request.clone());
+        }
+        request["createId"] = json!(id);
+        request["instanceId"] = json!(null);
+        invalid(request.clone());
+        request.as_object_mut().unwrap().remove("instanceId");
+        request["config"]["image"] = json!("");
+        invalid(request.clone());
+        request["config"] = legacy["config"].clone();
+
+        let steam = Store::new(root.path());
+        for (instance, path) in [(Some(id), &separate), (None, &work)] {
+            let target = Scope::capture(path).unwrap();
+            let task = Uuid::new_v4();
+            steam.lock().unwrap().claim(Lease {
+                task, instance, scope: target.clone(),
+            }).unwrap();
+            assert!(save(request.clone()).unwrap_err().is_unavailable());
+            assert!(matches!(CallError::from(service.query(Some(id)).await.unwrap_err()).code, CallCode::NotFound));
+            steam.lock().unwrap().release(task, &target).unwrap();
+        }
+
+        let ready = std::sync::Barrier::new(3);
+        let submit = |provider: &Service, name| {
+            let mut request = request.clone();
+            request["name"] = json!(name);
+            ready.wait();
+            provider.save(save_input(request).unwrap())
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| submit(&service, "first"));
+            let second = scope.spawn(|| submit(&other, "second"));
+            ready.wait();
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let saved = match (first, second) {
+            (Ok(saved), Err(_)) | (Err(_), Ok(saved)) => saved,
+            outcome => panic!("必须只有一次创建成功：{outcome:?}"),
+        };
+        assert_eq!(saved["instanceId"], json!(id));
+        assert_eq!(saved["revision"], 1);
+        assert_eq!(saved["state"], "stopped");
+        assert!(saved["run"].is_null());
+        for name in [saved["name"].clone(), json!("changed")] {
+            request["name"] = name;
+            let rejected = save(request.clone()).unwrap_err();
+            assert!(matches!(CallError::from(rejected).code, CallCode::InvalidArgument));
+        }
+        assert_eq!(other.query(Some(id)).await.unwrap(), saved);
+
+        let mut old = legacy;
+        old["instanceId"] = json!(null);
+        let generated = save(old.clone()).unwrap();
+        assert_ne!(generated["instanceId"], json!(id));
+        old["instanceId"] = generated["instanceId"].clone();
+        old["name"] = json!("edited");
+        let edited = save(old).unwrap();
+        assert_eq!(edited["instanceId"], generated["instanceId"]);
+        assert_eq!(edited["revision"], 2);
+    }
 
     #[tokio::test]
     async fn event_save_decoder_accepts_exact_wire_integers() {

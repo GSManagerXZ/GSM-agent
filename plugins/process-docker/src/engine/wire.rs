@@ -133,6 +133,7 @@ pub(super) struct InspectReply {
 pub(crate) struct InspectMount {
     #[serde(rename = "Type")]
     pub(crate) kind: String,
+    pub(crate) source: Option<String>,
     pub(crate) destination: String,
 }
 

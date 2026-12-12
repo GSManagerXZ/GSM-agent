@@ -2,7 +2,11 @@
 //! 不把 fstat 后的同名 unlink 当作原子比较并删除。
 use super::*;
 use crate::{DirectoryProof, linux::binding::proof};
-use std::time::{Duration, Instant};
+use std::{
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 const MAX_ITEMS: usize = 16_384;
 const MAX_DEPTH: usize = 64;
@@ -109,6 +113,65 @@ impl Root {
             )
         })
     }
+}
+
+pub(crate) fn host_directory_proof(path: &Path) -> io::Result<DirectoryProof> {
+    proof(&host_directory(path)?)
+}
+
+fn host_directory(path: &Path) -> io::Result<File> {
+    if !path.is_absolute() || path.parent().is_none() {
+        return Err(invalid("不能使用文件系统根或相对目录作为游戏数据目录"));
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | DIR)
+        .open(path)
+}
+
+pub(crate) fn clear_host_directory(path: &Path, expected: &DirectoryProof) -> io::Result<usize> {
+    if expected.birth.is_none() {
+        return Err(unsupported("目录没有可用于长期清理的创建时间"));
+    }
+    let original = host_directory(path)?;
+    if proof(&original)? != *expected {
+        return Err(changed());
+    }
+    let mut work = Work {
+        deadline: Instant::now() + Duration::from_secs(60),
+        remaining: MAX_ITEMS,
+        removed: 0,
+    };
+    let plan = work.scan(&original, ".", 0)?;
+    if proof(&host_directory(path)?)? != *expected || !same(&original.metadata()?, &plan.meta) {
+        return Err(changed());
+    }
+    let label = format!(".gsm-steam-clear-{}", uuid::Uuid::new_v4().simple());
+    mkdir(&original, &label, 0o700)?;
+    let result = (|| {
+        let staging = open(&original, &label, DIR)?;
+        let mode = staging.metadata()?;
+        if mode.uid() != unsafe { libc::geteuid() } || mode.mode() & 0o077 != 0 {
+            return Err(denied("Steam 清理隔离目录的所有者或权限已变更"));
+        }
+        if proof(&host_directory(path)?)? != *expected {
+            return Err(changed());
+        }
+        work.remove_children(&staging, &original, &plan)?;
+        remove(&original, &label, true)?;
+        sync(&original)?;
+        if proof(&host_directory(path)?)? != *expected {
+            return Err(changed());
+        }
+        list_names(&open(&original, ".", DIR)?, |_| Err(changed()))?;
+        Ok(work.removed)
+    })();
+    result.map_err(|error| {
+        after_change(io::Error::other(format!(
+            "清理确认删除 {} 项；核对原目录及可能保留的隔离项 {label}：{error}",
+            work.removed
+        )))
+    })
 }
 
 pub(super) fn instance_move(stage: &File, source: &Target, dest: &Target) -> io::Result<()> {
@@ -360,6 +423,27 @@ mod tests {
         assert!(upload.commit().is_err());
         assert!(!game.join("pending").exists() && !old.join("pending").exists());
         assert_eq!(fs::read(outside)?, b"outside");
+        Ok(())
+    }
+
+    #[test]
+    fn steam_clear_keeps_original_directory_and_does_not_follow_a_link() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("game");
+        std::fs::create_dir(&path)?;
+        let expected = host_directory_proof(&path)?;
+        if expected.birth.is_none() {
+            return Ok(());
+        }
+        std::fs::write(tmp.path().join("unrelated"), b"keep")?;
+        std::fs::write(path.join("safe"), b"game")?;
+        std::os::unix::fs::symlink("../unrelated", path.join("link"))?;
+        assert!(clear_host_directory(&path, &expected).is_err());
+        assert!(path.join("safe").is_file());
+        std::fs::remove_file(path.join("link"))?;
+        assert_eq!(clear_host_directory(&path, &expected)?, 1);
+        assert_eq!(host_directory_proof(&path)?, expected);
+        assert_eq!(std::fs::read(tmp.path().join("unrelated"))?, b"keep");
         Ok(())
     }
 

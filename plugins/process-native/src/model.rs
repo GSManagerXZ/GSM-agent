@@ -218,6 +218,8 @@ pub struct LifecycleInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Save {
     pub instance_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub create_id: Option<Uuid>,
     pub name: String,
     pub config: Config,
 }

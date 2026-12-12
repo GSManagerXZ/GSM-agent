@@ -35,6 +35,57 @@ pub(super) trait PlatformControl: Send + Sync {
     fn kill_now(&self) -> Result<()>;
 }
 
+/// 私有短时会话；不进入游戏会话注册表，也不保存或转发终端内容。
+#[cfg(windows)]
+pub struct PrivateSession {
+    reader: Option<Box<dyn Read + Send>>,
+    writer: Option<Box<dyn Write + Send>>,
+    control: Arc<dyn PlatformControl>,
+    wait: Option<Box<dyn FnOnce() -> Result<ExitInfo> + Send>>,
+}
+
+#[cfg(windows)]
+impl PrivateSession {
+    pub fn spawn(
+        spec: &CreateSpec,
+        environment: &std::collections::BTreeMap<String, std::ffi::OsString>,
+    ) -> Result<Self> {
+        let platform = platform::spawn_private(spec, environment)?;
+        Ok(Self {
+            reader: Some(platform.reader),
+            writer: Some(platform.writer),
+            control: platform.control,
+            wait: Some(platform.wait),
+        })
+    }
+
+    pub fn take_reader(&mut self) -> Option<Box<dyn Read + Send>> {
+        self.reader.take()
+    }
+
+    pub fn take_writer(&mut self) -> Option<Box<dyn Write + Send>> {
+        self.writer.take()
+    }
+
+    pub fn take_waiter(&mut self) -> Option<Box<dyn FnOnce() -> Result<ExitInfo> + Send>> {
+        self.wait.take()
+    }
+
+    pub fn terminate(&self) -> Result<()> {
+        self.control.kill_now()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PrivateSession {
+    fn drop(&mut self) {
+        // 等待方可能仍持有 Job；必须主动终止，不能仅靠最后一个句柄析构。
+        let _ = self.terminate();
+        self.writer.take();
+        self.reader.take();
+    }
+}
+
 pub struct Session {
     info: Mutex<RunInfo>,
     pid: u32,

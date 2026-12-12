@@ -1,0 +1,25 @@
+[package]
+name = "gsm-plugin-steam-deployment"
+version = "0.1.2"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+gsm-file-access = { path = "../../crates/file-access" }
+gsm-plugin-sdk = { path = "../../crates/plugin-sdk" }
+gsm-steam-maintenance = { path = "../../crates/steam-maintenance" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+uuid = { workspace = true, features = ["serde"] }
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+gsm-pty-runtime = { path = "../../crates/pty-runtime" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

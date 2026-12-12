@@ -1,6 +1,7 @@
 use super::*;
 mod binding;
 mod relative;
+pub(crate) use relative::{clear_host_directory, host_directory_proof};
 use std::{
     fs::{self, File},
     os::windows::{

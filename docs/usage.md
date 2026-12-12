@@ -2,7 +2,7 @@
 
 从这里安装节点、管理插件、连接调试客户端、使用实例、终端和文件管理。Windows 与 Linux 使用相同的菜单编号。各功能的可用范围以相应版本和实际验证为准，R4a 出站联网的验收不替代 R4b 文件管理或浏览器直传验收。
 
-[首次安装](#install) · [更新、启停和卸载](#update) · [插件管理](#manage-plugins) · [连接调试节点](#client) · [进程实例](#instances) · [原生终端](#terminal) · [异步任务](#async-tasks) · [文件管理](#file-manager) · [出站联网与传输 SDK](#network-egress) · [底层 CLI](#manual-cli) · [开发菜单](#development-menu) · [验证范围](#verification)
+[首次安装](#install) · [更新、启停和卸载](#update) · [插件管理](#manage-plugins) · [Steam 游戏部署](#steam-deployment) · [连接调试节点](#client) · [进程实例](#instances) · [原生终端](#terminal) · [异步任务](#async-tasks) · [文件管理](#file-manager) · [出站联网与传输 SDK](#network-egress) · [底层 CLI](#manual-cli) · [开发菜单](#development-menu) · [验证范围](#verification)
 
 <a id="install"></a>
 
@@ -55,6 +55,46 @@
 **插件作者**使用 `PluginConfig::new(default)` 定义一份可序列化的配置，选择 `Hooks::with_config(config, validate)` 和默认停启，或选择 `Hooks::with_config_reload(config, validate, apply)` 注册原位应用。`apply` 取得两个 `Arc<T>`，分别是旧值和候选，成功后 SDK 才发布新快照；普通动作通过 `current()` 读取快照。无文件需求的插件也可单独用 `Hooks::on_reload`。每个 Worker 选用一种重载钩子。钩子需异步让出执行权并可取消，三秒内完成；外部资源先准备，成功时再切换。配置上限 256 KiB，校验失败不会覆盖磁盘文件。日志和回执请勿携带配置秘密。
 
 升级框架时使用同版安装入口。旧安装器以代次变化判断重载，原位重载可能被它误报失败。回退到旧 Agent 前先禁用或使用兼容旧框架的插件版本。保存配置备份，升级、回退及卸载均保留本机配置文件。
+
+<a id="steam-deployment"></a>
+
+## Steam 游戏部署插件
+
+本节是 `steam.deployment` 0.1.0 的 **Agent 接口**，不包含正式 Panel 页面、游戏市场清单或自动创建实例。需要 Agent ≥ 0.8.0、`process.native` ≥ 0.3.3；Linux x86_64 还需 `process.docker` ≥ 0.2.4 与目标节点的本地镜像。Windows x86_64 不使用 Docker。选装时将同平台压缩包和同次构建的安装入口放在同一目录，打开入口选 **4**，选中本包的 Steam 插件及相应实例提供方；Steam 插件不默认选中。旧原生 Runner 尚在运行时先安排停服窗口，在排空后重载原生插件让新版 Runner 接管，不能强停旧游戏来完成热更。Linux 已有 Docker 宿主配置继续使用，必要时从同一入口 **9 更新运行环境** 核对；插件不提权、不拉镜像。
+
+- Windows 提供节点本机包含 `steamcmd.exe` 的**工具目录**，不是游戏目录。先调用 `environment.get`；若 `probeRequired` 为真，提交 `environment.probe.submit`，核对原任务成功后重读环境。工具变动需要重新验。SteamCMD 自有启动与更新在私有运行上下文，首次探测可能联网。
+- Linux 手工准备 `docker.io/xiaozhu674/game_container:steam-games-latest`。插件按实际 Engine 精确匹配本地标签，再核对 `linux/amd64` 并按完整镜像 ID 创建 helper。写入游戏目录的 `/data/server`；游戏容器不挂载 Steam 账号缓存。只对通过预检的节点展示可部署游戏。
+- 未登录默认匿名。首次登录并确认新进程不输入凭据即可复用后，首个账号成为本节点当前账号；以后新部署默认复用该账号。管理员可切换当前账号或显式选匿名；已提交任务及旧实例维护沿用其绑定，不因切换发生漂移。删除只针对当前节点原账号的缓存；切换不删除缓存。Steam 拒绝或撤销授权时提示重新认证，不自动改用另一账号或重发密码/验证码，也不承诺 Steam 永不再次要求校验。
+- 只从受信且不记录秘密正文的客户端输入认证资料；不要用通用请求历史、终端录制、命令行、截图或聊天传递密码、验证码或缓存。设备确认由 Steam 官方应用处理；无法明确识别的提示不收秘密。优先用 Agent TLS，节点显式配置明文时链路不加密。
+
+### Agent 接口交接
+
+同一节点连接上使用 `PluginService/Invoke`，`pluginId=steam.deployment`，普通字段为 camelCase；版本和 AppID 用十进制字符串，操作/账号/实例标识用 UUID。提交动作回 `{task}`；原回执不明时使用 `TaskService/GetTask` 的 `submissionKey={pluginId,action,requestId}`，其中 action 是下表括号内的宿主持久动作。查询不得重发任务；受理不是安装完成。身份、角色、市场预设、正式实例保存和 Panel 审计均由后续 Panel 接线负责。
+
+| 动作 | 请求与回执要点 |
+| --- | --- |
+| `environment.get` / `environment.probe.submit`（`environment.probe`） | Windows `{steamcmdDirectory}`，Linux `{}`。前者返回 `ready`/本机平台与阻塞证据；探测为持久任务。 |
+| `accounts.list` / `accounts.active.set` / `accounts.delete.submit`（`accounts.delete`） | 列表 `{}`，返回 `accounts` 与 `activeAccountId`；写入 `{accountId}`。账号缓存不返回。 |
+| `auth.begin`（`auth.run`） | `{environment,loginName,accountId?}`；新增省略 `accountId`，重认证提供原账号 ID。缓存新进程无交互核验成功后返回 `account`、`cacheVerified:true`。 |
+| `auth.status` / `auth.respond` | 前者 `{taskId}`，返回 `{task,interaction}`，活跃时 `interaction` 含 `accountId` 与可选 `challenge:{id,kind,expiresInMs}`。类型为 `password`、`emailCode`、`guardCode`、`deviceApproval`。只在期待输入的挑战提交 `{taskId,accountId,challengeId,value}`；接受只说明已消费，等原任务终态。设备批准不发 `value`。 |
+| `deployment.submit`（`deployment.run`） | `{environment,game:{action,appId,directory,instanceId?,revision?,confirmReinstall?},login?}`。`environment` 与预检相同；`action` 为 `install/update/validate/reinstall`。维护需要原 `instanceId` 和 `revision`；重装还需 `confirmReinstall:true`。`login` 省略或 `{mode:"current"}` 时，新装使用节点当前账号，维护使用原部署绑定；`{mode:"anonymous"}` 或 `{mode:"account",accountId}` 可显式选择。成功回 `completed,appId,directory,accountId`；正式实例应由 Panel 在确认完成后保存为停止态。 |
+| `operation.get` / Linux `operation.reconcile` | `{taskId}`。查询原宿主任务；Linux 可提交独立核查任务，按原身份停止/清理遗留 helper，确认后释放占用，不改写原未知终态、不重新下载或清理游戏目录。Windows 不能确认原本机进程或原目录状态时保留占用，需本机核对，不能盲目回退。 |
+
+更新不加 `validate`；首次安装、校验、重装加 `validate`。SteamCMD 参数独立传递，并按 [Valve 的顺序](https://developer.valvesoftware.com/wiki/SteamCMD#Downloading_an_App)先设置安装目录再登录。重装只接受有首次部署证明且最初为空的独占目录；先核对原运行停止、目录身份和认证，再清理其内容，保留目录本身。遇到链接、子挂载、目录替换或无法核实共享关系时拒绝或保留未决记录；不能把部分清理报成成功。任务未知时保留已下载内容与原任务号，不重新创建实例。禁用/卸载 Steam 插件不会撤销 Valve 授权，也不会停止正常游戏。回退先结束 Steam 任务、核对占用及遗留 helper，再从同一安装入口移除 Steam 插件或安装可信旧包；不要先换回不认识维护占用的实例提供方。
+
+### 本次 Agent 交付和验证
+
+`steam.deployment` **0.1.0**，配套 `process.native` **0.3.3**；Linux 另含 `process.docker` **0.2.4**。两个包均不含 Agent 本体、调试客户端或 Panel；应用到已有的兼容节点即可。按上文将同一平台两件文件放在同一目录，用 Windows EXE 或 Linux 脚本的 **4 安装/更新**入口明确选择组件。
+
+| 平台/架构 | 同次构建产物 | SHA-256 |
+| --- | --- | --- |
+| Windows x86_64 | [离线插件包](<../target/steam-artifacts/windows/gsm-agent-windows-x86_64.zip>) | `c70d9e9ccf27eef14c8c16665dea2c4302b752ce35d2878d7f430e40be0a3208` |
+| Windows x86_64 | [安装入口](<../target/steam-artifacts/windows/gsm-setup.exe>) | `72dd12568566e82aca3e65bbd29f0ade5d61a7fb3385b0193ca4cd9daa3f2aac` |
+| Linux x86_64 | [离线插件包](<../target/steam-artifacts/linux/gsm-agent-linux-x86_64.tar.gz>) | `e67c4d442589864af7b000d4b667790f670e91cf81559e3c2557803abaa3c75a` |
+| Linux x86_64 | [安装入口](<../target/steam-artifacts/linux/gsm-setup.sh>) | `91378c173ad9752d4123dda7136f49082c04c63fb28a37124b1045c84199bab8` |
+
+- **已构建交付，未实测，待验收。** 两端清单及全部载荷 SHA-256 相符，Worker 二进制架构为 x86_64。Windows 相关自动化 82 项通过，4 项既有夹具忽略；Linux 相关自动化 143 项通过，另外 1 项 Docker 原代次强停断言在未改基线同样失败，最终定向测试排除了该项。自动化包含默认缓存绑定、并发应答单次消费、目录占用、运行中编辑不能隐藏旧工作目录、重装保留目录根和 SteamCMD 进度/参数解析。
+- 未将制品安装到节点、未上线 Panel、未运行真实 Steam 下载或重装。真实 SteamCMD 首次登录、邮件/手机码、设备批准、跨启动缓存复用及 SteamCMD 自有日志和不同 Docker 用户映射下的写入权限仍待隔离验证；不要将夹具结果当作真实 Steam 认证验收。回退和未决任务处置见上文。
 
 <a id="client"></a>
 

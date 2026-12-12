@@ -995,11 +995,11 @@ impl Menu {
             self.installation.service.root(),
         )?;
         self.theme.info(format!(
-            "待授权根目录：{}。仅节点文件管理可列出、读写或删除该目录树中的文件。",
+            "待授权根目录：{}。节点服务账号及其插件将获得该目录的读写和遍历权限，可能访问其中已有数据。",
             visible(&root.display().to_string())
         ));
         self.theme.info(
-            "安装器仅向 Agent 服务账号补齐授权根及必要上级目录的遍历权限，不额外授予上级目录列举或写入权限。",
+            "仅管理该目录自身与上级遍历权限，不递归更改已有文件或属主；上级目录不授予列举或写入权限。操作期间请勿并发修改同一目录 ACL。",
         );
         Ok(confirm(&self.theme, "确认授权该宿主目录？", false)?.then_some(root))
     }

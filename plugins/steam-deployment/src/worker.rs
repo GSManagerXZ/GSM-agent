@@ -1,0 +1,306 @@
+use crate::{
+    accounts::{BoundLogin, LoginChoice},
+    challenge::{Rejected, Secret},
+    drive::error,
+    service::{self, AuthRequest, Environment, Game, Result, Service, unavailable},
+};
+use gsm_plugin_sdk::{
+    Action, Call, CallCode, CallError, Hooks, Object, TaskContext, TaskErrorCode, serve_with_tasks,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{path::PathBuf, sync::Arc};
+use uuid::Uuid;
+
+const ID: &str = "steam.deployment";
+const PROBE: &str = "environment.probe";
+const AUTH: &str = "auth.run";
+const DELETE: &str = "accounts.delete";
+const DEPLOY: &str = "deployment.run";
+const TASKS: &[&str] = &[
+    PROBE,
+    AUTH,
+    DELETE,
+    DEPLOY,
+    #[cfg(target_os = "linux")]
+    "operation.reconcile",
+];
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AccountRef {
+    account_id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TaskRef {
+    task_id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReplyRef {
+    task_id: Uuid,
+    account_id: Uuid,
+    challenge_id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PublicDeployment {
+    environment: Environment,
+    game: Game,
+    #[serde(default)]
+    login: LoginChoice,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BoundDeployment {
+    environment: Environment,
+    game: Game,
+    login: BoundLogin,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+pub async fn run() -> anyhow::Result<()> {
+    let state = std::env::var_os("GSM_NODE_STATE_DIRECTORY")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Agent 未提供节点状态目录"))?;
+    let service = Arc::new(Service::open(PathBuf::from(state))?);
+    serve_with_tasks(
+        ID,
+        env!("CARGO_PKG_VERSION"),
+        actions(),
+        TASKS.iter().map(|action| (*action).into()).collect(),
+        move |call, context| {
+            let service = service.clone();
+            async move { handler(&service, call, context).await }
+        },
+        Hooks::default()
+            .with_bridge_imports(service::imports())
+            .with_cooperative_task_cancellation([PROBE, AUTH, DEPLOY]),
+    )
+    .await
+}
+
+async fn handler(service: &Service, call: Call, context: TaskContext) -> Result<Object> {
+    if context.is_running_task() != TASKS.contains(&call.action.as_str()) {
+        return Err(CallError::invalid("Steam 长操作只能通过任务执行"));
+    }
+    let mut input = call.input;
+    let result = match call.action.as_str() {
+        "environment.get" => service.preflight(decode(input)?, &context).await?,
+        "environment.probe.submit" => {
+            let environment: Environment = decode(input)?;
+            return submit(&context, PROBE, call.request_id, &environment).await;
+        }
+        PROBE => service.probe(decode(input)?, &context).await?,
+        "accounts.list" => {
+            let _: Empty = decode(input)?;
+            let accounts = service.storage.read().map_err(unavailable)?;
+            json!({"activeAccountId":accounts.active(),"accounts":accounts.values().collect::<Vec<_>>()})
+        }
+        "accounts.active.set" => {
+            let key: AccountRef = decode(input)?;
+            service
+                .storage
+                .update(|accounts| {
+                    accounts
+                        .select(key.account_id)
+                        .map_err(|_| anyhow::anyhow!("目标 Steam 账号不存在"))
+                })
+                .map_err(unavailable)?;
+            json!({"activeAccountId":key.account_id})
+        }
+        "accounts.delete.submit" => {
+            let key: AccountRef = decode(input)?;
+            return submit(&context, DELETE, call.request_id, &key).await;
+        }
+        DELETE => {
+            service
+                .delete_account(decode::<AccountRef>(input)?.account_id, &context)
+                .await?
+        }
+        "auth.begin" => {
+            let request: AuthRequest = decode(input)?;
+            if !crate::steamcmd::login_name(&request.login_name) {
+                return Err(CallError::invalid("Steam 登录账号名无效"));
+            }
+            return submit(&context, AUTH, call.request_id, &request).await;
+        }
+        AUTH => service.auth(decode(input)?, &context).await?,
+        "auth.status" => {
+            let key: TaskRef = decode(input)?;
+            let status = context
+                .tasks
+                .get(key.task_id.to_string())
+                .await
+                .map_err(task_error)?;
+            if status.action != AUTH {
+                return Err(error(CallCode::NotFound, "原任务不是 Steam 认证"));
+            }
+            json!({"task":status,"interaction":service.broker.status(&key.task_id.to_string())})
+        }
+        "auth.respond" => {
+            let secret = match input.remove("value") {
+                Some(Value::String(value)) => Secret::new(value),
+                _ => return Err(CallError::invalid("Steam 挑战应答必须是一行文本")),
+            };
+            let key: ReplyRef = decode(input)?;
+            service
+                .broker
+                .respond(
+                    &key.task_id.to_string(),
+                    key.account_id,
+                    key.challenge_id,
+                    secret,
+                )
+                .map_err(|reason| {
+                    let message = match reason {
+                        Rejected::Expired => "Steam 挑战已过期；请查询原认证任务",
+                        Rejected::NoInputExpected => {
+                            "当前 Steam 挑战只能在官方手机应用确认，无需提供代码"
+                        }
+                        Rejected::InvalidSecret => "Steam 挑战应答为空、过长或包含终端控制字符",
+                        _ => "此应答不属于当前 Steam 挑战，或本次挑战已经消费；不要重发",
+                    };
+                    CallError::invalid(message)
+                })?;
+            json!({"accepted":true})
+        }
+        "deployment.submit" => {
+            let request: PublicDeployment = decode(input)?;
+            request.game.validate()?;
+            let login = service.deployment_login(&request.game, request.login)?;
+            let bound = BoundDeployment {
+                environment: request.environment,
+                game: request.game,
+                login,
+            };
+            return submit(&context, DEPLOY, call.request_id, &bound).await;
+        }
+        DEPLOY => {
+            let request: BoundDeployment = decode(input)?;
+            service
+                .deploy(request.environment, request.game, request.login, &context)
+                .await?
+        }
+        #[cfg(target_os = "linux")]
+        "operation.reconcile" => {
+            service
+                .reconcile(decode::<TaskRef>(input)?.task_id, &context)
+                .await?
+        }
+        "operation.get" => {
+            let request: TaskRef = decode(input)?;
+            let snapshot = context
+                .tasks
+                .get(request.task_id.to_string())
+                .await
+                .map_err(task_error)?;
+            json!({"task":snapshot})
+        }
+        _ => return Err(CallError::unknown_action()),
+    };
+    as_object(result)
+}
+
+fn decode<T: DeserializeOwned>(object: Object) -> Result<T> {
+    serde_json::from_value(Value::Object(object))
+        .map_err(|_| CallError::invalid("Steam 动作输入字段缺失、类型不符或包含未知字段"))
+}
+
+fn as_object(value: Value) -> Result<Object> {
+    let Value::Object(object) = value else {
+        return Err(error(CallCode::Internal, "Steam 动作回执格式不符"));
+    };
+    Ok(object)
+}
+
+fn task_error(failure: gsm_plugin_sdk::TaskError) -> CallError {
+    let code = match failure.code {
+        TaskErrorCode::InvalidArgument | TaskErrorCode::Conflict => CallCode::InvalidArgument,
+        TaskErrorCode::NotFound => CallCode::NotFound,
+        TaskErrorCode::ResourceExhausted => CallCode::ResourceExhausted,
+        TaskErrorCode::FailedPrecondition | TaskErrorCode::Unavailable => CallCode::Unavailable,
+        TaskErrorCode::Internal => CallCode::Internal,
+    };
+    error(code, failure.message)
+}
+
+async fn submit(
+    context: &TaskContext,
+    action: &str,
+    request: String,
+    input: &impl Serialize,
+) -> Result<Object> {
+    let input = serde_json::to_value(input)
+        .map_err(|_| error(CallCode::Internal, "Steam 任务参数序列化失败"))?;
+    let snapshot = context
+        .tasks
+        .submit(action, request, as_object(input)?)
+        .await
+        .map_err(task_error)?;
+    as_object(json!({"task":snapshot}))
+}
+
+fn actions() -> Vec<Action> {
+    let id = json!({"type":"string","format":"uuid"});
+    let environment = json!({"type":"object","properties":{"steamcmdDirectory":{"type":"string"}},"additionalProperties":false});
+    let game = json!({"type":"object","properties":{
+        "action":{"enum":["install","update","validate","reinstall"]},"appId":{"type":"string","pattern":"^[1-9][0-9]*$"},
+        "directory":{"type":"string"},"instanceId":id,"revision":{"type":"string"},"confirmReinstall":{"type":"boolean"}
+    },"required":["action","appId","directory"],"additionalProperties":false});
+    let login = json!({"type":"object","properties":{"mode":{"enum":["anonymous","account","current"]},"accountId":id},"required":["mode"],"additionalProperties":false});
+    let task = schema(json!({"taskId":id}), &["taskId"]);
+    let account = schema(json!({"accountId":id}), &["accountId"]);
+    let authentication = schema(
+        json!({"environment":environment,"loginName":{"type":"string"},"accountId":id}),
+        &["environment", "loginName"],
+    );
+    let target = schema(
+        json!({"environment":environment,"game":game,"login":login}),
+        &["environment", "game"],
+    );
+    let response = schema(
+        json!({"taskId":id,"accountId":id,"challengeId":id,"value":{"type":"string","writeOnly":true}}),
+        &["taskId", "accountId", "challengeId", "value"],
+    );
+    [
+        ("environment.get", environment.clone()),
+        ("environment.probe.submit", environment.clone()),
+        (PROBE, environment),
+        ("accounts.list", schema(json!({}), &[])),
+        ("accounts.active.set", account.clone()),
+        ("accounts.delete.submit", account.clone()),
+        (DELETE, account),
+        ("auth.begin", authentication.clone()),
+        (AUTH, authentication),
+        ("auth.status", task.clone()),
+        ("auth.respond", response),
+        ("deployment.submit", target.clone()),
+        (DEPLOY, target),
+        #[cfg(target_os = "linux")]
+        ("operation.reconcile", task.clone()),
+        ("operation.get", task),
+    ]
+    .into_iter()
+    .map(|(name, input)| Action {
+        name: name.into(),
+        input_schema: input.as_object().cloned().unwrap_or_default(),
+        output_schema: json!({"type":"object"})
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+    })
+    .collect()
+}
+
+fn schema(properties: Value, required: &[&str]) -> Value {
+    json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+}

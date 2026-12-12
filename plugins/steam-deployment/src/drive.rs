@@ -1,0 +1,321 @@
+#[cfg(target_os = "linux")]
+use crate::linux::Run;
+#[cfg(windows)]
+use crate::windows::Run;
+use crate::{
+    auth_output::LoginOutput,
+    challenge::{Kind, Secret, Session},
+    steamcmd::{Output, Rejection, sample},
+};
+use gsm_plugin_sdk::{CallCode, CallError, TaskContext, TaskProgress};
+use std::{num::NonZeroU32, time::Duration};
+use tokio::{sync::oneshot, time::timeout};
+
+const CLEANUP_LIMIT: Duration = Duration::from_secs(20);
+
+// 执行时长由 SteamCMD 决定，只有明确取消、挑战和清理有各自的边界。
+async fn until_cancelled<T>(
+    work: impl Future<Output = T>,
+    cancel: impl Future<Output = ()>,
+) -> Option<T> {
+    tokio::select! {
+        result = work => Some(result),
+        _ = cancel => None,
+    }
+}
+
+pub(crate) async fn phase(context: &TaskContext, name: &str) {
+    report(context, sample(name)).await;
+}
+
+async fn report_change(
+    context: &TaskContext,
+    previous: &mut Option<TaskProgress>,
+    progress: Option<TaskProgress>,
+) {
+    if let Some(progress) = progress
+        && previous.as_ref() != Some(&progress)
+    {
+        *previous = Some(progress.clone());
+        report(context, progress).await;
+    }
+}
+
+fn rejected(reason: Rejection, cached: bool) -> CallError {
+    error(
+        CallCode::Unavailable,
+        match reason {
+            Rejection::Connection => {
+                "[STEAM_CONNECTION_FAILED] SteamCMD 无法连接 Steam；请检查节点网络后重试"
+            }
+            Rejection::Expired => {
+                "[STEAM_CHALLENGE_EXPIRED] 此次 Steam 认证挑战已过期；请重新认证，不要重发原输入"
+            }
+            Rejection::Unsupported => {
+                "[STEAM_PROMPT_UNSUPPORTED] 无法安全识别 SteamCMD 当前提示；已停止应答，请检查工具版本后重新认证"
+            }
+            _ if cached => "[STEAM_AUTH_REQUIRED] Steam 拒绝缓存登录；请重新认证此账号",
+            _ => "[STEAM_AUTH_REJECTED] SteamCMD 未确认登录成功；请核对账号与本次挑战后重新认证",
+        },
+    )
+}
+
+pub(crate) fn error(code: CallCode, message: impl Into<String>) -> CallError {
+    CallError {
+        code,
+        message: message.into(),
+    }
+}
+
+async fn stop(run: &mut Run, prior: CallError) -> CallError {
+    match timeout(CLEANUP_LIMIT, run.stop()).await {
+        Ok(Ok(())) => prior,
+        _ => error(
+            CallCode::OutcomeUnknown,
+            "不能确认 SteamCMD 原进程已停止；请查询原任务，不要重新提交",
+        ),
+    }
+}
+
+pub(crate) async fn preflight(run: &mut Run, context: &TaskContext) -> Result<(), CallError> {
+    let mut output = Output::probe();
+    let probe = async {
+        let mut previous = None;
+        while let Some(bytes) = run.read().await? {
+            report_change(context, &mut previous, output.read(&bytes)).await;
+        }
+        run.wait().await
+    };
+    match until_cancelled(probe, context.cancelled()).await {
+        None => Err(stop(run, context.complete_cancelled()).await),
+        Some(Ok(exit)) => match output.finish(exit == 0) {
+            Ok(true) => Ok(()),
+            Err(Rejection::Connection) => Err(rejected(Rejection::Connection, false)),
+            _ => Err(error(
+                CallCode::Unavailable,
+                format!(
+                    "[STEAM_PROBE_FAILED] SteamCMD 检测未确认 Steam API 正常加载、卸载和退出（退出码 {exit}）；请检查工具和节点联网后重试"
+                ),
+            )),
+        },
+        Some(Err(_)) => Err(stop(
+            run,
+            error(
+                CallCode::OutcomeUnknown,
+                "SteamCMD 启动检测回执中断；请核对原任务",
+            ),
+        )
+        .await),
+    }
+}
+
+pub(crate) async fn authenticate(
+    run: &mut Run,
+    session: Option<&Session>,
+    context: &TaskContext,
+) -> Result<(), CallError> {
+    let authentication = async {
+        let mut output = LoginOutput::default();
+        let mut pending: Option<oneshot::Receiver<Secret>> = None;
+        let mut previous = None;
+        let mut progress = None;
+        let mut approval = false;
+        loop {
+            let deadline = session.and_then(Session::deadline);
+            tokio::select! {
+                _ = async { if let Some(at) = deadline { tokio::time::sleep_until(at).await; } }, if deadline.is_some() => {
+                    return Err(rejected(Rejection::Expired, false));
+                }
+                result = run.read() => {
+                    let chunk = match result {
+                        Ok(Some(chunk)) => chunk,
+                        Ok(None) => break,
+                        Err(_) => return Err(error(CallCode::OutcomeUnknown, "SteamCMD 认证输出断开；不能确认原登录结果")),
+                    };
+                    let prompt = output.read(&chunk);
+                    if let Some(reason) = output.failure {
+                        return Err(rejected(reason, session.is_none()));
+                    }
+                    if output.logged_in() && approval {
+                        if let Some(session) = session { session.clear_prompt(); }
+                        approval = false;
+                    }
+                    if let Some(kind) = prompt {
+                        let Some(session) = session else {
+                            return Err(rejected(Rejection::Authentication, true));
+                        };
+                        if matches!(kind, Kind::Password) && previous.is_some() {
+                            return Err(rejected(Rejection::Authentication, false));
+                        }
+                        if pending.is_some() {
+                            return Err(rejected(Rejection::Unsupported, false));
+                        }
+                        if approval && kind == Kind::DeviceApproval { continue; }
+                        session.clear_prompt();
+                        pending = session.prompt(kind).map_err(|_| error(CallCode::Unavailable, "SteamCMD 认证挑战状态已改变"))?;
+                        previous = Some(kind);
+                        approval = kind == Kind::DeviceApproval;
+                        report_change(context, &mut progress, Some(sample(if approval { "waitingForApproval" } else { "waitingForInput" }))).await;
+                    } else if pending.is_none() && !approval && let Some(stage) = output.phase {
+                        let stage = match stage {
+                            "connecting" if session.is_some() => "authenticating",
+                            "connecting" => "verifyingCache",
+                            _ => stage,
+                        };
+                        report_change(context, &mut progress, Some(sample(stage))).await;
+                    }
+                }
+                reply = next_secret(&mut pending), if pending.is_some() => {
+                    pending = None;
+                    let secret = reply.map_err(|_| rejected(Rejection::Expired, false))?;
+                    run.write_secret(secret).await.map_err(|_| error(CallCode::OutcomeUnknown, "SteamCMD 输入写入失败或结果未知；不能重发凭据"))?;
+                    report_change(context, &mut progress, Some(sample("authenticating"))).await;
+                }
+            }
+        }
+        let exit = run.wait().await.map_err(|_| {
+            error(
+                CallCode::OutcomeUnknown,
+                "未收到原 SteamCMD 认证进程退出回执",
+            )
+        })?;
+        if output.authenticated(exit) && pending.is_none() {
+            Ok(())
+        } else {
+            Err(rejected(
+                output.failure.unwrap_or(Rejection::Authentication),
+                session.is_none(),
+            ))
+        }
+    };
+    let result = until_cancelled(authentication, context.cancelled()).await;
+    if let Some(session) = session {
+        session.clear_prompt();
+    }
+    match result {
+        Some(Ok(())) => Ok(()),
+        Some(Err(failure)) => Err(stop(run, failure).await),
+        None => Err(stop(run, context.complete_cancelled()).await),
+    }
+}
+
+async fn next_secret(
+    pending: &mut Option<oneshot::Receiver<Secret>>,
+) -> Result<Secret, oneshot::error::RecvError> {
+    match pending.as_mut() {
+        Some(ready) => ready.await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(crate) async fn download(
+    run: &mut Run,
+    app_id: NonZeroU32,
+    context: &TaskContext,
+) -> Result<(), CallError> {
+    let work = async {
+        let mut previous = None;
+        report_change(context, &mut previous, Some(sample("connecting"))).await;
+        let mut output = Output::new(app_id);
+        let mut login = LoginOutput::default();
+        loop {
+            match run.read().await {
+                Ok(Some(bytes)) => {
+                    if !login.logged_in() && login.read(&bytes).is_some() {
+                        return Err(rejected(Rejection::Authentication, true));
+                    }
+                    report_change(context, &mut previous, output.read(&bytes)).await;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    return Err(error(
+                        CallCode::OutcomeUnknown,
+                        "SteamCMD 下载输出中断；请核对原进程与部署目录",
+                    ));
+                }
+            }
+        }
+        let exit = run.wait().await.map_err(|_| {
+            error(
+                CallCode::OutcomeUnknown,
+                "未收到原 SteamCMD 下载进程退出回执",
+            )
+        })?;
+        match output.finish(exit == 0) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(error(
+                CallCode::OutcomeUnknown,
+                "SteamCMD 已退出，但没有目标 AppID 的完成证据；请核对原安装目录",
+            )),
+            Err(Rejection::NoSubscription) => Err(error(
+                CallCode::Unavailable,
+                format!(
+                    "[STEAM_NO_SUBSCRIPTION] 当前 Steam 登录对该 AppID 没有下载权限；请显式选择有权账号（退出码 {exit}）"
+                ),
+            )),
+            Err(Rejection::DiskFull) => Err(error(
+                CallCode::Unavailable,
+                format!(
+                    "[STEAM_DISK_FULL] SteamCMD 报告磁盘空间不足；请检查工具和游戏目录所在存储（退出码 {exit}）"
+                ),
+            )),
+            Err(Rejection::DiskWrite) => Err(error(
+                CallCode::Unavailable,
+                format!(
+                    "[STEAM_DISK_WRITE] SteamCMD 报告磁盘写入失败；请检查节点存储后重试（退出码 {exit}）"
+                ),
+            )),
+            Err(Rejection::AccessDenied) => Err(error(
+                CallCode::Unavailable,
+                format!(
+                    "[STEAM_ACCESS_DENIED] SteamCMD 报告访问被拒绝；请检查工具及游戏目录权限（退出码 {exit}）"
+                ),
+            )),
+            Err(Rejection::Install) => Err(error(
+                CallCode::Internal,
+                format!(
+                    "[STEAM_INSTALL_FAILED] SteamCMD 下载或校验失败（退出码 {exit}），部分文件已保留"
+                ),
+            )),
+            Err(reason) => {
+                let mut failure = rejected(reason, true);
+                failure.message.push_str(&format!("（退出码 {exit}）"));
+                Err(failure)
+            }
+        }
+    };
+    match until_cancelled(work, context.cancelled()).await {
+        Some(Ok(())) => Ok(()),
+        Some(Err(failure)) => Err(stop(run, failure).await),
+        None => Err(stop(run, context.complete_cancelled()).await),
+    }
+}
+
+async fn report(context: &TaskContext, sample: TaskProgress) {
+    if let Some(task_id) = context.task_id.as_ref() {
+        let _ = context.tasks.report_progress(task_id, sample).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn long_running_work_has_no_execution_deadline_and_can_still_be_cancelled() {
+        let (cancel, signal) = oneshot::channel();
+        let running = tokio::spawn(until_cancelled(std::future::pending::<()>(), async {
+            let _ = signal.await;
+        }));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(48 * 3600)).await;
+        tokio::task::yield_now().await;
+        assert!(!running.is_finished());
+        cancel.send(()).unwrap();
+        assert_eq!(running.await.unwrap(), None);
+        assert_eq!(
+            until_cancelled(async { 7 }, std::future::pending()).await,
+            Some(7)
+        );
+    }
+}

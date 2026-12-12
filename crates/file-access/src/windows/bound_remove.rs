@@ -151,9 +151,62 @@ pub(in crate::windows) fn remove_bound_directory(
     Ok(removed + 1)
 }
 
+pub(crate) fn host_directory_proof(path: &Path) -> io::Result<DirectoryProof> {
+    Ok(bind_directory(path, "", false)?.proof)
+}
+
+pub(crate) fn clear_host_directory(path: &Path, expected: &DirectoryProof) -> io::Result<usize> {
+    let (parent, name) = target(path)?;
+    // 不申请删除根目录；不共享根目录句柄，避免清理期间被替换。
+    let root = child_shared(&parent, &name, 0x21, true, 1, false, 0)?;
+    if proof(&root)? != *expected || expected.birth.is_none() {
+        return Err(changed());
+    }
+    let plan = snapshot(&root, 1, &mut (MAX_ITEMS - 1))?;
+    let mut removed = 0;
+    remove_children(&root, &plan, &mut removed)
+        .and_then(|()| {
+            if list_dir(&root, None, 1)?.is_empty() {
+                Ok(())
+            } else {
+                Err(changed())
+            }
+        })
+        .map_err(|error| {
+            if removed == 0 {
+                error
+            } else {
+                io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    format!("已确认删除 {removed} 项，原 Steam 目录仍待核查：{error}"),
+                )
+            }
+        })?;
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn steam_clear_preserves_root_and_refuses_an_unrelated_replacement() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("game");
+        fs::create_dir(&path)?;
+        let original = host_directory_proof(&path)?;
+        let moved = tmp.path().join("old-game");
+        fs::rename(&path, &moved)?;
+        fs::create_dir(&path)?;
+        fs::write(path.join("untouched"), b"unrelated")?;
+        assert!(clear_host_directory(&path, &original).is_err());
+        fs::create_dir(moved.join("sub"))?;
+        fs::write(moved.join("sub/data"), b"game")?;
+        assert_eq!(clear_host_directory(&moved, &original)?, 2);
+        assert_eq!(host_directory_proof(&moved)?, original);
+        assert_eq!(fs::read(path.join("untouched"))?, b"unrelated");
+        Ok(())
+    }
+
     #[test]
     fn returns_exact_directory_and_never_deletes_replacement() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;

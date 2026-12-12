@@ -5,4 +5,5 @@ mod server;
 mod wire;
 
 pub(super) use client::{Client, Directory, Reader, Writer};
+pub(crate) use root::{clear_host_directory, host_directory_proof};
 pub use server::executor_main;

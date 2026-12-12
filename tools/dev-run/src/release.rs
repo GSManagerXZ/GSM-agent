@@ -872,7 +872,7 @@ mod tests {
                         plugin.target_issue(os, arch).is_none(),
                         match plugin.id.as_str() {
                             "terminal.pty" | "process.native" | "network.egress"
-                            | "file.manager" => arch == "x86_64",
+                            | "file.manager" | "steam.deployment" => arch == "x86_64",
                             "process.docker" => os == "linux" && arch == "x86_64",
                             _ => true,
                         },
@@ -900,7 +900,12 @@ mod tests {
         }
         let old_components: Vec<_> = components
             .iter()
-            .filter(|c| !matches!(c.id.as_str(), "network.egress" | "file.manager"))
+            .filter(|c| {
+                !matches!(
+                    c.id.as_str(),
+                    "network.egress" | "file.manager" | "steam.deployment"
+                )
+            })
             .cloned()
             .collect();
         assert_eq!(format_version(&old_components), 1);
@@ -992,6 +997,32 @@ mod tests {
             assert_eq!(files.default_enabled, Some(OS == "windows"));
             assert!(files.compatibility(OS, ARCH, "0.6.0", 1).is_err());
             files.compatibility(OS, ARCH, "0.7.0", 1)?;
+            let steam = package.plugin_manifest("steam.deployment")?;
+            assert!(
+                package
+                    .manifest()
+                    .components
+                    .iter()
+                    .any(|c| c.id == "steam.deployment" && !c.default_selected())
+            );
+            assert_eq!(steam.entry, executable("gsm-plugin-steam-deployment"));
+            assert_eq!(steam.default_enabled, Some(true));
+            assert!(steam.compatibility(OS, ARCH, "0.7.0", 1).is_err());
+            steam.compatibility(OS, ARCH, "0.8.0", 1)?;
+            assert_eq!(steam.dependencies.len(), 1);
+            assert_eq!(steam.dependencies[0].id, "process.native");
+            let requirement = steam.dependencies[0]
+                .version_requirement
+                .as_deref()
+                .unwrap();
+            assert!(gsm_plugin_manifest::dependency_version_matches(
+                requirement,
+                &native.version
+            ));
+            assert!(!gsm_plugin_manifest::dependency_version_matches(
+                requirement,
+                "0.3.2"
+            ));
         }
         Ok(())
     }

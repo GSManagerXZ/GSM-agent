@@ -49,6 +49,7 @@ fn create(service: &Service, config: model::Config, events: EventPolicy) -> Uuid
         .save(
             Save {
                 instance_id: None,
+                create_id: None,
                 name: "events".into(),
                 config,
             },
@@ -700,6 +701,7 @@ fn a_failed_automatic_restart_is_recorded_and_not_retried() {
         .save(
             Save {
                 instance_id: Some(id),
+                create_id: None,
                 name: "events".into(),
                 config,
             },

@@ -52,7 +52,7 @@
       "id": "process.native",
       "package": "gsm-plugin-process-native",
       "binary": "gsm-plugin-process-native",
-      "version": "0.3.2",
+      "version": "0.3.4",
       "name": "原生进程实例",
       "description": "由独立 Runner 持有实例运行，提供同代次终止及可选的普通进程受管 stdin。",
       "defaultEnabled": true,
@@ -67,7 +67,7 @@
       "id": "process.docker",
       "package": "gsm-plugin-process-docker",
       "binary": "gsm-plugin-process-docker",
-      "version": "0.2.3",
+      "version": "0.2.5",
       "name": "Docker 实例",
       "description": "通过本机 Docker Engine 管理容器，支持终端、资源限额与同代次直接终止。",
       "defaultEnabled": true,
@@ -100,6 +100,22 @@
       "defaultSelected": false,
       "defaultEnabled": false,
       "agentVersionRequirement": ">=0.7.0",
+      "supportedTargets": [
+        {"os": "windows", "arch": "x86_64"},
+        {"os": "linux", "arch": "x86_64"}
+      ]
+    },
+    {
+      "id": "steam.deployment",
+      "package": "gsm-plugin-steam-deployment",
+      "binary": "gsm-plugin-steam-deployment",
+      "version": "0.1.2",
+      "name": "Steam 游戏部署",
+      "description": "在目标节点管理 Steam 登录缓存并持久执行安装、更新、校验与重装。",
+      "defaultSelected": false,
+      "defaultEnabled": true,
+      "agentVersionRequirement": ">=0.8.0",
+      "dependencies": [{"id":"process.native", "versionRequirement":">=0.3.3"}],
       "supportedTargets": [
         {"os": "windows", "arch": "x86_64"},
         {"os": "linux", "arch": "x86_64"}

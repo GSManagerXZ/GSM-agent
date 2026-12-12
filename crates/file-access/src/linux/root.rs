@@ -1,5 +1,6 @@
 #[path = "bound_remove.rs"]
 mod bound;
+pub(crate) use bound::{clear_host_directory, host_directory_proof};
 
 use crate::{
     Entry, EntryKind, WriteMode, changed, denied, invalid, relative_components, unsupported,

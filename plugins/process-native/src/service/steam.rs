@@ -1,0 +1,168 @@
+use super::{Inner, Service, find};
+use crate::{
+    model::Config,
+    wire::{Answer, Fault},
+};
+use gsm_steam_maintenance::{Guard, Scope, Store, protocol::CheckRequest};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+fn work_dir(config: &Config) -> Result<PathBuf, Fault> {
+    match config.cwd.as_deref() {
+        Some(value) => std::path::absolute(Path::new(value)).map_err(Fault::internal),
+        None => std::env::current_dir().map_err(Fault::internal),
+    }
+}
+
+impl Service {
+    pub(super) fn steam_allowed<'a>(
+        &self,
+        id: Option<Uuid>,
+        configs: impl IntoIterator<Item = &'a Config>,
+    ) -> Result<Guard, Fault> {
+        let guard = Store::new(&self.path)
+            .lock()
+            .map_err(|error| Fault::unavailable(format!("{error:#}")))?;
+        if guard.is_empty() {
+            return Ok(guard);
+        }
+        for config in configs {
+            let current = work_dir(config)?;
+            guard
+                .check(id, [current.as_path()])
+                .map_err(|error| Fault::unavailable(format!("{error:#}")))?;
+        }
+        guard
+            .check(id, [])
+            .map_err(|error| Fault::unavailable(format!("{error:#}")))?;
+        Ok(guard)
+    }
+
+    pub(super) fn steam_check(&self, request: CheckRequest) -> Answer {
+        let inner = self.inner.lock().unwrap();
+        let maintenance = Store::new(&self.path);
+        let guard = maintenance
+            .lock()
+            .map_err(|error| Fault::unavailable(format!("{error:#}")))?;
+        let lease = guard
+            .get(request.task_id)
+            .ok_or_else(|| Fault::unavailable("缺少原 Steam 目录占用"))?;
+        if let Some(id) = request.instance_id {
+            let instance = find(&inner.data, id)?;
+            if lease.instance != Some(id)
+                || request.revision.as_deref() != Some(&instance.revision.to_string())
+                || inner.busy.contains(&id)
+                || inner.active.contains_key(&id)
+                || instance.state.busy()
+                || instance.run.as_ref().is_some_and(|run| run.state.busy())
+            {
+                return Err(Fault::unavailable(
+                    "原生实例配置版本或停止状态未确认；未运行 SteamCMD",
+                ));
+            }
+            let Some(path) = instance.config.cwd.as_deref() else {
+                return Err(Fault::unavailable("原生实例没有已记录的绝对工作目录"));
+            };
+            let target = Scope::capture(Path::new(path)).map_err(Fault::internal)?;
+            if !lease.scope.matches_directory(&target) {
+                return Err(Fault::unavailable(
+                    "原生实例工作目录与本次维护目标身份不一致",
+                ));
+            }
+        }
+        reject_shared(&inner, request.instance_id, &lease.scope)?;
+        Ok(json!({"safe":true}))
+    }
+}
+
+pub(super) fn remember_running_directory(inner: &mut Inner, id: Uuid, config: &Config) {
+    inner.running_directories.remove(&id);
+    if let Ok(actual) =
+        work_dir(config).and_then(|path| Scope::capture(&path).map_err(Fault::internal))
+    {
+        inner.running_directories.insert(id, actual);
+    }
+}
+
+fn reject_shared(inner: &Inner, target: Option<Uuid>, scope: &Scope) -> Result<(), Fault> {
+    for instance in inner
+        .data
+        .instances
+        .values()
+        .filter(|item| Some(item.instance_id) != target)
+    {
+        let location = work_dir(&instance.config)?;
+        let other = Scope::capture(&location).map_err(Fault::internal)?;
+        if scope.overlaps(&other) {
+            return Err(Fault::unavailable("Steam 目标与另一个原生实例工作目录重叠"));
+        }
+        if instance.state.busy()
+            || inner.active.contains_key(&instance.instance_id)
+            || inner.busy.contains(&instance.instance_id)
+        {
+            let running = inner
+                .running_directories
+                .get(&instance.instance_id)
+                .ok_or_else(|| {
+                    Fault::unavailable(
+                        "无法核实另一原生实例当前运行的工作目录，不能排除与 Steam 目标共享",
+                    )
+                })?;
+            if scope.overlaps(running) {
+                return Err(Fault::unavailable("Steam 目标仍被另一个原生运行代次使用"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Instance, Mode, State};
+
+    #[test]
+    fn editing_a_live_definition_cannot_hide_its_original_working_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original");
+        let draft = root.path().join("draft");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&draft).unwrap();
+        let service = Service::open(root.path(), Uuid::new_v4(), false).unwrap();
+        let scope = Scope::capture(&original).unwrap();
+        let mut inner = service.inner.lock().unwrap();
+        let id = Uuid::new_v4();
+        let mut config = Config {
+            mode: Mode::Native,
+            program: "fixture.exe".into(),
+            args: vec![],
+            cwd: Some(original.to_string_lossy().into_owned()),
+            record_logs: false,
+            limits: Default::default(),
+            cols: None,
+            rows: None,
+            stop_on_stdin_eof: false,
+            managed_stdin: None,
+        };
+        remember_running_directory(&mut inner, id, &config);
+        config.cwd = Some(draft.to_string_lossy().into_owned());
+        inner.data.instances.insert(
+            id,
+            Instance {
+                instance_id: id,
+                name: "fixture".into(),
+                config,
+                revision: 2,
+                state: State::Running,
+                run: None,
+                events: Default::default(),
+                event_state: Default::default(),
+                manual_stop_run_id: None,
+            },
+        );
+        assert!(reject_shared(&inner, None, &scope).is_err());
+        inner.data.instances.get_mut(&id).unwrap().state = State::Stopped;
+        assert!(reject_shared(&inner, None, &scope).is_ok());
+    }
+}

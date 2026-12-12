@@ -898,7 +898,7 @@ impl Menu {
                 SelectItem::new("Docker 运行环境")
                     .with_summary("同步 Agent 对本机默认 Docker Engine 的组权限"),
                 SelectItem::new("文件管理目录授权")
-                    .with_summary("设置/更换授权根目录、撤销授权、更新执行器或修复遍历权限"),
+                    .with_summary("设置/更换授权根目录、撤销授权、更新执行器或修复目录访问权限"),
                 SelectItem::new("普通进程资源委派")
                     .with_summary("配置与核验普通进程 Runner 的 systemd cgroup v2 资源委派"),
                 SelectItem::new("节点远程更新执行器")
@@ -962,7 +962,7 @@ impl Menu {
                         SelectItem::new("设置或更换授权根目录"),
                         SelectItem::new("撤销授权（停止文件 Worker 并保留业务数据）"),
                         SelectItem::new("从离线包更新现有文件执行器（保留当前授权）"),
-                        SelectItem::new("修复当前授权根的目录遍历权限"),
+                        SelectItem::new("修复当前授权根的目录访问权限"),
                         SelectItem::new("返回"),
                     ];
                     return match select(&self.theme, "选择文件管理授权操作", &file_items, 0, true)?
@@ -1003,14 +1003,15 @@ impl Menu {
                             Ok(())
                         }
                         Some(3) => {
+                            self.theme.warn("Agent 服务账号及其插件将获得授权根读写和遍历权限，可能访问根内已有数据；不会递归修改文件或属主。操作期间请勿并发修改同一目录 ACL。");
                             if confirm(
                                 &self.theme,
-                                "确认补齐当前授权根所需的目录遍历权限？（不换根、不重启服务）",
+                                "确认补齐当前授权根的读写及必要上级遍历权限？（不换根、不重启服务）",
                                 false,
                             )? {
                                 self.installation.repair_file_traversal()?;
                                 self.theme.success(
-                                    "已用 Agent 服务身份核验当前授权根的遍历权限；授权根和代次保持不变。",
+                                    "已用 Agent 服务身份核验当前授权根的读写和遍历权限；授权根和代次保持不变。",
                                 );
                             }
                             Ok(())

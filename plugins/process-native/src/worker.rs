@@ -9,9 +9,11 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use gsm_plugin_sdk::{
-    Action, Call, CallError, Hooks, Object, PluginConfig, StreamCode, StreamError, StreamMethod,
-    TaskContext, resource::RESOURCE_GET_ACTION, serve_with_streams,
+    Action, BridgeCapability, BridgeError, Call, CallError, Hooks, Object, PluginConfig,
+    StreamCode, StreamError, StreamMethod, TaskContext, resource::RESOURCE_GET_ACTION,
+    serve_with_streams,
 };
+use gsm_steam_maintenance::protocol::{MAINTENANCE, MAINTENANCE_OPERATIONS, VERSION};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -36,13 +38,56 @@ pub async fn run() -> Result<()> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .context("宿主未提供节点状态目录")?;
-    let link = Arc::new(RwLock::new(None));
+    let link = Arc::new(RwLock::new(None::<Link>));
     let start = link.clone();
     let reload = link.clone();
     let reload_path = path.clone();
     let config = PluginConfig::new(LogConfig::default());
     let initial = config.clone();
+    let bridge_link = link.clone();
     let hooks = Hooks::default()
+        .with_bridge_exports(
+            vec![BridgeCapability {
+                provider_id: PLUGIN_ID.into(),
+                contract: MAINTENANCE.into(),
+                version: VERSION,
+                operations: MAINTENANCE_OPERATIONS
+                    .iter()
+                    .map(|operation| (*operation).into())
+                    .collect(),
+            }],
+            move |operation, input, mut stream| {
+                let bridge_link = bridge_link.clone();
+                async move {
+                    if operation != "check" {
+                        return Err(BridgeError::new("invalidArgument", "未知 Steam 维护检查"));
+                    }
+                    let link = current(&bridge_link)
+                        .map_err(|message| BridgeError::new("unavailable", message))?;
+                    let reply = link
+                        .request(
+                            Command::Invoke {
+                                action: "steam.maintenance.check".into(),
+                                input: Value::Object(input),
+                                task_id: None,
+                            },
+                            SHORT,
+                        )
+                        .await
+                        .map_err(|_| {
+                            BridgeError::new(
+                                "unavailable",
+                                "未确认原生 Runner 支持 Steam 维护，请排空旧 Runner 后重新加载",
+                            )
+                        })?
+                        .map_err(|failure| BridgeError::new("unavailable", failure.message))?;
+                    let Value::Object(reply) = reply else {
+                        return Err(BridgeError::new("unavailable", "原生 Runner 回执无效"));
+                    };
+                    stream.send_event(reply).await
+                }
+            },
+        )
         .with_cooperative_task_cancellation(["instance.sendCommand"])
         .on_start(move || async move {
             let connection = activation::start(&path).await?;
@@ -373,6 +418,7 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
         );
     }
     if action == "instance.save"
+        && input.get("createId").is_none()
         && !link.supports_resources()
         && input
             .get("config")
@@ -531,6 +577,17 @@ fn events_save_input(mut input: Value) -> Result<Value, Fault> {
 }
 
 #[cfg(test)]
+#[test]
+fn create_id_is_advertised_by_sync_save() {
+    let action = declarations().into_iter().find(|action| action.name == "instance.save").unwrap();
+    assert!(!ASYNC.contains(&action.name.as_str()));
+    assert_eq!(action.input_schema["properties"]["createId"]["type"], "string");
+    assert_eq!(action.input_schema["properties"]["createId"]["format"], "uuid");
+    assert_eq!(action.input_schema["required"], json!(["name", "config"]));
+    assert_eq!(action.input_schema["not"]["required"], json!(["instanceId", "createId"]));
+}
+
+#[cfg(test)]
 #[tokio::test]
 async fn event_save_decoder_forwards_only_exact_integers_to_runner() {
     use gsm_plugin_sdk::{HostFrame, read_frame, write_frame};
@@ -648,6 +705,11 @@ fn declarations() -> Vec<Action> {
         &["instanceId", "events", "eventState"],
         json!({"instanceId":id,"events":event_policy,"eventState":event_state}),
     );
+    let mut save_input = schema(
+        &["name", "config"],
+        json!({"instanceId":id,"createId":{"type":"string","format":"uuid","not":{"const":"00000000-0000-0000-0000-000000000000"},"description":"仅创建：指定未使用的非全零实例 ID，不可与 instanceId 同传。"},"name":{"type":"string","minLength":1},"config":config}),
+    );
+    save_input["not"] = json!({"required":["instanceId","createId"]});
     let specs = [
         (
             "instance.list",
@@ -665,14 +727,7 @@ fn declarations() -> Vec<Action> {
             event_view,
         ),
         (RESOURCE_GET_ACTION, targeted.clone(), sample),
-        (
-            "instance.save",
-            schema(
-                &["name", "config"],
-                json!({"instanceId":id,"name":{"type":"string","minLength":1},"config":config}),
-            ),
-            instance.clone(),
-        ),
+        ("instance.save", save_input, instance.clone()),
         (
             "instance.delete",
             picked.clone(),

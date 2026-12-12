@@ -8,11 +8,26 @@ struct Managed {
     object: Object,
     original: Acl,
     users: BTreeMap<u32, BTreeSet<String>>,
+    #[serde(default)]
+    root_users: BTreeMap<u32, BTreeSet<String>>,
 }
 
 impl Managed {
     fn applied(&self) -> Result<Acl> {
-        self.original.with_grants(self.users.keys().copied())
+        self.original.with_permissions(self.users.keys().map(|uid| {
+            (
+                *uid,
+                if self
+                    .root_users
+                    .get(uid)
+                    .is_some_and(|nodes| !nodes.is_empty())
+                {
+                    7
+                } else {
+                    1
+                },
+            )
+        }))
     }
 }
 
@@ -152,6 +167,12 @@ fn plan(
     consumers: impl Fn(&str, u32) -> Result<Vec<(String, Vec<Directory>)>>,
 ) -> Result<Vec<Managed>> {
     let mut proposed = managed.to_vec();
+    for item in &mut proposed {
+        for owners in item.root_users.values_mut() {
+            owners.remove(node);
+        }
+        item.root_users.retain(|_, owners| !owners.is_empty());
+    }
     let mut retained = Vec::new();
     if let Some((runtime, peer)) = next {
         ensure!(
@@ -159,29 +180,47 @@ fn plan(
             "目录遍历核验身份与节点授权不一致"
         );
         for dir in chain(runtime)? {
+            let is_root = dir.path == runtime.grant.root;
             let acl = dir.snapshot()?;
             if let Some(item) = proposed.iter_mut().find(|item| item.object == dir.object) {
+                let previous = managed
+                    .iter()
+                    .find(|old| old.object == item.object)
+                    .expect("现有 ACL 台账");
                 ensure!(
-                    acl == item.applied()?,
+                    acl == previous.applied()?,
                     "目录 {} 的自管 ACL 已被外部修改；未覆盖，请核对后重试",
                     dir.path.display()
                 );
                 if item.users.contains_key(&peer.uid)
-                    || item
-                        .original
-                        .needs_grant(&dir.object, peer)
-                        .with_context(|| format!("无法为 {} 补齐遍历权限", dir.path.display()))?
+                    || item.original.needs_grant(&dir.object, peer)?
+                    || is_root
+                        && item
+                            .original
+                            .needs_root_grant(&dir.object, peer)
+                            .with_context(|| {
+                                format!("无法为 {} 补齐遍历权限", dir.path.display())
+                            })?
                 {
                     item.users
                         .entry(peer.uid)
                         .or_default()
                         .insert(node.to_owned());
+                    if is_root && item.original.needs_root_grant(&dir.object, peer)? {
+                        item.root_users
+                            .entry(peer.uid)
+                            .or_default()
+                            .insert(node.to_owned());
+                    }
                     item.path = dir.path;
                     retained.push((item.object.clone(), peer.uid));
                 }
-            } else if acl
-                .needs_grant(&dir.object, peer)
-                .with_context(|| format!("无法为 {} 补齐遍历权限", dir.path.display()))?
+            } else if (if is_root {
+                acl.needs_root_grant(&dir.object, peer)
+            } else {
+                acl.needs_grant(&dir.object, peer)
+            })
+            .with_context(|| format!("无法为 {} 补齐遍历权限", dir.path.display()))?
             {
                 retained.push((dir.object.clone(), peer.uid));
                 proposed.push(Managed {
@@ -189,6 +228,11 @@ fn plan(
                     object: dir.object,
                     original: acl,
                     users: BTreeMap::from([(peer.uid, BTreeSet::from([node.to_owned()]))]),
+                    root_users: if is_root {
+                        BTreeMap::from([(peer.uid, BTreeSet::from([node.to_owned()]))])
+                    } else {
+                        BTreeMap::new()
+                    },
                 });
             }
         }
@@ -215,6 +259,14 @@ fn plan(
             }
         }
         item.users.retain(|_, owners| !owners.is_empty());
+        item.root_users.retain(|uid, owners| {
+            if let Some(allowed) = item.users.get(uid) {
+                owners.retain(|owner| allowed.contains(owner));
+            } else {
+                owners.clear();
+            }
+            !owners.is_empty()
+        });
     }
     proposed.retain(|item| !item.users.is_empty());
     Ok(proposed)
@@ -441,7 +493,7 @@ mod tests {
             let changed = snapshot(&common)?;
             assert_ne!(changed, initial);
             assert_eq!(fs::metadata(&common)?.mode() & 0o777, 0o710);
-            assert_eq!(fs::metadata(&old)?.mode() & 0o777, 0o710);
+            assert_eq!(fs::metadata(&old)?.mode() & 0o777, 0o770);
             let idempotent = fs::read(ledger)?;
             transaction(
                 ledger,
@@ -537,6 +589,51 @@ mod tests {
             assert!(transaction(ledger, FIRST, Some(&run), None, no_others, || Ok(())).is_err());
             assert_eq!(snapshot(&path)?, initial);
             assert_eq!(snapshot(&root.join("original"))?, edited);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "需要 root 和支持 POSIX ACL 的隔离 Linux 构建目录"]
+    fn legacy_traversal_upgrades_shared_root_and_only_last_owner_restores() -> Result<()> {
+        exercise(|ledger, root, peer| {
+            let path = root.join("shared");
+            mkdir(&path)?;
+            let run = runtime(&path, peer, "one")?;
+            let directory = Directory::open(&path)?;
+            let original = directory.snapshot()?;
+            let legacy = Managed {
+                path: path.clone(),
+                object: directory.object.clone(),
+                original: original.clone(),
+                users: BTreeMap::from([(peer.uid, BTreeSet::from([FIRST.to_owned()]))]),
+                root_users: BTreeMap::new(),
+            };
+            directory.switch(&original, &legacy.applied()?)?;
+            save(
+                ledger,
+                &Ledger {
+                    managed: vec![legacy],
+                    pending: None,
+                },
+            )?;
+            transaction(
+                ledger,
+                FIRST,
+                Some(&run),
+                Some((&run, peer)),
+                no_others,
+                || Ok(()),
+            )?;
+            file_acl::verify(&path, (run.dev, run.ino), peer)?;
+            transaction(ledger, SECOND, None, Some((&run, peer)), no_others, || {
+                Ok(())
+            })?;
+            transaction(ledger, FIRST, Some(&run), None, no_others, || Ok(()))?;
+            file_acl::verify(&path, (run.dev, run.ino), peer)?;
+            transaction(ledger, SECOND, Some(&run), None, no_others, || Ok(()))?;
+            assert_eq!(directory.snapshot()?, original);
+            assert!(!ledger.exists());
             Ok(())
         })
     }

@@ -21,6 +21,8 @@ pub struct Hello {
     pub event_policy: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub scheduled_control: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub create_id: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -133,9 +135,13 @@ mod tests {
         assert_eq!(hello.resource_protocol, 0);
         assert!(!hello.event_policy);
         assert!(!hello.scheduled_control);
+        assert!(!hello.create_id);
         assert_eq!(serde_json::to_value(&hello).unwrap(), legacy);
         hello.resource_protocol = RESOURCE_PROTOCOL;
-        assert_eq!(serde_json::to_value(hello).unwrap()["resourceProtocol"], 1);
+        hello.create_id = true;
+        let encoded = serde_json::to_value(hello).unwrap();
+        assert_eq!(encoded["resourceProtocol"], 1);
+        assert_eq!(encoded["createId"], true);
     }
 
     #[test]

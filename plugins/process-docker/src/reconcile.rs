@@ -1,4 +1,5 @@
 mod command_stop;
+mod steam;
 
 use crate::{
     PLUGIN_ID,
@@ -164,6 +165,24 @@ impl Service {
         let guard = self.store.lock()?;
         let mut data = guard.read()?;
         writable(&data)?;
+        if let Some(id) = input.create_id {
+            if id.is_nil() {
+                return Err(Fault::invalid("createId 不能是全零 UUID"));
+            }
+            if data.instances.contains_key(&id) {
+                return Err(Fault::invalid(
+                    "createId 对应的实例已存在，未修改定义；请查询原实例",
+                ));
+            }
+        }
+        let previous = input
+            .instance_id
+            .and_then(|id| data.instances.get(&id))
+            .map(|entry| &entry.instance.config);
+        let _maintenance = self.steam_allowed(
+            input.instance_id.or(input.create_id),
+            previous.into_iter().chain(std::iter::once(&input.config)),
+        )?;
         let id = if let Some(id) = input.instance_id {
             let entry = get_mut(&mut data, id)?;
             entry.instance.name = input.name;
@@ -175,7 +194,7 @@ impl Service {
                 .ok_or_else(|| Fault::internal("实例配置版本耗尽"))?;
             id
         } else {
-            let id = Uuid::new_v4();
+            let id = input.create_id.unwrap_or_else(Uuid::new_v4);
             data.instances.insert(
                 id,
                 Entry {
@@ -322,7 +341,8 @@ impl Service {
             return operation_result(&data.operations[task]);
         }
         let id = target.instance_id;
-        get(&data, id)?;
+        // 持有 Docker 操作锁直到实际派发结束；Steam 预检需取得同一把锁。
+        drop(self.steam_allowed(Some(id), [&get(&data, id)?.instance.config])?);
         if !guard.has_result_room(&data)? {
             // 只有宿主已保存同一终态时，才移除插件的副本。宿主不会再次调度终态任务。
             let candidates: Vec<_> = data
@@ -518,6 +538,7 @@ impl Service {
         let guard = self.store.lock()?;
         let mut data = guard.read()?;
         writable(&data)?;
+        drop(self.steam_allowed(Some(id), [&get(&data, id)?.instance.config])?);
         let (engine, engine_id) = self.engine(&data).await?;
         let before = self.refresh(&engine, &guard, &mut data, id).await?;
         if data.pending_for(id).is_some() {

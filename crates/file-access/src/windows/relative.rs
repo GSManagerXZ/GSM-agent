@@ -2,6 +2,7 @@ use super::*;
 #[path = "bound_remove.rs"]
 mod bound;
 pub(super) use bound::{bind_directory, remove_bound_directory};
+pub(crate) use bound::{clear_host_directory, host_directory_proof};
 #[path = "instance.rs"]
 mod instance;
 pub(super) use instance::Instance;

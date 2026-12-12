@@ -40,6 +40,9 @@ impl Store {
     pub fn terminal(&self) -> &Path {
         &self.terminal
     }
+    pub(crate) fn node_state(&self) -> &Path {
+        &self.state
+    }
     pub fn snapshot(&self) -> Result<Data, Fault> {
         read_state(&self.root)
     }
@@ -115,7 +118,7 @@ fn read_state(root: &Path) -> Result<Data, Fault> {
     Ok(data)
 }
 
-fn directory(path: &Path) -> Result<()> {
+pub(crate) fn directory(path: &Path) -> Result<()> {
     if let Err(err) = fs::DirBuilder::new().mode(0o700).create(path) {
         if err.kind() != io::ErrorKind::AlreadyExists {
             return Err(err).with_context(|| format!("无法创建私有目录 {}", path.display()));
@@ -131,7 +134,7 @@ fn directory(path: &Path) -> Result<()> {
     );
     Ok(())
 }
-fn secure_open(path: &Path, write: bool) -> io::Result<File> {
+pub(crate) fn secure_open(path: &Path, write: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(write)
@@ -163,7 +166,7 @@ pub fn read_json<T: DeserializeOwned>(path: &Path, limit: usize) -> Result<Optio
         })
         .transpose()
 }
-fn atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     let partial = dir.join(format!(".tmp-{}", Uuid::new_v4()));
     let result = (|| -> Result<()> {
         let mut out = OpenOptions::new()

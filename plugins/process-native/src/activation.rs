@@ -311,6 +311,7 @@ pub async fn start(state: &Path) -> Result<Link> {
             || update_environment
             || !hello.stop_control
             || !hello.scheduled_control
+            || !hello.create_id
         {
             // 只在 Worker 激活时尝试一次。旧版 Retire 原子核对活运行与在途操作；不得强制退出。
             match ipc::request(

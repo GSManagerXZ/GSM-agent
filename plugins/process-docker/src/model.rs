@@ -352,6 +352,7 @@ impl Target {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Save {
     pub instance_id: Option<Uuid>,
+    pub create_id: Option<Uuid>,
     pub name: String,
     pub config: Config,
 }

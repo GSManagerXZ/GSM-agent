@@ -1,4 +1,5 @@
 mod stdin;
+mod steam;
 
 use crate::{
     events::{
@@ -30,6 +31,7 @@ const STOP_LIMIT: Duration = Duration::from_secs(7);
 struct Inner {
     data: Data,
     active: BTreeMap<Uuid, Arc<Mutex<platform::Process>>>,
+    running_directories: BTreeMap<Uuid, gsm_steam_maintenance::Scope>,
     busy: BTreeSet<Uuid>,
     graceful: BTreeSet<Uuid>,
     forced: BTreeSet<Uuid>,
@@ -80,6 +82,7 @@ impl Service {
             inner: Mutex::new(Inner {
                 data,
                 active: BTreeMap::new(),
+                running_directories: BTreeMap::new(),
                 busy: BTreeSet::new(),
                 graceful: BTreeSet::new(),
                 forced: BTreeSet::new(),
@@ -162,6 +165,7 @@ impl Service {
         peer_resources: bool,
     ) -> Answer {
         match action {
+            "steam.maintenance.check" if task_id.is_none() => self.steam_check(parse(input)?),
             "instance.list" | "instance.get" | "instance.operation" => {
                 read_action(&self.inner.lock().unwrap().data, action, input)
             }
@@ -216,7 +220,17 @@ impl Service {
                 }))
             }
             "instance.events.save" => self.save_events(parse(input)?),
-            "instance.save" => self.save(parse(input)?, peer_resources),
+            "instance.save" => {
+                if input
+                    .get("createId")
+                    .is_some_and(|id| !id.is_string() || input.get("instanceId").is_some())
+                {
+                    return Err(Fault::invalid(
+                        "createId 必须为 UUID 字符串且不能与 instanceId 同时提交",
+                    ));
+                }
+                self.save(parse(input)?, peer_resources)
+            }
             "instance.delete" => self.delete(parse::<InstanceInput>(input)?.instance_id),
             "instance.forceStop" if task_id.is_none() => self.force_stop(parse(input)?),
             "instance.purgeLocalData" if task_id.is_some() => {
@@ -325,11 +339,21 @@ impl Service {
         }
         let mut inner = self.inner.lock().unwrap();
         writable(&inner)?;
+        if let Some(id) = input.create_id {
+            if id.is_nil() {
+                return Err(Fault::invalid("createId 不能是全零 UUID"));
+            }
+            if inner.data.instances.contains_key(&id) {
+                return Err(Fault::invalid(
+                    "createId 对应的实例已存在，未修改定义；请查询原实例",
+                ));
+            }
+        }
         let mut instance = if let Some(id) = input.instance_id {
             find(&inner.data, id)?.clone()
         } else {
             Instance {
-                instance_id: Uuid::new_v4(),
+                instance_id: input.create_id.unwrap_or_else(Uuid::new_v4),
                 name: String::new(),
                 config: input.config.clone(),
                 revision: 0,
@@ -352,6 +376,10 @@ impl Service {
                 .verify_limits(&input.config.limits)
                 .map_err(limit_unavailable)?;
         }
+        let _maintenance = self.steam_allowed(
+            input.instance_id.or(input.create_id),
+            [&instance.config, &input.config],
+        )?;
         let managed_stdin = input.config.managed_stdin.or(instance.config.managed_stdin);
         instance.name = input.name;
         instance.config = input.config;
@@ -373,13 +401,16 @@ impl Service {
     fn delete(&self, id: Uuid) -> Answer {
         let mut inner = self.inner.lock().unwrap();
         writable(&inner)?;
-        if find(&inner.data, id)?.state.busy() || inner.busy.contains(&id) {
+        let instance = find(&inner.data, id)?;
+        if instance.state.busy() || inner.busy.contains(&id) {
             return Err(Fault::invalid("只允许删除已确认停止的实例"));
         }
+        let _maintenance = self.steam_allowed(Some(id), [&instance.config])?;
         self.commit(&mut inner, |data| {
             data.instances.remove(&id);
             data.runs.remove(&id);
         })?;
+        inner.running_directories.remove(&id);
         Ok(json!({"deleted":true,"instanceId":id}))
     }
 
@@ -399,6 +430,7 @@ impl Service {
                 return Err(Fault::unavailable("此实例已有在途生命周期操作"));
             }
             let instance = find(&inner.data, id)?;
+            let _maintenance = self.steam_allowed(Some(id), [&instance.config])?;
             if let Some(text) = &input.stop_input
                 && (kind != Lifecycle::StopGracefully
                     || text.is_empty()
@@ -544,9 +576,12 @@ impl Service {
 
     fn start(self: &Arc<Self>, id: Uuid, config: model::Config) -> Result<(), Fault> {
         let mut run = Run::starting(&config);
-        self.commit(&mut self.inner.lock().unwrap(), |data| {
-            data.update_run(id, run.clone())
-        })?;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let _maintenance = self.steam_allowed(Some(id), [&config])?;
+            self.commit(&mut inner, |data| data.update_run(id, run.clone()))?;
+            steam::remember_running_directory(&mut inner, id, &config);
+        }
         if config.mode == model::Mode::Pty {
             return self.start_pty(id, config, run);
         }
@@ -1418,6 +1453,7 @@ mod tests {
             .save(
                 Save {
                     instance_id: None,
+                    create_id: None,
                     name: "test".into(),
                     config: config.clone(),
                 },
@@ -1428,6 +1464,90 @@ mod tests {
             Uuid::parse_str(saved["instanceId"].as_str().unwrap()).unwrap(),
             config,
         )
+    }
+
+    #[test]
+    fn create_id_is_create_only_and_reconciles_by_instance_get() {
+        use gsm_steam_maintenance::{Lease, Scope, Store};
+
+        let root = tempfile::tempdir().unwrap();
+        let service = Arc::new(Service::open(root.path(), Uuid::new_v4(), false).unwrap());
+        let invoke = |action, input| service.invoke(action, input, None, true);
+        let id = Uuid::new_v4();
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let other = root.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let legacy = json!({"name":"legacy","config":{"mode":"pty","program":"fixture.exe","args":[],"cwd":work}});
+        let save = |input| invoke("instance.save", input);
+        let get = || invoke("instance.get", json!({"instanceId":id}));
+        let invalid = |input| assert!(matches!(save(input).unwrap_err().code, CallCode::InvalidArgument));
+        let mut request = legacy.clone();
+        for bad in [json!(Uuid::nil()), json!("bad"), json!(null), json!(17)] {
+            request["createId"] = bad;
+            invalid(request.clone());
+        }
+        request["createId"] = json!(id);
+        request["instanceId"] = json!(null);
+        invalid(request.clone());
+        request.as_object_mut().unwrap().remove("instanceId");
+        request["config"]["program"] = json!("");
+        invalid(request.clone());
+        request["config"] = legacy["config"].clone();
+
+        let maintenance = Store::new(root.path());
+        for (instance, path) in [(Some(id), &other), (None, &work)] {
+            let target = Scope::capture(path).unwrap();
+            let task = Uuid::new_v4();
+            maintenance.lock().unwrap().claim(Lease {
+                task, instance, scope: target.clone(),
+            }).unwrap();
+            assert!(matches!(save(request.clone()).unwrap_err().code, CallCode::Unavailable));
+            assert!(matches!(get().unwrap_err().code, CallCode::NotFound));
+            maintenance.lock().unwrap().release(task, &target).unwrap();
+        }
+
+        let ready = std::sync::Barrier::new(3);
+        let submit = |name| {
+            let mut request = request.clone();
+            request["name"] = json!(name);
+            ready.wait();
+            invoke("instance.save", request)
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| submit("first"));
+            let second = scope.spawn(|| submit("second"));
+            ready.wait();
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let (saved, rejected) = match (first, second) {
+            (Ok(saved), Err(rejected)) | (Err(rejected), Ok(saved)) => (saved, rejected),
+            outcome => panic!("必须只有一次创建成功：{outcome:?}"),
+        };
+        assert!(matches!(rejected.code, CallCode::InvalidArgument));
+        assert_eq!(saved["instanceId"], json!(id));
+        assert_eq!(saved["revision"], 1);
+        assert_eq!(saved["state"], "stopped");
+        assert!(saved["run"].is_null());
+        for name in [saved["name"].clone(), json!("changed")] {
+            request["name"] = name;
+            invalid(request.clone());
+        }
+        assert_eq!(get().unwrap(), saved);
+        assert_eq!(
+            fallback(root.path(), "instance.get", json!({"instanceId":id})).unwrap(),
+            saved
+        );
+
+        let mut old = legacy;
+        old["instanceId"] = json!(null);
+        let generated = invoke("instance.save", old.clone()).unwrap();
+        assert_ne!(generated["instanceId"], json!(id));
+        old["instanceId"] = generated["instanceId"].clone();
+        old["name"] = json!("edited");
+        let edited = invoke("instance.save", old).unwrap();
+        assert_eq!(edited["instanceId"], generated["instanceId"]);
+        assert_eq!(edited["revision"], 2);
     }
 
     #[test]
@@ -1452,6 +1572,7 @@ mod tests {
                 .save(
                     Save {
                         instance_id: Some(id),
+                        create_id: None,
                         name: "legacy".into(),
                         config: config.clone()
                     },
@@ -1555,6 +1676,7 @@ mod tests {
             .save(
                 Save {
                     instance_id: Some(id),
+                    create_id: None,
                     name: "stop probe".into(),
                     config,
                 },

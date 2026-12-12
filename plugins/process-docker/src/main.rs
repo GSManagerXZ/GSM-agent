@@ -13,6 +13,8 @@ mod reconcile;
 #[cfg(target_os = "linux")]
 mod resources;
 #[cfg(target_os = "linux")]
+mod steam_helper;
+#[cfg(target_os = "linux")]
 mod stop_control;
 #[cfg(target_os = "linux")]
 mod store;

@@ -44,6 +44,21 @@ pub struct DirectoryProof {
     pub birth: Option<String>,
 }
 
+/// 读取当前进程按宿主权限可见的目录身份；不使用文件管理插件的授权目录或执行器。
+#[cfg(any(target_os = "linux", windows))]
+pub fn host_directory_proof(path: &std::path::Path) -> io::Result<DirectoryProof> {
+    platform::host_directory_proof(path)
+}
+
+/// 仅清空已绑定目录的内容，不跟随链接或子挂载，不删除根目录。
+#[cfg(any(target_os = "linux", windows))]
+pub fn clear_host_directory(
+    path: &std::path::Path,
+    expected: &DirectoryProof,
+) -> io::Result<usize> {
+    platform::clear_host_directory(path, expected)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DirectoryBinding {
@@ -231,7 +246,10 @@ impl DirectoryStage {
 
 fn check_publish_time(unix_ms: u64) -> io::Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
-    if SystemTime::now().duration_since(UNIX_EPOCH).is_ok_and(|now| now.as_millis() < u128::from(unix_ms)) {
+    if SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .is_ok_and(|now| now.as_millis() < u128::from(unix_ms))
+    {
         Ok(())
     } else {
         Err(denied("实例上传的发布许可已到期，未发布"))

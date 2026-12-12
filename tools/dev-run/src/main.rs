@@ -318,9 +318,22 @@ fn build_menu(workspace: &session::Workspace) -> Result<()> {
             .unwrap_or("-");
         println!("  {} {}  构建摘要 {}", c.id, c.version, id);
     }
-    workspace.update(&selection, &release, explicit_plugins, || {
-        confirm("是否应用到当前开发环境？[y/N] ")
-    })
+    workspace.update(
+        &selection,
+        &release,
+        explicit_plugins,
+        || confirm("是否应用到当前开发环境？[y/N] "),
+        |id, running| {
+            let effect = if running {
+                "会启动该插件的 Worker，不重启 Agent"
+            } else {
+                "不会启动 Agent；下次启动 Agent 时会启动该插件的 Worker"
+            };
+            confirm(&format!(
+                "是否补装并启用 {id}（{effect}）？拒绝则不补装此项。[y/N] "
+            ))
+        },
+    )
 }
 
 fn choose_plugins(plugins: &[Plugin], input: &str) -> Result<Vec<Plugin>> {

@@ -1,6 +1,7 @@
 //! 本机 Docker Engine 适配。实例归属和运行代次由调用方对账。
 
 mod stats;
+pub(crate) mod steam;
 mod transport;
 mod wire;
 
@@ -249,13 +250,18 @@ impl Engine {
     }
 
     pub(crate) async fn create(&self, name: &str, config: &CreateConfig) -> Result<Created> {
+        self.create_request(name, &wire::CreateRequest::from(config))
+            .await
+    }
+
+    async fn create_request(&self, name: &str, config: &impl serde::Serialize) -> Result<Created> {
         if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
             return Err(EngineError::Invalid(
                 "容器名称为空、过长或含控制字符".into(),
             ));
         }
         let path = self.path(&format!("/containers/create?name={}", query_value(name)))?;
-        let body = transport::encode_json(&wire::CreateRequest::from(config))?;
+        let body = transport::encode_json(config)?;
         let reply: Created = self
             .request(
                 Method::POST,

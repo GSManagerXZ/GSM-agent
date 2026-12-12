@@ -1,6 +1,6 @@
 [package]
 name = "gsm-plugin-process-native"
-version = "0.3.2"
+version = "0.3.4"
 edition.workspace = true
 rust-version.workspace = true
 
@@ -15,6 +15,7 @@ hex.workspace = true
 gsm-node-api = { path = "../../crates/node-api" }
 gsm-plugin-sdk = { path = "../../crates/plugin-sdk" }
 gsm-pty-runtime = { path = "../../crates/pty-runtime" }
+gsm-steam-maintenance = { path = "../../crates/steam-maintenance" }
 prost.workspace = true
 serde.workspace = true
 # 在 Worker 的 JSON IPC 解码时保留 Struct 浮点数的精确值。

@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-process-docker"
-version = "0.2.3"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1102,6 +1102,7 @@ dependencies = [
  "fs2",
  "gsm-node-api",
  "gsm-plugin-sdk",
+ "gsm-steam-maintenance",
  "hex",
  "http-body-util",
  "hyper",
@@ -1116,17 +1117,19 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
 name = "gsm-plugin-process-native"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "gsm-node-api",
  "gsm-plugin-sdk",
  "gsm-pty-runtime",
+ "gsm-steam-maintenance",
  "hex",
  "libc",
  "prost",
@@ -1150,6 +1153,24 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "gsm-plugin-steam-deployment"
+version = "0.1.2"
+dependencies = [
+ "anyhow",
+ "gsm-file-access",
+ "gsm-plugin-sdk",
+ "gsm-pty-runtime",
+ "gsm-steam-maintenance",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1229,6 +1250,18 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "gsm-steam-maintenance"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 

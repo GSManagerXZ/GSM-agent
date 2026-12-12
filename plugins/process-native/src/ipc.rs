@@ -101,6 +101,7 @@ async fn handle(
                     stop_control: true,
                     event_policy: true,
                     scheduled_control: true,
+                    create_id: true,
                     ..hello
                 },
             )
@@ -219,6 +220,7 @@ async fn open(state: &Path, node: Uuid, owner: Uuid) -> io::Result<(Client, Hell
                     stop_control: true,
                     event_policy: true,
                     scheduled_control: false,
+                    create_id: false,
                 },
             )
             .await?;
@@ -289,6 +291,17 @@ pub async fn request_with_cancel(
             source: io::Error::new(
                 io::ErrorKind::Unsupported,
                 "现有原生 Runner 不支持定时任务终止或受管输入；排空后重新加载插件",
+            ),
+        });
+    }
+    if !hello.create_id
+        && matches!(&command, Command::Invoke { action, input, .. } if action == "instance.save" && input.get("createId").is_some())
+    {
+        return Err(TransportError {
+            after_dispatch: false,
+            source: io::Error::new(
+                io::ErrorKind::Unsupported,
+                "现有原生 Runner 不支持指定 createId；排空后重新加载插件，未创建实例",
             ),
         });
     }

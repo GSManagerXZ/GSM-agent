@@ -8,6 +8,7 @@ use std::{
 
 const ACCESS: &std::ffi::CStr = c"system.posix_acl_access";
 const X: u16 = 1;
+const RWX: u16 = 7;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Object {
@@ -101,6 +102,14 @@ impl Acl {
     }
 
     pub(super) fn needs_grant(&self, object: &Object, peer: &Peer) -> Result<bool> {
+        self.needs_permissions(object, peer, X)
+    }
+
+    pub(super) fn needs_root_grant(&self, object: &Object, peer: &Peer) -> Result<bool> {
+        self.needs_permissions(object, peer, RWX)
+    }
+
+    fn needs_permissions(&self, object: &Object, peer: &Peer, required: u16) -> Result<bool> {
         let mask = self.mask.unwrap_or(7);
         let named = self.users.get(&peer.uid).copied();
         let perm = if peer.uid == object.uid {
@@ -117,15 +126,15 @@ impl Acl {
             }
             matching.map_or(self.other, |perm| perm & mask)
         };
-        if perm & X != 0 {
+        if perm & required == required {
             return Ok(false);
         }
         ensure!(
             peer.uid != object.uid && named.is_none(),
-            "已有属主或管理员的命名 ACL 不允许遍历；安装器不会覆盖"
+            "已有属主或管理员命名 ACL 权限不足；安装器不会覆盖，请由管理员核对"
         );
         ensure!(
-            perm == 0,
+            required == RWX || perm == 0,
             "仅添加遍历 ACL 会屏蔽该账号现有读写权限；安装器不会覆盖"
         );
         ensure!(
@@ -136,26 +145,38 @@ impl Acl {
     }
 
     pub(super) fn with_grants(&self, uids: impl Iterator<Item = u32>) -> Result<Self> {
+        self.with_permissions(uids.map(|uid| (uid, X)))
+    }
+
+    pub(super) fn with_permissions(
+        &self,
+        grants: impl Iterator<Item = (u32, u16)>,
+    ) -> Result<Self> {
         let mut next = self.clone();
-        for uid in uids {
+        let mut needed = 0;
+        for (uid, permissions) in grants {
             ensure!(
-                uid != 0 && next.users.insert(uid, X).is_none(),
+                uid != 0
+                    && matches!(permissions, X | RWX)
+                    && next.users.insert(uid, permissions).is_none(),
                 "不能覆盖已有账号 ACL"
             );
+            needed |= permissions;
         }
         if next.users.len() != self.users.len() {
             let mask = self.mask.unwrap_or(self.group);
+            let added = needed & !mask;
             ensure!(
-                mask & X != 0
-                    || (self.group & X == 0
+                added == 0
+                    || (self.group & added == 0
                         && self
                             .users
                             .values()
                             .chain(self.groups.values())
-                            .all(|p| p & X == 0)),
-                "扩大 ACL 掩码会解锁其他条目中被屏蔽的遍历权限"
+                            .all(|p| p & added == 0)),
+                "扩大 ACL 掩码会解锁其他主体原先受限的权限；请由管理员核对"
             );
-            next.mask = Some(mask | X);
+            next.mask = Some(mask | needed);
         }
         Ok(next)
     }
@@ -329,7 +350,7 @@ pub(super) fn verify(root: &Path, identity: (u64, u64), peer: &Peer) -> Result<(
                 libc::SYS_faccessat2,
                 fd,
                 c"".as_ptr(),
-                libc::X_OK,
+                libc::R_OK | libc::W_OK | libc::X_OK,
                 libc::AT_EMPTY_PATH | libc::AT_EACCESS,
             ) != 0
             {
@@ -357,7 +378,7 @@ pub(super) fn verify(root: &Path, identity: (u64, u64), peer: &Peer) -> Result<(
         252 => bail!("宿主授权根 {} 的服务身份探针未完成", root.display()),
         n => Err(io::Error::from_raw_os_error(n)).with_context(|| {
             format!(
-                "Agent 服务 UID {} 无法遍历宿主授权根 {}；未核验权限生效",
+                "Agent 服务 UID {} 无法读写或遍历宿主授权根 {}；请检查权限、只读挂载及安全策略",
                 peer.uid,
                 root.display()
             )
@@ -410,6 +431,46 @@ mod tests {
         acl.users.insert(peer.uid, 0);
         acl.mask = Some(1);
         assert!(acl.needs_grant(&object, &peer).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn root_permissions_never_unlock_other_acl_entries_or_replace_admin_users() -> Result<()> {
+        let object = Object {
+            dev: 1,
+            ino: 2,
+            uid: 0,
+            gid: 987,
+            birth: Some((1, 0)),
+        };
+        let peer = Peer {
+            uid: 999,
+            gid: 999,
+            supplementary: vec![],
+        };
+        let original = Acl::from_mode(0o700);
+        assert!(original.needs_root_grant(&object, &peer)?);
+        let updated = original.with_permissions([(peer.uid, RWX)].into_iter())?;
+        assert!(!updated.needs_root_grant(&object, &peer)?);
+        assert_eq!(updated.users.get(&peer.uid), Some(&RWX));
+        let mut existing = original.clone();
+        existing.users.insert(peer.uid, X);
+        existing.mask = Some(X);
+        assert!(existing.needs_root_grant(&object, &peer).is_err());
+        let mut masked = original.clone();
+        masked.users.insert(100, RWX);
+        masked.mask = Some(X);
+        assert!(
+            masked
+                .with_permissions([(peer.uid, RWX)].into_iter())
+                .is_err()
+        );
+        masked.mask = Some(RWX);
+        assert!(
+            masked
+                .with_permissions([(peer.uid, RWX)].into_iter())
+                .is_ok()
+        );
         Ok(())
     }
 }

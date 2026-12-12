@@ -1,8 +1,9 @@
 use super::{PlatformControl, PlatformSession};
 use crate::model::{CreateSpec, ExitInfo};
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
 use std::env;
-use std::ffi::{CStr, OsStr, c_void};
+use std::ffi::{CStr, OsStr, OsString, c_void};
 use std::fs::File;
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -24,21 +25,59 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 pub(super) fn spawn(spec: &CreateSpec) -> Result<PlatformSession> {
+    spawn_with_environment(spec, None)
+}
+
+pub(super) fn spawn_private(
+    spec: &CreateSpec,
+    environment: &BTreeMap<String, OsString>,
+) -> Result<PlatformSession> {
+    let mut block = Vec::new();
+    for (name, value) in environment {
+        anyhow::ensure!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'),
+            "私有控制台环境变量名无效"
+        );
+        anyhow::ensure!(
+            !value.encode_wide().any(|unit| unit == 0),
+            "私有控制台环境变量包含 NUL"
+        );
+        block.extend(name.encode_utf16());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    spawn_with_environment(spec, Some(&block))
+}
+
+fn spawn_with_environment(
+    spec: &CreateSpec,
+    environment: Option<&[u16]>,
+) -> Result<PlatformSession> {
     spec.validate()?;
     let mut in_job = 0;
     win32(
         unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job) },
         "IsProcessInJob",
     )?;
-    if in_job != 0 {
+    // 只有独立 Runner 必须比调用方活得久。私有会话继承外层 Job，
+    // 仍须在恢复线程前成功绑定自己的 Job；系统不允许嵌套时启动失败。
+    if in_job != 0 && environment.is_none() {
         bail!("Windows PTY Runner 位于外部 Job 内，无法独立托管进程");
     }
 
@@ -62,18 +101,24 @@ pub(super) fn spawn(spec: &CreateSpec) -> Result<PlatformSession> {
     drop(con_input);
     drop(con_output);
 
-    let (process, pid) =
-        match start_process(&application, &mut command, cwd.as_deref(), &console, &job) {
-            Ok(process) => process,
-            Err(error) => {
-                // 未启动输出线程；先断开管道，避免旧版 ConHost 同步关闭时等读端。
-                drop(input);
-                drop(output);
-                drop(job);
-                drop(console);
-                return Err(error);
-            }
-        };
+    let (process, pid) = match start_process(
+        &application,
+        &mut command,
+        cwd.as_deref(),
+        environment,
+        &console,
+        &job,
+    ) {
+        Ok(process) => process,
+        Err(error) => {
+            // 未启动输出线程；先断开管道，避免旧版 ConHost 同步关闭时等读端。
+            drop(input);
+            drop(output);
+            drop(job);
+            drop(console);
+            return Err(error);
+        }
+    };
     let control = Arc::new(Control(Mutex::new(State {
         job: Some(job),
         console: Some(console),
@@ -387,6 +432,7 @@ fn start_process(
     application: &[u16],
     command: &mut [u16],
     cwd: Option<&[u16]>,
+    environment: Option<&[u16]>,
     console: &Console,
     job: &OwnedHandle,
 ) -> Result<(OwnedHandle, u32)> {
@@ -397,6 +443,10 @@ fn start_process(
     // 显式指定三个空句柄，让 ConPTY 初始化子进程的标准 I/O。
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.lpAttributeList = attributes.list;
+    let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED;
+    if environment.is_some() {
+        flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
     win32(
         unsafe {
@@ -406,8 +456,8 @@ fn start_process(
                 null(),
                 null(),
                 0,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
-                null(),
+                flags,
+                environment.map_or(null(), |block| block.as_ptr().cast::<c_void>()),
                 cwd.map_or(null(), |cwd| cwd.as_ptr()),
                 &startup.StartupInfo,
                 &mut info,

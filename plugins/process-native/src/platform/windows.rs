@@ -1,4 +1,6 @@
+mod interrupt;
 mod resources;
+pub use interrupt::interrupt_helper;
 pub use resources::Resources;
 
 use super::{Exit, Spawned, candidates, cwd};
@@ -93,6 +95,15 @@ pub fn spawn(
         "无法查询 Runner 的 Windows Job",
     )?;
     ensure!(in_job == 0, "原生 Runner 位于外部 Job，不能创建独立进程树");
+    spawn_isolated(config, default_dir, resources, run)
+}
+
+fn spawn_isolated(
+    config: &Config,
+    default_dir: &Path,
+    resources: &Resources,
+    run: Uuid,
+) -> Result<Spawned> {
     let directory = cwd(config, default_dir)?;
     let program = resolve(Path::new(&config.program), &directory)?;
     let application = wide(program.as_os_str());
@@ -136,6 +147,14 @@ pub fn spawn(
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    let console = if config.stop_on_stdin_eof {
+        CREATE_NO_WINDOW
+    } else {
+        // CTRL_C_EVENT 不能按进程组定向。每次运行独占隐藏控制台，仍由原管道收发。
+        startup.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
+        startup.StartupInfo.wShowWindow = 0; // SW_HIDE
+        CREATE_NEW_CONSOLE
+    };
     startup.StartupInfo.hStdInput = handles[0];
     startup.StartupInfo.hStdOutput = handles[1];
     startup.StartupInfo.hStdError = handles[2];
@@ -149,7 +168,7 @@ pub fn spawn(
                 null(),
                 null(),
                 1,
-                CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                CREATE_SUSPENDED | console | EXTENDED_STARTUPINFO_PRESENT,
                 null(),
                 directory.as_ptr(),
                 &startup.StartupInfo,
@@ -208,11 +227,19 @@ impl Process {
         self.force_stop();
     }
 
-    pub fn begin_graceful_stop(&mut self) -> Result<bool> {
+    pub fn begin_graceful_stop(&mut self) -> Result<super::Notification> {
         if self.stop_on_stdin_eof {
             self.notified |= self.stop_input.take().is_some();
+            if !self.notified {
+                return Ok(super::Notification::Unavailable(
+                    "标准输入写端不可用，未发送 EOF".into(),
+                ));
+            }
+            return Ok(super::Notification::Sent);
         }
-        Ok(self.notified)
+        let result = interrupt::send(&self.process, &self.job)?;
+        self.notified |= matches!(result, super::Notification::Sent);
+        Ok(result)
     }
 
     pub fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<usize> {

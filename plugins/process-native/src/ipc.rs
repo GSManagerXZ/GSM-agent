@@ -103,6 +103,7 @@ async fn handle(
                     scheduled_control: true,
                     create_id: true,
                     cpu_cores: true,
+                    native_interrupt: true,
                     ..hello
                 },
             )
@@ -223,6 +224,7 @@ async fn open(state: &Path, node: Uuid, owner: Uuid) -> io::Result<(Client, Hell
                     scheduled_control: false,
                     create_id: false,
                     cpu_cores: false,
+                    native_interrupt: false,
                 },
             )
             .await?;

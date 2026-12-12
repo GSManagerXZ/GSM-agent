@@ -25,6 +25,8 @@ pub struct Hello {
     pub create_id: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub cpu_cores: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub native_interrupt: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -139,7 +141,10 @@ mod tests {
         assert!(!hello.scheduled_control);
         assert!(!hello.create_id);
         assert!(!hello.cpu_cores);
+        assert!(!hello.native_interrupt);
         assert_eq!(serde_json::to_value(&hello).unwrap(), legacy);
+        hello.native_interrupt = true;
+        assert_eq!(serde_json::to_value(&hello).unwrap()["nativeInterrupt"], true);
         hello.resource_protocol = RESOURCE_PROTOCOL;
         hello.create_id = true;
         let encoded = serde_json::to_value(hello).unwrap();

@@ -513,6 +513,7 @@ fn native_manual_stop_and_graceful_stop_never_trigger_a_crash_restart() {
     );
     assert_eq!(exited["state"], "stopped");
     assert_eq!(exited["stopMode"], "exited");
+    assert_eq!(exited["run"]["signal"], libc::SIGINT);
     for (id, run_id) in [(forced, forced_run), (graceful, graceful_run)] {
         let instance = current(&service, id);
         assert_eq!(instance.manual_stop_run_id, Some(run_id));
@@ -585,13 +586,19 @@ fn pty_manual_stop_and_stop_input_never_trigger_a_crash_restart() {
 #[cfg(target_os = "linux")]
 #[test]
 fn force_stop_during_a_graceful_stop_suppresses_the_crash_restart() {
-    let (_root, service) = open();
-    let id = create(
-        &service,
-        shell(Mode::Native, "trap '' TERM; while :; do sleep 1; done"),
-        crash_policy(CrashCondition::Always, 3),
+    let (root, service) = open();
+    let mut config = shell(
+        Mode::Native,
+        "trap '' INT; touch ready; while :; do sleep 1; done",
     );
+    config.cwd = Some(root.path().to_str().unwrap().into());
+    let id = create(&service, config, crash_policy(CrashCondition::Always, 3));
     let run = run_of(&start(&service, "start", id));
+    eventually(
+        Duration::from_secs(3),
+        "原进程忽略 SIGINT 后再通知",
+        || root.path().join("ready").is_file(),
+    );
     std::thread::scope(|scope| {
         let graceful = scope.spawn(|| {
             control(

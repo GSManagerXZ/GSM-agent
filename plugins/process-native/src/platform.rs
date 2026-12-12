@@ -18,6 +18,8 @@ use linux as backend;
 use windows as backend;
 
 pub use backend::{Resources, verify_cpu_cores};
+#[cfg(windows)]
+pub use windows::interrupt_helper;
 
 pub fn spawn(
     config: &Config,
@@ -26,6 +28,11 @@ pub fn spawn(
     run: Uuid,
 ) -> Result<Spawned> {
     backend::spawn(config, default_dir, resources, run)
+}
+
+pub enum Notification {
+    Sent,
+    Unavailable(String),
 }
 
 pub struct Process {
@@ -48,9 +55,9 @@ impl Process {
     pub fn request_stop(&mut self) {
         self.backend.request_stop();
     }
-    pub fn begin_graceful_stop(&mut self) -> Result<bool> {
+    pub fn begin_graceful_stop(&mut self) -> Result<Notification> {
         if self.ended {
-            return Ok(false);
+            return Ok(Notification::Unavailable("原运行已结束".into()));
         }
         self.backend.begin_graceful_stop()
     }

@@ -124,7 +124,8 @@ pub fn spawn(
     let entry = group.as_ref().map(cgroup::Group::entry).transpose()?;
     unsafe {
         command.pre_exec(move || {
-            if libc::setsid() < 0 {
+            // 后台启动的 Runner 可能继承了忽略 SIGINT 的设置，只在子进程恢复默认处理。
+            if libc::setsid() < 0 || libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
                 return Err(io::Error::last_os_error());
             }
             if let Some(entry) = &entry {
@@ -198,12 +199,17 @@ impl Process {
         self.stop_at.get_or_insert_with(Instant::now);
     }
 
-    pub fn begin_graceful_stop(&mut self) -> Result<bool> {
-        signal(&self.leader, libc::SIGTERM).context("向原运行首进程发送正常停止信号失败")?;
+    pub fn begin_graceful_stop(&mut self) -> Result<super::Notification> {
+        if !signal(&self.leader, libc::SIGINT).context("向原运行首进程发送 SIGINT 失败")?
+        {
+            return Ok(super::Notification::Unavailable(
+                "原运行首进程已退出，无法发送 SIGINT".into(),
+            ));
+        }
         self.graceful_only = true;
         self.group_stop_signalled = true;
         self.stop_at.get_or_insert_with(Instant::now);
-        Ok(true)
+        Ok(super::Notification::Sent)
     }
 
     pub fn force_stop(&mut self) {
@@ -320,7 +326,7 @@ fn pidfd(pid: i32) -> io::Result<OwnedFd> {
     }
 }
 
-fn signal(fd: &OwnedFd, number: i32) -> io::Result<()> {
+fn signal(fd: &OwnedFd, number: i32) -> io::Result<bool> {
     let rc = unsafe {
         libc::syscall(
             libc::SYS_pidfd_send_signal,
@@ -336,7 +342,7 @@ fn signal(fd: &OwnedFd, number: i32) -> io::Result<()> {
             return Err(error);
         }
     }
-    Ok(())
+    Ok(rc == 0)
 }
 
 fn leader_exited(fd: &OwnedFd) -> io::Result<bool> {

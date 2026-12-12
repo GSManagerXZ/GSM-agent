@@ -18,8 +18,19 @@ use uuid::Uuid;
 const PLUGIN_ID: &str = "process.native";
 const PROTOCOL_VERSION: u32 = 1;
 
+fn main() -> Result<()> {
+    #[cfg(windows)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--interrupt-helper")
+    {
+        platform::interrupt_helper(std::env::args_os().skip(2));
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
         None | Some("worker") => worker::run().await,

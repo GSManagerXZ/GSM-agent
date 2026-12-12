@@ -852,20 +852,42 @@ impl Service {
         let mut not_notified = false;
         if graceful && (process.is_some() || session.is_some()) {
             inner.graceful.insert(run.run_id);
+            use platform::Notification;
             let notification = match (process, session) {
-                (Some(process), _) => process.lock().unwrap().begin_graceful_stop(),
-                (_, Some(session)) => session.begin_graceful_stop(stop_input.map(str::as_bytes)),
+                (Some(process), _) => {
+                    // 只串行本代次的通知和强停；等待独立发送进程时不占用实例总锁。
+                    let mut target = process.lock().unwrap();
+                    drop(inner);
+                    let result = target.begin_graceful_stop();
+                    drop(target);
+                    inner = self.inner.lock().unwrap();
+                    result
+                }
+                (_, Some(session)) => session
+                    .begin_graceful_stop(stop_input.map(str::as_bytes))
+                    .map(|sent| {
+                        if sent {
+                            Notification::Sent
+                        } else {
+                            Notification::Unavailable("此运行没有可用的正常退出通知".into())
+                        }
+                    }),
                 _ => unreachable!(),
             };
             run.error = match notification {
-                Ok(true) => None,
-                Ok(false) => {
+                Ok(Notification::Sent) => None,
+                Ok(Notification::Unavailable(reason)) => {
                     not_notified = true;
-                    Some("此运行没有可用的正常退出通知；可等待程序退出或明确立即终止".into())
+                    Some(format!("{reason}；可等待程序退出或明确立即终止"))
                 }
                 Err(error) => Some(format!("未确认已向原程序发出正常退出通知：{error:#}")),
             };
-            if run.error.is_some() {
+            if run.error.is_some()
+                && !inner.forced.contains(&run.run_id)
+                && find(&inner.data, id)?.run.as_ref().is_some_and(|current| {
+                    current.run_id == run.run_id && current.state == State::Stopping
+                })
+            {
                 self.monitor_update(&mut inner, id, run.clone());
             }
         } else if direct_kill {
@@ -914,13 +936,22 @@ impl Service {
                     } else {
                         "未在任务时限内确认原运行退出；请查询原运行代次"
                     };
+                    let message = match run.error.as_deref() {
+                        Some(reason)
+                            if run.mode == model::Mode::Native
+                                && !inner.forced.contains(&run.run_id) =>
+                        {
+                            format!("{message}：{reason}")
+                        }
+                        _ => message.to_owned(),
+                    };
                     let mut current = find(&inner.data, id)?.run.clone().expect("已核对运行");
                     current.state = if no_signal {
                         State::Running
                     } else {
                         State::Unknown
                     };
-                    current.error = Some(message.into());
+                    current.error = Some(message.clone());
                     self.monitor_update(&mut inner, id, current);
                     return Err(if no_signal {
                         Fault::unavailable(message)
@@ -1717,7 +1748,7 @@ mod tests {
         config.program = "/bin/sh".into();
         config.args = vec![
             "-c".into(),
-            "trap '' TERM; touch ready; i=0; while [ \"$i\" -lt 10 ]; do sleep 1; i=$((i+1)); done"
+            "trap '' INT; touch ready; i=0; while [ \"$i\" -lt 10 ]; do sleep 1; i=$((i+1)); done"
                 .into(),
         ];
         config.cwd = Some(root.path().to_str().unwrap().into());

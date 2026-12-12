@@ -314,6 +314,7 @@ pub async fn start(state: &Path) -> Result<Link> {
             || !hello.scheduled_control
             || !hello.create_id
             || !hello.cpu_cores
+            || !hello.native_interrupt
         {
             // 只在 Worker 激活时尝试一次。旧版 Retire 原子核对活运行与在途操作；不得强制退出。
             match ipc::request(

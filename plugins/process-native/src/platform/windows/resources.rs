@@ -212,7 +212,7 @@ fn member_commit(job: HANDLE, count: u32) -> Option<u64> {
     Some(total)
 }
 
-fn live_member(job: HANDLE, process: HANDLE) -> bool {
+pub(super) fn live_member(job: HANDLE, process: HANDLE) -> bool {
     let mut member = 0;
     unsafe {
         IsProcessInJob(process, job, &mut member) != 0

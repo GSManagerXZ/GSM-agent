@@ -139,6 +139,26 @@
       "probe": {"action":"java.list","input":{}}
     },
     {
+      "id": "minecraft.deployment",
+      "package": "gsm-plugin-minecraft-deployment",
+      "binary": "gsm-plugin-minecraft-deployment",
+      "version": "0.1.0",
+      "name": "Minecraft 服务端部署",
+      "description": "下载并部署 Minecraft Java 服务端，准备 Java 运行时并返回原生实例启动预设。",
+      "defaultSelected": false,
+      "defaultEnabled": true,
+      "agentVersionRequirement": ">=0.8.0",
+      "dependencies": [
+        {"id": "network.egress", "versionRequirement": ">=0.1.0"},
+        {"id": "process.native", "versionRequirement": ">=0.3.5"}
+      ],
+      "supportedTargets": [
+        {"os": "windows", "arch": "x86_64"},
+        {"os": "linux", "arch": "x86_64"}
+      ],
+      "probe": {"action": "environment.get", "input": {}}
+    },
+    {
       "id": "node.monitor",
       "package": "gsm-plugin-node-monitor",
       "binary": "gsm-plugin-node-monitor",

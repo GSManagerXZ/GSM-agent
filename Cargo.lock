@@ -1117,6 +1117,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "gsm-plugin-minecraft-deployment"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "flate2",
+ "gsm-network-sdk",
+ "gsm-plugin-sdk",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "zip",
+]
+
+[[package]]
 name = "gsm-plugin-node-monitor"
 version = "0.1.0"
 dependencies = [

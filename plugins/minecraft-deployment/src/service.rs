@@ -1,7 +1,7 @@
 use crate::{
     catalog::Catalog,
     config::Config,
-    deploy, java, mirror,
+    deploy, docker, java, mirror,
     model::{CatalogQuery, DeploymentQuery, DeploymentRequest, error, invalid},
     net, paths,
     state::Store,
@@ -102,23 +102,34 @@ impl Service {
                 "installerTimeoutMinutes": config.installer_timeout_minutes,
             }),
         );
+        let (configured, system, network, native, managed, image) = tokio::join!(
+            describe_java(config.java_path.as_deref()),
+            describe_java(system_java.as_deref()),
+            tokio::time::timeout(std::time::Duration::from_secs(6), network_probe(&client)),
+            tokio::time::timeout(std::time::Duration::from_secs(4), native_probe(context)),
+            managed_status(context),
+            docker::preflight(context),
+        );
+        output.insert("configuredJava".into(), configured);
+        output.insert("systemJava".into(), system);
         output.insert(
-            "configuredJava".into(),
-            match config.java_path.as_deref() {
-                Some(path) => describe_java(path).await,
-                None => Value::Null,
-            },
+            "runtimes".into(),
+            self.store
+                .runtime_report()
+                .map_or_else(|_| json!([]), |items| json!(items)),
+        );
+        let timed_out = || json!({"ready":false,"reason":"只读环境探测超时，请稍后刷新"});
+        output.insert(
+            "networkEgress".into(),
+            network.unwrap_or_else(|_| timed_out()),
         );
         output.insert(
-            "systemJava".into(),
-            match system_java.as_deref() {
-                Some(path) => describe_java(path).await,
-                None => Value::Null,
-            },
+            "processNative".into(),
+            native.unwrap_or_else(|_| timed_out()),
         );
-        output.insert("runtimes".into(), json!(self.store.runtime_report()?));
-        output.insert("networkEgress".into(), network_probe(&client).await);
-        output.insert("processNative".into(), native_probe(context).await);
+        output.insert("deploymentSchema".into(), json!(2));
+        output.insert("managedJdk".into(), managed);
+        output.insert("image".into(), image);
         output.insert("attribution".into(), json!(mirror::ATTRIBUTION));
         output.insert("home".into(), json!(mirror::HOME));
         Ok(output)
@@ -142,9 +153,28 @@ impl Service {
     }
 }
 
-async fn describe_java(path: &Path) -> Value {
+pub(crate) async fn managed_status(context: &TaskContext) -> Value {
+    use gsm_plugin_sdk::BridgeMessage;
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut stream = context.bridge.open("process.native", "gsm.jdk-guard", 1, "jdkProbe", Map::new()).await?;
+        Ok::<_, gsm_plugin_sdk::BridgeError>(matches!(stream.recv().await?, Some(BridgeMessage::Event(event)) if event.get("ready") == Some(&Value::Bool(true))) && stream.recv().await?.is_none())
+    }).await;
+    if matches!(reply, Ok(Ok(true))) {
+        json!({"ready":true})
+    } else {
+        json!({"ready":false,"reason":"未确认支持受管 JDK 的原生 Runner；请检查 process.native 是否已更新且已就绪"})
+    }
+}
+
+async fn describe_java(path: Option<&Path>) -> Value {
+    let Some(path) = path else {
+        return Value::Null;
+    };
     let shown = path.display().to_string();
-    match java::probe(path).await {
+    let probe = tokio::time::timeout(std::time::Duration::from_secs(2), java::probe(path))
+        .await
+        .unwrap_or_else(|_| Err(error(CallCode::Unavailable, "Java 版本只读探测超时")));
+    match probe {
         Ok((major, version)) => json!({
             "path": shown,
             "present": true,

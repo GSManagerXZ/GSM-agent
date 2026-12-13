@@ -107,6 +107,38 @@ impl ServerOptions {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum RuntimeSelection {
+    ManagedJdk {
+        environment_id: uuid::Uuid,
+    },
+    Image {
+        engine_id: String,
+        expected_image_id: String,
+    },
+}
+
+pub(crate) fn full_image_id(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    })
+}
+
+pub(crate) fn engine_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct DeploymentRequest {
@@ -123,6 +155,8 @@ pub(crate) struct DeploymentRequest {
     pub(crate) server: Option<ServerOptions>,
     #[serde(default)]
     pub(crate) java_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) runtime: Option<RuntimeSelection>,
     #[serde(default)]
     pub(crate) instance_name: Option<String>,
 }
@@ -162,6 +196,21 @@ impl DeploymentRequest {
         {
             return Err(invalid("javaPath 必须是包含可执行文件名和文件名的绝对路径"));
         }
+        if self.runtime.is_some() && self.java_path.is_some() {
+            return Err(invalid("runtime 与旧版 javaPath 不可同时指定"));
+        }
+        match &self.runtime {
+            Some(RuntimeSelection::ManagedJdk { environment_id }) if environment_id.is_nil() => {
+                return Err(invalid("environmentId 不能为全零 UUID"));
+            }
+            Some(RuntimeSelection::Image {
+                engine_id: id,
+                expected_image_id,
+            }) if !engine_id(id) || !full_image_id(expected_image_id) => {
+                return Err(invalid("必须提供 Engine 标识和完整的小写 sha256 镜像 ID"));
+            }
+            _ => (),
+        }
         if let Some(name) = &self.instance_name
             && (name.trim().is_empty() || name.len() > 64 || name.chars().any(char::is_control))
         {
@@ -177,8 +226,9 @@ impl DeploymentRequest {
     }
 }
 
-fn version_token(value: &str) -> bool {
+pub(crate) fn version_token(value: &str) -> bool {
     (1..=32).contains(&value.len())
+        && value.starts_with(|c: char| c.is_ascii_digit())
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'))
@@ -247,6 +297,7 @@ mod tests {
             },
             server: None,
             java_path: None,
+            runtime: None,
             instance_name: None,
         }
     }

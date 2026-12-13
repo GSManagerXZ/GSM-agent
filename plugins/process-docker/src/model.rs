@@ -439,6 +439,8 @@ impl Target {
 pub struct Save {
     pub instance_id: Option<Uuid>,
     pub create_id: Option<Uuid>,
+    pub expected_engine_id: Option<String>,
+    pub expected_image_id: Option<String>,
     pub name: String,
     pub config: Config,
 }

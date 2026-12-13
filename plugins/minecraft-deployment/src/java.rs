@@ -40,6 +40,94 @@ struct Asset {
     kind: Kind,
 }
 
+pub(crate) const JDK_UNAVAILABLE: &str =
+    "[MC_JDK_UNAVAILABLE] 所选受管 JDK 或其维护锁不可用；请检查节点环境，待维护结束后重新选择";
+pub(crate) const MAJOR_MISMATCH: &str =
+    "[MC_JAVA_MAJOR_MISMATCH] 实际 Java 主版本与本次部署要求不完全一致；请选择匹配版本";
+
+pub(crate) struct Managed {
+    pub(crate) java: gsm_java_home::Java,
+    _lock: std::fs::File,
+}
+
+impl Managed {
+    pub(crate) async fn verify(
+        state: &Path,
+        id: Uuid,
+        required: u32,
+        context: &TaskContext,
+    ) -> Result<Self, CallError> {
+        let locked = Self::open(state, id, required)?;
+        let program = locked.java.program("java");
+        let (actual, _) = tokio::select! {
+            result = probe_in(&program, Some(&locked.java)) => result.map_err(|_| error(CallCode::Unavailable, JDK_UNAVAILABLE))?,
+            _ = context.cancelled() => return Err(context.complete_cancelled()),
+        };
+        if actual != required {
+            return Err(error(CallCode::Unavailable, MAJOR_MISMATCH));
+        }
+        Ok(locked)
+    }
+
+    fn open(state: &Path, id: Uuid, required: u32) -> Result<Self, CallError> {
+        let unavailable = |_| error(CallCode::Unavailable, JDK_UNAVAILABLE);
+        let before = gsm_java_home::read(state, id).map_err(unavailable)?;
+        let root = gsm_java_home::root(state);
+        if !matches!(&*before.provider, "sponsor" | "adoptium" | "azul")
+            || !matches!(&*before.channel, "ga" | "ea")
+            || before.major == 0
+            || !std::fs::symlink_metadata(&root)
+                .is_ok_and(|meta| meta.is_dir() && !crate::paths::redirected(&meta))
+        {
+            return Err(error(CallCode::Unavailable, JDK_UNAVAILABLE));
+        }
+        // 与 java.install 和 Runner 侧 java.uninstall 使用同一文件及排它锁。
+        let path = root.join(format!(
+            ".{}-{}-{}.lock",
+            before.provider, before.major, before.channel
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        let lock = options
+            .open(path)
+            .map_err(|_| error(CallCode::Unavailable, JDK_UNAVAILABLE))?;
+        if !lock
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && !crate::paths::redirected(&meta))
+            || lock.try_lock().is_err()
+        {
+            return Err(error(CallCode::Unavailable, JDK_UNAVAILABLE));
+        }
+        let current = gsm_java_home::read(state, id).map_err(unavailable)?;
+        if current.fingerprint != before.fingerprint
+            || current.provider != before.provider
+            || current.channel != before.channel
+            || current.major != before.major
+        {
+            return Err(error(CallCode::Unavailable, JDK_UNAVAILABLE));
+        }
+        if u32::from(current.major) != required {
+            return Err(error(CallCode::Unavailable, MAJOR_MISMATCH));
+        }
+        let java = gsm_java_home::Java::resolve(state, id).map_err(unavailable)?;
+        Ok(Self { java, _lock: lock })
+    }
+}
+
 /// 用户指定 Java 优先，其次复用已准备的 Temurin，最后按需下载。
 pub(crate) async fn ensure(
     client: &NetworkClient,
@@ -91,14 +179,25 @@ pub(crate) async fn ensure(
     )
     .await?;
     let extracted = staging.join("extracted");
-    archive::extract(&archive_path, asset.kind, &extracted).map_err(|cause| {
-        error(
+    let unpack = tokio::task::spawn_blocking(move || {
+        archive::extract(&archive_path, asset.kind, &extracted)
+    })
+    .await;
+    if let Err(cause) = unpack
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result)
+    {
+        let _ = store.clear_staging(nonce);
+        return Err(error(
             CallCode::Unavailable,
-            format!("解压 Java 运行时失败：{cause:#}"),
-        )
-    })?;
-    let root = locate(&extracted)?;
-    make_executable(&root);
+            archive::extraction_error(cause),
+        ));
+    }
+    if context.is_cancellation_requested() {
+        let _ = store.clear_staging(nonce);
+        return Err(context.complete_cancelled());
+    }
+    let root = locate(&store.staging(nonce)?.join("extracted"))?;
     let program = root.join(bin_java());
     let (major, version) = probe(&program).await?;
     if major != required_major {
@@ -281,24 +380,14 @@ fn bin_java() -> PathBuf {
     }
 }
 
-fn make_executable(root: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(entries) = std::fs::read_dir(root.join("bin")) {
-            for entry in entries.flatten() {
-                let _ =
-                    std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o755));
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = root;
-    }
+pub(crate) async fn probe(program: &Path) -> Result<(u32, String), CallError> {
+    probe_in(program, None).await
 }
 
-pub(crate) async fn probe(program: &Path) -> Result<(u32, String), CallError> {
+pub(crate) async fn probe_in(
+    program: &Path,
+    java: Option<&gsm_java_home::Java>,
+) -> Result<(u32, String), CallError> {
     if !std::fs::metadata(program).is_ok_and(|meta| meta.is_file()) {
         return Err(error(
             CallCode::Unavailable,
@@ -308,9 +397,13 @@ pub(crate) async fn probe(program: &Path) -> Result<(u32, String), CallError> {
     let mut command = tokio::process::Command::new(program);
     command
         .arg("-version")
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(java) = java {
+        command.envs(java.overrides());
+    }
     #[cfg(windows)]
     {
         command.creation_flags(0x08000000);
@@ -329,16 +422,18 @@ pub(crate) async fn probe(program: &Path) -> Result<(u32, String), CallError> {
                 format!("无法执行 Java {}：{cause}", program.display()),
             )
         })?;
+    if !output.status.success() {
+        return Err(error(
+            CallCode::Unavailable,
+            "执行 Java -version 失败；请检查运行时",
+        ));
+    }
     let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stdout));
     let major = parse_major(&text).ok_or_else(|| {
         error(
             CallCode::Unavailable,
-            format!(
-                "无法从 Java {} 的输出解析版本号：{}",
-                program.display(),
-                text.lines().next().unwrap_or_default().trim()
-            ),
+            format!("无法从 Java {} 的输出解析版本号", program.display()),
         )
     })?;
     Ok((
@@ -410,6 +505,110 @@ async fn phase(context: &TaskContext, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn running_installer_holds_original_jdk_maintenance_lock_until_cancellation()
+    -> anyhow::Result<()> {
+        use std::fs;
+        let temp = tempfile::Builder::new()
+            .prefix("jdk with spaces ")
+            .tempdir()?;
+        let state = temp.path();
+        let id = Uuid::new_v4();
+        let home = gsm_java_home::root(state).join(id.to_string());
+        fs::create_dir_all(home.join("bin"))?;
+        for name in ["java", "javac"] {
+            let tool = gsm_java_home::tool(&home, name);
+            fs::write(&tool, name)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(tool, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        fs::write(home.join("release"), b"JAVA_VERSION=\"21\"")?;
+        let item = gsm_java_home::Installation {
+            schema: 1,
+            environment_id: id,
+            version: "21".into(),
+            provider: "adoptium".into(),
+            channel: "ga".into(),
+            major: 21,
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            archive_sha256: String::new(),
+            fingerprint: gsm_java_home::fingerprint(&home)?,
+        };
+        fs::write(
+            home.join(gsm_java_home::MANIFEST),
+            serde_json::to_vec(&item)?,
+        )?;
+        assert_eq!(
+            Managed::open(state, id, 25).err().unwrap().message,
+            MAJOR_MISMATCH
+        );
+        let (cancel, signal) = tokio::sync::oneshot::channel();
+        #[cfg(windows)]
+        let (program, args) = (
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+            [
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[IO.File]::WriteAllText('ready',$env:JAVA_HOME); Start-Sleep -Seconds 25",
+            ]
+            .map(str::to_owned),
+        );
+        #[cfg(unix)]
+        let (program, args) = (
+            PathBuf::from("/bin/sh"),
+            ["-c", "printf '%s' \"$JAVA_HOME\" > ready; exec sleep 25"].map(str::to_owned),
+        );
+        let log = state.join("installer.log");
+        let execute = async {
+            let jdk =
+                Managed::open(state, id, 21).map_err(|cause| anyhow::anyhow!(cause.message))?;
+            let result = crate::installer::run_with_signal(
+                &program,
+                Some(&jdk.java),
+                &args,
+                state,
+                Duration::from_secs(20),
+                &log,
+                async {
+                    let _ = signal.await;
+                },
+            )
+            .await
+            .map_err(|cause| anyhow::anyhow!(cause.message))?;
+            assert!(result.is_none());
+            drop(jdk);
+            anyhow::Ok(())
+        };
+        let maintain = async {
+            let ready = state.join("ready");
+            tokio::time::timeout(Duration::from_secs(12), async {
+                while !fs::metadata(&ready).is_ok_and(|meta| meta.len() > 0) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            assert_eq!(PathBuf::from(fs::read_to_string(ready)?), home);
+            // Runner 卸载用 fs2 文件锁；这里独立打开真实同名文件并在安装器正在执行时争抢。
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(gsm_java_home::root(state).join(".adoptium-21-ga.lock"))?;
+            assert!(fs2::FileExt::try_lock_exclusive(&file).is_err());
+            cancel.send(()).unwrap();
+            anyhow::Ok(file)
+        };
+        let (ended, other) = tokio::join!(execute, maintain);
+        ended?;
+        fs2::FileExt::try_lock_exclusive(&other?)?;
+        Ok(())
+    }
 
     #[test]
     fn runtime_publication_serializes_per_major_and_preserves_existing_home() {

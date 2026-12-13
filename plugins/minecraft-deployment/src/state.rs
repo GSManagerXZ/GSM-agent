@@ -1,5 +1,5 @@
 use crate::config::DATA_DIRECTORY;
-use crate::model::{Core, error};
+use crate::model::{Core, RuntimeSelection, error};
 use gsm_plugin_sdk::{CallCode, CallError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -63,6 +63,10 @@ pub(crate) struct Record {
     pub(crate) minecraft_version: String,
     #[serde(default)]
     pub(crate) build: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) runtime: Option<RuntimeSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) launch: Option<Value>,
     pub(crate) java_major: u32,
     pub(crate) java_program: PathBuf,
     pub(crate) artifact: Artifact,
@@ -101,6 +105,12 @@ impl Store {
 
     pub(crate) fn data_root(&self) -> &Path {
         &self.root
+    }
+
+    pub(crate) fn node_state(&self) -> &Path {
+        self.root
+            .parent()
+            .expect("插件状态目录总是节点状态的直接子目录")
     }
 
     pub(crate) fn runtimes(&self) -> PathBuf {
@@ -395,6 +405,8 @@ mod tests {
             core: Core::Vanilla,
             minecraft_version: "1.21.4".into(),
             build: None,
+            runtime: None,
+            launch: None,
             java_major: 21,
             java_program: PathBuf::from(if cfg!(windows) {
                 r"C:\jre\bin\java.exe"

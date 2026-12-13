@@ -28,6 +28,9 @@ use zeroize::{Zeroize, Zeroizing};
 const NONCE: &str = "io.gsm.steam.helper";
 const NODE: &str = "io.gsm.steam.node";
 
+#[path = "minecraft_helper.rs"]
+pub(crate) mod minecraft;
+
 pub(crate) async fn bridge(
     service: &Service,
     operation: &str,
@@ -147,7 +150,15 @@ pub(crate) fn image_creating(node_state: &Path, engine_id: &str, image_id: &str)
 }
 
 fn has_record(node_state: &Path, matches: impl Fn(&Journal) -> bool) -> Result<bool> {
-    let root = node_state.join("steam-docker-helpers");
+    has_record_in(node_state, "steam-docker-helpers", matches)
+}
+
+fn has_record_in(
+    node_state: &Path,
+    namespace: &str,
+    matches: impl Fn(&Journal) -> bool,
+) -> Result<bool> {
+    let root = node_state.join(namespace);
     let records = match fs::read_dir(root) {
         Ok(records) => records,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -207,12 +218,28 @@ struct Journal {
     task_id: Uuid,
     nonce: Uuid,
     account_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "is_steam")]
+    minecraft: bool,
     engine_id: String,
     image: String,
     container: Option<String>,
     started_at: Option<String>,
     phase: Phase,
     stop_attempted: bool,
+}
+
+fn is_steam(minecraft: &bool) -> bool {
+    !*minecraft
+}
+
+impl Journal {
+    fn keys(&self) -> (&'static str, &'static str) {
+        if self.minecraft {
+            (minecraft::NODE, minecraft::NONCE)
+        } else {
+            (NODE, NONCE)
+        }
+    }
 }
 
 struct Record {
@@ -223,7 +250,11 @@ struct Record {
 
 impl Record {
     fn new(service: &Service, nonce: Uuid) -> Result<Self> {
-        let root = service.store.node_state().join("steam-docker-helpers");
+        Self::new_in(service, nonce, "steam-docker-helpers")
+    }
+
+    fn new_in(service: &Service, nonce: Uuid, namespace: &str) -> Result<Self> {
+        let root = service.store.node_state().join(namespace);
         directory(&root)?;
         let lock = secure_open(&root.join(format!("{nonce}.lock")), true)?;
         lock.try_lock()
@@ -322,6 +353,7 @@ async fn run(service: &Service, request: RunRequest, stream: &mut BridgeStream) 
         task_id: request.task_id,
         nonce: request.nonce,
         account_id: request.account_id,
+        minecraft: false,
         engine_id: id,
         image,
         container: None,
@@ -541,9 +573,12 @@ async fn inspect(engine: &Engine, journal: &Journal) -> Result<ContainerInspect>
                 .context("Steam helper 容器 ID 尚未确认")?,
         )
         .await?;
+    let (node_key, nonce_key) = journal.keys();
     ensure!(
-        result.labels.get(NODE) == Some(&journal.node.to_string())
-            && result.labels.get(NONCE) == Some(&journal.nonce.to_string())
+        result.labels.get(node_key) == Some(&journal.node.to_string())
+            && result.labels.get(nonce_key) == Some(&journal.nonce.to_string())
+            && (!journal.minecraft
+                || result.labels.get(minecraft::TASK) == Some(&journal.task_id.to_string()))
             && result.image == journal.image
             && !result.auto_remove
             && result.tty,
@@ -612,12 +647,21 @@ async fn remove(
 
 async fn reconcile(service: &Service, nonce: Uuid) -> Result<()> {
     let record = Record::new(service, nonce)?;
+    reconcile_record(service, record, nonce, false).await
+}
+
+async fn reconcile_record(
+    service: &Service,
+    record: Record,
+    nonce: Uuid,
+    minecraft: bool,
+) -> Result<()> {
     let Some(mut journal) = record.load()? else {
         return Ok(());
     };
     ensure!(
-        journal.nonce == nonce && journal.node == service.node,
-        "Steam helper 台账不属于此节点或原操作"
+        journal.nonce == nonce && journal.node == service.node && journal.minecraft == minecraft,
+        "部署 helper 台账不属于此节点或原操作"
     );
     if journal.phase != Phase::Cleaned {
         let (engine, id) = engine(service).await?;
@@ -626,7 +670,9 @@ async fn reconcile(service: &Service, nonce: Uuid) -> Result<()> {
             "当前 Docker Engine 不是原 Steam helper 所在 Engine"
         );
         if journal.container.is_none() {
-            let ids = engine.find_by_label(NONCE, &nonce.to_string()).await?;
+            let ids = engine
+                .find_by_label(journal.keys().1, &nonce.to_string())
+                .await?;
             ensure!(
                 ids.len() == 1,
                 "原 Steam helper 创建回执不确定，不能重放或释放目录"

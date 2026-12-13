@@ -186,11 +186,16 @@ impl Service {
         ctx: &gsm_plugin_sdk::TaskContext,
     ) -> Result<Value, Fault> {
         request.validate().map_err(Fault::invalid)?;
-        let _locks = crate::image::lock(self.store.node_state(), &request.reference).map_err(|_| {
-            Fault::unavailable("[IMAGE_BUSY] 已有拉取任务或无法加锁，请先查询原任务")
-        })?;
+        let _locks =
+            crate::image::lock(self.store.node_state(), &request.reference).map_err(|_| {
+                Fault::unavailable("[IMAGE_BUSY] 已有拉取任务或无法加锁，请先查询原任务")
+            })?;
         let (engine, id) = self.engine(&self.store.snapshot()?).await?;
-        if request.engine_id.as_ref().is_some_and(|expected| *expected != id) {
+        if request
+            .engine_id
+            .as_ref()
+            .is_some_and(|expected| *expected != id)
+        {
             return Err(Fault::unavailable(crate::image::ENGINE_CHANGED));
         }
         engine.pull_image(&request, ctx).await.map_err(|e| {
@@ -212,24 +217,45 @@ impl Service {
         let guard = self.store.lock().map_err(|_| {
             Fault::unavailable("[IMAGE_BUSY] Docker 实例操作在途或锁不可用，请先查询原任务")
         })?;
-        let data = guard.read().map_err(|_| Fault::unavailable(image::UNAVAILABLE))?;
-        if data.retiring || data.operations.values().any(|op| matches!(op.phase, Some(Phase::Creating))) {
+        let data = guard
+            .read()
+            .map_err(|_| Fault::unavailable(image::UNAVAILABLE))?;
+        if data.retiring
+            || data
+                .operations
+                .values()
+                .any(|op| matches!(op.phase, Some(Phase::Creating)))
+        {
             return Err(Fault::unavailable(image::UNAVAILABLE));
         }
-        let (engine, id) = self.engine(&data).await.map_err(|_| Fault::unavailable(image::ENGINE_CHANGED))?;
+        let (engine, id) = self
+            .engine(&data)
+            .await
+            .map_err(|_| Fault::unavailable(image::ENGINE_CHANGED))?;
         if request.engine_id != id {
             return Err(Fault::unavailable(image::ENGINE_CHANGED));
         }
-        if crate::steam_helper::image_creating(self.store.node_state(), &id, &request.expected_image_id)
-            .map_err(|_| Fault::unavailable(image::UNAVAILABLE))? {
+        if crate::steam_helper::image_creating(
+            self.store.node_state(),
+            &id,
+            &request.expected_image_id,
+        )
+        .map_err(|_| Fault::unavailable(image::UNAVAILABLE))?
+        {
             return Err(Fault::unavailable(image::IN_USE));
         }
-        let configurations = data.instances.values().map(|entry| entry.instance.config.image.as_str());
-        let result = engine.remove_image(&request, configurations).await.map_err(|e| match e {
-            EngineError::Uncertain(_) => Fault::unknown(image::UNKNOWN),
-            EngineError::Protocol(message) => Fault::unavailable(message),
-            _ => Fault::unavailable(image::UNAVAILABLE),
-        });
+        let configurations = data
+            .instances
+            .values()
+            .map(|entry| entry.instance.config.image.as_str());
+        let result = engine
+            .remove_image(&request, configurations)
+            .await
+            .map_err(|e| match e {
+                EngineError::Uncertain(_) => Fault::unknown(image::UNKNOWN),
+                EngineError::Protocol(message) => Fault::unavailable(message),
+                _ => Fault::unavailable(image::UNAVAILABLE),
+            });
         drop(guard);
         result
     }
@@ -246,13 +272,84 @@ impl Service {
             .collect();
         Ok(json!({"images":images}))
     }
-    pub fn save(&self, mut input: Save) -> Result<Value, Fault> {
+    pub(crate) async fn save_with_image(&self, input: Save) -> Result<Value, Fault> {
+        use crate::steam_helper::minecraft;
+        let (Some(engine_id), Some(image_id)) =
+            (&input.expected_engine_id, &input.expected_image_id)
+        else {
+            if input.expected_engine_id.is_some() || input.expected_image_id.is_some() {
+                return Err(Fault::invalid("预期 Engine 和镜像 ID 须成对提交"));
+            }
+            return self.save(input);
+        };
+        let data_mounts: Vec<_> = input
+            .config
+            .mounts
+            .iter()
+            .filter(|mount| mount.target == "/data")
+            .collect();
+        if input.instance_id.is_some()
+            || input.create_id.is_none_or(|id| id.is_nil())
+            || input.config.image != minecraft::IMAGE
+            || input.config.working_dir.as_deref() != Some("/data")
+            || data_mounts.len() != 1
+            || data_mounts[0].read_only
+            || input.config.mounts.iter().any(|mount| {
+                let target = Path::new(&mount.target);
+                target
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                    || (mount.target != "/data"
+                        && (target.starts_with("/data") || Path::new("/data").starts_with(target)))
+            })
+            || !crate::image::valid_engine_id(engine_id)
+            || !crate::image::digest(image_id)
+        {
+            return Err(Fault::invalid(
+                "Minecraft 镜像核验仅用于指定 createId、项目镜像和可写 /data 部署挂载的创建请求",
+            ));
+        }
+        let _tag = minecraft::image_lock(self).map_err(|error| Fault::invalid(error.message))?;
+        let guard = self.store.lock()?;
+        let data = guard.read()?;
+        if input
+            .create_id
+            .is_some_and(|id| data.instances.contains_key(&id))
+        {
+            return Err(Fault::invalid(
+                "[MC_CREATE_ID_EXISTS] 原 createId 已有实例，未修改定义；请查询原编号",
+            ));
+        }
+        let (engine, id) = self
+            .engine(&data)
+            .await
+            .map_err(|_| Fault::invalid(minecraft::UNAVAILABLE))?;
+        if &id != engine_id {
+            return Err(Fault::invalid(minecraft::CHANGED));
+        }
+        minecraft::verified_image(&engine, Some(image_id))
+            .await
+            .map_err(|error| Fault::invalid(error.message))?;
+        self.save_locked(input, guard, data)
+    }
+
+    pub(crate) fn save(&self, input: Save) -> Result<Value, Fault> {
+        let guard = self.store.lock()?;
+        let data = guard.read()?;
+        self.save_locked(input, guard, data)
+    }
+
+    fn save_locked(
+        &self,
+        mut input: Save,
+        guard: crate::store::Guard,
+        mut data: Data,
+    ) -> Result<Value, Fault> {
+        let verified = input.expected_image_id.is_some();
         HostLimits::requested(&input.config.limits)?;
         if input.name.trim().is_empty() || input.name.len() > 512 {
             return Err(Fault::invalid("实例名称不能为空且不能超过 512 字节"));
         }
-        let guard = self.store.lock()?;
-        let mut data = guard.read()?;
         writable(&data)?;
         if let Some(id) = input.create_id {
             if id.is_nil() {
@@ -308,7 +405,15 @@ impl Service {
             );
             id
         };
-        guard.write(&data)?;
+        guard.write(&data).map_err(|failure| {
+            if verified {
+                Fault::unknown(
+                    "[MC_SAVE_UNKNOWN] 未确认 Docker 定义已完整保存；请查询原 createId，不要重发",
+                )
+            } else {
+                failure
+            }
+        })?;
         value(&data.instances[&id].instance)
     }
     pub async fn query(&self, id: Option<Uuid>) -> Result<Value, Fault> {

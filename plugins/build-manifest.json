@@ -67,7 +67,7 @@
       "id": "process.docker",
       "package": "gsm-plugin-process-docker",
       "binary": "gsm-plugin-process-docker",
-      "version": "0.2.11",
+      "version": "0.2.12",
       "name": "Docker 实例",
       "description": "通过本机 Docker Engine 管理容器，支持终端、资源限额、CPU 绑定、桥接或宿主网络及同代次直接终止。",
       "defaultEnabled": true,
@@ -142,16 +142,13 @@
       "id": "minecraft.deployment",
       "package": "gsm-plugin-minecraft-deployment",
       "binary": "gsm-plugin-minecraft-deployment",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "name": "Minecraft 服务端部署",
-      "description": "下载并部署 Minecraft Java 服务端，准备 Java 运行时并返回原生实例启动预设。",
+      "description": "下载并部署 Minecraft Java 服务端，支持受管 JDK 或 Linux Minecraft 项目镜像，返回已核对的启动产物。",
       "defaultSelected": false,
       "defaultEnabled": true,
       "agentVersionRequirement": ">=0.8.0",
-      "dependencies": [
-        {"id": "network.egress", "versionRequirement": ">=0.1.0"},
-        {"id": "process.native", "versionRequirement": ">=0.3.5"}
-      ],
+      "dependencies": [{"id": "network.egress", "versionRequirement": ">=0.1.0"}],
       "supportedTargets": [
         {"os": "windows", "arch": "x86_64"},
         {"os": "linux", "arch": "x86_64"}

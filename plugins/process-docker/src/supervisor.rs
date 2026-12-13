@@ -28,6 +28,7 @@ pub(crate) fn spawn(service: Arc<Service>, boot_id: String) {
         ticker.tick().await; // 第一次 tick 立即返回，跳过。
         loop {
             ticker.tick().await;
+            crate::steam_helper::minecraft::recover(&service).await;
             if let Err(error) = supervise_once(&service).await {
                 eprintln!("WARN process.docker 崩溃重启巡检失败：{}", error.message);
             }
@@ -91,9 +92,7 @@ async fn auto_start_instance(service: &Arc<Service>, id: Uuid) {
     }
     let verified = verify_stopped(service, id, epoch).await;
     let outcome = match verified {
-        Verified::Start => Some(
-            timeout(ACTION_BUDGET, service.start_internal(id, true)).await,
-        ),
+        Verified::Start => Some(timeout(ACTION_BUDGET, service.start_internal(id, true)).await),
         Verified::Skipped(record) => {
             write_event(service, id, record);
             None
@@ -193,7 +192,11 @@ async fn supervise_once(service: &Arc<Service>) -> Result<(), Fault> {
         if data.pending_for(id).is_some() {
             continue;
         }
-        if service.refresh(&engine, &guard, &mut data, id).await.is_err() {
+        if service
+            .refresh(&engine, &guard, &mut data, id)
+            .await
+            .is_err()
+        {
             continue;
         }
         let Some(entry) = data.instances.get(&id) else {
@@ -219,13 +222,8 @@ async fn supervise_once(service: &Arc<Service>) -> Result<(), Fault> {
             .expect("已核验实例")
             .last_handled_crash_run_id = Some(crashed.run_id);
         let now = events::now_ms();
-        let decision = events::evaluate_crash(
-            &policy,
-            &runtime_state,
-            &crashed,
-            crashed.oom_killed,
-            now,
-        );
+        let decision =
+            events::evaluate_crash(&policy, &runtime_state, &crashed, crashed.oom_killed, now);
         let scheduled = match decision {
             CrashDecision::Ignore => None,
             CrashDecision::CircuitOpen { retries, reason } => {
@@ -233,8 +231,12 @@ async fn supervise_once(service: &Arc<Service>) -> Result<(), Fault> {
                 entry.event_state.circuit_open = true;
                 entry.event_state.circuit_reason = Some(reason.clone());
                 entry.event_state.pending_restart_at_ms = None;
-                entry.event_state.last_event =
-                    Some(events::crash_record(retries, &crashed, "circuit_open", reason));
+                entry.event_state.last_event = Some(events::crash_record(
+                    retries,
+                    &crashed,
+                    "circuit_open",
+                    reason,
+                ));
                 None
             }
             CrashDecision::ScheduleRestart {
@@ -245,10 +247,16 @@ async fn supervise_once(service: &Arc<Service>) -> Result<(), Fault> {
                 let entry = data.instances.get_mut(&id).expect("已核验实例");
                 entry.event_state.pending_restart_at_ms =
                     Some(now + u64::from(delay_seconds) * 1000);
-                Some((epoch, attempt, Duration::from_secs(u64::from(delay_seconds))))
+                Some((
+                    epoch,
+                    attempt,
+                    Duration::from_secs(u64::from(delay_seconds)),
+                ))
             }
         };
-        guard.write(&data).map_err(|e| Fault::unknown(e.to_string()))?;
+        guard
+            .write(&data)
+            .map_err(|e| Fault::unknown(e.to_string()))?;
         if let Some((epoch, attempt, delay)) = scheduled {
             let service = Arc::clone(service);
             tokio::spawn(async move {
@@ -324,12 +332,7 @@ async fn crash_restart(
             attempt,
         ),
         Err(_) => (
-            events::crash_record(
-                attempt,
-                &crashed,
-                "failed",
-                "自动重启超时，结果未知".into(),
-            ),
+            events::crash_record(attempt, &crashed, "failed", "自动重启超时，结果未知".into()),
             attempt,
         ),
     };
@@ -366,4 +369,3 @@ fn write_event(service: &Arc<Service>, id: Uuid, record: EventRecord) {
 #[cfg(test)]
 #[path = "tests_events.rs"]
 mod tests_events;
-

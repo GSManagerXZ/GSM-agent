@@ -26,6 +26,10 @@ pub async fn run(mode: &str, state: &Path) -> Result<()> {
         !crate::steam_helper::has_unfinished(state, None)?,
         "仍有 Steam helper 运行或待核查；请先核对相应原任务再退役 Docker 插件"
     );
+    ensure!(
+        !crate::steam_helper::minecraft::has_unfinished(state)?,
+        "仍有 Minecraft helper 运行或待核查；请先核对相应原任务再退役 Docker 插件"
+    );
     let mut data = guard.read()?;
     ensure!(
         data.operations.values().all(|op| op.phase.is_none()),

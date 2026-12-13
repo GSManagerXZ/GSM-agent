@@ -37,6 +37,13 @@ pub async fn run() -> anyhow::Result<()> {
 fn imports() -> Vec<BridgeCapability> {
     vec![
         gsm_network_sdk::import(),
+        crate::docker::import(),
+        BridgeCapability {
+            provider_id: "process.native".into(),
+            contract: "gsm.jdk-guard".into(),
+            version: 1,
+            operations: vec!["jdkProbe".into()],
+        },
         BridgeCapability {
             provider_id: "process.native".into(),
             // 权宜之计：不能用 instance.save 探测（会创建实例），故暂借 process.native 的
@@ -84,6 +91,10 @@ fn declarations() -> Vec<Action> {
             "memory": memory,
             "server": server,
             "javaPath": maybe_string.clone(),
+            "runtime":{"oneOf":[
+                schema(json!({"kind":{"const":"managedJdk"},"environmentId":{"type":"string","format":"uuid"}}), &["kind","environmentId"]),
+                schema(json!({"kind":{"const":"image"},"engineId":{"type":"string","minLength":1,"maxLength":256},"expectedImageId":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}}), &["kind","engineId","expectedImageId"])
+            ]},
             "instanceName": {"type": ["string", "null"], "maxLength": 64}
         }),
         &["core", "minecraftVersion", "directory", "memory"],

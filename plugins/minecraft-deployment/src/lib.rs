@@ -4,6 +4,7 @@ mod archive;
 mod catalog;
 mod config;
 mod deploy;
+mod docker;
 mod installer;
 mod java;
 mod mirror;

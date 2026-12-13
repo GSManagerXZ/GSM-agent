@@ -1,11 +1,11 @@
 use crate::{
     archive::{self, JarKind},
-    catalog::{Catalog, VanillaVersion},
+    catalog::{Catalog, PaperArtifact, Plan, REQUIREMENT, VanillaVersion},
     config::Config,
-    installer,
+    docker, installer,
     java::{self, Runtime},
     mirror::Mirror,
-    model::{Core, DeploymentRequest, error, invalid},
+    model::{Core, DeploymentRequest, RuntimeSelection, error, invalid},
     net::{self, Downloaded, Expected},
     paths,
     state::{Artifact, Eula, Properties, Record, Status, Store, now_ms},
@@ -28,6 +28,9 @@ pub(crate) async fn run(
     context: &TaskContext,
 ) -> Result<Value, CallError> {
     request.validate()?;
+    if request.runtime.is_some() && !request.accept_eula {
+        return Err(invalid("须明确接受 Minecraft EULA 才能提交受管部署"));
+    }
     phase(context, "checking").await;
     let target = paths::prepare(&request.directory, store.data_root())?;
     let _lock = store.lock(&target)?;
@@ -35,10 +38,12 @@ pub(crate) async fn run(
     if let Some(record) = &existing {
         if record.core != request.core
             || record.minecraft_version != request.minecraft_version
-            || record.build != request.build
+            || record.runtime != request.runtime
+            || ((request.runtime.is_none() || request.build.is_some())
+                && record.build != request.build)
         {
             return Err(invalid(format!(
-                "目录 {} 已有 {} {} 的部署记录；同一目录不能混用不同核心、版本或构建",
+                "目录 {} 已有 {} {} 的部署记录；同一目录不能混用不同核心、版本、构建或运行环境",
                 target.display(),
                 record.core.label(),
                 record.minecraft_version
@@ -50,7 +55,8 @@ pub(crate) async fn run(
                 "部署产物与记录不符且目录非空；已保留现有文件，请核对后改用空目录重试",
             ));
         }
-        if record.status == Status::Deployed
+        if request.runtime.is_none()
+            && record.status == Status::Deployed
             && record.eula == Eula::Accepted
             && record.template.is_some()
             && verified
@@ -70,48 +76,164 @@ pub(crate) async fn run(
 
     phase(context, "resolving").await;
     checked(context)?;
-    let version = catalog.vanilla(&request.minecraft_version).await?;
-    java::check_required(version.java_major)?;
-    let runtime = java::ensure(
-        &client,
-        store,
-        request.java_path.as_deref(),
-        config.java_path.as_deref(),
-        version.java_major,
-        context,
-    )
-    .await?;
-
-    phase(context, "downloading").await;
-    checked(context)?;
     let previous = existing.as_ref().map(|record| &record.artifact);
-    let prepared = match request.core {
-        Core::Vanilla => {
-            vanilla(
-                &client, &catalog, &target, &request, &version, previous, context,
+    let (prepared, runtime, build) = if let Some(selection) = &request.runtime {
+        let plan = catalog
+            .plan(
+                request.core,
+                &request.minecraft_version,
+                request.build.as_deref(),
             )
-            .await?
+            .await?;
+        let build = plan.build();
+        if existing
+            .as_ref()
+            .is_some_and(|record| record.build != build)
+        {
+            return Err(invalid(
+                "目录中的原构建与当前解析结果不同；请显式选择原构建或使用空目录",
+            ));
         }
-        Core::Paper => paper(&client, &catalog, &target, &request, previous, context).await?,
-        Core::Fabric => {
-            fabric(
-                &client, store, config, &catalog, &target, &request, previous, &runtime, context,
-            )
-            .await?
+        let major = plan
+            .major()
+            .ok_or_else(|| error(CallCode::Unavailable, REQUIREMENT))?;
+        checked(context)?;
+        phase(context, "preparingJava").await;
+        let binding = match selection {
+            RuntimeSelection::ManagedJdk { environment_id } => {
+                if crate::service::managed_status(context).await["ready"] != true {
+                    return Err(error(CallCode::Unavailable, java::JDK_UNAVAILABLE));
+                }
+                Binding::Managed(
+                    java::Managed::verify(store.node_state(), *environment_id, major, context)
+                        .await?,
+                )
+            }
+            RuntimeSelection::Image {
+                engine_id,
+                expected_image_id,
+            } => Binding::Image(docker::Image {
+                engine_id,
+                expected_image_id,
+                major,
+            }),
+        };
+        phase(context, "downloading").await;
+        checked(context)?;
+        let is_installer = matches!(plan, Plan::Fabric(..) | Plan::Forge(..));
+        let prior_verified = previous.is_some_and(|artifact| verify_artifact(&target, artifact));
+        if let Binding::Image(image) = &binding
+            && (!is_installer || prior_verified)
+        {
+            image
+                .run(
+                    store,
+                    &target,
+                    json!({"kind":"probe"}),
+                    Duration::from_secs(30),
+                    context,
+                )
+                .await?;
+            store.clear_staging(docker::task_id(context)?)?;
         }
-        Core::Forge => {
-            forge(
-                &client, store, config, &catalog, &target, &request, previous, &runtime, context,
-            )
-            .await?
-        }
+        let prepared = match &plan {
+            Plan::Vanilla(version) => {
+                vanilla(
+                    &client, &catalog, &target, &request, version, previous, context,
+                )
+                .await?
+            }
+            Plan::Paper(artifact) => {
+                paper(
+                    &client, &catalog, &target, &request, artifact, previous, context,
+                )
+                .await?
+            }
+            Plan::Fabric(..) | Plan::Forge(..) => match previous.filter(|_| prior_verified) {
+                Some(artifact) => Prepared {
+                    artifact: artifact.clone(),
+                    args: artifact_arguments(&artifact.file),
+                    notes: vec!["复用本次运行环境下已校验的服务端产物".into()],
+                },
+                None => {
+                    modern_install(
+                        &client, store, config, &target, &request, &plan, &binding, context,
+                    )
+                    .await?
+                }
+            },
+        };
+        checked(context)?;
+        // 让守卫活到真正的安装器完成并已核对产物，不能在启动前释放。
+        let runtime = match &binding {
+            Binding::Managed(_) => Runtime {
+                program: "java".into(),
+                major,
+                source: "managedJdk",
+            },
+            Binding::Image(_) => Runtime {
+                program: format!("java{major}").into(),
+                major,
+                source: "image",
+            },
+        };
+        drop(binding);
+        (prepared, runtime, build)
+    } else {
+        let version = catalog.vanilla(&request.minecraft_version).await?;
+        java::check_required(version.java_major)?;
+        let runtime = java::ensure(
+            &client,
+            store,
+            request.java_path.as_deref(),
+            config.java_path.as_deref(),
+            version.java_major,
+            context,
+        )
+        .await?;
+        phase(context, "downloading").await;
+        checked(context)?;
+        let prepared = match request.core {
+            Core::Vanilla => {
+                vanilla(
+                    &client, &catalog, &target, &request, &version, previous, context,
+                )
+                .await?
+            }
+            Core::Paper => {
+                let artifact = catalog
+                    .paper_artifact(&request.minecraft_version, request.build.as_deref())
+                    .await?;
+                paper(
+                    &client, &catalog, &target, &request, &artifact, previous, context,
+                )
+                .await?
+            }
+            Core::Fabric => {
+                fabric(
+                    &client, store, config, &catalog, &target, &request, previous, &runtime,
+                    context,
+                )
+                .await?
+            }
+            Core::Forge => {
+                forge(
+                    &client, store, config, &catalog, &target, &request, previous, &runtime,
+                    context,
+                )
+                .await?
+            }
+        };
+        (prepared, runtime, request.build.clone())
     };
 
     let mut record = Record {
         directory: target.clone(),
         core: request.core,
         minecraft_version: request.minecraft_version.clone(),
-        build: request.build.clone(),
+        build,
+        runtime: request.runtime.clone(),
+        launch: None,
         java_major: runtime.major,
         java_program: runtime.program.clone(),
         artifact: prepared.artifact.clone(),
@@ -162,7 +284,29 @@ pub(crate) async fn run(
         .unwrap_or_else(|| default_instance_name(&request));
     let mut arguments = request.memory.arguments();
     arguments.extend(prepared.args.clone());
-    let template = instance_template(&name, &runtime.program, &arguments, &target);
+    let mut template = instance_template(&name, &runtime.program, &arguments, &target);
+    if let Some(selection) = &record.runtime {
+        record.launch = Some(
+            json!({"program":runtime.program,"args":arguments,"relativeArtifacts":[record.artifact.file]}),
+        );
+        match selection {
+            RuntimeSelection::ManagedJdk { environment_id } => {
+                template["input"]["config"]["environmentId"] = json!(environment_id);
+            }
+            RuntimeSelection::Image {
+                engine_id,
+                expected_image_id,
+            } => {
+                let argv: Vec<_> = std::iter::once(runtime.program.to_string_lossy().into_owned())
+                    .chain(arguments)
+                    .collect();
+                template = json!({"provider":"process.docker","action":"instance.save","createIdRequired":true,"name":name,
+                    "input": {"name":name,"expectedEngineId":engine_id,"expectedImageId":expected_image_id,
+                        "config":{"mode":"docker","image":docker::IMAGE,"args":argv,"workingDir":"/data",
+                            "mounts":[{"source":target,"target":"/data","readOnly":false}]}}});
+            }
+        }
+    }
     record.status = Status::Deployed;
     record.template = Some(template);
     record.updated_at_ms = now_ms();
@@ -232,12 +376,10 @@ async fn paper(
     catalog: &Catalog<'_>,
     target: &Path,
     request: &DeploymentRequest,
+    paper: &PaperArtifact,
     previous: Option<&Artifact>,
     context: &TaskContext,
 ) -> Result<Prepared, CallError> {
-    let paper = catalog
-        .paper_artifact(&request.minecraft_version, request.build.as_deref())
-        .await?;
     let destination = target.join(&paper.file);
     if let Some(previous) = previous
         && previous.file == paper.file
@@ -246,7 +388,7 @@ async fn paper(
         phase(context, "verifying").await;
         return Ok(Prepared {
             artifact: previous.clone(),
-            args: vec!["-jar".into(), paper.file, "nogui".into()],
+            args: vec!["-jar".into(), paper.file.clone(), "nogui".into()],
             notes: vec!["复用目标目录中已校验的 Paper 构建文件".to_owned()],
         });
     }
@@ -274,9 +416,176 @@ async fn paper(
     }
     Ok(Prepared {
         artifact: artifact(&paper.file, url, downloaded, source),
-        args: vec!["-jar".into(), paper.file, "nogui".into()],
+        args: vec!["-jar".into(), paper.file.clone(), "nogui".into()],
         notes,
     })
+}
+
+enum Binding<'a> {
+    Managed(java::Managed),
+    Image(docker::Image<'a>),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn modern_install(
+    client: &NetworkClient,
+    store: &Store,
+    config: &Config,
+    target: &Path,
+    request: &DeploymentRequest,
+    plan: &Plan,
+    binding: &Binding<'_>,
+    context: &TaskContext,
+) -> Result<Prepared, CallError> {
+    let task = docker::task_id(context)?;
+    let path = store.staging(task)?.join("installer.jar");
+    let limit = installer_limit(config);
+    let phase_spec = match plan {
+        Plan::Fabric(plan, _) => {
+            let url = &plan.installer_url;
+            let sha =
+                net::get_text(client, &format!("{url}.sha1"), "Fabric 安装器摘要获取").await?;
+            let sha = crate::catalog::dense_sha1(&sha)
+                .ok_or_else(|| error(CallCode::Unavailable, REQUIREMENT))?;
+            (
+                url,
+                sha,
+                JarKind::FabricInstaller,
+                json!({"kind":"fabric","minecraftVersion":request.minecraft_version,"loader":plan.loader}),
+                vec![
+                    "server".into(),
+                    "-dir".into(),
+                    target.to_string_lossy().into_owned(),
+                    "-mcversion".into(),
+                    request.minecraft_version.clone(),
+                    "-loader".into(),
+                    plan.loader.clone(),
+                    "-downloadMinecraft".into(),
+                ],
+            )
+        }
+        Plan::Forge(plan, _) => (
+            &plan.installer_url,
+            plan.installer_sha1
+                .clone()
+                .ok_or_else(|| error(CallCode::Unavailable, REQUIREMENT))?,
+            JarKind::ForgeInstaller,
+            json!({"kind":"forge"}),
+            vec![
+                "--installServer".into(),
+                target.to_string_lossy().into_owned(),
+            ],
+        ),
+        _ => unreachable!(),
+    };
+    let (url, sha, kind, stage, args) = phase_spec;
+    net::download(client, url, &path, Expected::Sha1(&sha), true, context).await?;
+    if !archive::inspect_jar(&path).is_ok_and(|found| found == kind) {
+        return Err(error(
+            CallCode::Unavailable,
+            "[MC_HELPER_FAILED] 官方安装器文件用途不匹配；未执行，请核对来源后重试",
+        ));
+    }
+    phase(context, "installing").await;
+    let result = match binding {
+        Binding::Image(image) => image.run(store, target, stage, limit, context).await,
+        Binding::Managed(managed) => {
+            let java = &managed.java;
+            let argv: Vec<_> = ["-jar".into(), path.to_string_lossy().into_owned()]
+                .into_iter()
+                .chain(args)
+                .collect();
+            let log = store.log_path(&format!("minecraft-installer-{task}.log"))?;
+            match installer::run(
+                &java.program("java"),
+                Some(java),
+                &argv,
+                target,
+                limit,
+                &log,
+                context,
+            )
+            .await
+            {
+                Ok(outcome) if outcome.exit == 0 => Ok(()),
+                Ok(outcome) => Err(error(
+                    CallCode::Unavailable,
+                    format!(
+                        "[MC_HELPER_FAILED] Minecraft 安装器退出码 {}；保留部署目录，请核对原任务和节点安装日志",
+                        outcome.exit
+                    ),
+                )),
+                Err(failure) => Err(failure),
+            }
+        }
+    };
+    if !matches!(&result, Err(failure) if matches!(failure.code, CallCode::OutcomeUnknown)) {
+        store.clear_staging(task)?;
+    }
+    result?;
+    phase(context, "verifying").await;
+    checked(context)?;
+    let file = match plan {
+        Plan::Fabric(..) => find_fabric_launcher(target)?,
+        Plan::Forge(plan, _) => {
+            let relative = forge_args(&plan.tag);
+            if artifact_path(target, &relative).is_some() {
+                relative
+            } else {
+                let jar = format!("forge-{}.jar", plan.tag);
+                if artifact_path(target, &jar).is_none() {
+                    return Err(error(
+                        CallCode::Unavailable,
+                        "Forge 安装完成后没有与所选构建匹配的参数文件或服务端 JAR；未发布启动预设",
+                    ));
+                }
+                jar
+            }
+        }
+        _ => unreachable!(),
+    };
+    let path = artifact_path(target, &file)
+        .ok_or_else(|| invalid("启动产物路径不对应部署目录内的普通文件"))?;
+    if request.core == Core::Fabric
+        && !archive::inspect_jar(&path).is_ok_and(|kind| kind == JarKind::FabricLauncher)
+    {
+        return Err(error(
+            CallCode::Unavailable,
+            "Fabric 安装器未生成有效的启动 JAR；未发布启动预设",
+        ));
+    }
+    let (size, digest) = hash_file(&path)?;
+    if size == 0 {
+        return Err(error(
+            CallCode::Unavailable,
+            "安装器生成了空启动产物；未发布启动预设",
+        ));
+    }
+    Ok(Prepared {
+        args: artifact_arguments(&file),
+        artifact: Artifact {
+            file,
+            url: Some(url.clone()),
+            sha1: None,
+            sha256: Some(digest),
+            size,
+            source: if request.core == Core::Fabric {
+                "fabric"
+            } else {
+                "forge"
+            }
+            .into(),
+        },
+        notes: vec!["已核对本次安装器生成的启动产物".into()],
+    })
+}
+
+fn artifact_arguments(file: &str) -> Vec<String> {
+    if file.ends_with("_args.txt") {
+        vec![format!("@{file}"), "nogui".into()]
+    } else {
+        vec!["-jar".into(), file.into(), "nogui".into()]
+    }
 }
 
 async fn fabric(
@@ -397,6 +706,7 @@ async fn fabric(
     ];
     let outcome = installer::run(
         &runtime.program,
+        None,
         &args,
         target,
         installer_limit(config),
@@ -557,6 +867,7 @@ async fn forge(
     ];
     let outcome = installer::run(
         &runtime.program,
+        None,
         &args,
         target,
         installer_limit(config),
@@ -979,7 +1290,9 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), CallError> {
 
 /// 重试复用前重新计算摘要，避免把上次中断留下的半成品当成已完成产物。
 fn verify_artifact(target: &Path, artifact: &Artifact) -> bool {
-    let path = target.join(&artifact.file);
+    let Some(path) = artifact_path(target, &artifact.file) else {
+        return false;
+    };
     let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return false;
     };
@@ -1001,6 +1314,28 @@ fn verify_artifact(target: &Path, artifact: &Artifact) -> bool {
         }
         Err(_) => false,
     }
+}
+
+fn artifact_path(target: &Path, relative: &str) -> Option<PathBuf> {
+    if relative.is_empty() || relative.contains(['\\', ':', '\0']) {
+        return None;
+    }
+    let mut parts = Path::new(relative).components().peekable();
+    let mut path = target.to_owned();
+    while let Some(std::path::Component::Normal(part)) = parts.next() {
+        path.push(part);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if paths::redirected(&meta) {
+            return None;
+        }
+        if parts.peek().is_none() {
+            return meta.is_file().then_some(path);
+        }
+        if !meta.is_dir() {
+            return None;
+        }
+    }
+    None
 }
 
 fn directory_empty(target: &Path) -> Result<bool, CallError> {
@@ -1052,7 +1387,7 @@ fn deployment_output(record: &Record, reused: bool, java_source: &str) -> Result
         Properties::Preserved => json!({"written": false, "preserved": true}),
         Properties::Pending => json!({"written": false, "preserved": false}),
     };
-    Ok(json!({
+    let mut output = json!({
         "status": "deployed",
         "reused": reused,
         "core": record.core,
@@ -1074,7 +1409,12 @@ fn deployment_output(record: &Record, reused: bool, java_source: &str) -> Result
         "notes": record.notes,
         "attribution": crate::mirror::ATTRIBUTION,
         "home": crate::mirror::HOME,
-    }))
+    });
+    if let Some(binding) = &record.runtime {
+        output["runtime"] = json!(binding);
+        output["launch"] = json!(record.launch);
+    }
+    Ok(output)
 }
 
 async fn phase(context: &TaskContext, name: &str) {

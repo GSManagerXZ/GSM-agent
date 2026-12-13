@@ -8,8 +8,10 @@ pub const ENGINE_CHANGED: &str = "[IMAGE_ENGINE] 目标 Engine 身份或平台�
 pub const MISSING: &str = "[IMAGE_MISSING] 未找到准确镜像标签，请刷新列表";
 pub const CHANGED: &str = "[IMAGE_CHANGED] 镜像标签或 ID 已变化，请刷新后重新确认";
 pub const IN_USE: &str = "[IMAGE_IN_USE] 仍有实例配置或容器引用目标镜像，未移除";
-pub const UNAVAILABLE: &str = "[IMAGE_UNAVAILABLE] 未能核实镜像或容器清单，未移除，请检查 Engine 后刷新";
-pub const UNKNOWN: &str = "[IMAGE_OUTCOME_UNKNOWN] 未确认标签移除结果，请核对原任务与镜像清单，不要重发";
+pub const UNAVAILABLE: &str =
+    "[IMAGE_UNAVAILABLE] 未能核实镜像或容器清单，未移除，请检查 Engine 后刷新";
+pub const UNKNOWN: &str =
+    "[IMAGE_OUTCOME_UNKNOWN] 未确认标签移除结果，请核对原任务与镜像清单，不要重发";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -43,12 +45,14 @@ fn named(reference: &str) -> String {
             format!("docker.io/library/{tail}")
         }
         Some(("index.docker.io", tail)) => format!("docker.io/{tail}"),
-        Some((prefix, _)) if prefix == "localhost" || prefix.contains(['.', ':']) => reference.into(),
+        Some((prefix, _)) if prefix == "localhost" || prefix.contains(['.', ':']) => {
+            reference.into()
+        }
         Some(_) => format!("docker.io/{reference}"),
     }
 }
 
-fn valid_engine_id(value: &str) -> bool {
+pub fn valid_engine_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -57,7 +61,10 @@ fn valid_engine_id(value: &str) -> bool {
 pub fn container_uses(containers: &[Value], expected: &str) -> Result<bool, &'static str> {
     let mut used = false;
     for item in containers {
-        let id = item["ImageID"].as_str().filter(|s| digest(s)).ok_or(UNAVAILABLE)?;
+        let id = item["ImageID"]
+            .as_str()
+            .filter(|s| digest(s))
+            .ok_or(UNAVAILABLE)?;
         used |= id == expected;
     }
     Ok(used)
@@ -68,20 +75,43 @@ pub fn configuration_uses(config: &str, request: &Remove, prior: &Value, tags: &
     if let Some((repo, digest)) = config.split_once('@') {
         let target_repo = split(&target).expect("已校验的标签").0;
         return named(&format!("{repo}:latest")) == format!("{target_repo}:latest")
-            && !tags.iter().any(|tag| tag != &target && split(tag).is_some_and(|(repo, _)| repo == target_repo))
-            && prior["RepoDigests"].as_array().is_some_and(|digests| digests.iter().any(|value| {
-                value.as_str().and_then(|s| s.split_once('@')).is_some_and(|(r, d)| d == digest && named(&format!("{r}:latest")) == format!("{target_repo}:latest"))
-            }));
+            && !tags.iter().any(|tag| {
+                tag != &target && split(tag).is_some_and(|(repo, _)| repo == target_repo)
+            })
+            && prior["RepoDigests"].as_array().is_some_and(|digests| {
+                digests.iter().any(|value| {
+                    value
+                        .as_str()
+                        .and_then(|s| s.split_once('@'))
+                        .is_some_and(|(r, d)| {
+                            d == digest
+                                && named(&format!("{r}:latest")) == format!("{target_repo}:latest")
+                        })
+                })
+            });
     }
-    let tag = if split(config).is_some() { named(config) } else { named(&format!("{config}:latest")) };
+    let tag = if split(config).is_some() {
+        named(config)
+    } else {
+        named(&format!("{config}:latest"))
+    };
     let id = config.strip_prefix("sha256:").unwrap_or(config);
-    target == tag || (tags.len() == 1 && !id.is_empty() && request.expected_image_id[7..].starts_with(id))
+    target == tag
+        || (tags.len() == 1 && !id.is_empty() && request.expected_image_id[7..].starts_with(id))
 }
 
 pub fn verified_tags(reply: &Value) -> Result<Vec<String>, &'static str> {
-    reply["RepoTags"].as_array().ok_or(UNAVAILABLE)?.iter().map(|tag| {
-        tag.as_str().filter(|tag| split(tag).is_some()).map(named).ok_or(UNAVAILABLE)
-    }).collect()
+    reply["RepoTags"]
+        .as_array()
+        .ok_or(UNAVAILABLE)?
+        .iter()
+        .map(|tag| {
+            tag.as_str()
+                .filter(|tag| split(tag).is_some())
+                .map(named)
+                .ok_or(UNAVAILABLE)
+        })
+        .collect()
 }
 
 pub fn verify_removed_receipt(reply: &[Value], request: &Remove, others: &[String]) -> bool {
@@ -91,7 +121,9 @@ pub fn verify_removed_receipt(reply: &[Value], request: &Remove, others: &[Strin
     let mut deleted = false;
     let mut deleted_expected = false;
     for event in reply {
-        let Some(event) = event.as_object().filter(|e| e.len() == 1) else { return false; };
+        let Some(event) = event.as_object().filter(|e| e.len() == 1) else {
+            return false;
+        };
         if let Some(tag) = event.get("Untagged").and_then(Value::as_str) {
             if named(tag) == target {
                 found = true;
@@ -100,7 +132,11 @@ pub fn verify_removed_receipt(reply: &[Value], request: &Remove, others: &[Strin
             }) {
                 return false;
             }
-        } else if let Some(id) = event.get("Deleted").and_then(Value::as_str).filter(|id| digest(id)) {
+        } else if let Some(id) = event
+            .get("Deleted")
+            .and_then(Value::as_str)
+            .filter(|id| digest(id))
+        {
             deleted = true;
             deleted_expected |= id == request.expected_image_id;
         } else {
@@ -222,7 +258,7 @@ fn canonical(tag: &str) -> String {
         format!("library/{tag}")
     }
 }
-fn digest(value: &str) -> bool {
+pub fn digest(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|v| {
         v.len() == 64
             && v.bytes()
@@ -455,14 +491,28 @@ mod tests {
     #[test]
     fn remove_targets_a_tag_and_protects_configuration_without_blocking_other_tags() {
         let id = format!("sha256:{}", "a".repeat(64));
-        let request = Remove { reference: "org/app:latest".into(), engine_id: "engine".into(), expected_image_id: id.clone() };
+        let request = Remove {
+            reference: "org/app:latest".into(),
+            engine_id: "engine".into(),
+            expected_image_id: id.clone(),
+        };
         let config_digest = format!("org/app@sha256:{}", "b".repeat(64));
         let mut prior = json!({"RepoTags":["org/app:latest","org/app:spare","other/repo:v1"],"RepoDigests":[config_digest]});
         let tags = verified_tags(&prior).unwrap();
-        for alias in ["org/app", "docker.io/org/app:latest", "index.docker.io/org/app:latest"] {
+        for alias in [
+            "org/app",
+            "docker.io/org/app:latest",
+            "index.docker.io/org/app:latest",
+        ] {
             assert!(configuration_uses(alias, &request, &prior, &tags));
         }
-        for other in ["org/app:spare", "other/repo:v1", "localhost/org/app:latest", &id, &config_digest] {
+        for other in [
+            "org/app:spare",
+            "other/repo:v1",
+            "localhost/org/app:latest",
+            &id,
+            &config_digest,
+        ] {
             assert!(!configuration_uses(other, &request, &prior, &tags));
         }
         prior["RepoTags"] = json!(["org/app:latest"]);
@@ -472,9 +522,12 @@ mod tests {
         assert!(container_uses(&[json!({"ImageID":id,"State":"exited"})], &id).unwrap());
         assert!(container_uses(&[json!({"ImageID":id,"State":"running"})], &id).unwrap());
         assert!(container_uses(&[json!({"State":"exited"})], &id).is_err());
-        let id_shaped = Remove {reference:id.clone(), ..request};
+        let id_shaped = Remove {
+            reference: id.clone(),
+            ..request
+        };
         assert!(id_shaped.validate().is_ok());
-        assert_eq!(id_shaped.tag(),format!("docker.io/library/{id}"));
+        assert_eq!(id_shaped.tag(), format!("docker.io/library/{id}"));
     }
 
     #[test]

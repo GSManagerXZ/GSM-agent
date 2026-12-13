@@ -1,7 +1,7 @@
 use crate::{
     config::Config,
     mirror::{self, Mirror},
-    model::{CatalogQuery, Core, error, invalid},
+    model::{CatalogQuery, Core, error, invalid, version_token},
     net,
     state::Store,
 };
@@ -12,9 +12,14 @@ use serde_json::{Map, Value, json};
 use std::time::Duration;
 
 const MOJANG_MANIFEST: &str = "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
-const PAPER_API: &str = "https://api.papermc.io/v2/projects/paper";
+const PAPER_API: &str = "https://fill.papermc.io/v3/projects/paper";
+pub(crate) const REQUIREMENT: &str = "[MC_JAVA_REQUIREMENT_UNVERIFIED] 无法核实所选核心、游戏版本和构建的 Java 主版本；请选择已有可信要求的构建";
 const FABRIC_META: &str = "https://meta.fabricmc.net/v2";
 const FABRIC_MAVEN: &str = "https://maven.fabricmc.net/net/fabricmc/fabric-installer";
+const FABRIC_LOADER: &str = "https://maven.fabricmc.net/net/fabricmc/fabric-loader";
+// 上游该 Installer 构建的基础类和启动器使用 Java 8；META-INF/versions/25 不提高最低要求。
+const VERIFIED_FABRIC_INSTALLER: &str = "1.1.2";
+const VERIFIED_FABRIC_INSTALLER_JAVA: u32 = 8;
 const FORGE_PROMOTIONS: &str =
     "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json";
 const FORGE_MAVEN: &str = "https://maven.minecraftforge.net/net/minecraftforge/forge";
@@ -40,6 +45,8 @@ pub(crate) struct PaperArtifact {
     pub(crate) url: String,
     pub(crate) sha256: String,
     pub(crate) size: u64,
+    #[serde(skip)]
+    pub(crate) java_major: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -58,6 +65,32 @@ pub(crate) struct ForgePlan {
     pub(crate) installer_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) installer_sha1: Option<String>,
+}
+
+pub(crate) enum Plan {
+    Vanilla(VanillaVersion),
+    Paper(PaperArtifact),
+    Fabric(FabricPlan, Option<u32>),
+    Forge(ForgePlan, Option<u32>),
+}
+
+impl Plan {
+    pub(crate) fn build(&self) -> Option<String> {
+        match self {
+            Self::Vanilla(_) => None,
+            Self::Paper(value) => Some(value.build.to_string()),
+            Self::Fabric(value, _) => Some(value.loader.clone()),
+            Self::Forge(value, _) => Some(value.version.clone()),
+        }
+    }
+
+    pub(crate) fn major(&self) -> Option<u32> {
+        match self {
+            Self::Vanilla(value) => Some(value.java_major),
+            Self::Paper(value) => value.java_major,
+            Self::Fabric(_, major) | Self::Forge(_, major) => *major,
+        }
+    }
 }
 
 pub(crate) struct CatalogList {
@@ -101,33 +134,77 @@ impl<'a> Catalog<'a> {
         }
         if let Some(version) = &query.minecraft_version {
             output.insert("minecraftVersion".into(), json!(version));
-            match query.core {
-                Core::Vanilla => {
-                    let detail = self.vanilla(version).await?;
-                    output.insert("server".into(), json!(detail.server));
-                    output.insert("javaMajor".into(), json!(detail.java_major));
-                }
-                Core::Paper => {
-                    let artifact = self.paper_artifact(version, query.build.as_deref()).await?;
-                    output.insert("artifact".into(), json!(artifact));
-                }
-                Core::Fabric => {
-                    let plan = self.fabric_plan(version, query.build.as_deref()).await?;
-                    output.insert("fabric".into(), json!(plan));
-                    if let Ok(detail) = self.vanilla(version).await {
-                        output.insert("javaMajor".into(), json!(detail.java_major));
-                    }
-                }
-                Core::Forge => {
-                    let plan = self.forge_plan(version, query.build.as_deref()).await?;
-                    output.insert("forge".into(), json!(plan));
-                    if let Ok(detail) = self.vanilla(version).await {
-                        output.insert("javaMajor".into(), json!(detail.java_major));
-                    }
-                }
+            let plan = self
+                .plan(query.core, version, query.build.as_deref())
+                .await?;
+            output.insert("build".into(), json!(plan.build()));
+            if let Some(major) = plan.major() {
+                output.insert("javaMajor".into(), json!(major));
+            } else {
+                output.insert("javaRequirementError".into(), json!(REQUIREMENT));
             }
+            let (key, value) = match plan {
+                Plan::Vanilla(detail) => ("server", json!(detail.server)),
+                Plan::Paper(artifact) => ("artifact", json!(artifact)),
+                Plan::Fabric(plan, _) => ("fabric", json!(plan)),
+                Plan::Forge(plan, _) => ("forge", json!(plan)),
+            };
+            output.insert(key.into(), value);
         }
         Ok(Value::Object(output))
+    }
+
+    pub(crate) async fn plan(
+        &self,
+        core: Core,
+        version: &str,
+        build: Option<&str>,
+    ) -> Result<Plan, CallError> {
+        Ok(match core {
+            Core::Vanilla => Plan::Vanilla(self.vanilla(version).await?),
+            Core::Paper => Plan::Paper(self.paper_artifact(version, build).await?),
+            Core::Fabric => {
+                let mut plan = self.fabric_plan(version, build).await?;
+                let loader = &plan.loader;
+                let url = format!("{FABRIC_LOADER}/{loader}/fabric-loader-{loader}.json");
+                let key = format!("fabric.java.{loader}");
+                let (game, metadata) = tokio::join!(
+                    self.vanilla(version),
+                    self.json(&url, &key, "Fabric Loader Java 元数据获取")
+                );
+                let major = metadata
+                    .ok()
+                    .and_then(|value| fabric_java(&value))
+                    .zip(game.ok())
+                    .map(|(loader, game)| {
+                        loader
+                            .max(game.java_major)
+                            .max(VERIFIED_FABRIC_INSTALLER_JAVA)
+                    });
+                plan.installer_version = VERIFIED_FABRIC_INSTALLER.into();
+                plan.installer_url = format!(
+                    "{FABRIC_MAVEN}/{VERIFIED_FABRIC_INSTALLER}/fabric-installer-{VERIFIED_FABRIC_INSTALLER}.jar"
+                );
+                Plan::Fabric(plan, major)
+            }
+            Core::Forge => {
+                let plan = self.forge_plan(version, build).await?;
+                let major = if plan.installer_sha1.is_some() {
+                    let (game, loader, core) = tokio::join!(
+                        self.vanilla(version),
+                        self.forge_component_java(&plan.tag, "fmlloader"),
+                        self.forge_component_java(&plan.tag, "fmlcore")
+                    );
+                    game.ok()
+                        .zip(loader)
+                        .zip(core)
+                        .map(|((game, loader), core)| game.java_major.max(loader).max(core))
+                } else {
+                    None
+                };
+                Plan::Forge(plan, major)
+            }
+        })
     }
 
     /// 清单优先走 MSL 镜像；镜像不可用时回退对应上游官方 API。
@@ -201,6 +278,12 @@ impl<'a> Catalog<'a> {
                 "Mojang 版本详情获取",
             )
             .await?;
+        if detail.get("id").and_then(Value::as_str) != Some(version) {
+            return Err(error(
+                CallCode::Unavailable,
+                "Mojang 版本元数据与本次查询不一致",
+            ));
+        }
         parse_version_detail(&detail)
     }
 
@@ -216,6 +299,12 @@ impl<'a> Catalog<'a> {
                 "Paper 构建列表获取",
             )
             .await?;
+        if builds.pointer("/version/id").and_then(Value::as_str) != Some(version) {
+            return Err(error(
+                CallCode::Unavailable,
+                "Paper 版本元数据与本次查询不一致",
+            ));
+        }
         let ids = paper_build_ids(&builds)?;
         let selected = match build {
             Some(text) => {
@@ -239,14 +328,7 @@ impl<'a> Catalog<'a> {
                 "Paper 构建详情获取",
             )
             .await?;
-        let (file, sha256, size) = paper_download(&detail)?;
-        Ok(PaperArtifact {
-            build: selected,
-            url: format!("{PAPER_API}/versions/{version}/builds/{selected}/downloads/{file}"),
-            file,
-            sha256,
-            size,
-        })
+        parse_paper_build(&builds, selected, &detail)
     }
 
     pub(crate) async fn fabric_plan(
@@ -306,6 +388,14 @@ impl<'a> Catalog<'a> {
         })
     }
 
+    async fn forge_component_java(&self, tag: &str, component: &str) -> Option<u32> {
+        let body = self.json(
+            &format!("https://maven.minecraftforge.net/net/minecraftforge/{component}/{tag}/{component}-{tag}.module"),
+            &format!("forge.java.{component}.{tag}"), "Forge 构建 Java 元数据获取",
+        ).await.ok()?;
+        forge_java(&body, component, tag)
+    }
+
     async fn json(&self, url: &str, key: &str, stage: &str) -> Result<Value, CallError> {
         if let Some(body) = self.store.cached_json_ttl(key, self.ttl) {
             return Ok(body);
@@ -352,12 +442,8 @@ pub(crate) fn parse_version_detail(detail: &Value) -> Result<VanillaVersion, Cal
         .pointer("/javaVersion/majorVersion")
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| {
-            error(
-                CallCode::Unavailable,
-                "Mojang 元数据缺少该版本要求的 Java 主版本",
-            )
-        })?;
+        .filter(|major| (1..=64).contains(major))
+        .ok_or_else(|| error(CallCode::Unavailable, REQUIREMENT))?;
     Ok(VanillaVersion {
         server: ServerFile {
             url: url.to_owned(),
@@ -388,10 +474,13 @@ fn vanilla_release_ids(manifest: &Value) -> Result<Vec<String>, CallError> {
 fn paper_version_ids(body: &Value) -> Result<Vec<String>, CallError> {
     let versions = body
         .get("versions")
-        .and_then(Value::as_array)
+        .and_then(Value::as_object)
         .ok_or_else(|| error(CallCode::Unavailable, "PaperMC 版本清单缺少 versions"))?;
     let ids: Vec<String> = versions
-        .iter()
+        .values()
+        .rev()
+        .filter_map(Value::as_array)
+        .flatten()
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
@@ -421,31 +510,99 @@ fn paper_build_ids(body: &Value) -> Result<Vec<u32>, CallError> {
     Ok(ids)
 }
 
-fn paper_download(body: &Value) -> Result<(String, String, u64), CallError> {
-    let application = body.pointer("/downloads/application").ok_or_else(|| {
-        error(
+fn parse_paper_build(
+    version: &Value,
+    selected: u32,
+    body: &Value,
+) -> Result<PaperArtifact, CallError> {
+    if body.get("id").and_then(Value::as_u64) != Some(u64::from(selected)) {
+        return Err(error(
             CallCode::Unavailable,
-            "Paper 构建详情缺少 downloads.application",
-        )
-    })?;
+            "Paper 构建详情不对应选择的构建号",
+        ));
+    }
+    let application = body
+        .pointer("/downloads/server:default")
+        .ok_or_else(|| error(CallCode::Unavailable, "Paper 构建详情缺少服务端下载"))?;
     let name = application
         .get("name")
         .and_then(Value::as_str)
-        .ok_or_else(|| error(CallCode::Unavailable, "Paper 构建详情缺少文件名"))?;
-    if !name.ends_with(".jar") || name.contains(['/', '\\']) || name.len() > 128 {
+        .filter(|name| {
+            name.starts_with("paper-")
+                && name.ends_with(".jar")
+                && name.len() <= 128
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'+'))
+        })
+        .ok_or_else(|| error(CallCode::Unavailable, "Paper 构建返回了不可用的文件名"))?;
+    let sha256 = application
+        .pointer("/checksums/sha256")
+        .and_then(Value::as_str)
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| error(CallCode::Unavailable, "Paper 构建详情缺少 SHA-256"))?
+        .to_ascii_lowercase();
+    let url = format!("https://fill-data.papermc.io/v1/objects/{sha256}/{name}");
+    if application.get("url").and_then(Value::as_str) != Some(&url) {
         return Err(error(
             CallCode::Unavailable,
-            "Paper 构建返回了不可用的文件名",
+            "Paper 构建的下载地址与官方摘要对象不一致",
         ));
     }
-    let sha256 = application
-        .get("sha256")
-        .and_then(Value::as_str)
-        .map(|value| value.trim().to_ascii_lowercase())
-        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .ok_or_else(|| error(CallCode::Unavailable, "Paper 构建详情缺少 SHA-256"))?;
-    let size = application.get("size").and_then(Value::as_u64).unwrap_or(0);
-    Ok((name.to_owned(), sha256, size))
+    let java_major = version
+        .pointer("/version/java/version/minimum")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| (1..=64).contains(n));
+    Ok(PaperArtifact {
+        build: selected,
+        file: name.into(),
+        url,
+        sha256,
+        size: application.get("size").and_then(Value::as_u64).unwrap_or(0),
+        java_major,
+    })
+}
+
+fn java_number(value: &Value) -> Option<u32> {
+    u32::try_from(value.as_u64()?)
+        .ok()
+        .filter(|major| (1..=64).contains(major))
+}
+
+fn fabric_java(body: &Value) -> Option<u32> {
+    let main = body.pointer("/mainClass/server")?.as_str()?;
+    (!main.is_empty() && body.get("version")?.as_u64() == Some(2))
+        .then(|| java_number(body.get("min_java_version")?))
+        .flatten()
+}
+
+fn forge_java(body: &Value, component: &str, tag: &str) -> Option<u32> {
+    if body.pointer("/component/group")?.as_str()? != "net.minecraftforge"
+        || body.pointer("/component/module")?.as_str()? != component
+        || body.pointer("/component/version")?.as_str()? != tag
+    {
+        return None;
+    }
+    let mut runtimes = body.get("variants")?.as_array()?.iter().filter(|variant| {
+        variant
+            .pointer("/attributes/org.gradle.usage")
+            .and_then(Value::as_str)
+            == Some("java-runtime")
+    });
+    let requirement = java_number(
+        runtimes
+            .next()?
+            .pointer("/attributes/org.gradle.jvm.version")?,
+    )?;
+    runtimes
+        .all(|value| {
+            value
+                .pointer("/attributes/org.gradle.jvm.version")
+                .and_then(java_number)
+                == Some(requirement)
+        })
+        .then_some(requirement)
 }
 
 fn fabric_loader(body: &Value, requested: Option<&str>) -> Result<String, CallError> {
@@ -455,7 +612,11 @@ fn fabric_loader(body: &Value, requested: Option<&str>) -> Result<String, CallEr
     let mut stable = None;
     let mut any = None;
     for item in items {
-        let Some(version) = item.pointer("/loader/version").and_then(Value::as_str) else {
+        let Some(version) = item
+            .pointer("/loader/version")
+            .and_then(Value::as_str)
+            .filter(|version| version_token(version))
+        else {
             continue;
         };
         if requested == Some(version) {
@@ -556,11 +717,7 @@ fn forge_version(
 }
 
 fn valid_forge_version(version: &str) -> bool {
-    !version.is_empty()
-        && version.len() <= 32
-        && version
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'))
+    version_token(version)
 }
 
 fn forge_minecraft_versions(body: &Value) -> Vec<String> {
@@ -578,7 +735,7 @@ fn forge_minecraft_versions(body: &Value) -> Vec<String> {
     versions
 }
 
-fn dense_sha1(text: &str) -> Option<String> {
+pub(crate) fn dense_sha1(text: &str) -> Option<String> {
     let value = text
         .split_whitespace()
         .next()
@@ -616,16 +773,26 @@ mod tests {
         );
         assert!(paper_build_ids(&json!({"builds": []})).is_err());
         assert!(paper_build_ids(&json!({})).is_err());
-        let detail = json!({"downloads": {"application": {"name": "paper-1.21.4-232.jar", "sha256": "a".repeat(64)}}});
+        let sha256 = "a".repeat(64);
+        let detail = json!({"id":232,"downloads": {"server:default": {
+            "name": "paper-1.21.4-232.jar", "checksums":{"sha256":sha256},
+            "url":format!("https://fill-data.papermc.io/v1/objects/{sha256}/paper-1.21.4-232.jar")
+        }}});
+        let version = json!({"version":{"id":"1.21.4","java":{"version":{"minimum":21}}}});
+        let verified = parse_paper_build(&version, 232, &detail)
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        assert_eq!(verified.file, "paper-1.21.4-232.jar");
+        assert_eq!(verified.java_major, Some(21));
+        assert!(parse_paper_build(&version, 231, &detail).is_err());
         assert_eq!(
-            paper_download(&detail)
-                .unwrap_or_else(|failure| panic!("{}", failure.message))
-                .0,
-            "paper-1.21.4-232.jar"
+            parse_paper_build(&json!({}), 232, &detail)
+                .ok()
+                .and_then(|artifact| artifact.java_major),
+            None
         );
-        let bad =
-            json!({"downloads": {"application": {"name": "../x.jar", "sha256": "a".repeat(64)}}});
-        assert!(paper_download(&bad).is_err());
+        let mut bad = detail;
+        bad["downloads"]["server:default"]["name"] = json!("../x.jar");
+        assert!(parse_paper_build(&version, 232, &bad).is_err());
     }
 
     #[test]
@@ -679,6 +846,24 @@ mod tests {
     }
 
     #[test]
+    fn exact_loader_metadata_never_extrapolates_from_release_range() {
+        let fabric = json!({"version":2,"min_java_version":21,"mainClass":{"server":"KnotServer"}});
+        assert_eq!(fabric_java(&fabric), Some(21));
+        assert_eq!(
+            fabric_java(&json!({"version":2,"mainClass":{"server":"KnotServer"}})),
+            None
+        );
+        let mut forge = json!({"component":{"group":"net.minecraftforge","module":"fmlloader","version":"1.20.1-47.2.0"},
+            "variants":[{"attributes":{"org.gradle.usage":"java-api","org.gradle.jvm.version":8}},
+                {"attributes":{"org.gradle.usage":"java-runtime","org.gradle.jvm.version":17}}]});
+        assert_eq!(forge_java(&forge, "fmlloader", "1.20.1-47.2.0"), Some(17));
+        assert_eq!(forge_java(&forge, "fmlcore", "1.20.1-47.2.0"), None);
+        assert_eq!(forge_java(&forge, "fmlloader", "1.20.1-47.2.1"), None);
+        forge["variants"][1]["attributes"]["org.gradle.jvm.version"] = json!("17");
+        assert_eq!(forge_java(&forge, "fmlloader", "1.20.1-47.2.0"), None);
+    }
+
+    #[test]
     fn forge_latest_fallback_rejects_invalid_remote_versions() {
         let latest = json!({"promos": {"1.21-latest": "51.0.33"}});
         assert_eq!(
@@ -710,7 +895,7 @@ mod tests {
         );
         assert!(vanilla_release_ids(&json!({"versions": []})).is_err());
         assert_eq!(
-            paper_version_ids(&json!({"versions": ["1.21.4", "1.21.3"]}))
+            paper_version_ids(&json!({"versions": {"1.21":["1.21.4", "1.21.3"]}}))
                 .unwrap_or_else(|failure| panic!("{}", failure.message)),
             vec!["1.21.4", "1.21.3"]
         );

@@ -176,8 +176,8 @@ impl Engine {
         request: &crate::image::Remove,
         configurations: impl Iterator<Item = &'a str> + Send,
     ) -> Result<serde_json::Value> {
-        use crate::image;
         use super::query_value;
+        use crate::image;
         use serde_json::{Value, json};
 
         let preflight = |code: &str| EngineError::Protocol(code.into());
@@ -187,7 +187,10 @@ impl Engine {
         let info = self.path("/info")?;
         let containers_path = self.path("/containers/json?all=1")?;
         let inspect = self.path(&format!("/images/{escaped}/json"))?;
-        let inspect_id = self.path(&format!("/images/{}/json", query_value(&request.expected_image_id)))?;
+        let inspect_id = self.path(&format!(
+            "/images/{}/json",
+            query_value(&request.expected_image_id)
+        ))?;
         let deletion = self.path(&format!("/images/{escaped}?force=false&noprune=true"))?;
         let result = self.exchange(Duration::from_secs(60), |mut sender, _| async move {
             let others = tokio::time::timeout(self.request_timeout, async {
@@ -248,6 +251,95 @@ impl Engine {
             Err(EngineError::Uncertain(_)) => Err(unknown()),
             other => other,
         }
+    }
+
+    pub(crate) async fn minecraft_image(
+        &self,
+        reference: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        self.minecraft_check(reference, None).await
+    }
+
+    pub(crate) async fn create_minecraft(
+        &self,
+        name: &str,
+        reference: &str,
+        wire: &serde_json::Value,
+    ) -> Result<super::Created> {
+        let expected = wire["Image"]
+            .as_str()
+            .filter(|id| crate::image::digest(id))
+            .ok_or_else(|| EngineError::Invalid("需要完整镜像 ID".into()))?;
+        let path = self.path(&format!(
+            "/containers/create?name={}",
+            super::query_value(name)
+        ))?;
+        let request = build(Method::POST, &path, Some(encode_json(wire)?), false)?;
+        let response = self
+            .minecraft_check(reference, Some((expected, request)))
+            .await?
+            .ok_or_else(|| EngineError::Connect(crate::steam_helper::minecraft::CHANGED.into()))?;
+        let created: super::Created = serde_json::from_value(response)
+            .map_err(|_| EngineError::Uncertain("Engine 创建回执无效".into()))?;
+        if !super::is_full_id(&created.id) {
+            return Err(EngineError::Uncertain(
+                "Engine 创建回执缺少完整容器 ID".into(),
+            ));
+        }
+        Ok(created)
+    }
+
+    async fn minecraft_check(
+        &self,
+        reference: &str,
+        create: Option<(&str, WireRequest)>,
+    ) -> Result<Option<serde_json::Value>> {
+        use crate::{image, steam_helper::minecraft};
+        let info = self.path("/info")?;
+        let inspect = self.path(&format!("/images/{}/json", super::query_value(reference)))?;
+        let expected_engine = self
+            .pinned_identity()
+            .ok_or_else(|| EngineError::Connect(minecraft::UNAVAILABLE.into()))?;
+        self.exchange(self.request_timeout, |mut sender, deadline| async move {
+            let info = keepalive_json(&mut sender, &info)
+                .await
+                .map_err(|_| EngineError::Connect(minecraft::UNAVAILABLE.into()))?
+                .ok_or_else(|| EngineError::Connect(minecraft::UNAVAILABLE.into()))?;
+            image::check_engine(&info, expected_engine)
+                .map_err(|_| EngineError::Connect(minecraft::CHANGED.into()))?;
+            let reply = keepalive_json(&mut sender, &inspect)
+                .await
+                .map_err(|_| EngineError::Connect(minecraft::UNAVAILABLE.into()))?;
+            let Some(reply) = reply else {
+                return Ok(None);
+            };
+            let image = image::inspect(reference, &reply)
+                .map_err(|_| EngineError::Connect(minecraft::UNAVAILABLE.into()))?;
+            if let Some((expected, request)) = create {
+                // 在同一连接核验准确标签及完整 ID 后创建，套接字换代不会把挂载提交到另一 Engine。
+                if image["id"] != expected {
+                    return Ok(None);
+                }
+                sender
+                    .ready()
+                    .await
+                    .map_err(|_| EngineError::Connect(minecraft::UNAVAILABLE.into()))?;
+                let response = send(&mut sender, request).await?;
+                if response.status() != StatusCode::CREATED {
+                    return Err(status_error(response, true, deadline).await);
+                }
+                let reply = collect(response.into_body(), RESPONSE_BODY_LIMIT)
+                    .await
+                    .map_err(|_| {
+                        EngineError::Uncertain("未读完 Minecraft helper 的创建回执".into())
+                    })?;
+                return serde_json::from_slice(&reply)
+                    .map(Some)
+                    .map_err(|_| EngineError::Uncertain("Minecraft helper 创建回执无效".into()));
+            }
+            Ok(Some(image))
+        })
+        .await
     }
 
     pub(super) async fn upgrade(&self, path: &str) -> Result<AttachStream> {
@@ -366,8 +458,15 @@ async fn keepalive_json<T: DeserializeOwned>(sender: &mut Sender, path: &str) ->
     let status = reply.status();
     let bytes = collect(reply.into_body(), RESPONSE_BODY_LIMIT).await?;
     match status {
-        StatusCode::NOT_FOUND if serde_json::from_slice::<serde_json::Value>(&bytes)
-            .is_ok_and(|reply| reply["message"].as_str().is_some_and(|message| !message.is_empty())) => Ok(None),
+        StatusCode::NOT_FOUND
+            if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|reply| {
+                reply["message"]
+                    .as_str()
+                    .is_some_and(|message| !message.is_empty())
+            }) =>
+        {
+            Ok(None)
+        }
         StatusCode::OK => serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|_| EngineError::Protocol("Engine 清单格式无效".into())),

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -14,121 +14,206 @@ pub(crate) enum Kind {
     TarGz,
 }
 
-/// 只解压普通文件与目录；拒绝绝对路径、`..`、盘符、设备名和任何链接或特殊条目。
+#[derive(Debug)]
+struct UnsafeEntry;
+
+impl std::fmt::Display for UnsafeEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("归档包含越界、冲突或不支持的条目")
+    }
+}
+impl std::error::Error for UnsafeEntry {}
+
+pub(crate) fn extraction_error(cause: anyhow::Error) -> &'static str {
+    if cause.is::<UnsafeEntry>() {
+        "[MC_JAVA_ARCHIVE_UNSAFE] Java 运行时归档包含不安全的路径、链接或条目；未发布，核对来源后重试"
+    } else {
+        "[MC_JAVA_ARCHIVE_FAILED] 无法读取或解包 Java 运行时归档；未发布，请检查归档、目录权限和剩余空间后重试"
+    }
+}
+
 pub(crate) fn extract(archive: &Path, kind: Kind, destination: &Path) -> Result<()> {
-    std::fs::create_dir_all(destination)
-        .with_context(|| format!("创建解压目录 {} 失败", destination.display()))?;
+    std::fs::create_dir(destination).context("创建私有解压目录失败")?;
     match kind {
         Kind::Zip => extract_zip(archive, destination),
-        Kind::TarGz => extract_tar(archive, destination),
+        Kind::TarGz => extract_tar(archive, destination, tar_symlink),
     }
+}
+
+#[cfg(unix)]
+fn tar_symlink(target: &Path, path: &Path) -> Result<()> {
+    Ok(std::os::unix::fs::symlink(target, path)?)
+}
+
+#[cfg(not(unix))]
+fn tar_symlink(_target: &Path, _path: &Path) -> Result<()> {
+    Err(UnsafeEntry.into())
 }
 
 fn extract_zip(archive: &Path, destination: &Path) -> Result<()> {
     let file =
         File::open(archive).with_context(|| format!("打开归档 {} 失败", archive.display()))?;
     let mut zip = zip::ZipArchive::new(file).context("归档不是有效的 ZIP")?;
-    let mut count = 0usize;
-    let mut total = 0u64;
+    if zip.len() > MAX_ENTRIES {
+        return Err(UnsafeEntry.into());
+    }
+    zip.validate_header_consistency()
+        .context("ZIP 文件头与目录不一致")?;
+    let mut remaining = MAX_BYTES;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).context("读取 ZIP 条目失败")?;
-        let name = entry.name().context("读取 ZIP 条目名称失败")?.to_string();
-        if let Some(mode) = entry.unix_mode() {
-            let kind = mode & 0o170000;
-            if !matches!(kind, 0 | 0o040000 | 0o100000) {
-                bail!("Java 运行时归档包含链接或特殊条目：{name:?}");
-            }
+        let name = entry.name().context("读取 ZIP 条目名称失败")?;
+        if entry.encrypted()
+            || entry.is_symlink()
+            || !matches!(
+                entry.unix_mode().unwrap_or(0) & 0o170000,
+                0 | 0o040000 | 0o100000
+            )
+        {
+            return Err(UnsafeEntry.into());
         }
         let relative = safe_relative(&name, entry.is_dir())?;
-        let target = destination.join(&relative);
+        let target = destination.join(relative);
         if entry.is_dir() {
             create_directory(&target)?;
-            continue;
+        } else {
+            copy(&target, &mut entry, &mut remaining, false)?;
         }
-        bounds(&mut count, &mut total, entry.size(), &name)?;
-        if let Some(parent) = target.parent() {
-            create_directory(parent)?;
-        }
-        let mut output =
-            File::create(&target).with_context(|| format!("创建文件 {} 失败", target.display()))?;
-        io::copy(&mut entry, &mut output)
-            .with_context(|| format!("写入文件 {} 失败", target.display()))?;
-        output.flush()?;
     }
     Ok(())
 }
 
-fn extract_tar(archive: &Path, destination: &Path) -> Result<()> {
-    let file =
-        File::open(archive).with_context(|| format!("打开归档 {} 失败", archive.display()))?;
-    let decoder = flate2::read::GzDecoder::new(file);
+fn extract_tar(
+    archive: &Path,
+    destination: &Path,
+    link: impl Fn(&Path, &Path) -> Result<()>,
+) -> Result<()> {
+    let decoder = flate2::read::GzDecoder::new(File::open(archive)?);
     let mut tar = tar::Archive::new(decoder);
-    let mut count = 0usize;
-    let mut total = 0u64;
-    for entry in tar.entries().context("读取 tar 条目失败")? {
-        let mut entry = entry.context("读取 tar 条目失败")?;
+    let mut remaining = MAX_BYTES;
+    let mut links = Vec::new();
+    let mut files = std::collections::HashSet::new();
+    for (index, entry) in tar.entries()?.enumerate() {
+        if index >= MAX_ENTRIES {
+            return Err(UnsafeEntry.into());
+        }
+        let mut entry = entry?;
         let kind = entry.header().entry_type();
-        if kind.is_symlink() || kind.is_hard_link() {
-            bail!("Java 运行时归档包含指向其他位置的链接条目");
-        }
-        if !kind.is_file() && !kind.is_dir() {
-            bail!("Java 运行时归档包含不支持的特殊条目");
-        }
-        let path = entry.path().context("读取 tar 条目路径失败")?;
-        let name = path.to_string_lossy().into_owned();
-        drop(path);
-        let relative = safe_relative(&name, kind.is_dir())?;
-        let target = destination.join(&relative);
+        let path = entry.path()?;
+        let relative = safe_relative(path.to_str().ok_or(UnsafeEntry)?, kind.is_dir())?;
+        let path = destination.join(&relative);
         if kind.is_dir() {
-            create_directory(&target)?;
-            continue;
+            create_directory(&path)?;
+        } else if kind.is_file() {
+            let executable = entry.header().mode()? & 0o111 != 0;
+            copy(&path, &mut entry, &mut remaining, executable)?;
+            files.insert(relative);
+        } else if kind.is_symlink() {
+            let target = entry.link_name()?.ok_or(UnsafeEntry)?.into_owned();
+            create_directory(path.parent().unwrap())?;
+            links.push((relative, path, target));
+        } else {
+            return Err(UnsafeEntry.into());
         }
-        bounds(&mut count, &mut total, entry.size(), &name)?;
-        if let Some(parent) = target.parent() {
-            create_directory(parent)?;
+    }
+    // 与 JDK 解包相同：读到 GZip 终点校验 CRC，所有普通文件落盘后才核对并创建链接。
+    let mut tail = tar.into_inner().take(1024 * 1024);
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = tail.read(&mut buffer)?;
+        if tail.limit() == 0 || buffer[..read].iter().any(|byte| *byte != 0) {
+            return Err(UnsafeEntry.into());
         }
-        let mut output =
-            File::create(&target).with_context(|| format!("创建文件 {} 失败", target.display()))?;
-        io::copy(&mut entry, &mut output)
-            .with_context(|| format!("写入文件 {} 失败", target.display()))?;
-        output.flush()?;
+        if read == 0 {
+            break;
+        }
+    }
+    let mut unique = std::collections::HashSet::new();
+    for (relative, path, target) in &links {
+        let mut resolved = relative.parent().ok_or(UnsafeEntry)?.to_owned();
+        if resolved.as_os_str().is_empty()
+            || std::fs::symlink_metadata(path).is_ok()
+            || !unique.insert(relative)
+        {
+            return Err(UnsafeEntry.into());
+        }
+        // 不接受可能携带宿主语义的目标，也不接受通过另一个链接间接查找。
+        let target_name = target.to_str().ok_or(UnsafeEntry)?;
+        if target_name.len() > 4096
+            || target_name.contains(['\\', ':', '\0'])
+            || target_name.is_empty()
+        {
+            return Err(UnsafeEntry.into());
+        }
+        for part in target.components() {
+            match part {
+                std::path::Component::Normal(value) => {
+                    if !destination.join(&resolved).is_dir() {
+                        return Err(UnsafeEntry.into());
+                    }
+                    resolved.push(value);
+                }
+                std::path::Component::CurDir => (),
+                std::path::Component::ParentDir
+                    if resolved.components().count() > 1
+                        && destination.join(&resolved).is_dir() =>
+                {
+                    resolved.pop();
+                }
+                _ => return Err(UnsafeEntry.into()),
+            }
+        }
+        if !files.contains(&resolved)
+            || !std::fs::symlink_metadata(path.parent().unwrap().join(target))
+                .is_ok_and(|meta| meta.is_file())
+        {
+            return Err(UnsafeEntry.into());
+        }
+    }
+    for (_, path, target) in links {
+        link(&target, &path)?;
     }
     Ok(())
 }
 
-fn bounds(count: &mut usize, total: &mut u64, size: u64, name: &str) -> Result<()> {
-    *count += 1;
-    if *count > MAX_ENTRIES {
-        bail!("Java 运行时归档条目数量超过上限");
+fn copy(path: &Path, entry: impl Read, remaining: &mut u64, executable: bool) -> Result<()> {
+    create_directory(path.parent().unwrap())?;
+    let mut output = File::create_new(path).map_err(conflict)?;
+    let written = io::copy(&mut entry.take(*remaining + 1), &mut output)?;
+    if written > *remaining {
+        return Err(UnsafeEntry.into());
     }
-    *total = total
-        .checked_add(size)
-        .context("Java 运行时归档解压体积溢出")?;
-    if *total > MAX_BYTES {
-        bail!("Java 运行时归档解压体积超过上限：{name:?}");
+    *remaining -= written;
+    output.flush()?;
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        output.set_permissions(std::fs::Permissions::from_mode(0o755))?;
     }
+    #[cfg(not(unix))]
+    let _ = executable;
     Ok(())
 }
 
 fn create_directory(path: &Path) -> Result<()> {
-    match std::fs::create_dir(path) {
-        Ok(()) => Ok(()),
-        Err(cause) if cause.kind() == io::ErrorKind::AlreadyExists => {
-            let meta = std::fs::symlink_metadata(path)
-                .with_context(|| format!("检查目录 {} 失败", path.display()))?;
-            if meta.is_dir() && !crate::paths::redirected(&meta) {
-                Ok(())
-            } else {
-                bail!("解压目标 {} 已存在且不是普通目录", path.display());
-            }
-        }
-        Err(cause) => Err(cause).with_context(|| format!("创建目录 {} 失败", path.display())),
+    std::fs::create_dir_all(path).map_err(conflict)?;
+    Ok(())
+}
+
+fn conflict(cause: io::Error) -> anyhow::Error {
+    if matches!(
+        cause.kind(),
+        io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory
+    ) {
+        UnsafeEntry.into()
+    } else {
+        cause.into()
     }
 }
 
 fn safe_relative(name: &str, directory: bool) -> Result<PathBuf> {
-    let bad = || anyhow::anyhow!("归档条目路径无法安全解压：{name:?}");
-    if name.len() > 4096 || name.contains(['\\', '\0']) {
+    let bad = || anyhow::Error::new(UnsafeEntry);
+    if name.len() > 4096 || name.contains(['\\', ':', '\0']) {
         return Err(bad());
     }
     let mut name = name;
@@ -146,9 +231,32 @@ fn safe_relative(name: &str, directory: bool) -> Result<PathBuf> {
         if part.is_empty() || part == "." || part == ".." || part.len() > 255 {
             return Err(bad());
         }
-        let bytes = part.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            return Err(bad());
+        #[cfg(windows)]
+        {
+            let stem = part
+                .split('.')
+                .next()
+                .unwrap()
+                .trim_end()
+                .to_ascii_uppercase();
+            if part.ends_with(['.', ' '])
+                || part.contains(['<', '>', '"', '|', '?', '*'])
+                || matches!(
+                    stem.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                )
+                || stem
+                    .strip_prefix("COM")
+                    .or_else(|| stem.strip_prefix("LPT"))
+                    .is_some_and(|n| {
+                        matches!(
+                            n,
+                            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                        )
+                    })
+            {
+                return Err(bad());
+            }
         }
         relative.push(part);
     }
@@ -245,6 +353,97 @@ mod tests {
             safe_relative("jdk-21/", true).unwrap(),
             PathBuf::from("jdk-21")
         );
+    }
+
+    #[test]
+    fn temurin_tar_internal_links_and_unsafe_siblings() -> Result<()> {
+        use tar::{Builder, EntryType, Header};
+        let temp = tempfile::tempdir()?;
+        let archive = temp.path().join("runtime.tar.gz");
+        for (index, (name, link_target, kind)) in [
+            (
+                "java/legal/java.compiler/LICENSE",
+                "../java.base/LICENSE",
+                EntryType::Symlink,
+            ),
+            (
+                "java/legal/java.compiler/LICENSE",
+                "../../../java/legal/java.base/LICENSE",
+                EntryType::Symlink,
+            ),
+            (
+                "java/legal/java.compiler/LICENSE",
+                "../other/LICENSE",
+                EntryType::Symlink,
+            ),
+            (
+                "java/legal/java.compiler/LICENSE",
+                "/expected",
+                EntryType::Symlink,
+            ),
+            (
+                "java/legal/java.compiler/LICENSE",
+                "java/legal/java.base/LICENSE",
+                EntryType::Link,
+            ),
+            ("java/legal/java.base", "../LICENSE", EntryType::Symlink),
+            (
+                "java/legal/java.compiler/LICENSE",
+                "../java.alias/LICENSE",
+                EntryType::Symlink,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let zip = flate2::write::GzEncoder::new(File::create(&archive)?, Default::default());
+            let mut tar = Builder::new(zip);
+            let mut header = Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_entry_type(kind);
+            tar.append_link(&mut header, name, link_target)?;
+            if index == 6 {
+                let mut header = Header::new_gnu();
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.set_entry_type(EntryType::Symlink);
+                tar.append_link(&mut header, "java/legal/java.alias", "java.base")?;
+            }
+            let mut header = Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, "java/legal/java.base/LICENSE", &b"x"[..])?;
+            tar.into_inner()?.finish()?;
+            let out = temp.path().join(index.to_string());
+            std::fs::create_dir(&out)?;
+            let result = extract_tar(&archive, &out, |target, path| {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, path)?;
+                #[cfg(not(unix))]
+                std::fs::copy(path.parent().unwrap().join(target), path)?;
+                Ok(())
+            });
+            if index == 0 {
+                result?;
+                let published = temp.path().join("published");
+                std::fs::rename(out.join("java"), &published)?;
+                assert_eq!(
+                    std::fs::read(published.join("legal/java.compiler/LICENSE"))?,
+                    b"x"
+                );
+            } else {
+                assert!(result.unwrap_err().is::<UnsafeEntry>());
+                assert!(!std::fs::symlink_metadata(out.join(name)).is_ok_and(|m| m.is_symlink()));
+            }
+        }
+        let entry_error = extraction_error(UnsafeEntry.into());
+        assert!(entry_error.starts_with("[MC_JAVA_ARCHIVE_UNSAFE] "));
+        assert!(
+            extraction_error(File::open(temp.path().join("missing")).unwrap_err().into())
+                .starts_with("[MC_JAVA_ARCHIVE_FAILED] ")
+        );
+        Ok(())
     }
 
     #[test]

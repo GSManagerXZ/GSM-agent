@@ -1,3 +1,4 @@
+use crate::steam_helper::minecraft;
 use crate::{
     PLUGIN_ID,
     model::{Fault, Lifecycle, Save, Settings, Target},
@@ -80,6 +81,7 @@ async fn run(state: &Path) -> Result<()> {
             [
                 (HELPER, HELPER_OPERATIONS),
                 (MAINTENANCE, MAINTENANCE_OPERATIONS),
+                (minecraft::CONTRACT, minecraft::OPS),
             ]
             .into_iter()
             .map(|(contract, operations)| BridgeCapability {
@@ -98,7 +100,9 @@ async fn run(state: &Path) -> Result<()> {
                     let service = bridge_service
                         .get()
                         .ok_or_else(|| BridgeError::new("unavailable", "Docker Worker 未初始化"))?;
-                    if operation == "check" {
+                    if minecraft::OPS.contains(&operation.as_str()) {
+                        minecraft::bridge(service, &operation, input, stream).await
+                    } else if operation == "check" {
                         service.steam_bridge(&operation, input, stream).await
                     } else {
                         crate::steam_helper::bridge(service, &operation, input, stream).await
@@ -218,10 +222,10 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
             let key: Key = parse(input)?;
             service.query(Some(key.instance_id)).await?
         }
-        "instance.save" => service.save(save_input(input)?)?,
+        "instance.save" => service.save_with_image(save_input(input)?).await?,
         RESOURCE_GET_ACTION => service.resources(parse::<ResourceQuery>(input)?).await?,
         "engine.probe" => {
-            let _:Empty=parse(input)?;
+            let _: Empty = parse(input)?;
             service.probe_environment().await?
         }
         "image.pull" => service.pull_image(parse(input)?, &context).await?,
@@ -292,6 +296,11 @@ fn save_input(input: Value) -> Result<Save, Fault> {
         return Err(Fault::invalid(
             "createId 必须为 UUID 字符串且不能与 instanceId 同时提交",
         ));
+    }
+    for field in ["expectedEngineId", "expectedImageId"] {
+        if input.get(field).is_some_and(|value| !value.is_string()) {
+            return Err(Fault::invalid("预期 Engine 和镜像 ID 必须为字符串"));
+        }
     }
     parse(input)
 }
@@ -405,16 +414,23 @@ fn declarations() -> Vec<Action> {
         &["instanceId", "events", "eventState"],
         json!({"instanceId":id,"events":event_policy,"eventState":event_state}),
     );
+    let engine_id = json!({"type":"string","minLength":1,"maxLength":256});
     let mut save_schema = schema(
         &["name", "config"],
-        json!({"instanceId":id,"createId":{"type":"string","format":"uuid","not":{"const":"00000000-0000-0000-0000-000000000000"},"description":"仅创建：指定未使用的非全零实例 ID，不可与 instanceId 同传。"},"name":{"type":"string","minLength":1},"config":config}),
+        json!({"instanceId":id,"createId":{"type":"string","format":"uuid","not":{"const":"00000000-0000-0000-0000-000000000000"},"description":"仅创建：指定未使用的非全零实例 ID，不可与 instanceId 同传。"},"name":{"type":"string","minLength":1},"config":config,
+            "expectedEngineId":engine_id,"expectedImageId":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}}),
     );
     save_schema["not"] = json!({"required":["instanceId","createId"]});
-    let engine_id = json!({"type":"string","minLength":1,"maxLength":256});
-    let mut pull = schema(&["reference"], json!({
-        "reference":{"type":"string","minLength":3,"maxLength":384},
-        "update":{"type":"boolean","default":false},"engineId":engine_id
-    }));
+    save_schema["if"] =
+        json!({"anyOf":[{"required":["expectedEngineId"]},{"required":["expectedImageId"]}]});
+    save_schema["then"] = json!({"required":["createId","expectedEngineId","expectedImageId"]});
+    let mut pull = schema(
+        &["reference"],
+        json!({
+            "reference":{"type":"string","minLength":3,"maxLength":384},
+            "update":{"type":"boolean","default":false},"engineId":engine_id
+        }),
+    );
     pull["if"] = json!({"required":["update"],"properties":{"update":{"const":true}}});
     pull["then"] = json!({"required":["engineId"]});
     [
@@ -446,12 +462,24 @@ mod tests {
 
     #[test]
     fn image_update_is_discoverable_on_existing_task() {
-        let action = declarations().into_iter().find(|a| a.name == "image.pull").unwrap();
+        let action = declarations()
+            .into_iter()
+            .find(|a| a.name == "image.pull")
+            .unwrap();
         assert!(ASYNC.contains(&action.name.as_str()));
         assert_eq!(action.input_schema["required"], json!(["reference"]));
-        assert_eq!(action.input_schema["properties"]["update"]["type"], "boolean");
-        assert_eq!(action.input_schema["properties"]["engineId"]["type"], "string");
-        assert_eq!(action.output_schema["properties"]["updated"]["type"], "boolean");
+        assert_eq!(
+            action.input_schema["properties"]["update"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            action.input_schema["properties"]["engineId"]["type"],
+            "string"
+        );
+        assert_eq!(
+            action.output_schema["properties"]["updated"]["type"],
+            "boolean"
+        );
     }
 
     #[tokio::test]
@@ -462,7 +490,13 @@ mod tests {
         let node_file = dir.join("node-identity.json");
         std::fs::write(&node_file, json!({"nodeId":Uuid::new_v4()}).to_string()).unwrap();
         std::fs::set_permissions(&node_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let service = Service::new(dir, &Settings { socket_path: dir.join("unused.sock") }).unwrap();
+        let service = Service::new(
+            dir,
+            &Settings {
+                socket_path: dir.join("unused.sock"),
+            },
+        )
+        .unwrap();
         let reference = "org/app:v1";
         let request = || crate::image::Remove {
             reference: reference.into(),
@@ -470,21 +504,47 @@ mod tests {
             expected_image_id: format!("sha256:{}", "a".repeat(64)),
         };
         let tag = crate::image::lock(dir, "docker.io/org/app:v1").unwrap();
-        assert!(service.remove_image(request()).await.unwrap_err().message.contains("[IMAGE_BUSY]"));
+        assert!(
+            service
+                .remove_image(request())
+                .await
+                .unwrap_err()
+                .message
+                .contains("[IMAGE_BUSY]")
+        );
         drop(tag);
         let store = service.store.lock().unwrap();
-        assert!(service.remove_image(request()).await.unwrap_err().message.contains("[IMAGE_BUSY]"));
+        assert!(
+            service
+                .remove_image(request())
+                .await
+                .unwrap_err()
+                .message
+                .contains("[IMAGE_BUSY]")
+        );
         drop(store);
     }
 
     #[test]
     fn create_id_is_advertised_by_sync_save() {
-        let action = declarations().into_iter().find(|action| action.name == "instance.save").unwrap();
+        let action = declarations()
+            .into_iter()
+            .find(|action| action.name == "instance.save")
+            .unwrap();
         assert!(!ASYNC.contains(&action.name.as_str()));
-        assert_eq!(action.input_schema["properties"]["createId"]["type"], "string");
-        assert_eq!(action.input_schema["properties"]["createId"]["format"], "uuid");
+        assert_eq!(
+            action.input_schema["properties"]["createId"]["type"],
+            "string"
+        );
+        assert_eq!(
+            action.input_schema["properties"]["createId"]["format"],
+            "uuid"
+        );
         assert_eq!(action.input_schema["required"], json!(["name", "config"]));
-        assert_eq!(action.input_schema["not"]["required"], json!(["instanceId", "createId"]));
+        assert_eq!(
+            action.input_schema["not"]["required"],
+            json!(["instanceId", "createId"])
+        );
     }
 
     #[tokio::test]
@@ -503,7 +563,12 @@ mod tests {
         let service = Service::new(root.path(), &settings).unwrap();
         let other = Service::new(root.path(), &settings).unwrap();
         let save = |input| service.save(save_input(input)?);
-        let invalid = |input| assert!(matches!(CallError::from(save(input).unwrap_err()).code, CallCode::InvalidArgument));
+        let invalid = |input| {
+            assert!(matches!(
+                CallError::from(save(input).unwrap_err()).code,
+                CallCode::InvalidArgument
+            ))
+        };
         let id = Uuid::new_v4();
         let work = root.path().join("work");
         std::fs::create_dir(&work).unwrap();
@@ -527,11 +592,20 @@ mod tests {
         for (instance, path) in [(Some(id), &separate), (None, &work)] {
             let target = Scope::capture(path).unwrap();
             let task = Uuid::new_v4();
-            steam.lock().unwrap().claim(Lease {
-                task, instance, scope: target.clone(),
-            }).unwrap();
+            steam
+                .lock()
+                .unwrap()
+                .claim(Lease {
+                    task,
+                    instance,
+                    scope: target.clone(),
+                })
+                .unwrap();
             assert!(save(request.clone()).unwrap_err().is_unavailable());
-            assert!(matches!(CallError::from(service.query(Some(id)).await.unwrap_err()).code, CallCode::NotFound));
+            assert!(matches!(
+                CallError::from(service.query(Some(id)).await.unwrap_err()).code,
+                CallCode::NotFound
+            ));
             steam.lock().unwrap().release(task, &target).unwrap();
         }
 
@@ -559,7 +633,10 @@ mod tests {
         for name in [saved["name"].clone(), json!("changed")] {
             request["name"] = name;
             let rejected = save(request.clone()).unwrap_err();
-            assert!(matches!(CallError::from(rejected).code, CallCode::InvalidArgument));
+            assert!(matches!(
+                CallError::from(rejected).code,
+                CallCode::InvalidArgument
+            ));
         }
         assert_eq!(other.query(Some(id)).await.unwrap(), saved);
 
@@ -637,7 +714,13 @@ mod tests {
         assert!(lifecycle_target(Lifecycle::Restart, params.clone()).is_err());
         assert!(parse::<Target>(params.clone()).is_err());
         params["stopInput"] = json!("\u{3}");
-        assert_eq!(lifecycle_target(Lifecycle::Stop, params.clone()).unwrap().stop_input.as_bytes(), &[3]);
+        assert_eq!(
+            lifecycle_target(Lifecycle::Stop, params.clone())
+                .unwrap()
+                .stop_input
+                .as_bytes(),
+            &[3]
+        );
         params["stopInput"] = json!(null);
         assert!(lifecycle_target(Lifecycle::Stop, params.clone()).is_err());
         params["stopInput"] = json!(false);

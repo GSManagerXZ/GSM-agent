@@ -72,6 +72,20 @@ pub(crate) enum Expected<'a> {
     Sha256(&'a str),
 }
 
+fn download_verified(url: &str, expected: Expected<'_>) -> bool {
+    !matches!(expected, Expected::None) || url.starts_with("https://")
+}
+
+#[test]
+fn plaintext_needs_a_digest() {
+    assert!(!download_verified("http://example.invalid", Expected::None));
+    assert!(download_verified("https://example.invalid", Expected::None));
+    assert!(download_verified(
+        "http://example.invalid",
+        Expected::Sha256(&"a".repeat(64))
+    ));
+}
+
 /// 下载到目标同目录的暂存文件，校验完整性与摘要后才提交；失败时暂存文件自动删除。
 pub(crate) async fn download(
     client: &NetworkClient,
@@ -81,6 +95,12 @@ pub(crate) async fn download(
     overwrite: bool,
     context: &TaskContext,
 ) -> Result<Downloaded, CallError> {
+    if !download_verified(url, expected) {
+        return Err(error(
+            CallCode::Unavailable,
+            "明文下载缺少可校验的摘要，未下载或执行该文件；请改用提供摘要或 HTTPS 的来源",
+        ));
+    }
     let parent = destination
         .parent()
         .ok_or_else(|| invalid("下载目标缺少父目录"))?;
@@ -164,24 +184,21 @@ pub(crate) async fn download(
         Expected::Sha1(value) => ensure_digest("SHA-1", value, &sha1)?,
         Expected::Sha256(value) => ensure_digest("SHA-256", value, &sha256)?,
     }
-    if destination.exists() {
-        if !overwrite {
-            return Err(error(
-                CallCode::Unavailable,
-                format!(
-                    "下载目标 {} 已存在且本次不允许覆盖；未提交新文件",
-                    destination.display()
-                ),
-            ));
-        }
-        std::fs::remove_file(destination).map_err(|cause| {
-            error(
-                CallCode::Unavailable,
-                format!("替换原下载文件 {} 失败：{cause}", destination.display()),
-            )
-        })?;
+    commit_download(staged, destination, overwrite)?;
+    Ok(Downloaded { size, sha1, sha256 })
+}
+
+fn commit_download(
+    staged: tempfile::NamedTempFile,
+    destination: &Path,
+    overwrite: bool,
+) -> Result<(), CallError> {
+    if overwrite {
+        staged.persist(destination)
+    } else {
+        staged.persist_noclobber(destination)
     }
-    staged.persist(destination).map_err(|cause| {
+    .map_err(|cause| {
         error(
             CallCode::Unavailable,
             format!(
@@ -191,7 +208,19 @@ pub(crate) async fn download(
             ),
         )
     })?;
-    Ok(Downloaded { size, sha1, sha256 })
+    Ok(())
+}
+
+#[test]
+fn core_download_does_not_replace_files_created_after_preflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("server.jar");
+    let staged = || tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    let pending = staged();
+    std::fs::write(&target, b"existing").unwrap();
+    assert!(commit_download(pending, &target, false).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"existing");
+    assert!(commit_download(staged(), &dir.path().join("fresh.jar"), false).is_ok());
 }
 
 fn ensure_digest(kind: &str, expected: &str, actual: &str) -> Result<(), CallError> {

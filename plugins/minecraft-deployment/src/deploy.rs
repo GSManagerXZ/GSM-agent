@@ -44,10 +44,16 @@ pub(crate) async fn run(
                 record.minecraft_version
             )));
         }
+        let verified = verify_artifact(&target, &record.artifact);
+        if !verified && !directory_empty(&target)? {
+            return Err(invalid(
+                "部署产物与记录不符且目录非空；已保留现有文件，请核对后改用空目录重试",
+            ));
+        }
         if record.status == Status::Deployed
             && record.eula == Eula::Accepted
             && record.template.is_some()
-            && verify_artifact(&target, &record.artifact)
+            && verified
         {
             phase(context, "completed").await;
             return deployment_output(record, true, "record");
@@ -139,7 +145,9 @@ pub(crate) async fn run(
     write_file(&target.join("eula.txt"), EULA_CONTENT.as_bytes())?;
     record.eula = Eula::Accepted;
     let properties = target.join("server.properties");
-    if properties.is_file() {
+    if std::fs::symlink_metadata(&properties)
+        .is_ok_and(|meta| meta.is_file() && !paths::redirected(&meta))
+    {
         record.server_properties = Properties::Preserved;
     } else {
         write_file(
@@ -322,7 +330,7 @@ async fn fabric(
             Ok(JarKind::FabricLauncher) if target.join("libraries").is_dir() => {
                 let name = "fabric-server-launch.jar".to_owned();
                 let destination = target.join(&name);
-                std::fs::copy(&path, &destination).map_err(|cause| {
+                copy_new(&path, &destination).map_err(|cause| {
                     error(
                         CallCode::Unavailable,
                         format!("写入 Fabric 启动核心失败：{cause}"),
@@ -478,14 +486,20 @@ async fn forge(
             url,
             downloaded,
         } => match archive::inspect_jar(&path) {
-            Ok(JarKind::ForgeInstaller) => {
+            Ok(JarKind::ForgeInstaller)
+                if forge_matches(plan.installer_sha1.as_deref(), &downloaded.sha1) =>
+            {
                 notes.push(format!("Forge 安装器来自 MSL 镜像：{url}"));
                 installer_path = Some(path);
             }
+            Ok(JarKind::ForgeInstaller) => notes.push(
+                "无法用所选 Forge 构建的官方摘要确认镜像安装器；改用对应版本的官方安装器"
+                    .to_owned(),
+            ),
             Ok(JarKind::ForgeServer) if target.join("libraries").is_dir() => {
                 let name = format!("forge-{}.jar", plan.tag);
                 let destination = target.join(&name);
-                std::fs::copy(&path, &destination).map_err(|cause| {
+                copy_new(&path, &destination).map_err(|cause| {
                     error(
                         CallCode::Unavailable,
                         format!("写入 Forge 服务端核心失败：{cause}"),
@@ -562,10 +576,8 @@ async fn forge(
         ));
     }
     phase(context, "verifying").await;
-    let relative = forge_args_candidates(&plan.tag)
-        .into_iter()
-        .find(|relative| target.join(relative).is_file());
-    let (artifact, arguments) = if let Some(relative) = relative {
+    let relative = forge_args(&plan.tag);
+    let (artifact, arguments) = if target.join(&relative).is_file() {
         let (size, sha256) = hash_file(&target.join(&relative))?;
         (
             Artifact {
@@ -584,8 +596,9 @@ async fn forge(
         let entries = std::fs::read_dir(target)
             .map_err(|cause| error(CallCode::Unavailable, format!("读取目标目录失败：{cause}")))?;
         for entry in entries {
-            let entry = entry
-                .map_err(|cause| error(CallCode::Unavailable, format!("读取目标目录失败：{cause}")))?;
+            let entry = entry.map_err(|cause| {
+                error(CallCode::Unavailable, format!("读取目标目录失败：{cause}"))
+            })?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if !name.starts_with("forge-") || !name.ends_with(".jar") {
                 continue;
@@ -629,7 +642,8 @@ async fn forge(
 
         let selected = candidates[0].0.clone();
         if candidates.len() > 1 {
-            let candidate_names: Vec<_> = candidates.iter().map(|(name, _)| name.as_str()).collect();
+            let candidate_names: Vec<_> =
+                candidates.iter().map(|(name, _)| name.as_str()).collect();
             notes.push(format!(
                 "找到 {} 个 Forge 候选文件：{}；选择了 {}",
                 candidates.len(),
@@ -687,7 +701,7 @@ async fn fetch_core(
     if let Some(previous) = previous
         && let Some(url) = previous.url.as_deref()
     {
-        match net::download(client, url, destination, expected, true, context).await {
+        match net::download(client, url, destination, expected, false, context).await {
             Ok(downloaded) => {
                 return Ok((
                     downloaded,
@@ -713,7 +727,7 @@ async fn fetch_core(
                 notes =
                     Some("MSL 镜像返回的 SHA-256 与官方构建摘要不一致，已回退官方来源".to_owned());
             } else {
-                match net::download(client, &address.url, destination, expected, true, context)
+                match net::download(client, &address.url, destination, expected, false, context)
                     .await
                 {
                     Ok(downloaded) => return Ok((downloaded, address.url, "msl".into(), notes)),
@@ -735,7 +749,7 @@ async fn fetch_core(
         }
     }
     let downloaded =
-        net::download(client, official_url, destination, expected, true, context).await?;
+        net::download(client, official_url, destination, expected, false, context).await?;
     Ok((
         downloaded,
         official_url.to_owned(),
@@ -846,11 +860,13 @@ fn default_instance_name(request: &DeploymentRequest) -> String {
     )
 }
 
-fn forge_args_candidates(tag: &str) -> Vec<String> {
-    ["win_args.txt", "unix_args.txt"]
-        .into_iter()
-        .map(|flavor| format!("libraries/net/minecraftforge/forge/{tag}/{flavor}"))
-        .collect()
+fn forge_matches(expected: Option<&str>, actual: &str) -> bool {
+    expected.is_some_and(|sha1| sha1.eq_ignore_ascii_case(actual))
+}
+
+fn forge_args(tag: &str) -> String {
+    let flavor = if cfg!(windows) { "win" } else { "unix" };
+    format!("libraries/net/minecraftforge/forge/{tag}/{flavor}_args.txt")
 }
 
 fn find_fabric_launcher(target: &Path) -> Result<String, CallError> {
@@ -917,13 +933,35 @@ fn hash_file(path: &Path) -> Result<(u64, String), CallError> {
     Ok((size, hex::encode(hasher.finalize())))
 }
 
+fn copy_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(source)?;
+    let mut output = std::fs::File::create_new(destination)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()
+}
+
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), CallError> {
-    let mut file = std::fs::File::create(path).map_err(|cause| {
-        error(
-            CallCode::Unavailable,
-            format!("写入 {} 失败：{cause}", path.display()),
-        )
-    })?;
+    let mut file = match std::fs::File::create_new(path) {
+        Ok(file) => file,
+        Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => {
+            if std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                meta.is_file() && !paths::redirected(&meta) && meta.len() == bytes.len() as u64
+            }) && std::fs::read(path).is_ok_and(|existing| existing == bytes)
+            {
+                return Ok(());
+            }
+            return Err(invalid(format!(
+                "配置文件 {} 已存在且不能确认内容一致；未覆盖，请核对后重试",
+                path.display()
+            )));
+        }
+        Err(cause) => {
+            return Err(error(
+                CallCode::Unavailable,
+                format!("写入 {} 失败：{cause}", path.display()),
+            ));
+        }
+    };
     use std::io::Write;
     file.write_all(bytes).map_err(|cause| {
         error(
@@ -1106,10 +1144,32 @@ mod tests {
     }
 
     #[test]
-    fn forge_arg_candidates_prefer_platform_flavor() {
-        let candidates = forge_args_candidates("1.20.1-47.2.0");
-        assert!(candidates[0].contains("libraries/net/minecraftforge/forge/1.20.1-47.2.0/"));
-        assert_eq!(candidates.len(), 2);
+    fn forge_args_match_platform_and_mirror_matches_build() {
+        let args = forge_args("1.20.1-47.2.0");
+        assert!(args.starts_with("libraries/net/minecraftforge/forge/1.20.1-47.2.0/"));
+        #[cfg(windows)]
+        assert!(args.ends_with("/win_args.txt"));
+        #[cfg(unix)]
+        assert!(args.ends_with("/unix_args.txt"));
+        assert!(!forge_matches(None, "abc"));
+        assert!(!forge_matches(Some("def"), "abc"));
+        assert!(forge_matches(Some("ABC"), "abc"));
+    }
+
+    #[test]
+    fn retries_never_truncate_existing_files_or_link_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("original");
+        let path = temp.path().join("eula.txt");
+        std::fs::write(&original, b"keep").unwrap();
+        std::fs::hard_link(&original, &path).unwrap();
+        assert!(write_file(&path, EULA_CONTENT.as_bytes()).is_err());
+        let fresh = temp.path().join("fresh");
+        assert!(write_file(&fresh, EULA_CONTENT.as_bytes()).is_ok());
+        assert!(write_file(&fresh, EULA_CONTENT.as_bytes()).is_ok());
+        assert!(copy_new(&fresh, &path).is_err());
+        assert!(copy_new(&fresh, &temp.path().join("copy")).is_ok());
+        assert_eq!(std::fs::read(original).unwrap(), b"keep");
     }
 
     #[test]

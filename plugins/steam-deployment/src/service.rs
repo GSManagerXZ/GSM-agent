@@ -109,6 +109,7 @@ impl Service {
             let image = crate::linux::preflight(&context.bridge)
                 .await
                 .map_err(unavailable)?;
+            require_app_info(&image)?;
             let ready = image.get("imageId").and_then(Value::as_str).is_some();
             Ok(
                 json!({"ready":ready, "platform":"linux", "image":image.get("image"), "imageId":image.get("imageId")}),
@@ -630,6 +631,15 @@ fn verify_install(scope: &Scope, game: &Game, proof: &DirectoryProof) -> Result<
     Ok(())
 }
 
+fn require_app_info(reply: &gsm_plugin_sdk::Object) -> Result<()> {
+    if reply.get("prefetchAppInfo") != Some(&Value::Bool(true)) {
+        return Err(unavailable(
+            "Docker helper 未确认支持 Steam 应用配置预取；请将 process.docker 更新至 0.2.8 或更高版本后重试",
+        ));
+    }
+    Ok(())
+}
+
 async fn check_providers(context: &TaskContext, task: Uuid, game: &Game) -> Result<()> {
     let owner = if cfg!(target_os = "linux") {
         protocol::DOCKER
@@ -679,7 +689,10 @@ async fn check_providers(context: &TaskContext, task: Uuid, game: &Game) -> Resu
             Ok(Ok(Some(BridgeMessage::Event(result))))
                 if result.get("safe") == Some(&Value::Bool(true)) =>
             {
-                ()
+                // 不能仅依赖先前的环境探测；重装清空目录前也要核对当前 helper。
+                if *provider == protocol::DOCKER {
+                    require_app_info(&result)?;
+                }
             }
             _ => return Err(failure()),
         }
@@ -783,12 +796,10 @@ async fn start(
             Stage::Probe | Stage::Download { .. } => target,
         }
         .map(crate::windows::tool_path);
-        let args = crate::windows::arguments(
-            request.stage,
-            target.as_deref(),
-            request.login_name.as_deref(),
-        )
-        .ok_or_else(|| CallError::invalid("SteamCMD 参数、路径或登录名无效"))?;
+        let args = request
+            .stage
+            .args(target.as_deref(), request.login_name.as_deref())
+            .ok_or_else(|| CallError::invalid("SteamCMD 参数、路径或登录名无效"))?;
         tool(environment)?
             .run(request.nonce, profile, args)
             .map_err(|cause| {
@@ -850,6 +861,19 @@ mod tests {
         (temp, storage)
     }
 
+    #[test]
+    fn docker_requires_explicit_app_info_support() {
+        for reply in [
+            json!({"safe":true}),
+            json!({"imageId":"fixture", "prefetchAppInfo":false}),
+            json!({"prefetchAppInfo":"true"}),
+        ] {
+            let error = require_app_info(reply.as_object().unwrap()).unwrap_err();
+            assert!(error.message.contains("process.docker"));
+        }
+        assert!(require_app_info(json!({"prefetchAppInfo":true}).as_object().unwrap()).is_ok());
+    }
+
     #[tokio::test]
     async fn only_linux_install_runs_two_helpers_and_cleans_between_them() {
         let (_temp, storage) = private_state();
@@ -878,7 +902,11 @@ mod tests {
                         assert!(last.as_ref().is_none_or(|path| !path.exists()));
                         last = Some(profile);
                         assert_eq!(verifying, !stages.is_empty());
-                        let Stage::Download { app_id, validate } = request.stage else {
+                        assert_eq!(json!(request)["stage"]["prefetchAppInfo"], true);
+                        let Stage::Download {
+                            app_id, validate, ..
+                        } = request.stage
+                        else {
                             panic!()
                         };
                         assert_eq!(app_id, app);

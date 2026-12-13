@@ -83,6 +83,10 @@ impl LoginOutput {
             return None;
         }
         let line = std::str::from_utf8(&self.line).ok()?.trim();
+        // 登录回执和 app_info_print 可能同帧，不能把尚未收齐的引号值当成登录失败。
+        if line.starts_with('"') && (!complete || line.ends_with('"')) {
+            return None;
+        }
         self.phase = startup_phase(line).or(self.phase);
         if complete && login_success(line) {
             self.login_seen = true;

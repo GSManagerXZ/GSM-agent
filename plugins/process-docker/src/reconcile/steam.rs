@@ -121,7 +121,7 @@ impl Service {
             .map_err(|error| BridgeError::new("unavailable", error.message))?;
         stream
             .send_event(
-                json!({"safe":true})
+                json!({"safe":true,"prefetchAppInfo":true})
                     .as_object()
                     .cloned()
                     .unwrap_or_default(),

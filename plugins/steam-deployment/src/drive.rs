@@ -383,6 +383,32 @@ mod tests {
     }
 
     #[test]
+    fn app_info_in_login_frame_cannot_hide_verification_or_fake_its_result() {
+        for end in [b"".as_slice(), b"\"\r\n"] {
+            let mut output = Output::new(NonZeroU32::new(2394010).unwrap());
+            output.verification_pass = true;
+            let mut login = LoginOutput::default();
+            let mut read = |bytes: &[u8]| {
+                download_progress(&mut output, &mut login, bytes)
+                    .ok()
+                    .unwrap()
+            };
+            let frame = [ANONYMOUS, b"\t\"name\"\t\"FAILED (Invalid Password)", end].concat();
+            assert_eq!(read(&frame), Some(sample("waitingForVerification")));
+            if end.is_empty() {
+                assert_eq!(read(b"\"\r\n"), None);
+            }
+            let bytes = b"Update state (0x5) verifying install, progress: 15.00 (15 / 100)\r\n";
+            let event = read(bytes).unwrap();
+            assert_eq!(
+                (event.phase.as_str(), event.bytes_transferred),
+                ("verifying", 15)
+            );
+            assert_eq!(output.finish(true), Ok(false));
+        }
+    }
+
+    #[test]
     fn verification_keeps_work_counts_over_merged_or_later_startup_lines() {
         let mut output = Output::new(NonZeroU32::new(2394010).unwrap());
         output.verification_pass = true;

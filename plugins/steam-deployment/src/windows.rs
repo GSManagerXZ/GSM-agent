@@ -1,7 +1,6 @@
 use crate::challenge::Secret;
 use anyhow::{Context, Result, ensure};
 use gsm_pty_runtime::{CreateSpec, PrivateSession};
-use gsm_steam_maintenance::protocol::Stage;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -14,28 +13,6 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub(crate) struct Tool(PathBuf);
-
-pub(crate) fn arguments(
-    stage: Stage,
-    target: Option<&Path>,
-    account: Option<&str>,
-) -> Option<Vec<String>> {
-    let mut args = stage.args(target, account)?;
-    if let Stage::Download { app_id, .. } = stage {
-        // 私有缓存为空时仅更新索引仍可能缺少配置，安装前显式读取目标应用。
-        let index = args.iter().position(|arg| arg == "+app_update")?;
-        args.splice(
-            index..index,
-            [
-                "+app_info_update".into(),
-                "1".into(),
-                "+app_info_print".into(),
-                app_id.to_string(),
-            ],
-        );
-    }
-    Some(args)
-}
 
 // SteamCMD 的工作目录、用户目录和 force_install_dir 使用 Win32 写法。
 // 只有普通路径仍指向同一规范对象时才能去掉扩展前缀。
@@ -259,19 +236,16 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::steamcmd::Action;
 
     #[test]
     fn cold_cache_download_fetches_target_configuration_after_login() {
         let directory = r"D:\Game Servers\Soldat";
         let target = Some(Path::new(directory));
-        let account = Some("Account_2");
-        for login in [None, account] {
-            for validate in [false, true] {
-                let stage = Stage::Download {
-                    app_id: 638500.try_into().unwrap(),
-                    validate,
-                };
-                let args = arguments(stage, target, login).unwrap();
+        for login in [None, Some("Account_2")] {
+            for (action, validate) in [(Action::Update, false), (Action::Install, true)] {
+                let stage = action.downloads(638500.try_into().unwrap());
+                let args = stage.args(target, login).unwrap();
                 let mut expected = vec![
                     "+force_install_dir",
                     directory,
@@ -289,19 +263,9 @@ mod tests {
                 }
                 expected.push("+quit");
                 assert_eq!(&args[4..], expected);
-                assert!(arguments(stage, Some(Path::new("relative")), login).is_none());
+                assert!(stage.args(Some(Path::new("relative")), login).is_none());
             }
         }
-        for stage in [Stage::Login, Stage::VerifyLogin] {
-            assert_eq!(
-                arguments(stage, target, account),
-                stage.args(target, account)
-            );
-        }
-        assert_eq!(
-            arguments(Stage::Probe, None, None),
-            Stage::Probe.args(None, None)
-        );
     }
 
     #[tokio::test]
@@ -341,15 +305,10 @@ mod tests {
         fs::create_dir_all(&profile)?;
         fs::create_dir_all(&target)?;
         let id = 638500.try_into().unwrap();
-        let args = arguments(
-            Stage::Download {
-                app_id: id,
-                validate: true,
-            },
-            Some(&target),
-            None,
-        )
-        .context("构建测试参数失败")?;
+        let args = Action::Install
+            .downloads(id)
+            .args(Some(&target), None)
+            .context("构建测试参数失败")?;
         let mut run = Tool::locate(Path::new(&source))?.run(Uuid::new_v4(), &profile, args)?;
         tokio::time::timeout(std::time::Duration::from_secs(900), async {
             let mut output = crate::steamcmd::Output::new(id);

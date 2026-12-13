@@ -27,6 +27,7 @@ impl Action {
         gsm_steam_maintenance::protocol::Stage::Download {
             app_id,
             validate: self != Self::Update,
+            prefetch_app_info: true,
         }
     }
 }
@@ -227,8 +228,8 @@ impl Output {
     }
 
     fn observe(&mut self, line: &str) -> Option<TaskProgress> {
-        // Windows 下载时 app_info_print 的引号内可能含有 FAILED (...) 等普通文本。
-        if cfg!(windows) && self.app.is_some() && line.starts_with('"') && line.ends_with('"') {
+        // app_info_print 的引号内可能含有 FAILED (...) 等普通文本。
+        if self.app.is_some() && line.starts_with('"') && line.ends_with('"') {
             return None;
         }
         if let Some(error) = install_rejection(line, self.app).or_else(|| rejection(line)) {
@@ -437,11 +438,12 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn app_info_values_are_not_download_signals() {
         let info = b"\"638500\"\r\n{\r\n\
             \t\"name\"\t\"FAILED (Invalid Password)\"\r\n\
+            \t\"error\"\t\"ERROR! Failed to install app '638500' (Missing configuration)\"\r\n\
+            \t\"progress\"\t\"Update state (0x61) downloading, progress: 20.00 (5 / 25)\"\r\n\
             \t\"description\"\t\"Success! App '638500' fully installed.\"\r\n}\r\n";
         for (next, expected) in [
             ("", Ok(false)),

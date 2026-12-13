@@ -169,7 +169,11 @@ async fn engine(service: &Service) -> Result<(Engine, String)> {
 async fn preflight(service: &Service, stream: &mut BridgeStream) -> Result<()> {
     let (engine, _) = engine(service).await?;
     let image_id = engine.steam_image().await?;
-    send(stream, &json!({"imageId":image_id,"image":steam::IMAGE})).await
+    send(
+        stream,
+        &json!({"imageId":image_id,"image":steam::IMAGE,"prefetchAppInfo":true}),
+    )
+    .await
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]

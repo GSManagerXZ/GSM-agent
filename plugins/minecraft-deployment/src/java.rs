@@ -75,6 +75,7 @@ pub(crate) async fn ensure(
     if let Some(runtime) = cached(&home, required_major).await {
         return Ok(runtime);
     }
+    let _lock = reserve_runtime(store, &home)?;
     phase(context, "preparingJava").await;
     let asset = adoptium_asset(client, required_major).await?;
     let nonce = Uuid::new_v4();
@@ -109,20 +110,6 @@ pub(crate) async fn ensure(
             ),
         ));
     }
-    if home.exists() {
-        std::fs::remove_dir_all(&home).map_err(|cause| {
-            error(
-                CallCode::Unavailable,
-                format!("清理旧 Java 运行时 {} 失败：{cause}", home.display()),
-            )
-        })?;
-    }
-    std::fs::rename(&root, &home).map_err(|cause| {
-        error(
-            CallCode::Unavailable,
-            format!("提交 Java 运行时到 {} 失败：{cause}", home.display()),
-        )
-    })?;
     let marker = Marker {
         major,
         version: version.clone(),
@@ -131,8 +118,9 @@ pub(crate) async fn ensure(
     };
     let bytes = serde_json::to_vec(&marker)
         .map_err(|_| error(CallCode::Internal, "Java 运行时标记无法编码"))?;
-    let marker_path = home.join("runtime.json");
-    let mut file = std::fs::File::create(&marker_path).map_err(|cause| {
+    // 标记和可执行文件一并发布，其他任务不会读到未完成的安装。
+    let marker_path = root.join("runtime.json");
+    let mut file = std::fs::File::create_new(&marker_path).map_err(|cause| {
         error(
             CallCode::Unavailable,
             format!("写入 Java 运行时标记失败：{cause}"),
@@ -151,12 +139,34 @@ pub(crate) async fn ensure(
         )
     })?;
     drop(file);
+    std::fs::rename(&root, &home).map_err(|cause| {
+        error(
+            CallCode::Unavailable,
+            format!("提交 Java 运行时到 {} 失败：{cause}", home.display()),
+        )
+    })?;
     store.clear_staging(nonce)?;
     Ok(Runtime {
         program: home.join(bin_java()),
         major,
         source: "temurin",
     })
+}
+
+fn reserve_runtime(store: &Store, home: &Path) -> Result<std::fs::File, CallError> {
+    let lock = store.lock(home)?;
+    // 缓存探测失败不能证明原运行时已闲置，同版实例仍可能依赖它。
+    match std::fs::symlink_metadata(home) {
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => Ok(lock),
+        Err(cause) => Err(error(
+            CallCode::Unavailable,
+            format!("无法检查 Java 运行时目录：{cause}；请检查目录权限后重试"),
+        )),
+        Ok(_) => Err(error(
+            CallCode::Unavailable,
+            "Java 运行时目录已存在但本次未确认可复用；已保留原目录，请核对运行时后重试",
+        )),
+    }
 }
 
 async fn cached(home: &Path, required_major: u32) -> Option<Runtime> {
@@ -400,6 +410,31 @@ async fn phase(context: &TaskContext, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_publication_serializes_per_major_and_preserves_existing_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let home = store.runtimes().join("temurin-21");
+        let guard = reserve_runtime(&store, &home).unwrap_or_else(|err| panic!("{}", err.message));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let other = Store::open(temp.path()).unwrap();
+                let err = reserve_runtime(&other, &home).unwrap_err();
+                assert!(err.message.contains("正在准备"));
+                assert!(reserve_runtime(&other, &other.runtimes().join("temurin-17")).is_ok());
+            });
+        });
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("runtime.json"), b"original").unwrap();
+        drop(guard);
+        let err = reserve_runtime(&store, &home).unwrap_err();
+        assert!(err.message.contains("保留原目录"));
+        assert_eq!(
+            std::fs::read(home.join("runtime.json")).unwrap(),
+            b"original"
+        );
+    }
 
     #[test]
     fn java_version_output_is_parsed_for_legacy_and_modern_schemes() {

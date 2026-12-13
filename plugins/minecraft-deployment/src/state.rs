@@ -154,7 +154,11 @@ impl Store {
             Ok(()) => Ok(file),
             Err(std::fs::TryLockError::WouldBlock) => Err(error(
                 CallCode::Unavailable,
-                "同一部署目录已有未完成的操作；请先查询原部署任务",
+                if target.starts_with(self.runtimes()) {
+                    "同一主版本的 Java 运行时正在准备中；请等待原任务结束后重试"
+                } else {
+                    "同一部署目录已有未完成的操作；请先查询原部署任务"
+                },
             )),
             Err(std::fs::TryLockError::Error(cause)) => Err(unavailable(cause)),
         }
@@ -433,9 +437,11 @@ mod tests {
             store.cached_json_ttl("paper.builds.1.21.4", Duration::from_secs(60)),
             Some(body.clone())
         );
-        assert!(store
-            .cached_json_ttl("paper.builds.1.21.4", Duration::ZERO)
-            .is_none());
+        assert!(
+            store
+                .cached_json_ttl("paper.builds.1.21.4", Duration::ZERO)
+                .is_none()
+        );
         let other = temp.path().join("server2");
         std::fs::create_dir_all(&other).unwrap();
         assert!(

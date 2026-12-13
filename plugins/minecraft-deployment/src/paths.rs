@@ -25,12 +25,13 @@ pub(crate) fn normalize(path: &Path) -> Result<PathBuf, CallError> {
 /// 创建并核验目标目录：绝对路径、非卷根、沿途没有重解析点、不与插件私有状态重叠。
 pub(crate) fn prepare(requested: &Path, private: &Path) -> Result<PathBuf, CallError> {
     let target = normalize(requested)?;
-    std::fs::create_dir_all(&target).map_err(|cause| directory_error("创建", &target, cause))?;
-    reject_redirected(&target)?;
     let private = normalize(private)?;
     if under(&target, &private) || under(&private, &target) {
         return Err(invalid("部署目录不能与节点插件私有状态目录重叠"));
     }
+    reject_redirected(&target)?;
+    std::fs::create_dir_all(&target).map_err(|cause| directory_error("创建", &target, cause))?;
+    reject_redirected(&target)?;
     Ok(target)
 }
 
@@ -155,5 +156,18 @@ mod tests {
         assert!(prepare(&target, &temp.path().join("state")).is_ok());
         assert!(target.is_dir());
         assert!(prepare(&target, temp.path()).is_err());
+        let private = temp.path().join("state");
+        assert!(prepare(&private.join("nested"), &private).is_err());
+        assert!(!private.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_parent_is_rejected_before_creation() {
+        let temp = tempfile::tempdir().unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
+        assert!(prepare(&alias.join("nested"), &temp.path().join("state")).is_err());
+        assert!(!temp.path().join("nested").exists());
     }
 }

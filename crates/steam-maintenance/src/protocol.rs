@@ -27,12 +27,17 @@ pub struct RunRequest {
     pub stage: Stage,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", tag = "stage", deny_unknown_fields)]
 pub enum Stage {
     Probe,
     Login,
     VerifyLogin,
+    /// 匿名读取应用元数据：不占安装目录，也不使用账号缓存。
+    InspectAppInfo {
+        #[serde(rename = "appId")]
+        app_id: NonZeroU32,
+    },
     Download {
         #[serde(rename = "appId")]
         app_id: NonZeroU32,
@@ -40,58 +45,100 @@ pub enum Stage {
         // 旧部署插件无法过滤应用元数据，未显式请求时保留原命令。
         #[serde(default, rename = "prefetchAppInfo")]
         prefetch_app_info: bool,
+        // 旧 helper 不认识该字段；未指定分支时不序列化，保持 0.2.8 的请求格式。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
     },
 }
 
 impl Stage {
-    pub fn args(self, target: Option<&Path>, account: Option<&str>) -> Option<Vec<String>> {
-        if account.is_some_and(|login| !is_login_name(login)) {
+    pub fn args(&self, target: Option<&Path>, login_name: Option<&str>) -> Option<Vec<String>> {
+        if login_name.is_some_and(|login| !is_login_name(login)) {
+            return None;
+        }
+        if let Stage::Download {
+            branch: Some(branch),
+            ..
+        } = self
+            && !is_valid_branch(branch)
+        {
             return None;
         }
         let mut args = vec!["+@ShutdownOnFailedCommand".into(), "1".into()];
-        if self != Stage::Login {
+        if *self != Stage::Login {
             args.extend(["+@NoPromptForPassword".into(), "1".into()]);
         }
-        if self != Stage::Probe {
-            let target = target?;
-            let text = target.to_str()?;
-            if !target.is_absolute() || text.contains('"') || text.chars().any(char::is_control) {
-                return None;
+        match self {
+            Stage::Probe => (),
+            Stage::InspectAppInfo { app_id } => {
+                // 不设安装目录；连续两次打印，规避 SteamCMD 非交互冷缓存首次返回空对象。
+                args.extend([
+                    "+login".into(),
+                    "anonymous".into(),
+                    "+app_info_update".into(),
+                    "1".into(),
+                    "+app_info_print".into(),
+                    app_id.to_string(),
+                    "+app_info_print".into(),
+                    app_id.to_string(),
+                ]);
             }
-            let login = match self {
-                Stage::Download { .. } => account.unwrap_or("anonymous"),
-                _ => account?,
-            };
-            args.extend([
-                "+force_install_dir".into(),
-                text.into(),
-                "+login".into(),
-                login.into(),
-            ]);
-            if let Stage::Download {
-                app_id,
-                validate,
-                prefetch_app_info,
-            } = self
-            {
-                // 私有缓存为空时仅更新索引仍可能缺少配置，安装前显式读取目标应用。
-                if prefetch_app_info {
-                    args.extend([
-                        "+app_info_update".into(),
-                        "1".into(),
-                        "+app_info_print".into(),
-                        app_id.to_string(),
-                    ]);
+            Stage::Login | Stage::VerifyLogin | Stage::Download { .. } => {
+                let target = target?;
+                let text = target.to_str()?;
+                if !target.is_absolute() || text.contains('"') || text.chars().any(char::is_control)
+                {
+                    return None;
                 }
-                args.extend(["+app_update".into(), app_id.to_string()]);
-                if validate {
-                    args.push("validate".into());
+                let login = match self {
+                    Stage::Download { .. } => login_name.unwrap_or("anonymous"),
+                    _ => login_name?,
+                };
+                args.extend([
+                    "+force_install_dir".into(),
+                    text.into(),
+                    "+login".into(),
+                    login.into(),
+                ]);
+                if let Stage::Download {
+                    app_id,
+                    validate,
+                    prefetch_app_info,
+                    branch,
+                } = self
+                {
+                    // 私有缓存为空时仅更新索引仍可能缺少配置，安装前显式读取目标应用。
+                    if *prefetch_app_info {
+                        args.extend([
+                            "+app_info_update".into(),
+                            "1".into(),
+                            "+app_info_print".into(),
+                            app_id.to_string(),
+                        ]);
+                    }
+                    args.extend(["+app_update".into(), app_id.to_string()]);
+                    if let Some(branch) = branch {
+                        // 显式 public 同样传 -beta；分支名已校验，不会成为 SteamCMD 开关。
+                        args.extend(["-beta".into(), branch.clone()]);
+                    }
+                    if *validate {
+                        args.push("validate".into());
+                    }
                 }
             }
         }
         args.push("+quit".into());
         Some(args)
     }
+}
+
+/// 只拦截会被 SteamCMD 当作开关或命令的字符，不维护分支白名单。
+pub fn is_valid_branch(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 pub fn is_login_name(input: &str) -> bool {
@@ -109,10 +156,12 @@ impl RunRequest {
         let anonymous = self.account_id.is_none() && self.login_name.is_none();
         !self.task_id.is_nil()
             && !self.nonce.is_nil()
-            && match self.stage {
-                Stage::Probe => anonymous,
+            && match &self.stage {
+                Stage::Probe | Stage::InspectAppInfo { .. } => anonymous,
                 Stage::Login | Stage::VerifyLogin => account_valid,
-                Stage::Download { .. } => account_valid || anonymous,
+                Stage::Download { branch, .. } => {
+                    (account_valid || anonymous) && branch.as_deref().is_none_or(is_valid_branch)
+                }
             }
     }
 }
@@ -225,5 +274,141 @@ mod tests {
             assert!(stage.args(None, account).is_none());
             assert!(stage.args(Some(Path::new(target)), None).is_none());
         }
+    }
+
+    fn request(stage: Stage) -> RunRequest {
+        RunRequest {
+            task_id: Uuid::new_v4(),
+            nonce: Uuid::new_v4(),
+            account_id: None,
+            login_name: None,
+            stage,
+        }
+    }
+
+    fn inspect(app_id: u32) -> Stage {
+        Stage::InspectAppInfo {
+            app_id: NonZeroU32::new(app_id).unwrap(),
+        }
+    }
+
+    #[test]
+    fn branch_names_reject_switches_commands_and_oversize_values() {
+        for valid in [
+            "public",
+            "beta",
+            "a",
+            "previous",
+            "1.2_build-3",
+            &"b".repeat(64),
+        ] {
+            assert!(is_valid_branch(valid), "{valid:?}");
+        }
+        for invalid in [
+            "",
+            &"c".repeat(65),
+            "-beta",
+            "--",
+            "-betapassword",
+            "+quit",
+            "beta branch",
+            "beta\n",
+            "beta\"x",
+            "beta/..",
+            "beta;x",
+            "beta&x",
+            "分支",
+        ] {
+            assert!(!is_valid_branch(invalid), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn app_info_inspection_is_anonymous_and_needs_no_directory() {
+        assert_eq!(
+            serde_json::to_value(inspect(896660)).unwrap(),
+            serde_json::json!({"stage":"inspectAppInfo","appId":896660})
+        );
+        assert_eq!(
+            serde_json::to_value(Stage::Probe).unwrap(),
+            serde_json::json!({"stage":"probe"})
+        );
+        assert!(request(inspect(896660)).validate());
+        for (account, login) in [(Some(Uuid::new_v4()), None), (None, Some("fixture".into()))] {
+            let mut denied = request(inspect(896660));
+            denied.account_id = account;
+            denied.login_name = login;
+            assert!(!denied.validate());
+        }
+        for target in [None, Some(Path::new("/data/server"))] {
+            assert_eq!(
+                inspect(896660).args(target, None).unwrap(),
+                [
+                    "+@ShutdownOnFailedCommand",
+                    "1",
+                    "+@NoPromptForPassword",
+                    "1",
+                    "+login",
+                    "anonymous",
+                    "+app_info_update",
+                    "1",
+                    "+app_info_print",
+                    "896660",
+                    "+app_info_print",
+                    "896660",
+                    "+quit",
+                ]
+            );
+        }
+        assert!(inspect(896660).args(None, Some("name +quit")).is_none());
+    }
+
+    #[test]
+    fn download_branch_is_omitted_by_default_and_precedes_validation_when_set() {
+        let target = if cfg!(windows) {
+            r"C:\Game Servers\server"
+        } else {
+            "/data/server"
+        };
+        let build = |branch: Option<&str>, validate| {
+            let mut wire =
+                serde_json::json!({"stage":"download","appId":232250,"validate":validate});
+            if let Some(branch) = branch {
+                wire["branch"] = branch.into();
+            }
+            serde_json::from_value::<Stage>(wire).unwrap()
+        };
+        // 未指定分支时序列化不含 branch 字段，旧 helper 0.2.8 仍能解析同一请求。
+        let plain = build(None, true);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({"stage":"download","appId":232250,"validate":true,"prefetchAppInfo":false})
+        );
+        for validate in [false, true] {
+            let stage = build(Some("public"), validate);
+            let mut wire = serde_json::to_value(&stage).unwrap();
+            assert_eq!(wire["branch"], "public");
+            wire["prefetchAppInfo"] = true.into();
+            let stage: Stage = serde_json::from_value(wire).unwrap();
+            assert!(request(stage.clone()).validate());
+            let args = stage.args(Some(Path::new(target)), None).unwrap();
+            let update = args.iter().position(|arg| arg == "+app_update").unwrap();
+            assert_eq!(args[update + 1], "232250");
+            let mut tail = vec!["-beta", "public"];
+            if validate {
+                tail.push("validate");
+            }
+            tail.push("+quit");
+            assert_eq!(&args[update + 2..], &tail[..]);
+        }
+        for invalid in ["-betapassword", "+quit", "a b", "", "分支"] {
+            let stage = build(Some(invalid), true);
+            assert!(!request(stage.clone()).validate(), "{invalid:?}");
+            assert!(
+                stage.args(Some(Path::new(target)), None).is_none(),
+                "{invalid:?}"
+            );
+        }
+        assert!(build(None, true).args(None, None).is_none());
     }
 }

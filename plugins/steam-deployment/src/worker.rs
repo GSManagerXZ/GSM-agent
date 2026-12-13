@@ -2,7 +2,7 @@ use crate::{
     accounts::{BoundLogin, LoginChoice},
     challenge::{Rejected, Secret},
     drive::error,
-    service::{self, AuthRequest, Environment, Game, Result, Service, unavailable},
+    service::{self, AuthRequest, BranchQuery, Environment, Game, Result, Service, unavailable},
 };
 use gsm_plugin_sdk::{
     Action, Call, CallCode, CallError, Hooks, Object, TaskContext, TaskErrorCode, serve_with_tasks,
@@ -17,14 +17,18 @@ const PROBE: &str = "environment.probe";
 const AUTH: &str = "auth.run";
 const DELETE: &str = "accounts.delete";
 const DEPLOY: &str = "deployment.run";
+const BRANCHES: &str = "branches.list";
 const TASKS: &[&str] = &[
     PROBE,
     AUTH,
     DELETE,
     DEPLOY,
+    BRANCHES,
     #[cfg(target_os = "linux")]
     "operation.reconcile",
 ];
+// 需要中途停机的长操作；其余任务本身很短。
+const COOPERATIVE: &[&str] = &[PROBE, AUTH, DEPLOY, BRANCHES];
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -83,7 +87,7 @@ pub async fn run() -> anyhow::Result<()> {
         },
         Hooks::default()
             .with_bridge_imports(service::imports())
-            .with_cooperative_task_cancellation([PROBE, AUTH, DEPLOY]),
+            .with_cooperative_task_cancellation(COOPERATIVE.iter().copied()),
     )
     .await
 }
@@ -100,6 +104,10 @@ async fn handler(service: &Service, call: Call, context: TaskContext) -> Result<
             return submit(&context, PROBE, call.request_id, &environment).await;
         }
         PROBE => service.probe(decode(input)?, &context).await?,
+        "branches.submit" => {
+            return submit_branches(decode(input)?, &context, call.request_id.as_str()).await;
+        }
+        BRANCHES => service.run_branches(decode(input)?, &context).await?,
         "accounts.list" => {
             let _: Empty = decode(input)?;
             let accounts = service.storage.read().map_err(unavailable)?;
@@ -233,6 +241,16 @@ fn task_error(failure: gsm_plugin_sdk::TaskError) -> CallError {
     error(code, failure.message)
 }
 
+/// 先校验参数再登记为宿主持久任务；受理不等于分支查询完成。
+async fn submit_branches(
+    query: BranchQuery,
+    context: &TaskContext,
+    request: &str,
+) -> Result<Object> {
+    query.app_id()?;
+    submit(context, BRANCHES, request.to_owned(), &query).await
+}
+
 async fn submit(
     context: &TaskContext,
     action: &str,
@@ -254,7 +272,8 @@ fn actions() -> Vec<Action> {
     let environment = json!({"type":"object","properties":{"steamcmdDirectory":{"type":"string"}},"additionalProperties":false});
     let game = json!({"type":"object","properties":{
         "action":{"enum":["install","update","validate","reinstall"]},"appId":{"type":"string","pattern":"^[1-9][0-9]*$"},
-        "directory":{"type":"string"},"instanceId":id,"revision":{"type":"string"},"confirmReinstall":{"type":"boolean"}
+        "directory":{"type":"string"},"instanceId":id,"revision":{"type":"string"},"confirmReinstall":{"type":"boolean"},
+        "branch":{"type":"string","minLength":1,"maxLength":64}
     },"required":["action","appId","directory"],"additionalProperties":false});
     let login = json!({"type":"object","properties":{"mode":{"enum":["anonymous","account","current"]},"accountId":id},"required":["mode"],"additionalProperties":false});
     let task = schema(json!({"taskId":id}), &["taskId"]);
@@ -266,6 +285,10 @@ fn actions() -> Vec<Action> {
     let target = schema(
         json!({"environment":environment,"game":game,"login":login}),
         &["environment", "game"],
+    );
+    let branches = schema(
+        json!({"appId":{"type":"string","pattern":"^[1-9][0-9]*$"},"environment":environment.clone()}),
+        &["appId"],
     );
     let response = schema(
         json!({"taskId":id,"accountId":id,"challengeId":id,"value":{"type":"string","writeOnly":true}}),
@@ -285,6 +308,8 @@ fn actions() -> Vec<Action> {
         ("auth.respond", response),
         ("deployment.submit", target.clone()),
         (DEPLOY, target),
+        ("branches.submit", branches.clone()),
+        (BRANCHES, branches),
         #[cfg(target_os = "linux")]
         ("operation.reconcile", task.clone()),
         ("operation.get", task),
@@ -303,4 +328,101 @@ fn actions() -> Vec<Action> {
 
 fn schema(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn action(name: &str) -> Action {
+        actions()
+            .into_iter()
+            .find(|action| action.name == name)
+            .expect(name)
+    }
+
+    #[test]
+    fn branch_listing_is_a_cancellable_task_with_an_optional_environment() {
+        for name in ["branches.submit", BRANCHES] {
+            let schema = action(name).input_schema;
+            assert_eq!(schema["additionalProperties"], json!(false));
+            assert_eq!(schema["required"], json!(["appId"]));
+            assert_eq!(
+                schema["properties"]["appId"],
+                json!({"type":"string","pattern":"^[1-9][0-9]*$"})
+            );
+            assert_eq!(
+                schema["properties"]["environment"],
+                Value::Object(action("environment.probe.submit").input_schema)
+            );
+            assert_eq!(schema["properties"].as_object().unwrap().len(), 2);
+        }
+        assert!(TASKS.contains(&BRANCHES));
+        assert!(COOPERATIVE.contains(&BRANCHES));
+        for name in COOPERATIVE {
+            assert!(TASKS.contains(name), "{name} 必须先是宿主持久任务");
+        }
+        assert_eq!(
+            actions()
+                .into_iter()
+                .map(|action| action.name)
+                .filter(|name| name == BRANCHES)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn deployment_game_accepts_an_optional_bounded_branch() {
+        for name in ["deployment.submit", DEPLOY] {
+            let game = &action(name).input_schema["properties"]["game"];
+            assert_eq!(
+                game["properties"]["branch"],
+                json!({"type":"string","minLength":1,"maxLength":64})
+            );
+            assert_eq!(game["required"], json!(["action", "appId", "directory"]));
+            assert_eq!(game["additionalProperties"], json!(false));
+        }
+    }
+
+    #[test]
+    fn branch_query_decodes_without_environment_and_rejects_unknown_fields() {
+        let valid = |input: Value| {
+            decode::<BranchQuery>(object(input)).is_ok_and(|query| {
+                query.environment.steamcmd_directory.is_none()
+                    && query
+                        .app_id()
+                        .is_ok_and(|app_id| app_id.to_string() == "896660")
+            })
+        };
+        assert!(valid(json!({"appId":"896660"})));
+        assert!(valid(json!({"appId":"896660","environment":{}})));
+        for invalid in ["0", "01", "+1", "1.0", "1 +quit", "4294967296", ""] {
+            let rejected = decode::<BranchQuery>(object(json!({"appId":invalid})))
+                .is_ok_and(|query| query.app_id().is_err());
+            assert!(rejected, "{invalid:?}");
+        }
+        for invalid in [
+            json!({}),
+            json!({"appId":896660}),
+            json!({"appId":"896660","branch":"public"}),
+            json!({"appId":"896660","environment":{},"extra":true}),
+            json!({"appId":"896660","environment":{"steamcmdDirectory":"C:\\SteamCMD","extra":1}}),
+        ] {
+            assert!(
+                decode::<BranchQuery>(object(invalid.clone())).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(
+            decode::<BranchQuery>(object(
+                json!({"appId":"896660","environment":{"steamcmdDirectory":"C:\\SteamCMD"}})
+            ))
+            .is_ok()
+        );
+    }
+
+    fn object(value: Value) -> Object {
+        value.as_object().unwrap().clone()
+    }
 }

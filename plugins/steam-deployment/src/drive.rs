@@ -6,12 +6,58 @@ use crate::{
     auth_output::LoginOutput,
     challenge::{Kind, Secret, Session},
     steamcmd::{Output, Rejection, sample},
+    vdf::AppBranchesParser,
 };
 use gsm_plugin_sdk::{CallCode, CallError, TaskContext, TaskProgress};
 use std::{num::NonZeroU32, time::Duration};
-use tokio::{sync::oneshot, time::timeout};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, timeout_at},
+};
 
-const CLEANUP_LIMIT: Duration = Duration::from_secs(20);
+/// 单次停机确认的上限；只读分支查询还同时受总预算剩余时间约束。
+pub(crate) const CLEANUP_LIMIT: Duration = Duration::from_secs(20);
+/// 只读的分支查询有总时长上限；下载和认证仍由 SteamCMD 决定时长。
+pub(crate) const BRANCHES_LIMIT: Duration = Duration::from_secs(90);
+/// 为分支查询停机确认预留的预算；执行阶段提前截止，避免在总预算外叠加清理超时。
+pub(crate) const BRANCHES_STOP_RESERVE: Duration = Duration::from_secs(15);
+
+/// 分支查询的统一总预算：覆盖预检、准备、启动、读取与停机确认，不额外叠加清理时间。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BranchBudget {
+    run_deadline: Instant,
+    deadline: Instant,
+}
+
+impl BranchBudget {
+    pub(crate) fn for_branches(start: Instant) -> Self {
+        let deadline = start + BRANCHES_LIMIT;
+        Self {
+            run_deadline: deadline - BRANCHES_STOP_RESERVE,
+            deadline,
+        }
+    }
+
+    /// 预检、准备、启动与读取共用的截止点；之后留出预留时间完成停机确认。
+    pub(crate) fn run_deadline(&self) -> Instant {
+        self.run_deadline
+    }
+
+    /// 整个分支查询（含停机确认）的绝对截止点。
+    #[cfg(test)]
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// 停机确认截止点：不超过单次清理上限，也绝不超过总预算剩余时间。
+    pub(crate) fn stop_deadline(&self, now: Instant) -> Instant {
+        (now + CLEANUP_LIMIT).min(self.deadline)
+    }
+
+    pub(crate) fn expired_for_run(&self, now: Instant) -> bool {
+        now >= self.run_deadline
+    }
+}
 
 // 执行时长由 SteamCMD 决定，只有明确取消、挑战和清理有各自的边界。
 async fn until_cancelled<T>(
@@ -21,6 +67,32 @@ async fn until_cancelled<T>(
     tokio::select! {
         result = work => Some(result),
         _ = cancel => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Interrupt {
+    Cancelled,
+    Expired,
+}
+
+/// 三种结束方式互斥，调用方不必处理不可能的组合。
+#[derive(Debug, PartialEq)]
+pub(crate) enum Progress<T> {
+    Done(T),
+    Interrupted(Interrupt),
+}
+
+// 返回时 `work` 已被丢弃，调用方可重新取得 `Run` 完成停机。
+pub(crate) async fn until_interrupted<T>(
+    work: impl Future<Output = T>,
+    cancel: impl Future<Output = ()>,
+    deadline: Instant,
+) -> Progress<T> {
+    tokio::select! {
+        result = work => Progress::Done(result),
+        _ = cancel => Progress::Interrupted(Interrupt::Cancelled),
+        _ = tokio::time::sleep_until(deadline) => Progress::Interrupted(Interrupt::Expired),
     }
 }
 
@@ -100,14 +172,39 @@ pub(crate) fn error(code: CallCode, message: impl Into<String>) -> CallError {
     }
 }
 
-async fn stop(run: &mut Run, prior: CallError) -> CallError {
-    match timeout(CLEANUP_LIMIT, run.stop()).await {
+pub(crate) fn branch_list_timeout() -> CallError {
+    error(
+        CallCode::Unavailable,
+        format!(
+            "[STEAM_BRANCH_LIST_TIMEOUT] Steam 公开分支查询未能在 {} 秒总预算内完成（含停机确认），已停止本次查询；请稍后重试",
+            BRANCHES_LIMIT.as_secs()
+        ),
+    )
+}
+
+async fn stop_until(
+    cleanup: impl Future<Output = anyhow::Result<()>>,
+    deadline: Instant,
+    prior: CallError,
+) -> CallError {
+    match timeout_at(deadline, cleanup).await {
         Ok(Ok(())) => prior,
         _ => error(
             CallCode::OutcomeUnknown,
             "不能确认 SteamCMD 原进程已停止；请查询原任务，不要重新提交",
         ),
     }
+}
+
+async fn stop_with(
+    cleanup: impl Future<Output = anyhow::Result<()>>,
+    prior: CallError,
+) -> CallError {
+    stop_until(cleanup, Instant::now() + CLEANUP_LIMIT, prior).await
+}
+
+async fn stop(run: &mut Run, prior: CallError) -> CallError {
+    stop_with(run.stop(), prior).await
 }
 
 pub(crate) async fn preflight(run: &mut Run, context: &TaskContext) -> Result<(), CallError> {
@@ -139,6 +236,67 @@ pub(crate) async fn preflight(run: &mut Run, context: &TaskContext) -> Result<()
             ),
         )
         .await),
+    }
+}
+
+/// 读取 `app_info_print` 的全部输出交给解析器；内存由解析器限制，执行和停机共享统一总预算。
+pub(crate) async fn inspect_app_info(
+    run: &mut Run,
+    app_id: NonZeroU32,
+    parser: &mut AppBranchesParser,
+    context: &TaskContext,
+    budget: BranchBudget,
+) -> Result<(), CallError> {
+    let work = async {
+        let mut output = Output::new(app_id);
+        let mut previous = None;
+        while let Some(bytes) = run.read().await? {
+            parser.feed(&bytes);
+            report_change(context, &mut previous, output.read(&bytes)).await;
+        }
+        Ok::<_, anyhow::Error>(inspect_result(output, run.wait().await?))
+    };
+    let outcome = until_interrupted(work, context.cancelled(), budget.run_deadline()).await;
+    settle_inspect(
+        outcome,
+        || context.complete_cancelled(),
+        || run.stop(),
+        budget,
+    )
+    .await
+}
+
+/// 只读分支查询在流中断、取消或达到执行截点后，按实际剩余总预算限时停机；
+/// 只有 `stop()` 在限期内确认进程停止才返回原错误，否则保持 `OutcomeUnknown`。
+pub(crate) async fn settle_inspect<F: Future<Output = anyhow::Result<()>>>(
+    outcome: Progress<anyhow::Result<Result<(), CallError>>>,
+    cancelled: impl FnOnce() -> CallError,
+    cleanup: impl FnOnce() -> F,
+    budget: BranchBudget,
+) -> Result<(), CallError> {
+    let prior = match outcome {
+        Progress::Done(Ok(result)) => return result,
+        Progress::Done(Err(_)) => error(
+            CallCode::Unavailable,
+            "[STEAM_BRANCH_LIST_FAILED] SteamCMD 应用分支查询回执中断，原查询已停止；请稍后重试",
+        ),
+        Progress::Interrupted(Interrupt::Cancelled) => cancelled(),
+        Progress::Interrupted(Interrupt::Expired) => branch_list_timeout(),
+    };
+    let stop_deadline = budget.stop_deadline(Instant::now());
+    Err(stop_until(cleanup(), stop_deadline, prior).await)
+}
+
+fn inspect_result(output: Output, exit: i32) -> Result<(), CallError> {
+    match output.finish(exit == 0) {
+        Ok(_) => Ok(()),
+        Err(Rejection::Connection) => Err(rejected(Rejection::Connection, false)),
+        Err(_) => Err(error(
+            CallCode::Unavailable,
+            format!(
+                "[STEAM_BRANCH_LIST_FAILED] SteamCMD 未能完成应用分支查询（退出码 {exit}）；请检查节点网络与 SteamCMD 后重试"
+            ),
+        )),
     }
 }
 
@@ -511,6 +669,220 @@ mod tests {
         assert_eq!(
             until_cancelled(async { 7 }, std::future::pending()).await,
             Some(7)
+        );
+    }
+
+    #[test]
+    fn branch_query_distinguishes_connection_loss_process_failure_and_success() {
+        let app = NonZeroU32::new(896660).unwrap();
+        let mut clean = Output::new(app);
+        // 应用元数据里的引号文本不是 SteamCMD 的失败信号。
+        clean.read(
+            "\"896660\"\r\n{\r\n\t\"error\"\t\t\"FAILED (No Connection)\"\r\n\t\"line\"\t\t\"ERROR! Failed (Invalid Password)\"\r\n}\r\n".as_bytes(),
+        );
+        assert!(inspect_result(clean, 0).is_ok());
+        let mut offline = Output::new(app);
+        offline.read(b"Connecting anonymously to Steam Public...FAILED (No Connection)\r\n");
+        let failure = inspect_result(offline, 7).unwrap_err();
+        assert!(matches!(failure.code, CallCode::Unavailable));
+        assert!(failure.message.starts_with("[STEAM_CONNECTION_FAILED]"));
+        let failure = inspect_result(Output::new(app), 8).unwrap_err();
+        assert!(matches!(failure.code, CallCode::Unavailable));
+        assert!(failure.message.starts_with("[STEAM_BRANCH_LIST_FAILED]"));
+        assert!(failure.message.contains("退出码 8"));
+        let mut refused = Output::new(app);
+        refused
+            .read(b"Logging in user 'anonymous' to Steam Public...FAILED (Invalid Password)\r\n");
+        let failure = inspect_result(refused, 0).unwrap_err();
+        assert!(failure.message.starts_with("[STEAM_BRANCH_LIST_FAILED]"));
+        assert!(failure.message.contains("退出码 0"));
+
+        // 未闭合元数据块后出现的真实错误不能被屏蔽，也不能在退出码 0 时误判成功。
+        let mut unclosed = Output::new(app);
+        unclosed.read(
+            b"\"896660\"\r\n{\r\nERROR! Failed to install app '896660' (No subscription)\r\n",
+        );
+        let failure = inspect_result(unclosed, 0).unwrap_err();
+        assert!(matches!(failure.code, CallCode::Unavailable));
+        assert!(failure.message.starts_with("[STEAM_BRANCH_LIST_FAILED]"));
+
+        let mut download_unclosed = Output::new(app);
+        download_unclosed.read(
+            b"\"896660\"\r\n{\r\nERROR! Failed to install app '896660' (No subscription)\r\n",
+        );
+        let failure = download_result(download_unclosed, 8).unwrap_err();
+        assert!(matches!(failure.code, CallCode::Unavailable));
+        assert!(failure.message.starts_with("[STEAM_NO_SUBSCRIPTION]"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inspect_stream_break_maps_to_unavailable_only_when_stop_confirms_cleanup() {
+        let budget = BranchBudget::for_branches(Instant::now());
+        let cleaned = settle_inspect(
+            Progress::Done(Err(anyhow::anyhow!("stream broken"))),
+            || error(CallCode::Cancelled, ""),
+            || std::future::ready(Ok(())),
+            budget,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(cleaned.code, CallCode::Unavailable));
+        assert!(cleaned.message.starts_with("[STEAM_BRANCH_LIST_FAILED]"));
+
+        let failed_stop = settle_inspect(
+            Progress::Done(Err(anyhow::anyhow!("stream broken"))),
+            || error(CallCode::Cancelled, ""),
+            || std::future::ready(Err(anyhow::anyhow!("reconcile failed"))),
+            budget,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(failed_stop.code, CallCode::OutcomeUnknown));
+
+        // 早期断流时，stop() 受单步 CLEANUP_LIMIT 限制，超时未确认返回 OutcomeUnknown。
+        let early_budget = BranchBudget::for_branches(Instant::now());
+        let hung_stop = tokio::spawn(settle_inspect(
+            Progress::Done(Err(anyhow::anyhow!("stream broken"))),
+            || error(CallCode::Cancelled, ""),
+            std::future::pending::<anyhow::Result<()>>,
+            early_budget,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(CLEANUP_LIMIT - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!hung_stop.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let timeout_stop = hung_stop.await.unwrap().unwrap_err();
+        assert!(matches!(timeout_stop.code, CallCode::OutcomeUnknown));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inspect_cleanup_uses_remaining_overall_budget_without_adding_cleanup_limit() {
+        // 1) 执行耗满 run_deadline（75s）后，stop() 仅使用预留的 15s；在 15s 内完成总耗时不超过 90s。
+        let start = Instant::now();
+        let budget = BranchBudget::for_branches(start);
+        assert_eq!(
+            budget.run_deadline() - start,
+            BRANCHES_LIMIT - BRANCHES_STOP_RESERVE
+        );
+        assert_eq!(budget.deadline() - start, BRANCHES_LIMIT);
+
+        let running = tokio::spawn(async move {
+            let outcome = until_interrupted(
+                std::future::pending::<anyhow::Result<Result<(), CallError>>>(),
+                std::future::pending(),
+                budget.run_deadline(),
+            )
+            .await;
+            settle_inspect(
+                outcome,
+                || error(CallCode::Cancelled, ""),
+                || async {
+                    tokio::time::sleep(BRANCHES_STOP_RESERVE - Duration::from_secs(1)).await;
+                    Ok(())
+                },
+                budget,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(BRANCHES_LIMIT - BRANCHES_STOP_RESERVE).await;
+        tokio::task::yield_now().await;
+        assert!(!running.is_finished());
+        tokio::time::advance(BRANCHES_STOP_RESERVE - Duration::from_secs(1)).await;
+        let expired = running.await.unwrap().unwrap_err();
+        assert!(matches!(expired.code, CallCode::Unavailable));
+        assert!(expired.message.starts_with("[STEAM_BRANCH_LIST_TIMEOUT]"));
+        assert_eq!(
+            Instant::now() - start,
+            BRANCHES_LIMIT - Duration::from_secs(1)
+        );
+
+        // 2) 执行耗满 run_deadline 后，若 stop() 挂起，严格在总预算 90s 结束返回 OutcomeUnknown，绝不叠加 20s。
+        let start = Instant::now();
+        let budget = BranchBudget::for_branches(start);
+        let hung = tokio::spawn(async move {
+            let outcome = until_interrupted(
+                std::future::pending::<anyhow::Result<Result<(), CallError>>>(),
+                std::future::pending(),
+                budget.run_deadline(),
+            )
+            .await;
+            settle_inspect(
+                outcome,
+                || error(CallCode::Cancelled, ""),
+                std::future::pending::<anyhow::Result<()>>,
+                budget,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(BRANCHES_LIMIT - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!hung.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let unknown = hung.await.unwrap().unwrap_err();
+        assert!(matches!(unknown.code, CallCode::OutcomeUnknown));
+        assert_eq!(Instant::now() - start, BRANCHES_LIMIT);
+
+        // 3) 剩余总预算不足 20s（例如只剩 6s）时断流/取消，stop() 按实际剩余 6s 限时，绝不越过总截止点。
+        let start = Instant::now();
+        let budget = BranchBudget::for_branches(start);
+        tokio::time::advance(BRANCHES_LIMIT - Duration::from_secs(6)).await;
+        let tight = tokio::spawn(settle_inspect(
+            Progress::Interrupted(Interrupt::Cancelled),
+            || error(CallCode::Cancelled, ""),
+            std::future::pending::<anyhow::Result<()>>,
+            budget,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        assert!(!tight.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let unknown = tight.await.unwrap().unwrap_err();
+        assert!(matches!(unknown.code, CallCode::OutcomeUnknown));
+        assert_eq!(Instant::now() - start, BRANCHES_LIMIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn branch_query_deadline_and_cancellation_interrupt_pending_work() {
+        let deadline = || Instant::now() + BRANCHES_LIMIT;
+        let (_cancel, signal) = oneshot::channel::<()>();
+        let running = tokio::spawn(until_interrupted(
+            std::future::pending::<()>(),
+            async {
+                let _ = signal.await;
+            },
+            deadline(),
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(BRANCHES_LIMIT - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!running.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            running.await.unwrap(),
+            Progress::Interrupted(Interrupt::Expired)
+        );
+
+        let (cancel, signal) = oneshot::channel::<()>();
+        let running = tokio::spawn(until_interrupted(
+            std::future::pending::<()>(),
+            async {
+                let _ = signal.await;
+            },
+            deadline(),
+        ));
+        tokio::task::yield_now().await;
+        cancel.send(()).unwrap();
+        assert_eq!(
+            running.await.unwrap(),
+            Progress::Interrupted(Interrupt::Cancelled)
+        );
+        assert_eq!(
+            until_interrupted(async { 7 }, std::future::pending(), deadline()).await,
+            Progress::Done(7)
         );
     }
 }

@@ -1188,7 +1188,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-process-docker"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-steam-deployment"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "gsm-file-access",

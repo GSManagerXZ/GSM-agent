@@ -19,6 +19,22 @@ Windows/Linux x86_64 开发工具和同批签名离线套件已构建交付，�
 - **停止。** 面板将独立 `^C` 行编码为单字节 `0x03`，不补 Enter。原生 PTY 走 `instance.stopGracefully`、Docker 主终端走 `instance.stop`，两者的 `stopInput` 仍按原字节写入，不拦截字面文本或改发 Shell 信号。沿用持久任务及原实例、运行代次、所有者校验，断线不撤销，结果未知先查原任务不重放。
 - **交付。** 运行插件局部逻辑回归，核对配置兼容、代次、错误和引擎映射；构建 Windows/Linux x86_64 插件更新包及同目录入口，核对摘要。只交付不安装、不连节点、不做真实运行实测。
 
+## Steam 公开分支查询与指定分支部署（`steam.deployment` 0.1.8 / `process.docker` 0.2.13）
+
+Agent 独立候选：源码已对齐 `origin/main` `8d761a8`，发行包尚未构建；自动化验证结果（含跳过项和变基前的失败记录）见[使用文档](usage.md#steam-branches)。字段依[交付约束](constraints/delivery.md)。
+
+- **任务、阶段、所属仓。** GSM-agent，在 `9c989f7` 的 `steam.deployment` 0.1.7 / `process.docker` 0.2.8（应用配置预取）之上：管理员部署前查看目标 AppID 的公开分支，并在安装、更新、校验、重装时显式指定分支。未指定分支时发往 SteamCMD 和 helper 的请求格式同旧版；另对全部部署新增安装清单核对，清单缺失、损坏或编码非法时返回结果未知。本次不做正式 Panel 页面、市场清单、需要密码的分支、自动创建实例，也不改 Agent 内核、公共 Protobuf、宿主授权或安装前置条件。
+- **用户路径。** 标准 Panel 页面留待 Panel 接线。高级模式先调 `environment.get` 读取 `inspectAppInfo`、`betaBranch` 能力位，提交 `branches.submit {appId}` 登记宿主持久任务，用 `TaskService` 轮询 `branches.list` 取得分支列表，再在 `deployment.submit` 的 `game.branch` 填入分支并轮询 `deployment.run`；成功回执带实际安装的 `branch`。各步失败回执、能否重试及回退见使用文档。
+- **纯插件方案。** 复用 `PluginService/Invoke`、宿主持久任务、协作取消、任务进度和既有 `steam.deployment.helper` / `maintenance` 桥接契约（版本不变，只新增 operation 内的可选字段与阶段）。发布 `steam.deployment` 0.1.8（Windows、Linux x86_64）与 `process.docker` 0.2.13（Linux x86_64），可独立安装、更新、禁用和重载。代价：Linux 要同时更新 `process.docker` 才开放分支查询与指定分支下载，旧 helper 只能完成未指定分支的部署；Windows 直接使用节点私有 SteamCMD，没有这项依赖。
+- **替代方案与框架影响。** 内核无改动。
+- **节点协议。** 控制操作复用 `PluginService/Invoke`，任务提交与查询复用 `TaskService`，没有文件字节传输。请求侧只新增可选的 `game.branch` 和 `branches.submit` / `branches.list`；发往 helper 的 `stage.branch` 未指定时不序列化，0.2.8 仍能解析；回执新增 `betaBranch`、`inspectAppInfo` 能力位，旧插件忽略未知字段。超时、连接失败和 helper 未确认支持可以稍后重试；停机未确认、安装清单缺失、损坏或编码非法、目录身份改变返回结果未知，先 `operation.get` 或 Linux `operation.reconcile` 核对原任务，不重发。断线不撤销已受理的任务，也不盲目重放。
+- **模块设计。** 入口 `worker` 负责装配与 schema；`service` 表达用例（分支查询、分阶段下载、目录占用与账号租约）；`drive` 解析输出并限时确认停机；`steamcmd` 负责输出分帧与进度信号，`app_info_print` 的引号元数据不算进程信号；`linux` / `windows` 是系统适配；`launch` 负责 Windows 启动准备与临时目录清理责任的交接；`vdf` 解析应用元数据与安装清单。公共契约在 `gsm-steam-maintenance`（`Stage::InspectAppInfo`、`Download.branch`、`is_valid_branch`）；Docker 侧由 `process.docker` 的 `steam_helper`（`inspectAppInfo` 阶段）和 `reconcile::steam`（能力位）承担。资源归属：匿名运行目录在该阶段下载确认退出后由当前调用清理，停机未确认时保留待核对；分支功能不额外清理账号缓存或游戏目录。可独立验证的用例：分支名校验、元数据与清单解析、能力位、两阶段清理、取消与超时、准备线程与调用方的清理交接。
+- **已知风险与正常用法。** 分支名被 SteamCMD 当作开关：`is_valid_branch` 拒绝 `-beta`、`+quit`、含空白、非 ASCII 和超过 64 字符的名称（`InvalidArgument`），放行 `public`、`beta-1.2_pre`。损坏清单被误判成 public：`UserConfig` 是字符串、`BetaKey` 是对象、结构截断或编码非法时返回结果未知，放行缺省或空 `BetaKey`（按 public）。请求分支未生效：清单与请求不一致时返回 `[STEAM_BRANCH_MISMATCH]`，已下载文件保留，不自动改用 public。helper 过旧：提示将 process.docker 更新至 0.2.13 或更高版本，不影响未指定分支的部署。
+- **运行中状态。** SteamCMD 或 helper 进程由插件任务持有；取消或到达执行截止点时只向原 helper 发控制事件并限时确认停机，不另起 helper，返回后也不再拉起进程。未确认停机即结果未知并保留运行目录：Linux 临时目录名由任务确定，`operation.reconcile` 在收到 `cleaned` 后精确清理；Windows 准备线程从不启动进程，调用方被丢弃时由调用方守卫或准备线程其中一方清理，回调至多一次。
+- **标准/高级客户端和安装器。** 调试客户端与安装器本轮不改；发行清单更新上述两个插件版本。正式 Panel 的分支选择与实例保存归 Panel 仓后续轮次。
+- **编译交付。** 目标 Windows x86_64 与 Linux x86_64：`steam.deployment` 0.1.8 的插件更新包及同目录安装入口，Linux 另含 `process.docker` 0.2.13。当前为源码候选，尚未出包。
+- **验证范围。** 构建与静态核对：改动文件的 Rust 格式检查、`git diff --check`、Windows 目标 `cargo check --tests`。局部自动化：`gsm-steam-maintenance`、`gsm-plugin-steam-deployment`、`gsm-plugin-process-docker`、`gsm-agent -- --test-threads=1`。默认不做运行实测：不运行真实 SteamCMD 或 Docker helper，不安装到任何节点。
+
 ## 既有状态：插件配置可视化
 
 Agent 0.8.0 / API 1.8 已交付 Windows、Linux x86_64 离线套件，本轮约定的 Windows 浏览器与 Linux 配置拒绝回退隔离用例通过。使用方式、失败恢复、文件摘要和未实测范围见[统一使用文档](usage.md#plugin-config-verification)。以下既有 R5 事项未在本轮重开或追加验收。

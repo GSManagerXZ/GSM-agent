@@ -28,8 +28,11 @@ use uuid::Uuid;
 
 const STOP_LIMIT: Duration = Duration::from_secs(7);
 
+pub(crate) mod jdk;
+
 struct Inner {
     data: Data,
+    launching_jdks: BTreeMap<Uuid, Uuid>,
     active: BTreeMap<Uuid, Arc<Mutex<platform::Process>>>,
     running_directories: BTreeMap<Uuid, gsm_steam_maintenance::Scope>,
     busy: BTreeSet<Uuid>,
@@ -57,7 +60,9 @@ impl Service {
         let directory = store::directory(path);
         crate::activation::private_directory(&directory)?;
         let mut data = store::read_data(path)?;
-        data.stale_with_host_boot(crate::events::current_host_boot_id().as_deref());
+        let host_boot = crate::events::current_host_boot_id();
+        jdk::Usage::recover(&mut data, path, host_boot.as_deref());
+        data.stale_with_host_boot(host_boot.as_deref());
         let policy = directory.join("log-policy.json");
         // 先恢复配额再打开存储；拿不到有效快照时，不能按默认容量误删旧记录。
         let conservative = LogConfig {
@@ -81,6 +86,7 @@ impl Service {
             owner,
             inner: Mutex::new(Inner {
                 data,
+                launching_jdks: BTreeMap::new(),
                 active: BTreeMap::new(),
                 running_directories: BTreeMap::new(),
                 busy: BTreeSet::new(),
@@ -149,6 +155,7 @@ impl Service {
             Command::ResourceSample { query } if peer_resources => self.resource_sample(query),
             Command::ResourceSample { .. } => Err(Fault::unavailable("请求方未协商当前资源协议")),
             Command::AgentBoot { boot_id } => self.handle_agent_boot(&boot_id),
+            Command::JdkGuard { environment_id } => self.jdk_guard(environment_id),
             Command::Invoke {
                 action,
                 input,
@@ -168,6 +175,16 @@ impl Service {
             "steam.maintenance.check" if task_id.is_none() => self.steam_check(parse(input)?),
             "instance.list" | "instance.get" | "instance.operation" => {
                 read_action(&self.inner.lock().unwrap().data, action, input)
+            }
+            "instance.environmentCheck" => {
+                let id = parse::<InstanceInput>(input)?.instance_id;
+                let instance = find(&self.inner.lock().unwrap().data, id)?.clone();
+                instance.config.java(&self.path).map_err(|e| {
+                    Fault::unavailable(format!("JDK 预检失败：{e:#}，未停止原运行"))
+                })?;
+                Ok(
+                    json!({"instanceId":id,"revision":instance.revision,"environmentId":instance.config.environment_id,"ready":true}),
+                )
             }
             "instance.logs" => {
                 let input: LogInput = parse(input)?;
@@ -363,6 +380,19 @@ impl Service {
                 manual_stop_run_id: None,
             }
         };
+        input.config.environment_id = input
+            .config
+            .environment_id
+            .or(instance.config.environment_id)
+            .filter(Option::is_some);
+        if input.instance_id.is_none()
+            || input.config.environment_id != instance.config.environment_id
+        {
+            input
+                .config
+                .java(&self.path)
+                .map_err(|e| Fault::unavailable(format!("无法绑定 JDK：{e:#}，未保存实例")))?;
+        }
         input.config.cpu_cores = input
             .config
             .cpu_cores
@@ -507,6 +537,11 @@ impl Service {
             let config = instance.config.clone();
             if matches!(kind, Lifecycle::Start | Lifecycle::Restart) {
                 verify_resources(&config)?;
+                if kind == Lifecycle::Restart {
+                    config.java(&self.path).map_err(|e| {
+                        Fault::unavailable(format!("重启前核对 JDK 失败：{e:#}，已保留原运行"))
+                    })?;
+                }
                 if kind == Lifecycle::Restart && !config.limits.is_empty() {
                     // 限额不可用时保留原运行；实际新运行仍在 exec 前再次设置核验。
                     self.resources
@@ -541,6 +576,11 @@ impl Service {
             })?;
             bump_schedule(&mut inner, id);
             inner.busy.insert(id);
+            if matches!(kind, Lifecycle::Start | Lifecycle::Restart)
+                && let Some(jdk) = config.environment_id.flatten()
+            {
+                inner.launching_jdks.insert(id, jdk);
+            }
             config
         };
         let answer = (|| {
@@ -567,6 +607,7 @@ impl Service {
             data.operations.get_mut(&key).unwrap().result = Some(answer.clone());
         });
         inner.busy.remove(&id);
+        inner.launching_jdks.remove(&id);
         if let Some(run_id) = input.run_id {
             inner.graceful.remove(&run_id);
             inner.forced.remove(&run_id);
@@ -586,7 +627,11 @@ impl Service {
         {
             let mut inner = self.inner.lock().unwrap();
             let _maintenance = self.steam_allowed(Some(id), [&config])?;
-            self.commit(&mut inner, |data| data.update_run(id, run.clone()))?;
+            config.java(&self.path).map_err(|_| Fault::unavailable("无法核实已绑定 JDK，未启动"))?;
+            self.commit(&mut inner, |data| {
+                data.jdk_usage.get_or_insert_default().runs.insert(run.run_id, config.environment_id.flatten());
+                data.update_run(id, run.clone());
+            })?;
             steam::remember_running_directory(&mut inner, id, &config);
         }
         if config.mode == model::Mode::Pty {
@@ -749,7 +794,8 @@ impl Service {
                 .output_drain_unavailable()
                 .then(|| "PTY 尾部输出无法确认完整".into());
         }
-        self.monitor_update(&mut inner, id, run.clone());
+        let contained_exit = cfg!(windows) && run.state != State::Unknown;
+        self.monitor_exit(&mut inner, id, run.clone(), contained_exit);
         self.changed.notify_all();
         run
     }
@@ -1039,10 +1085,26 @@ impl Service {
         run.exit_code = exit.code;
         run.signal = exit.signal;
         run.error = None;
-        self.monitor_update(&mut inner, id, run.clone());
+        let contained_exit = process.lock().unwrap().contained();
+        self.monitor_exit(&mut inner, id, run.clone(), contained_exit);
         inner.active.remove(&id);
         self.changed.notify_all();
         run
+    }
+
+    fn monitor_exit(&self, inner: &mut Inner, id: Uuid, mut run: Run, contained: bool) {
+        if let Err(error) = self.commit(inner, |data| {
+            if let Some(usage) = &mut data.jdk_usage
+                && (contained || usage.runs.get(&run.run_id) == Some(&None))
+            {
+                usage.runs.remove(&run.run_id);
+            }
+            data.update_run(id, run.clone());
+        }) {
+            // 未持久化确认时保留 pin；不能因退出监控回执丢失而放行清理。
+            run.error = Some(format!("实际状态已核实，但持久化失败：{}", error.message));
+            inner.data.update_run(id, run);
+        }
     }
 
     fn monitor_update(&self, inner: &mut Inner, id: Uuid, mut run: Run) {
@@ -1192,12 +1254,17 @@ impl Service {
                 .expect("已核验实例")
                 .event_state
                 .pending_restart_at_ms = None;
-            inner.data.instances[&id].config.clone()
+            let config = inner.data.instances[&id].config.clone();
+            if let Some(jdk) = config.environment_id.flatten() {
+                inner.launching_jdks.insert(id, jdk);
+            }
+            config
         };
         let outcome = self.start(id, config);
         let mut inner = self.inner.lock().unwrap();
         // 先登记本次次数再放行退出监控：下一代若立即退出，会按更新后的次数判定。
         inner.busy.remove(&id);
+        inner.launching_jdks.remove(&id);
         let message = match &outcome {
             Ok(()) => format!("异常退出后第 {attempt} 次自动重启已启动"),
             Err(error) => format!("异常退出后第 {attempt} 次自动重启失败：{}", error.message),
@@ -1301,11 +1368,16 @@ impl Service {
                 return;
             }
             inner.busy.insert(id);
-            inner.data.instances[&id].config.clone()
+            let config = inner.data.instances[&id].config.clone();
+            if let Some(jdk) = config.environment_id.flatten() {
+                inner.launching_jdks.insert(id, jdk);
+            }
+            config
         };
         let outcome = self.start(id, config);
         let mut inner = self.inner.lock().unwrap();
         inner.busy.remove(&id);
+        inner.launching_jdks.remove(&id);
         let record = match &outcome {
             Ok(()) => auto_start_record("started", "Agent 启动后已自动启动".into()),
             Err(error) => auto_start_record(
@@ -1492,6 +1564,7 @@ mod tests {
             record_logs: false,
             limits: Default::default(),
             cpu_cores: None,
+            environment_id: None,
             cols: None,
             rows: None,
             stop_on_stdin_eof: false,
@@ -1529,7 +1602,12 @@ mod tests {
         let legacy = json!({"name":"legacy","config":{"mode":"pty","program":"fixture.exe","args":[],"cwd":work}});
         let save = |input| invoke("instance.save", input);
         let get = || invoke("instance.get", json!({"instanceId":id}));
-        let invalid = |input| assert!(matches!(save(input).unwrap_err().code, CallCode::InvalidArgument));
+        let invalid = |input| {
+            assert!(matches!(
+                save(input).unwrap_err().code,
+                CallCode::InvalidArgument
+            ))
+        };
         let mut request = legacy.clone();
         for bad in [json!(Uuid::nil()), json!("bad"), json!(null), json!(17)] {
             request["createId"] = bad;
@@ -1547,10 +1625,19 @@ mod tests {
         for (instance, path) in [(Some(id), &other), (None, &work)] {
             let target = Scope::capture(path).unwrap();
             let task = Uuid::new_v4();
-            maintenance.lock().unwrap().claim(Lease {
-                task, instance, scope: target.clone(),
-            }).unwrap();
-            assert!(matches!(save(request.clone()).unwrap_err().code, CallCode::Unavailable));
+            maintenance
+                .lock()
+                .unwrap()
+                .claim(Lease {
+                    task,
+                    instance,
+                    scope: target.clone(),
+                })
+                .unwrap();
+            assert!(matches!(
+                save(request.clone()).unwrap_err().code,
+                CallCode::Unavailable
+            ));
             assert!(matches!(get().unwrap_err().code, CallCode::NotFound));
             maintenance.lock().unwrap().release(task, &target).unwrap();
         }
@@ -1599,6 +1686,72 @@ mod tests {
     }
 
     #[test]
+    fn missing_java_survives_legacy_edit_and_blocks_restart_until_explicit_clear() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Arc::new(Service::open(root.path(), Uuid::new_v4(), false).unwrap());
+        let (id, config) = sample(&service);
+        let mut request = json!({"name":"java","instanceId":id,"config":config});
+        let binding = Uuid::new_v4();
+        let mut bad = request.clone();
+        bad["config"]["environmentId"] = json!(binding);
+        assert!(service.invoke("instance.save", bad, None, true).is_err());
+        service
+            .inner
+            .lock()
+            .unwrap()
+            .data
+            .instances
+            .get_mut(&id)
+            .unwrap()
+            .config
+            .environment_id = Some(Some(binding));
+        let saved = service
+            .invoke("instance.save", request.clone(), None, true)
+            .unwrap();
+        assert_eq!(saved["config"]["environmentId"], json!(binding));
+        assert!(
+            service
+                .invoke(
+                    "instance.environmentCheck",
+                    json!({"instanceId":id}),
+                    None,
+                    true
+                )
+                .is_err()
+        );
+        let mut run = Run::starting(&config);
+        run.state = State::Running;
+        let run_id = run.run_id;
+        service
+            .inner
+            .lock()
+            .unwrap()
+            .data
+            .instances
+            .get_mut(&id)
+            .unwrap()
+            .set_run(run);
+        let err = service
+            .lifecycle(
+                "restart-java".into(),
+                Lifecycle::Restart,
+                LifecycleInput {
+                    instance_id: id,
+                    run_id: Some(run_id),
+                    stop_input: None,
+                },
+            )
+            .unwrap_err();
+        assert!(err.message.contains("已保留原运行"));
+        request["config"]["environmentId"] = Value::Null;
+        let cleared = service
+            .invoke("instance.save", request, None, true)
+            .unwrap();
+        assert!(cleared["config"].get("environmentId").is_none());
+        assert_eq!(cleared["run"]["runId"], json!(run_id));
+    }
+
+    #[test]
     fn cpu_cores_preserved_across_concurrent_legacy_edit_until_explicit_clear() {
         let root = tempfile::tempdir().unwrap();
         let service = Arc::new(Service::open(root.path(), Uuid::new_v4(), false).unwrap());
@@ -1607,25 +1760,41 @@ mod tests {
         let save = |input| service.invoke("instance.save", input, None, true);
         let mut invalid = request.clone();
         invalid["config"]["cpuCores"] = json!([model::MAX_CORE + 1]);
-        assert!(matches!(save(invalid).unwrap_err().code, CallCode::InvalidArgument));
-        let Some(core) = (0..=model::MAX_CORE).find(|&core| platform::verify_cpu_cores(&[core]).is_ok()) else {
+        assert!(matches!(
+            save(invalid).unwrap_err().code,
+            CallCode::InvalidArgument
+        ));
+        let Some(core) =
+            (0..=model::MAX_CORE).find(|&core| platform::verify_cpu_cores(&[core]).is_ok())
+        else {
             request["config"]["cpuCores"] = json!([0]);
-            assert!(matches!(save(request).unwrap_err().code, CallCode::Unavailable));
+            assert!(matches!(
+                save(request).unwrap_err().code,
+                CallCode::Unavailable
+            ));
             return;
         };
         let ready = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             for bind in [true, false] {
                 let mut edit = request.clone();
-                if bind { edit["config"]["cpuCores"] = json!([f64::from(core)]); }
+                if bind {
+                    edit["config"]["cpuCores"] = json!([f64::from(core)]);
+                }
                 let ready = &ready;
-                scope.spawn(move || { ready.wait(); save(edit).unwrap(); });
+                scope.spawn(move || {
+                    ready.wait();
+                    save(edit).unwrap();
+                });
             }
         });
         let stored = store::read_data(root.path()).unwrap();
         assert_eq!(stored.instances[&id].config.cpu_cores, Some(vec![core]));
         request["config"]["mode"] = json!("pty");
-        assert!(matches!(save(request.clone()).unwrap_err().code, CallCode::InvalidArgument));
+        assert!(matches!(
+            save(request.clone()).unwrap_err().code,
+            CallCode::InvalidArgument
+        ));
         request["config"]["cpuCores"] = json!([]);
         assert!(save(request).unwrap()["config"].get("cpuCores").is_none());
     }

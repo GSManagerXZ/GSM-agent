@@ -32,8 +32,53 @@ use windows_sys::Win32::System::Threading::{
     STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-pub(super) fn spawn(spec: &CreateSpec) -> Result<PlatformSession> {
-    spawn_with_environment(spec, None)
+pub(super) fn inherited_environment(overrides: &[(&str, &OsStr)]) -> Result<Option<Vec<u16>>> {
+    if overrides.is_empty() {
+        return Ok(None);
+    }
+    let mut vars: Vec<_> = env::vars_os().collect();
+    for &(name, value) in overrides {
+        anyhow::ensure!(
+            !name.is_empty() && !name.contains(['=', '\0']) && !value.encode_wide().any(|c| c == 0),
+            "子进程环境变量无效"
+        );
+        vars.retain(|(key, _)| !key.eq_ignore_ascii_case(OsStr::new(name)));
+        vars.push((name.into(), value.into()));
+    }
+    vars.sort_by_cached_key(|(key, _)| key.to_ascii_uppercase());
+    let mut block = Vec::new();
+    for (key, value) in vars {
+        block.extend(key.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    Ok(Some(block))
+}
+
+#[test]
+fn replaces_inherited_keys_without_case_duplicates() {
+    let block = inherited_environment(&[
+        ("Path", OsStr::new("old")),
+        ("PATH", OsStr::new("jdk bin;old")),
+        ("JAVA_HOME", OsStr::new("jdk home")),
+    ])
+    .unwrap()
+    .unwrap();
+    let text = String::from_utf16_lossy(&block);
+    assert!(text.ends_with("\0\0"));
+    assert_eq!(
+        text.split('\0')
+            .filter(|s| s.to_ascii_uppercase().starts_with("PATH="))
+            .collect::<Vec<_>>(),
+        ["PATH=jdk bin;old"]
+    );
+    assert!(text.contains("JAVA_HOME=jdk home\0"));
+}
+
+pub(super) fn spawn(spec: &CreateSpec, overrides: &[(&str, &OsStr)]) -> Result<PlatformSession> {
+    spawn_with_environment(spec, inherited_environment(overrides)?.as_deref(), false)
 }
 
 pub(super) fn spawn_private(
@@ -62,12 +107,13 @@ pub(super) fn spawn_private(
         block.push(0);
     }
     block.push(0);
-    spawn_with_environment(spec, Some(&block))
+    spawn_with_environment(spec, Some(&block), true)
 }
 
 fn spawn_with_environment(
     spec: &CreateSpec,
     environment: Option<&[u16]>,
+    private: bool,
 ) -> Result<PlatformSession> {
     spec.validate()?;
     let mut in_job = 0;
@@ -77,7 +123,7 @@ fn spawn_with_environment(
     )?;
     // 只有独立 Runner 必须比调用方活得久。私有会话继承外层 Job，
     // 仍须在恢复线程前成功绑定自己的 Job；系统不允许嵌套时启动失败。
-    if in_job != 0 && environment.is_none() {
+    if in_job != 0 && !private {
         bail!("Windows PTY Runner 位于外部 Job 内，无法独立托管进程");
     }
 

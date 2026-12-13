@@ -292,7 +292,10 @@ fn pidfd_exited(pidfd: &File) -> Result<bool> {
     Ok(result > 0 && descriptor.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0)
 }
 
-pub(super) fn spawn(spec: &CreateSpec) -> Result<PlatformSession> {
+pub(super) fn spawn(
+    spec: &CreateSpec,
+    overrides: &[(&str, &std::ffi::OsStr)],
+) -> Result<PlatformSession> {
     let pty = native_pty_system();
     let pair = pty.openpty(PtySize {
         rows: spec.rows,
@@ -336,6 +339,9 @@ pub(super) fn spawn(spec: &CreateSpec) -> Result<PlatformSession> {
         anyhow::bail!("PTY 程序不是普通文件: {:?}", spec.program);
     }
     let mut command = CommandBuilder::new(program);
+    for &(name, value) in overrides {
+        command.env(name, value);
+    }
     command.args(spec.args.iter());
     command.cwd(cwd);
     let reader = pair.master.try_clone_reader()?;

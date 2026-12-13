@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "plugins/demo-*", "plugins/terminal-pty", "plugins/process-native", "plugins/process-docker", "plugins/file-manager", "plugins/steam-deployment", "plugins/node-monitor", "tools/*"]
+members = ["crates/*", "plugins/demo-*", "plugins/terminal-pty", "plugins/process-native", "plugins/process-docker", "plugins/file-manager", "plugins/steam-deployment", "plugins/node-monitor", "plugins/java-runtime", "tools/*"]
 
 [workspace.package]
 version = "0.1.0"

@@ -105,7 +105,16 @@ fn spawn_isolated(
     run: Uuid,
 ) -> Result<Spawned> {
     let directory = cwd(config, default_dir)?;
-    let program = resolve(Path::new(&config.program), &directory)?;
+    let java = config.java(default_dir)?;
+    let requested = java.as_ref().map(|j| j.program(&config.program));
+    let environment = match java.as_ref() {
+        Some(j) => gsm_pty_runtime::Session::inherited_environment(&j.overrides())?,
+        None => None,
+    };
+    let program = resolve(
+        requested.as_deref().unwrap_or(Path::new(&config.program)),
+        &directory,
+    )?;
     let application = wide(program.as_os_str());
     let directory = wide(win32_path(directory).as_os_str());
     let mut command = command_line(OsStr::new(&config.program), &config.args)?;
@@ -168,8 +177,15 @@ fn spawn_isolated(
                 null(),
                 null(),
                 1,
-                CREATE_SUSPENDED | console | EXTENDED_STARTUPINFO_PRESENT,
-                null(),
+                CREATE_SUSPENDED
+                    | console
+                    | EXTENDED_STARTUPINFO_PRESENT
+                    | if environment.is_some() {
+                        CREATE_UNICODE_ENVIRONMENT
+                    } else {
+                        0
+                    },
+                environment.as_ref().map_or(null(), |v| v.as_ptr().cast()),
                 directory.as_ptr(),
                 &startup.StartupInfo,
                 &mut info,
@@ -594,6 +610,7 @@ mod tests {
                 stop_on_stdin_eof: false,
                 managed_stdin: None,
                 cpu_cores: None,
+                environment_id: None,
                 limits: ResourceLimits {
                     cpu_millicores: Some(500),
                     memory_bytes: Some(128 * 1024 * 1024),

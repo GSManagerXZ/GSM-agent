@@ -1,6 +1,6 @@
 [package]
 name = "gsm-plugin-process-docker"
-version = "0.2.8"
+version = "0.2.11"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -28,6 +28,12 @@ tokio.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 zeroize = "1"
 
+[dev-dependencies]
+fs2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 prost-types.workspace = true
-tempfile.workspace = true

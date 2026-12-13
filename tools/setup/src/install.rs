@@ -797,10 +797,44 @@ impl Installation {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn runtime_plan(&self) -> Result<crate::platform::RuntimePlan> {
+    pub fn maintain_docker(&self, ce: Option<&str>, mirror: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        self.no_pending()?;
+        self.need_record()?;
+        crate::platform::docker::maintain_locked(ce, mirror)?;
+        let access = (|| -> Result<bool> {
+            let plan = self.service.plan_runtime(true)?;
+            Ok(plan.grants_docker()
+                && self.service.resync_runtime()?
+                && running(&self.service.status()?)
+                && self.service.check_runtime(plan, true)?)
+        })();
+        match access {
+            Ok(true) => {
+                println!("已核对 Engine、加速器及运行中 Agent 的 Docker 附加组，请刷新节点探测。")
+            }
+            _ => println!(
+                "Engine 和加速器已核验；未确认运行中 Agent 的访问授权。请从 Docker 运行环境授权并检查插件启用状态，不要重复安装。"
+            ),
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn runtime_plan(&self, grant: bool) -> Result<crate::platform::RuntimePlan> {
         let record = self.need_record()?;
-        let plugins = self.plugins(&record.agent)?;
-        self.service.plan_runtime(docker_enabled(&plugins))
+        if grant {
+            let plugins = self.plugins(&record.agent)?;
+            ensure!(
+                plugins
+                    .get(DOCKER_PLUGIN)
+                    .is_some_and(|p| !p.uninstall_pending),
+                "请先安装 Docker 实例插件，再授权并启用"
+            );
+        }
+        let plan = self.service.plan_runtime(grant)?;
+        ensure!(!grant || plan.grants_docker(), "{}", plan.note);
+        Ok(plan)
     }
 
     #[cfg(target_os = "linux")]
@@ -808,7 +842,7 @@ impl Installation {
         let _lock = self.lock()?;
         self.no_pending()?;
         let record = self.need_record()?;
-        let plan = self.runtime_plan()?;
+        let plan = self.runtime_plan(approved.grants_docker())?;
         ensure!(plan == approved, "运行环境计划已变化，请重新确认");
         let previous = self.service.resync_runtime()?;
         let status = self.service.status()?;
@@ -2076,13 +2110,6 @@ fn check_plugins(
         }
     }
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn docker_enabled(plugins: &Plugins) -> bool {
-    plugins
-        .get(DOCKER_PLUGIN)
-        .is_some_and(|plugin| plugin.enabled && !plugin.uninstall_pending)
 }
 
 pub fn running(status: &Status) -> bool {

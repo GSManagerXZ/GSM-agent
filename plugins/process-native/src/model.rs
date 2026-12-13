@@ -34,6 +34,13 @@ pub struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub cpu_cores: Option<Vec<u16>>,
+    // 外层 None 为旧请求省略；Some(None) 仅用于显式清除，落盘前归一化。
+    #[serde(
+        default,
+        deserialize_with = "binding",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub environment_id: Option<Option<Uuid>>,
     #[serde(
         default,
         deserialize_with = "dimension",
@@ -61,7 +68,18 @@ fn dimension<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<u16>
     }
 }
 
+fn binding<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<Uuid>>, D::Error> {
+    Option::<Uuid>::deserialize(d).map(Some)
+}
+
 impl Config {
+    pub fn java(&self, state: &std::path::Path) -> anyhow::Result<Option<gsm_java_home::Java>> {
+        self.environment_id
+            .flatten()
+            .map(|id| gsm_java_home::Java::resolve(state, id))
+            .transpose()
+    }
+
     pub fn validate_limits(&self) -> Result<(), &'static str> {
         self.limits.validate()?;
         if let Some(cores) = &self.cpu_cores {

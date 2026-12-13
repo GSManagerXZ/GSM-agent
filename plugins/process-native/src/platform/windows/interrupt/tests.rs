@@ -52,6 +52,7 @@ fn fixture(dir: &Path, eof: bool, attach: Option<u32>) -> Spawned {
         stop_on_stdin_eof: eof,
         managed_stdin: Some(!eof),
         cpu_cores: None,
+        environment_id: None,
         limits: Default::default(),
     };
     // 测试宿主可能已处于外层 Job；直接验证实际创建子 Job、控制台和句柄的路径。

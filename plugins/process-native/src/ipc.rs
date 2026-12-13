@@ -104,6 +104,8 @@ async fn handle(
                     create_id: true,
                     cpu_cores: true,
                     native_interrupt: true,
+                    java_home: true,
+                    jdk_guard: true,
                     ..hello
                 },
             )
@@ -225,6 +227,8 @@ async fn open(state: &Path, node: Uuid, owner: Uuid) -> io::Result<(Client, Hell
                     create_id: false,
                     cpu_cores: false,
                     native_interrupt: false,
+                    java_home: false,
+                    jdk_guard: false,
                 },
             )
             .await?;

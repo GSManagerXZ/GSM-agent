@@ -891,12 +891,57 @@ impl Menu {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    fn docker_online(&self, install: bool, first: bool) -> Result<()> {
+        self.theme.warn("本机管理员在线操作：从锁定提交下载并核验 LinuxMirrors，可能重启 Docker 并中断容器。请先安排停机，操作期间不要并发修改配置。不会关闭防火墙或卸载已有运行环境。");
+        let ce = if install {
+            self.theme.warn("将从选定的可信 HTTPS 软件源安装最新版 Docker CE 及依赖，并启用系统服务。失败时不会自动卸载已装软件包。");
+            let Some(value) = ask_input(
+                &self.theme,
+                "Docker CE 源（如 download.docker.com 或 mirrors.aliyun.com/docker-ce，回车取消）：",
+            )?
+            else {
+                return Ok(());
+            };
+            if value.is_empty() {
+                return Ok(());
+            }
+            Some(value)
+        } else {
+            None
+        };
+        let Some(mirror) = ask_input(
+            &self.theme,
+            "Docker Hub 加速器域名（HTTPS，可带端口，回车取消）：",
+        )?
+        else {
+            return Ok(());
+        };
+        if mirror.is_empty() {
+            return Ok(());
+        }
+        if !confirm(
+            &self.theme,
+            "确认执行以上本机联网操作并核验 Engine？",
+            false,
+        )? {
+            return Ok(());
+        }
+        if first {
+            platform::docker::maintain_locked(ce.as_deref(), &mirror)?;
+            self.theme.success("Docker 与镜像源已核验；Agent 授权在首装登记时单独核对。即使后续组件安装失败，也不会卸载 Docker。");
+            Ok(())
+        } else {
+            self.installation.maintain_docker(ce.as_deref(), &mirror)
+        }
+    }
+
     fn update_runtime(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
             let items = vec![
                 SelectItem::new("Docker 运行环境")
-                    .with_summary("同步 Agent 对本机默认 Docker Engine 的组权限"),
+                    .with_summary("本机安装 Docker、添加加速器或管理 Agent 的 Docker 组权限"),
                 SelectItem::new("文件管理目录授权")
                     .with_summary("设置/更换授权根目录、撤销授权、更新执行器或修复目录访问权限"),
                 SelectItem::new("普通进程资源委派")
@@ -1021,7 +1066,21 @@ impl Menu {
                 }
                 _ => return Ok(()),
             }
-            let plan = self.installation.runtime_plan()?;
+            let items = [
+                SelectItem::new("授权 Agent 访问本机 Docker"),
+                SelectItem::new("撤销 Agent 的 Docker 附加组"),
+                SelectItem::new("安装 Docker（联网）"),
+                SelectItem::new("添加镜像加速器（联网，不升级 Engine）"),
+                SelectItem::new("返回"),
+            ];
+            let grant = match select(&self.theme, "Docker 运行环境", &items, 0, true)? {
+                Some(0) => true,
+                Some(1) => false,
+                Some(2) => return self.docker_online(true, false),
+                Some(3) => return self.docker_online(false, false),
+                _ => return Ok(()),
+            };
+            let plan = self.installation.runtime_plan(grant)?;
             self.theme.info(plan.note);
             if plan.grants_docker() {
                 self.theme.warn(DOCKER_ACCESS_WARNING);

@@ -144,6 +144,96 @@ impl Service {
         let id = Self::verify_engine(&engine, data).await?;
         Ok((engine, id))
     }
+    pub async fn probe_environment(&self) -> Result<Value, Fault> {
+        let probe = async {
+            if let Err(e) = tokio::net::UnixStream::connect(&self.socket).await {
+                let status = match e.kind() {
+                    std::io::ErrorKind::PermissionDenied => "permissionDenied",
+                    std::io::ErrorKind::ConnectionRefused => "notRunning",
+                    std::io::ErrorKind::NotFound
+                        if [
+                            "/usr/bin/dockerd",
+                            "/usr/local/bin/dockerd",
+                            "/usr/sbin/dockerd",
+                        ]
+                        .iter()
+                        .any(|p| Path::new(p).is_file()) =>
+                    {
+                        "notRunning"
+                    }
+                    std::io::ErrorKind::NotFound => "notDetected",
+                    _ => "unavailable",
+                };
+                return Ok(
+                    json!({"ready":false,"status":status,"reason":format!("未连接到本机 Docker 套接字：{e}；请在统一安装入口检查后刷新")}),
+                );
+            }
+            let (engine, _) = self.engine(&self.store.snapshot()?).await?;
+            engine.environment().await.map_err(unavailable)
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(3), probe).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Ok(json!({"ready":false,"status":"unavailable","reason":e.message})),
+            Err(_) => Ok(
+                json!({"ready":false,"status":"timeout","reason":"Engine 探测超时，请检查服务后刷新"}),
+            ),
+        }
+    }
+
+    pub async fn pull_image(
+        &self,
+        request: crate::image::Pull,
+        ctx: &gsm_plugin_sdk::TaskContext,
+    ) -> Result<Value, Fault> {
+        request.validate().map_err(Fault::invalid)?;
+        let _locks = crate::image::lock(self.store.node_state(), &request.reference).map_err(|_| {
+            Fault::unavailable("[IMAGE_BUSY] 已有拉取任务或无法加锁，请先查询原任务")
+        })?;
+        let (engine, id) = self.engine(&self.store.snapshot()?).await?;
+        if request.engine_id.as_ref().is_some_and(|expected| *expected != id) {
+            return Err(Fault::unavailable(crate::image::ENGINE_CHANGED));
+        }
+        engine.pull_image(&request, ctx).await.map_err(|e| {
+            if e.is_uncertain() {
+                Fault::unknown(e.to_string())
+            } else {
+                unavailable(e)
+            }
+        })
+    }
+
+    pub async fn remove_image(&self, request: crate::image::Remove) -> Result<Value, Fault> {
+        use crate::image;
+        request.validate().map_err(Fault::invalid)?;
+        let _tag = image::lock(self.store.node_state(), &request.reference).map_err(|_| {
+            Fault::unavailable("[IMAGE_BUSY] 同标签有在途维护或锁不可用，请先查询原任务")
+        })?;
+        // 同一跨进程锁从配置检查持有到 Engine 终态确认；旧 Worker 也用此锁保存/启动。
+        let guard = self.store.lock().map_err(|_| {
+            Fault::unavailable("[IMAGE_BUSY] Docker 实例操作在途或锁不可用，请先查询原任务")
+        })?;
+        let data = guard.read().map_err(|_| Fault::unavailable(image::UNAVAILABLE))?;
+        if data.retiring || data.operations.values().any(|op| matches!(op.phase, Some(Phase::Creating))) {
+            return Err(Fault::unavailable(image::UNAVAILABLE));
+        }
+        let (engine, id) = self.engine(&data).await.map_err(|_| Fault::unavailable(image::ENGINE_CHANGED))?;
+        if request.engine_id != id {
+            return Err(Fault::unavailable(image::ENGINE_CHANGED));
+        }
+        if crate::steam_helper::image_creating(self.store.node_state(), &id, &request.expected_image_id)
+            .map_err(|_| Fault::unavailable(image::UNAVAILABLE))? {
+            return Err(Fault::unavailable(image::IN_USE));
+        }
+        let configurations = data.instances.values().map(|entry| entry.instance.config.image.as_str());
+        let result = engine.remove_image(&request, configurations).await.map_err(|e| match e {
+            EngineError::Uncertain(_) => Fault::unknown(image::UNKNOWN),
+            EngineError::Protocol(message) => Fault::unavailable(message),
+            _ => Fault::unavailable(image::UNAVAILABLE),
+        });
+        drop(guard);
+        result
+    }
+
     pub async fn images(&self) -> Result<Value, Fault> {
         let data = self.store.lock()?.read()?;
         let (engine, _) = self.engine(&data).await?;

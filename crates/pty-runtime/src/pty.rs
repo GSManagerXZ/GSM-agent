@@ -109,11 +109,27 @@ impl Session {
 
     /// 使用调用方已分配的运行标识，不重写提供方、实例或代次。
     pub fn spawn_bound(spec: &CreateSpec, run: RunRef) -> Result<Arc<Self>> {
+        Self::spawn_bound_with_env(spec, run, &[])
+    }
+
+    #[cfg(windows)]
+    pub fn inherited_environment(
+        overrides: &[(&str, &std::ffi::OsStr)],
+    ) -> Result<Option<Vec<u16>>> {
+        platform::inherited_environment(overrides)
+    }
+
+    /// 只覆盖本次子进程的环境；不改变 Runner 或其它会话的变量。
+    pub fn spawn_bound_with_env(
+        spec: &CreateSpec,
+        run: RunRef,
+        overrides: &[(&str, &std::ffi::OsStr)],
+    ) -> Result<Arc<Self>> {
         spec.validate()?;
         let started_at_unix_ms =
             u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())
                 .context("PTY 启动时间超出可表示范围")?;
-        let platform = platform::spawn(spec)?;
+        let platform = platform::spawn(spec, overrides)?;
         let (write_tx, write_rx) = mpsc::sync_channel(64);
         let info = RunInfo {
             run,

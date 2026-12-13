@@ -1,5 +1,6 @@
 //! 本机 Docker Engine 适配。实例归属和运行代次由调用方对账。
 
+mod images;
 mod stats;
 pub(crate) mod steam;
 mod transport;

@@ -872,7 +872,7 @@ mod tests {
                         plugin.target_issue(os, arch).is_none(),
                         match plugin.id.as_str() {
                             "terminal.pty" | "process.native" | "network.egress"
-                            | "file.manager" | "steam.deployment" | "node.monitor" =>
+                            | "file.manager" | "steam.deployment" | "node.monitor" | "java.runtime" =>
                                 arch == "x86_64",
                             "process.docker" => os == "linux" && arch == "x86_64",
                             _ => true,
@@ -881,6 +881,11 @@ mod tests {
                         plugin.id,
                     );
                 }
+            }
+            if plugin.id == "java.runtime" {
+                assert!(!plugin.default_selected());
+                assert_eq!(plugin.dependencies[0].id, "network.egress");
+                assert_eq!(plugin.probe.as_ref().unwrap().action, "java.list");
             }
             if plugin.id == "node.monitor" {
                 let probe = plugin.probe.as_ref().context("节点监控缺少开发启用探针")?;
@@ -909,7 +914,7 @@ mod tests {
             .filter(|c| {
                 !matches!(
                     c.id.as_str(),
-                    "network.egress" | "file.manager" | "steam.deployment"
+                    "network.egress" | "file.manager" | "steam.deployment" | "java.runtime"
                 )
             })
             .cloned()

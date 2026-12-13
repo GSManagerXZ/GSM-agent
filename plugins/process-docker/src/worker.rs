@@ -24,6 +24,8 @@ use std::{
 use uuid::Uuid;
 
 const ASYNC: &[&str] = &[
+    "image.pull",
+    "image.remove",
     "instance.start",
     "instance.stop",
     "instance.kill",
@@ -218,6 +220,12 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
         }
         "instance.save" => service.save(save_input(input)?)?,
         RESOURCE_GET_ACTION => service.resources(parse::<ResourceQuery>(input)?).await?,
+        "engine.probe" => {
+            let _:Empty=parse(input)?;
+            service.probe_environment().await?
+        }
+        "image.pull" => service.pull_image(parse(input)?, &context).await?,
+        "image.remove" => service.remove_image(parse(input)?).await?,
         "image.list" => {
             let _: Empty = parse(input)?;
             service.images().await?
@@ -402,6 +410,13 @@ fn declarations() -> Vec<Action> {
         json!({"instanceId":id,"createId":{"type":"string","format":"uuid","not":{"const":"00000000-0000-0000-0000-000000000000"},"description":"仅创建：指定未使用的非全零实例 ID，不可与 instanceId 同传。"},"name":{"type":"string","minLength":1},"config":config}),
     );
     save_schema["not"] = json!({"required":["instanceId","createId"]});
+    let engine_id = json!({"type":"string","minLength":1,"maxLength":256});
+    let mut pull = schema(&["reference"], json!({
+        "reference":{"type":"string","minLength":3,"maxLength":384},
+        "update":{"type":"boolean","default":false},"engineId":engine_id
+    }));
+    pull["if"] = json!({"required":["update"],"properties":{"update":{"const":true}}});
+    pull["then"] = json!({"required":["engineId"]});
     [
         ("instance.list", schema(&[], json!({})), json!({"type":"object","required":["instances"],"properties":{"instances":{"type":"array","items":instance}}})),
         ("instance.get", picked.clone(), instance.clone()),
@@ -418,13 +433,49 @@ fn declarations() -> Vec<Action> {
         ("instance.deleteOwned", schema(&["instanceId"], json!({"instanceId":id})), schema(&["instanceId","deleted","containerRemoved","journalDirectoriesRemoved"], json!({"instanceId":id,"deleted":{"const":true},"containerRemoved":{"type":"boolean"},"journalDirectoriesRemoved":{"type":"integer"}}))),
         (RESOURCE_GET_ACTION, targeted, sample),
         ("instance.operation", schema(&["taskId"], json!({"taskId":{"type":"string","minLength":1}})), json!({"type":"object","anyOf":[instance,deleted]})),
-        ("image.list", schema(&[], json!({})), json!({"type":"object","required":["images"],"properties":{"images":{"type":"array","items":image}}})),
+        ("engine.probe",schema(&[],json!({})),json!({"type":"object","required":["ready","status"],"properties":{"ready":{"type":"boolean"},"status":{"type":"string"},"engineId":engine_id,"registryMirrors":{"type":"array","items":{"type":"string"}},"linuxAmd64":{"type":"boolean"}}})),
+        ("image.pull",pull,schema(&["reference","id","platform","alreadyInstalled","updated","digests"],json!({"reference":{"type":"string"},"id":{"type":"string"},"platform":{"const":"linux/amd64"},"alreadyInstalled":{"type":"boolean"},"updated":{"type":"boolean"},"digests":{"type":"array","items":{"type":"string"}}}))),
+        ("image.remove",schema(&["reference","engineId","expectedImageId"],json!({"reference":{"type":"string","minLength":3,"maxLength":384},"engineId":engine_id,"expectedImageId":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}})),schema(&["reference","engineId","id","removed"],json!({"reference":{"type":"string"},"engineId":engine_id,"id":{"type":"string"},"removed":{"const":true}}))),
+        ("image.list", schema(&[], json!({})),  json!({"type":"object","required":["images"],"properties":{"images":{"type":"array","items":image}}})),
     ].into_iter().map(|(name,input,output)| Action { name: name.into(), input_schema: input.as_object().unwrap().clone(), output_schema: output.as_object().unwrap().clone() }).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_update_is_discoverable_on_existing_task() {
+        let action = declarations().into_iter().find(|a| a.name == "image.pull").unwrap();
+        assert!(ASYNC.contains(&action.name.as_str()));
+        assert_eq!(action.input_schema["required"], json!(["reference"]));
+        assert_eq!(action.input_schema["properties"]["update"]["type"], "boolean");
+        assert_eq!(action.input_schema["properties"]["engineId"]["type"], "string");
+        assert_eq!(action.output_schema["properties"]["updated"]["type"], "boolean");
+    }
+
+    #[tokio::test]
+    async fn image_remove_shares_tag_lock_with_update_and_store_lock_with_saving() {
+        let tmp = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp.path();
+        let node_file = dir.join("node-identity.json");
+        std::fs::write(&node_file, json!({"nodeId":Uuid::new_v4()}).to_string()).unwrap();
+        std::fs::set_permissions(&node_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let service = Service::new(dir, &Settings { socket_path: dir.join("unused.sock") }).unwrap();
+        let reference = "org/app:v1";
+        let request = || crate::image::Remove {
+            reference: reference.into(),
+            engine_id: "engine".into(),
+            expected_image_id: format!("sha256:{}", "a".repeat(64)),
+        };
+        let tag = crate::image::lock(dir, "docker.io/org/app:v1").unwrap();
+        assert!(service.remove_image(request()).await.unwrap_err().message.contains("[IMAGE_BUSY]"));
+        drop(tag);
+        let store = service.store.lock().unwrap();
+        assert!(service.remove_image(request()).await.unwrap_err().message.contains("[IMAGE_BUSY]"));
+        drop(store);
+    }
 
     #[test]
     fn create_id_is_advertised_by_sync_save() {

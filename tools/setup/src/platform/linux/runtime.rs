@@ -38,7 +38,7 @@ pub(in crate::platform) fn plan(enabled: bool) -> Result<super::RuntimePlan> {
     let (gid, note) = if !enabled {
         (
             None,
-            "Docker 插件未启用，不保留安装器授予的 Docker 组权限。",
+            "将撤销安装器授予 Agent 的 Docker 附加组；不卸载 Docker 或删除容器、镜像及数据。",
         )
     } else {
         let socket = Path::new(DOCKER_SOCKET);
@@ -60,7 +60,7 @@ pub(in crate::platform) fn plan(enabled: bool) -> Result<super::RuntimePlan> {
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => (
                 None,
-                "没有发现默认 Docker Engine socket；不授予 Docker 组权限，安装器不会安装或启动 Docker。",
+                "未发现默认 Docker Engine socket；未授权。请检查服务或在本机「Docker 运行环境」中明确选择安装。",
             ),
             Err(error) => return Err(error).context("无法检查默认 Docker socket"),
         }

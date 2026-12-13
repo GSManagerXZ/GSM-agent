@@ -134,6 +134,19 @@ struct AccountRef {
 }
 
 pub(crate) fn has_unfinished(node_state: &Path, account: Option<Uuid>) -> Result<bool> {
+    has_record(node_state, |record| {
+        record.phase != Phase::Cleaned && (account.is_none() || record.account_id == account)
+    })
+}
+
+// 调用方持实例 Store 锁，helper 也持同一锁发布 Creating 后才调用 Engine。
+pub(crate) fn image_creating(node_state: &Path, engine_id: &str, image_id: &str) -> Result<bool> {
+    has_record(node_state, |record| {
+        record.phase == Phase::Creating && record.engine_id == engine_id && record.image == image_id
+    })
+}
+
+fn has_record(node_state: &Path, matches: impl Fn(&Journal) -> bool) -> Result<bool> {
     let root = node_state.join("steam-docker-helpers");
     let records = match fs::read_dir(root) {
         Ok(records) => records,
@@ -145,8 +158,7 @@ pub(crate) fn has_unfinished(node_state: &Path, account: Option<Uuid>) -> Result
         if path.extension().is_some_and(|ext| ext == "json") {
             let record: Journal =
                 read_json(&path, 8192)?.context("Steam helper 原记录在检查时改变")?;
-            if record.phase != Phase::Cleaned && (account.is_none() || record.account_id == account)
-            {
+            if matches(&record) {
                 return Ok(true);
             }
         }

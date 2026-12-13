@@ -43,16 +43,27 @@ impl Terminals {
         let cwd = cwd
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("PTY 工作目录不能表示为 UTF-8"))?;
-        let session = Session::spawn_bound(
+        let java = config.java(default_dir)?;
+        let overrides = java.as_ref().map(|j| j.overrides());
+        let program = match &java {
+            Some(j) => j
+                .program(&config.program)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("JDK 程序路径不能表示为 UTF-8"))?,
+            None => config.program.clone(),
+        };
+        let session = Session::spawn_bound_with_env(
             &CreateSpec {
                 operation_key,
-                program: config.program.clone(),
+                program,
                 args: config.args.clone(),
                 cwd: Some(cwd.to_string()),
                 cols,
                 rows,
             },
             reference(instance, run),
+            overrides.as_ref().map_or(&[], |o| o.as_slice()),
         )?;
         let mut entries = self.0.lock().unwrap();
         entries.insert(run, session.clone());

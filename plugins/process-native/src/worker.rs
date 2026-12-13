@@ -55,10 +55,19 @@ pub async fn run() -> Result<()> {
                     .iter()
                     .map(|operation| (*operation).into())
                     .collect(),
+            }, BridgeCapability {
+                provider_id: PLUGIN_ID.into(),
+                contract: "gsm.jdk-guard".into(),
+                version: 1,
+                operations: vec!["jdkProbe".into(), "jdkRemove".into()],
             }],
             move |operation, input, mut stream| {
                 let bridge_link = bridge_link.clone();
                 async move {
+                    if matches!(operation.as_str(), "jdkProbe" | "jdkRemove") {
+                        let reply = jdk_bridge(&bridge_link, &operation, input).await?;
+                        return stream.send_event(reply).await;
+                    }
                     if operation != "check" {
                         return Err(BridgeError::new("invalidArgument", "未知 Steam 维护检查"));
                     }
@@ -156,6 +165,38 @@ pub async fn run() -> Result<()> {
         hooks,
     )
     .await
+}
+
+async fn jdk_bridge(
+    binding: &RwLock<Option<Link>>,
+    operation: &str,
+    input: Object,
+) -> Result<Object, BridgeError> {
+    let unavailable = || BridgeError::new("jdkRejected", service::jdk::GUARD);
+    let environment_id = match operation {
+        "jdkProbe" if input.is_empty() => None,
+        "jdkRemove" if input.len() == 1 => Some(
+            input.get("environmentId").and_then(Value::as_str)
+                .and_then(|s| uuid::Uuid::parse_str(s).ok()).filter(|id| !id.is_nil())
+                .ok_or_else(|| BridgeError::new("invalidArgument", "缺少合法 JDK UUID"))?,
+        ),
+        _ => return Err(BridgeError::new("invalidArgument", "JDK 守卫操作或参数无效")),
+    };
+    let link = current(binding).map_err(|_| unavailable())?;
+    if !link.jdk_guard {
+        return Err(unavailable());
+    }
+    let unknown = || BridgeError::new("jdkUnknown", "未确认原 Runner 的卸载回执，不要重发");
+    let answer = link.request(
+        Command::JdkGuard { environment_id },
+        if environment_id.is_some() { Duration::from_secs(120) } else { SHORT },
+    ).await.map_err(|e| if environment_id.is_some() && e.after_dispatch { unknown() } else { unavailable() })?;
+    match answer {
+        Ok(Value::Object(value)) => Ok(value),
+        Ok(_) => Err(unknown()),
+        Err(fault) if matches!(fault.code, gsm_plugin_sdk::CallCode::OutcomeUnknown) => Err(unknown()),
+        Err(fault) => Err(BridgeError::new("jdkRejected", fault.message)),
+    }
 }
 
 const REBIND_ROLLBACK: Duration = Duration::from_millis(650);
@@ -345,6 +386,26 @@ async fn announce_boot(link: &Link) {
     }
 }
 
+fn check_java_support(supported: bool, action: &str, input: &Value) -> Result<(), Fault> {
+    if !supported
+        && (action == "instance.environmentCheck"
+            || (action == "instance.save" && input.pointer("/config/environmentId").is_some()))
+    {
+        return Err(Fault::unavailable(
+            "原 Runner 不支持 JDK 绑定，未保存或停止实例；请排空运行后重载原生插件",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn old_runner_rejects_binding_but_keeps_legacy_save() {
+    let input = json!({"config":{"environmentId":uuid::Uuid::new_v4()}});
+    assert!(check_java_support(false, "instance.save", &input).is_err());
+    assert!(check_java_support(true, "instance.save", &input).is_ok());
+    assert!(check_java_support(false, "instance.save", &json!({"config":{}})).is_ok());
+}
+
 async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, CallError> {
     let action = call.action;
     let mut input = Value::Object(call.input);
@@ -357,15 +418,24 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
             return Err(CallError::invalid("控制能力查询不接受参数"));
         }
         return as_object(
-            json!({"gracefulStop":link.stop_control,"forceStop":link.stop_control,"stopOnStdinEof":link.stop_control && cfg!(windows),"eventPolicy":link.event_policy,"kill":link.scheduled_control,"managedStdin":link.scheduled_control,"cpuCores":link.cpu_cores}),
+            json!({"gracefulStop":link.stop_control,"forceStop":link.stop_control,"stopOnStdinEof":link.stop_control && cfg!(windows),"eventPolicy":link.event_policy,"kill":link.scheduled_control,"managedStdin":link.scheduled_control,"cpuCores":link.cpu_cores,"javaHome":link.java_home}),
         );
     }
-    if action == "instance.save" && !link.cpu_cores
-        && let Some(cores) = input.pointer("/config/cpuCores") {
+    check_java_support(link.java_home, &action, &input)?;
+    if action == "instance.save"
+        && !link.cpu_cores
+        && let Some(cores) = input.pointer("/config/cpuCores")
+    {
         if !cores.as_array().is_some_and(Vec::is_empty) {
-            return Err(Fault::unavailable("现有原生 Runner 不支持 CPU 绑定；请排空原运行并重载插件后重试，未保存实例").into());
+            return Err(Fault::unavailable(
+                "现有原生 Runner 不支持 CPU 绑定；请排空原运行并重载插件后重试，未保存实例",
+            )
+            .into());
         }
-        input["config"].as_object_mut().expect("已核实配置").remove("cpuCores");
+        input["config"]
+            .as_object_mut()
+            .expect("已核实配置")
+            .remove("cpuCores");
     }
     if !link.scheduled_control {
         if matches!(action.as_str(), "instance.kill" | "instance.sendCommand")
@@ -586,12 +656,24 @@ fn events_save_input(mut input: Value) -> Result<Value, Fault> {
 #[cfg(test)]
 #[test]
 fn create_id_is_advertised_by_sync_save() {
-    let action = declarations().into_iter().find(|action| action.name == "instance.save").unwrap();
+    let action = declarations()
+        .into_iter()
+        .find(|action| action.name == "instance.save")
+        .unwrap();
     assert!(!ASYNC.contains(&action.name.as_str()));
-    assert_eq!(action.input_schema["properties"]["createId"]["type"], "string");
-    assert_eq!(action.input_schema["properties"]["createId"]["format"], "uuid");
+    assert_eq!(
+        action.input_schema["properties"]["createId"]["type"],
+        "string"
+    );
+    assert_eq!(
+        action.input_schema["properties"]["createId"]["format"],
+        "uuid"
+    );
     assert_eq!(action.input_schema["required"], json!(["name", "config"]));
-    assert_eq!(action.input_schema["not"]["required"], json!(["instanceId", "createId"]));
+    assert_eq!(
+        action.input_schema["not"]["required"],
+        json!(["instanceId", "createId"])
+    );
 }
 
 #[cfg(test)]
@@ -656,8 +738,12 @@ fn cpu_cores_schema_and_pty_stop_bytes() {
     let schema = &save.input_schema["properties"]["config"]["properties"]["cpuCores"];
     assert_eq!(schema["items"]["maximum"], crate::model::MAX_CORE);
     assert_eq!(schema["uniqueItems"], true);
-    let input: LifecycleInput = serde_json::from_value(json!({"instanceId":uuid::Uuid::new_v4(),"runId":uuid::Uuid::new_v4(),"stopInput":"\u{3}"})).unwrap();
-    let decoded: LifecycleInput = serde_json::from_slice(&serde_json::to_vec(&input).unwrap()).unwrap();
+    let input: LifecycleInput = serde_json::from_value(
+        json!({"instanceId":uuid::Uuid::new_v4(),"runId":uuid::Uuid::new_v4(),"stopInput":"\u{3}"}),
+    )
+    .unwrap();
+    let decoded: LifecycleInput =
+        serde_json::from_slice(&serde_json::to_vec(&input).unwrap()).unwrap();
     assert_eq!(decoded.stop_input.unwrap().as_bytes(), &[3]);
 }
 
@@ -675,7 +761,7 @@ fn declarations() -> Vec<Action> {
     );
     let config = schema(
         &["mode", "program", "args"],
-        json!({"mode":{"enum":["native","pty"]},"program":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"recordLogs":{"type":"boolean","default":true},"cols":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_COLS},"rows":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_ROWS},"limits":limits,"cpuCores":crate::model::cpu::schema(crate::model::MAX_CORE),"stopOnStdinEof":{"type":"boolean","default":false},"managedStdin":{"type":"boolean","default":false}}),
+        json!({"mode":{"enum":["native","pty"]},"program":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"recordLogs":{"type":"boolean","default":true},"cols":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_COLS},"rows":{"type":"integer","minimum":1,"maximum":gsm_pty_runtime::MAX_ROWS},"limits":limits,"environmentId":{"oneOf":[id,{"type":"null"}],"description":"本节点 JDK；省略保留，null 清除"},"cpuCores":crate::model::cpu::schema(crate::model::MAX_CORE),"stopOnStdinEof":{"type":"boolean","default":false},"managedStdin":{"type":"boolean","default":false}}),
     );
     let sample = schema(
         &["sampledAtUnixMs"],
@@ -737,6 +823,14 @@ fn declarations() -> Vec<Action> {
             json!({"type":"object","required":["instances"],"properties":{"instances":{"type":"array","items":instance}}}),
         ),
         ("instance.get", picked.clone(), instance.clone()),
+        (
+            "instance.environmentCheck",
+            picked.clone(),
+            schema(
+                &["instanceId", "revision", "ready", "environmentId"],
+                json!({"instanceId":id,"revision":{"type":"integer"},"ready":{"type":"boolean"},"environmentId":{"oneOf":[id,{"type":"null"}]}}),
+            ),
+        ),
         ("instance.events.get", picked.clone(), event_view.clone()),
         (
             "instance.events.save",
@@ -796,7 +890,7 @@ fn declarations() -> Vec<Action> {
                     "kill",
                     "managedStdin",
                 ],
-                json!({"gracefulStop":{"type":"boolean"},"forceStop":{"type":"boolean"},"stopOnStdinEof":{"type":"boolean"},"eventPolicy":{"type":"boolean"},"kill":{"type":"boolean"},"managedStdin":{"type":"boolean"},"cpuCores":{"type":"boolean"}}),
+                json!({"gracefulStop":{"type":"boolean"},"forceStop":{"type":"boolean"},"stopOnStdinEof":{"type":"boolean"},"eventPolicy":{"type":"boolean"},"kill":{"type":"boolean"},"managedStdin":{"type":"boolean"},"cpuCores":{"type":"boolean"},"javaHome":{"type":"boolean"}}),
             ),
         ),
         ("instance.restart", targeted, instance.clone()),

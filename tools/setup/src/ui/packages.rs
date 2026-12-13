@@ -573,6 +573,25 @@ impl Menu {
         let staged = package
             .stage(&stage_ids)
             .context("选中载荷校验失败，未应用任何组件")?;
+        #[cfg(target_os = "linux")]
+        if enable_docker && agent_first && !agent_previously_installed && ids.contains(AGENT) {
+            let items = [
+                SelectItem::new("仅使用已有环境（离线）"),
+                SelectItem::new("安装 Docker（联网）"),
+                SelectItem::new("添加镜像加速器（联网，不升级 Engine）"),
+            ];
+            match select(
+                &self.theme,
+                "首装 Docker 运行环境（取消联网仍继续离线安装）",
+                &items,
+                0,
+                true,
+            )? {
+                Some(1) => self.docker_online(true, true)?,
+                Some(2) => self.docker_online(false, true)?,
+                _ => (),
+            }
+        }
         let mut agent_ids = ids.clone();
         let panel_changed = agent_ids.remove(panel::ID);
         drop(reservations);

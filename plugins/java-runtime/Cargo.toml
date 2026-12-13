@@ -1,0 +1,22 @@
+[package]
+name = "gsm-plugin-java-runtime"
+version = "0.1.2"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+fs2.workspace = true
+hex.workspace = true
+gsm-java-home = { path = "../../crates/java-home" }
+gsm-network-sdk = { path = "../../crates/network-sdk" }
+gsm-plugin-sdk = { path = "../../crates/plugin-sdk" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+uuid = { workspace = true, features = ["serde"] }
+zeroize = "1"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }

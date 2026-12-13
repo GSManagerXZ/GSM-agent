@@ -27,6 +27,10 @@ pub struct Hello {
     pub cpu_cores: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub native_interrupt: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub java_home: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub jdk_guard: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -73,6 +77,7 @@ pub enum Command {
     },
     Check,
     Retire,
+    JdkGuard { environment_id: Option<Uuid> },
     /// Worker 在 Agent 启动后上报宿主 Agent 的 boot_id；Runner 对同一标识只触发一轮自启动。
     AgentBoot {
         boot_id: String,
@@ -142,9 +147,13 @@ mod tests {
         assert!(!hello.create_id);
         assert!(!hello.cpu_cores);
         assert!(!hello.native_interrupt);
+        assert!(!hello.java_home);
         assert_eq!(serde_json::to_value(&hello).unwrap(), legacy);
         hello.native_interrupt = true;
-        assert_eq!(serde_json::to_value(&hello).unwrap()["nativeInterrupt"], true);
+        assert_eq!(
+            serde_json::to_value(&hello).unwrap()["nativeInterrupt"],
+            true
+        );
         hello.resource_protocol = RESOURCE_PROTOCOL;
         hello.create_id = true;
         let encoded = serde_json::to_value(hello).unwrap();

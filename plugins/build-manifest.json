@@ -52,7 +52,7 @@
       "id": "process.native",
       "package": "gsm-plugin-process-native",
       "binary": "gsm-plugin-process-native",
-      "version": "0.3.6",
+      "version": "0.3.8",
       "name": "原生进程实例",
       "description": "独立 Runner 持有运行，支持同代次终止、普通进程 CPU 绑定及可选受管 stdin。",
       "defaultEnabled": true,
@@ -67,7 +67,7 @@
       "id": "process.docker",
       "package": "gsm-plugin-process-docker",
       "binary": "gsm-plugin-process-docker",
-      "version": "0.2.8",
+      "version": "0.2.11",
       "name": "Docker 实例",
       "description": "通过本机 Docker Engine 管理容器，支持终端、资源限额、CPU 绑定、桥接或宿主网络及同代次直接终止。",
       "defaultEnabled": true,
@@ -120,6 +120,23 @@
         {"os": "windows", "arch": "x86_64"},
         {"os": "linux", "arch": "x86_64"}
       ]
+    },
+    {
+      "id": "java.runtime",
+      "package": "gsm-plugin-java-runtime",
+      "binary": "gsm-plugin-java-runtime",
+      "version": "0.1.2",
+      "name": "Java 运行环境",
+      "description": "从星辰、Temurin 或 Zulu 安装节点 JDK，供原生实例选择。",
+      "defaultSelected": false,
+      "defaultEnabled": true,
+      "agentVersionRequirement": ">=0.8.0",
+      "dependencies": [{"id":"network.egress", "versionRequirement":">=0.1.0"}],
+      "supportedTargets": [
+        {"os":"windows","arch":"x86_64"},
+        {"os":"linux","arch":"x86_64"}
+      ],
+      "probe": {"action":"java.list","input":{}}
     },
     {
       "id": "node.monitor",

@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 mod engine;
+#[cfg(any(target_os = "linux",test))]
+mod image;
 #[cfg(target_os = "linux")]
 mod events;
 #[cfg(target_os = "linux")]

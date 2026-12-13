@@ -79,7 +79,12 @@ pub fn spawn(
     let cwd = cwd(config, default_dir)?;
     let mut denied = None;
     let mut found = None;
-    for path in candidates(Path::new(&config.program), &cwd) {
+    let java = config.java(default_dir)?;
+    let requested = java.as_ref().map(|j| j.program(&config.program));
+    for path in candidates(
+        requested.as_deref().unwrap_or(Path::new(&config.program)),
+        &cwd,
+    ) {
         match fs::metadata(&path) {
             Ok(meta) if meta.is_file() && meta.permissions().mode() & 0o111 != 0 => {
                 found = Some(path);
@@ -112,6 +117,9 @@ pub fn spawn(
         (Stdio::null(), None)
     };
     let mut command = Command::new(program);
+    if let Some(java) = java {
+        command.envs(java.overrides());
+    }
     command
         .arg0(&config.program)
         .args(&config.args)
@@ -187,6 +195,10 @@ pub fn spawn(
 }
 
 impl Process {
+    pub fn contained(&self) -> bool {
+        self.group.is_some()
+    }
+
     pub fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.stdin
             .as_mut()

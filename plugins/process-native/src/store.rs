@@ -19,6 +19,8 @@ pub struct Data {
     pub last_autostart_boot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_host_boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) jdk_usage: Option<crate::service::jdk::Usage>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -216,6 +218,7 @@ mod tests {
                 record_logs: false,
                 limits: Default::default(),
                 cpu_cores: None,
+                environment_id: None,
                 cols: None,
                 rows: None,
                 stop_on_stdin_eof: false,

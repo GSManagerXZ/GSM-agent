@@ -8,6 +8,10 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[cfg(any(target_os = "linux",test))]
+mod docker_plan;
+#[cfg(target_os = "linux")]
+pub(crate) use os::docker;
 #[cfg(target_os = "linux")]
 #[path = "platform/linux.rs"]
 mod os;

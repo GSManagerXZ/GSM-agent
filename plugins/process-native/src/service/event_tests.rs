@@ -21,6 +21,7 @@ fn command(mode: Mode, program: &str, args: &[&str]) -> model::Config {
         record_logs: false,
         limits: Default::default(),
         cpu_cores: None,
+        environment_id: None,
         cols: None,
         rows: None,
         stop_on_stdin_eof: false,

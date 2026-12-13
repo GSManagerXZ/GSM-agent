@@ -62,6 +62,80 @@ async fn response(mut socket: UnixStream, status: &str, headers: &str, body: &st
     socket.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}", body.len()).as_bytes()).await.unwrap();
 }
 
+async fn image_removal_mock(listener: &UnixListener, script: Vec<(String, Option<(&str, Value)>)>) {
+    let (mut socket, _) = timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
+    for (expected, response) in script {
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).await.unwrap() > 0);
+        assert_eq!(line, format!("{expected} HTTP/1.1\r\n"));
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" { break; }
+            assert!(!line.eq_ignore_ascii_case("connection: close\r\n"));
+        }
+        let Some((status, body)) = response else { return; };
+        let body = body.to_string();
+        socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    }
+    // 证明命中失败条件后，没有派发下一条写入或重放 DELETE。
+    let mut byte = [0];
+    assert_eq!(timeout(Duration::from_secs(2), socket.read(&mut byte)).await.unwrap().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn image_remove_verifies_one_engine_and_exact_tag_without_destroying_sibling_tag() {
+    let expected_id = format!("sha256:{ID}");
+    let alternate_id = format!("sha256:{ALT_ID}");
+    let request = crate::image::Remove { reference: "org/app:v1".into(), engine_id: "local-engine".into(), expected_image_id: expected_id.clone() };
+    let url = "/v1.44/images/docker.io%2Forg%2Fapp%3Av1";
+    let get_target = format!("GET {url}/json");
+    let delete_target = format!("DELETE {url}?force=false&noprune=true");
+    let get_id = format!("GET /v1.44/images/sha256%3A{ID}/json");
+    let image = |id: &str, tags: &[&str]| json!({"Id":id,"Os":"linux","Architecture":"amd64","RepoTags":tags});
+    let both = image(&expected_id, &["org/app:v1","org/app:spare"]);
+    let others = image(&expected_id, &["org/app:spare"]);
+    let missing = || Some(("404 Not Found",json!({"message":"No such image"})));
+    let untagged = || Some(("200 OK",json!([{"Untagged":"org/app:v1"}])));
+    for case in ["ok", "other_arch", "new_id", "wrong_engine", "missing", "stopped", "running", "configured", "tag_still_there", "wrong_tag_removed", "lost_reply", "late_conflict"] {
+        let (_dir, engine, listener) = socket();
+        pin(&engine);
+        let engine_id = if case == "wrong_engine" { "replacement" } else { "local-engine" };
+        let mut script = vec![("GET /v1.44/info".into(), Some(("200 OK",json!({"ID":engine_id,"OSType":"linux","Architecture":"x86_64"}))))];
+        if case != "wrong_engine" {
+            let containers = match case { "stopped" => json!([{"State":"exited","ImageID":expected_id}]), "running" => json!([{"State":"running","ImageID":expected_id}]), _ => json!([]) };
+            script.push(("GET /v1.44/containers/json?all=1".into(),Some(("200 OK",containers))));
+            let prior = match case { "missing" => missing(), "new_id" => Some(("200 OK",image(&alternate_id,&["org/app:v1"]))), "other_arch" => { let mut other_arch = both.clone(); other_arch["Architecture"] = json!("arm64"); Some(("200 OK",other_arch)) }, _ => Some(("200 OK",both.clone())) };
+            script.push((get_target.clone(),prior));
+        }
+        match case {
+            "ok" | "other_arch" => script.extend([(delete_target.clone(),untagged()),(get_target.clone(),missing()),(get_id.clone(),Some(("200 OK",others.clone())))]),
+            "tag_still_there" => script.extend([(delete_target.clone(),untagged()),(get_target.clone(),Some(("200 OK",both.clone())))]),
+            "wrong_tag_removed" => script.extend([(delete_target.clone(),Some(("200 OK",json!([{"Untagged":"org/app:spare"}])))),(get_target.clone(),missing())]),
+            "lost_reply" => script.push((delete_target.clone(),None)),
+            "late_conflict" => script.extend([(delete_target.clone(),Some(("409 Conflict",json!({"message":"secret injected by Engine"})))),(get_target.clone(),Some(("200 OK",both.clone())))]),
+            _ => (),
+        }
+        let configured = if case == "configured" { "index.docker.io/org/app:v1" } else { "org/app:spare" };
+        let (_, result) = timeout(Duration::from_secs(5), async {
+            tokio::join!(image_removal_mock(&listener,script),engine.remove_image(&request, [configured].into_iter()))
+        }).await.unwrap();
+        match case {
+            "ok" | "other_arch" => assert_eq!(result.unwrap(),json!({"engineId":"local-engine","reference":"org/app:v1","id":expected_id,"removed":true})),
+            "new_id" => assert!(result.unwrap_err().to_string().contains("[IMAGE_CHANGED]")),
+            "wrong_engine" => assert!(result.unwrap_err().to_string().contains("[IMAGE_ENGINE]")),
+            "missing" => assert!(result.unwrap_err().to_string().contains("[IMAGE_MISSING]")),
+            "stopped" | "running" | "configured" | "late_conflict" => {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("[IMAGE_IN_USE]"));
+                assert!(!error.contains("secret"));
+            }
+            _ => assert!(matches!(result, Err(EngineError::Uncertain(ref message)) if message.starts_with("[IMAGE_OUTCOME_UNKNOWN]"))),
+        }
+    }
+}
+
 async fn ping_and_version(listener: &UnixListener, ping_api: &str, min: &str, max: &str) {
     let (socket, _, _) = accept(listener, "GET /_ping").await;
     response(

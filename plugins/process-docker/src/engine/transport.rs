@@ -67,6 +67,189 @@ impl Engine {
         .await
     }
 
+    pub(super) async fn pull_stream(
+        &self,
+        path: &str,
+        ctx: &gsm_plugin_sdk::TaskContext,
+        request: &crate::image::Pull,
+    ) -> Result<()> {
+        let req = build(Method::POST, path, None, false)?;
+        let task = ctx
+            .task_id
+            .as_ref()
+            .ok_or_else(|| EngineError::Invalid("缺少宿主拉取任务".into()))?;
+        self.exchange(
+            Duration::from_secs(7200),
+            move |mut sender, deadline| async move {
+                if let Some(expected) = request.engine_id.as_deref() {
+                    // 同一 HTTP 连接核实后才写，避免两次连接之间 socket 更换造成误更新。
+                    tokio::time::timeout(self.request_timeout, async {
+                        let mut probe = build(Method::GET, &self.path("/info")?, None, false)?;
+                        probe.headers_mut().remove(header::CONNECTION);
+                        let res = sender.send_request(probe).await.map_err(|_| {
+                            EngineError::Connect("更新前无法确认目标 Engine，请重新探测".into())
+                        })?;
+                        if res.status() != StatusCode::OK {
+                            return Err(EngineError::Protocol("更新前 Engine 探测失败".into()));
+                        }
+                        let bytes = collect(res.into_body(), RESPONSE_BODY_LIMIT).await?;
+                        let info = serde_json::from_slice(&bytes).map_err(|_| {
+                            EngineError::Protocol("更新前 Engine 身份回执无效".into())
+                        })?;
+                        crate::image::check_engine(&info, expected)
+                            .map_err(|e| EngineError::Protocol(e.into()))?;
+                        sender.ready().await.map_err(|_| {
+                            EngineError::Connect("更新前与目标 Engine 的连接已关闭，未拉取".into())
+                        })
+                    })
+                    .await
+                    .map_err(|_| EngineError::Connect("更新前核对 Engine 超时，未拉取".into()))??;
+                }
+                let response = send(&mut sender, req).await?;
+                if response.status() != StatusCode::OK {
+                    return Err(match status_error(response, true, deadline).await {
+                        EngineError::Http { status, message } => EngineError::Http {
+                            status,
+                            message: crate::image::failure(&message).into(),
+                        },
+                        other => other,
+                    });
+                }
+                let mut body = response.into_body();
+                let mut line = Vec::new();
+                let mut progress = crate::image::Progress::default();
+                let mut last = None;
+                while let Some(frame) = body.frame().await {
+                    let frame = frame.map_err(|_| {
+                        EngineError::Uncertain("拉取流中断，请先核对本地标签，不要重发".into())
+                    })?;
+                    let Some(data) = frame.data_ref() else {
+                        continue;
+                    };
+                    for piece in data.split_inclusive(|&c| c == b'\n') {
+                        if line.len() + piece.len() > 65536 {
+                            return Err(EngineError::Uncertain("拉取回执过长，已断开".into()));
+                        }
+                        line.extend_from_slice(piece);
+                        if piece.last() != Some(&b'\n') {
+                            continue;
+                        }
+                        let phase = progress.event(&line, request.update).map_err(|e| match e {
+                            crate::image::FrameError::Failed(s) => EngineError::Protocol(s.into()),
+                            crate::image::FrameError::Uncertain(s) => EngineError::Uncertain(
+                                format!("{s}，请核对原任务与本地标签，不要重发"),
+                            ),
+                        })?;
+                        line.clear();
+                        if last.is_none_or(|at: Instant| at.elapsed() >= Duration::from_millis(300))
+                            || progress.complete
+                        {
+                            let _ = ctx
+                                .tasks
+                                .report_progress(
+                                    task,
+                                    gsm_plugin_sdk::TaskProgress {
+                                        phase: phase.into(),
+                                        bytes_transferred: progress.bytes,
+                                        total_bytes: None,
+                                        bytes_per_second: None,
+                                    },
+                                )
+                                .await;
+                            last = Some(Instant::now());
+                        }
+                    }
+                }
+                if !line.is_empty() || !progress.complete {
+                    return Err(EngineError::Uncertain(
+                        "Engine 未返回完整拉取终态，请核对镜像，不要重发".into(),
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn remove_image<'a>(
+        &self,
+        request: &crate::image::Remove,
+        configurations: impl Iterator<Item = &'a str> + Send,
+    ) -> Result<serde_json::Value> {
+        use crate::image;
+        use super::query_value;
+        use serde_json::{Value, json};
+
+        let preflight = |code: &str| EngineError::Protocol(code.into());
+        let unknown = || EngineError::Uncertain(image::UNKNOWN.into());
+        let target = request.tag();
+        let escaped = query_value(&target);
+        let info = self.path("/info")?;
+        let containers_path = self.path("/containers/json?all=1")?;
+        let inspect = self.path(&format!("/images/{escaped}/json"))?;
+        let inspect_id = self.path(&format!("/images/{}/json", query_value(&request.expected_image_id)))?;
+        let deletion = self.path(&format!("/images/{escaped}?force=false&noprune=true"))?;
+        let result = self.exchange(Duration::from_secs(60), |mut sender, _| async move {
+            let others = tokio::time::timeout(self.request_timeout, async {
+                let info = keepalive_json(&mut sender, &info).await
+                    .map_err(|_| preflight(image::ENGINE_CHANGED))?
+                    .ok_or_else(|| preflight(image::ENGINE_CHANGED))?;
+                image::check_engine(&info, &request.engine_id).map_err(preflight)?;
+                let containers: Vec<Value> = keepalive_json(&mut sender, &containers_path).await
+                    .map_err(|_| preflight(image::UNAVAILABLE))?
+                    .ok_or_else(|| preflight(image::UNAVAILABLE))?;
+                // 最后核对所选准确标签；同一连接避免连接到替换后的 Engine。
+                let prior: Value = keepalive_json(&mut sender, &inspect).await
+                    .map_err(|_| preflight(image::UNAVAILABLE))?
+                    .ok_or_else(|| preflight(image::MISSING))?;
+                let tags = image::verified_tags(&prior).map_err(preflight)?;
+                if !tags.contains(&target) || prior["Id"] != request.expected_image_id {
+                    return Err(preflight(image::CHANGED));
+                }
+                if image::container_uses(&containers, &request.expected_image_id).map_err(preflight)?
+                    || configurations.into_iter().any(|cfg| image::configuration_uses(cfg, request, &prior, &tags))
+                {
+                    return Err(preflight(image::IN_USE));
+                }
+                sender.ready().await.map_err(|_| preflight(image::UNAVAILABLE))?;
+                Ok(tags.into_iter().filter(|tag| tag != &target).collect::<Vec<_>>())
+            }).await.map_err(|_| preflight(image::UNAVAILABLE))??;
+
+            let mut deletion = build(Method::DELETE, &deletion, None, false)?;
+            deletion.headers_mut().remove(header::CONNECTION);
+            let answer = send(&mut sender, deletion).await.map_err(|_| unknown())?;
+            let status = answer.status();
+            let bytes = collect(answer.into_body(), RESPONSE_BODY_LIMIT).await.map_err(|_| unknown())?;
+            let current: Option<Value> = keepalive_json(&mut sender, &inspect).await.map_err(|_| unknown())?;
+            if status == StatusCode::CONFLICT && current.as_ref().is_some_and(|current| {
+                current["Id"] == request.expected_image_id && image::verified_tags(current).is_ok_and(|tags| tags.contains(&target) && others.iter().all(|tag| tags.contains(tag)))
+            }) {
+                return Err(preflight(image::IN_USE));
+            }
+            let removed = status == StatusCode::OK
+                && serde_json::from_slice::<Vec<Value>>(&bytes).is_ok_and(|reply| image::verify_removed_receipt(&reply, request, &others));
+            if !removed || current.is_some() {
+                return Err(unknown());
+            }
+            if !others.is_empty() {
+                let same_image: Value = keepalive_json(&mut sender, &inspect_id).await.map_err(|_| unknown())?
+                    .ok_or_else(unknown)?;
+                let tags = image::verified_tags(&same_image).map_err(|_| unknown())?;
+                if same_image["Id"] != request.expected_image_id || tags.contains(&target)
+                    || !others.iter().all(|tag| tags.contains(tag))
+                {
+                    return Err(unknown());
+                }
+            }
+            Ok(json!({"reference":request.reference,"engineId":request.engine_id,"id":request.expected_image_id,"removed":true}))
+        }).await;
+        match result {
+            Err(EngineError::Connect(_)) => Err(preflight(image::UNAVAILABLE)),
+            Err(EngineError::Uncertain(_)) => Err(unknown()),
+            other => other,
+        }
+    }
+
     pub(super) async fn upgrade(&self, path: &str) -> Result<AttachStream> {
         let req = build(Method::POST, path, None, true)?;
         self.exchange(
@@ -174,6 +357,22 @@ fn build(method: Method, path: &str, body: Option<Bytes>, upgrade: bool) -> Resu
     }
     req.body(Full::new(body.unwrap_or_default()))
         .map_err(|err| EngineError::Invalid(format!("HTTP 请求无法编码：{err}")))
+}
+
+async fn keepalive_json<T: DeserializeOwned>(sender: &mut Sender, path: &str) -> Result<Option<T>> {
+    let mut query = build(Method::GET, path, None, false)?;
+    query.headers_mut().remove(header::CONNECTION);
+    let reply = send(sender, query).await?;
+    let status = reply.status();
+    let bytes = collect(reply.into_body(), RESPONSE_BODY_LIMIT).await?;
+    match status {
+        StatusCode::NOT_FOUND if serde_json::from_slice::<serde_json::Value>(&bytes)
+            .is_ok_and(|reply| reply["message"].as_str().is_some_and(|message| !message.is_empty())) => Ok(None),
+        StatusCode::OK => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| EngineError::Protocol("Engine 清单格式无效".into())),
+        _ => Err(EngineError::Protocol("Engine 未返回所需清单".into())),
+    }
 }
 
 async fn send(sender: &mut Sender, req: WireRequest) -> Result<Response<Incoming>> {

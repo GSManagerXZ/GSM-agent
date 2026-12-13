@@ -14,6 +14,8 @@ pub(crate) mod file_manager;
 mod runner;
 #[path = "linux/runner_delegation.rs"]
 pub(super) mod runner_delegation;
+#[path = "linux/docker.rs"]
+pub(crate) mod docker;
 #[path = "linux/runtime.rs"]
 pub(super) mod runtime;
 use std::{

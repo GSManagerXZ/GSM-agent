@@ -56,6 +56,8 @@ pub struct Link {
     pub event_policy: bool,
     pub scheduled_control: bool,
     pub cpu_cores: bool,
+    pub java_home: bool,
+    pub jdk_guard: bool,
 }
 impl Link {
     pub fn supports_resources(&self) -> bool {
@@ -315,6 +317,8 @@ pub async fn start(state: &Path) -> Result<Link> {
             || !hello.create_id
             || !hello.cpu_cores
             || !hello.native_interrupt
+            || !hello.java_home
+            || !hello.jdk_guard
         {
             // 只在 Worker 激活时尝试一次。旧版 Retire 原子核对活运行与在途操作；不得强制退出。
             match ipc::request(
@@ -350,6 +354,8 @@ pub async fn start(state: &Path) -> Result<Link> {
                 event_policy: hello.event_policy,
                 scheduled_control: hello.scheduled_control,
                 cpu_cores: hello.cpu_cores,
+                java_home: hello.java_home,
+                jdk_guard: hello.jdk_guard,
             });
         }
         wait_retired(&state, &dir, node, owner.owner_id, Instant::now() + CONTROL).await?;
@@ -422,6 +428,8 @@ pub async fn start(state: &Path) -> Result<Link> {
                 event_policy: hello.event_policy,
                 scheduled_control: hello.scheduled_control,
                 cpu_cores: hello.cpu_cores,
+                java_home: hello.java_home,
+                jdk_guard: hello.jdk_guard,
             });
         }
         ensure!(

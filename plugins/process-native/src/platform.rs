@@ -74,6 +74,13 @@ impl Process {
         self.backend.stopping()
     }
 
+    pub fn contained(&self) -> bool {
+        #[cfg(windows)]
+        { true }
+        #[cfg(target_os = "linux")]
+        { self.backend.contained() }
+    }
+
     pub fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if self.ended || self.stopping() {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));

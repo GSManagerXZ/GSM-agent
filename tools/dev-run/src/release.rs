@@ -872,7 +872,8 @@ mod tests {
                         plugin.target_issue(os, arch).is_none(),
                         match plugin.id.as_str() {
                             "terminal.pty" | "process.native" | "network.egress"
-                            | "file.manager" | "steam.deployment" => arch == "x86_64",
+                            | "file.manager" | "steam.deployment" | "node.monitor" =>
+                                arch == "x86_64",
                             "process.docker" => os == "linux" && arch == "x86_64",
                             _ => true,
                         },
@@ -880,6 +881,11 @@ mod tests {
                         plugin.id,
                     );
                 }
+            }
+            if plugin.id == "node.monitor" {
+                let probe = plugin.probe.as_ref().context("节点监控缺少开发启用探针")?;
+                assert_eq!(probe.action, "node.resources.get");
+                assert_eq!(probe.input, serde_json::json!({}));
             }
             if plugin.id == "process.native" {
                 let probe = plugin.probe.as_ref().context("原生进程缺少开发启用探针")?;
@@ -959,6 +965,11 @@ mod tests {
             assert_eq!(manifest.supported_targets.len(), 4);
         }
         if ARCH == "x86_64" {
+            let monitor = package.plugin_manifest("node.monitor")?;
+            assert_eq!(monitor.entry, executable("gsm-plugin-node-monitor"));
+            assert_eq!(monitor.default_enabled, Some(true));
+            assert!(monitor.compatibility(OS, ARCH, "0.7.0", 1).is_err());
+            monitor.compatibility(OS, ARCH, "0.8.0", 1)?;
             let terminal = package.plugin_manifest("terminal.pty")?;
             assert_eq!(terminal.supported_targets.len(), 2);
             assert_eq!(terminal.default_enabled, Some(true));

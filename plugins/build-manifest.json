@@ -120,6 +120,21 @@
         {"os": "windows", "arch": "x86_64"},
         {"os": "linux", "arch": "x86_64"}
       ]
+    },
+    {
+      "id": "node.monitor",
+      "package": "gsm-plugin-node-monitor",
+      "binary": "gsm-plugin-node-monitor",
+      "version": "0.1.0",
+      "name": "节点资源监控",
+      "description": "只读采集宿主 CPU、物理内存、网络和磁盘 I/O，返回最新快照。",
+      "defaultEnabled": true,
+      "agentVersionRequirement": ">=0.8.0",
+      "supportedTargets": [
+        {"os": "windows", "arch": "x86_64"},
+        {"os": "linux", "arch": "x86_64"}
+      ],
+      "probe": {"action": "node.resources.get", "input": {}}
     }
   ]
 }

@@ -14,11 +14,14 @@ use std::{
 use tempfile::TempDir;
 
 pub mod maintenance;
+pub mod policy;
 mod signature;
+mod signing;
 pub use signature::{
-    RELEASE_SIGNATURE_PATH, ReleasePublicKey, release_key_id, release_public_key_from_pkcs8,
-    sign_release_manifest,
+    RELEASE_SIGNATURE_PATH, ReleasePublicKey, build_public_key, parse_public_key, release_key_id,
+    release_public_key_from_pkcs8, sign_release_manifest,
 };
+pub use signing::sign_archive;
 
 const MANIFEST: &str = "release-manifest.json";
 const MAX_COMPRESSED: u64 = 1024 * 1024 * 1024;
@@ -101,6 +104,37 @@ pub struct PinnedPackage {
     snapshot: Mutex<File>,
 }
 
+/// 只有已检查的根签名封套才能产生此判定；错误绝不是 absent。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SignatureStatus {
+    Verified(String),
+    Absent,
+}
+
+impl SignatureStatus {
+    pub fn key_id(&self) -> Option<&str> {
+        match self {
+            Self::Verified(id) => Some(id),
+            Self::Absent => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Verified(_) => "verified",
+            Self::Absent => "absent",
+        }
+    }
+
+    pub fn require(&self, allow_unsigned: bool, only_plugins: bool) -> Result<()> {
+        ensure!(
+            matches!(self, Self::Verified(_)) || (allow_unsigned && only_plugins),
+            "发行包缺少受信所有者签名；只有明确开启本机例外的普通插件才可使用无签名包"
+        );
+        Ok(())
+    }
+}
+
 /// 显式要求独立验证发行签名的调用方使用此类型。
 #[derive(Debug)]
 pub struct VerifiedPackage {
@@ -141,6 +175,14 @@ impl PinnedPackage {
 
     pub fn stage(&self, selected: &[&str]) -> Result<Staged> {
         self.with_snapshot(|file| self.package.stage_from(selected, file))
+    }
+
+    pub fn copy_snapshot(&self, mut output: impl Write) -> Result<()> {
+        self.with_snapshot(|file| {
+            file.rewind()?;
+            io::copy(file, &mut output)?;
+            Ok(())
+        })
     }
 
     pub fn verify_payloads(&self) -> Result<()> {
@@ -325,7 +367,25 @@ impl Package {
         })
     }
 
-    /// 从调用方已授权的来源获取私有快照，不要求发行签名。
+    /// 对同一归档快照区分有效签名与完全缺失；存在但无效的封套直接失败。
+    pub fn open_classified_for(
+        path: &Path,
+        os: &str,
+        arch: &str,
+        trusted_key: &ReleasePublicKey,
+    ) -> Result<(PinnedPackage, SignatureStatus)> {
+        let (package, key_id) = Self::open_pinned(
+            path,
+            Some((os, arch)),
+            Some(std::slice::from_ref(trusted_key)),
+        )?;
+        Ok((
+            package,
+            key_id.map_or(SignatureStatus::Absent, SignatureStatus::Verified),
+        ))
+    }
+
+    /// 仅做元数据读取或已明确由其他边界授权的内部操作，不用于接受新安装。
     pub fn open_pinned_for(path: &Path, os: &str, arch: &str) -> Result<PinnedPackage> {
         Self::open_pinned(path, Some((os, arch)), None).map(|(package, _)| package)
     }
@@ -387,10 +447,8 @@ impl Package {
             "缺少包根发行清单 {MANIFEST}"
         );
         let key_id = trusted_keys
-            .map(|keys| {
-                let envelope = envelope.as_deref().context("缺少包根发行签名")?;
-                signature::verify(&files, envelope, keys)
-            })
+            .zip(envelope.as_deref())
+            .map(|(keys, envelope)| signature::verify(&files, envelope, keys))
             .transpose()?;
         let manifest: ReleaseManifest =
             serde_json::from_slice(&files).context("发行清单 JSON 无效")?;

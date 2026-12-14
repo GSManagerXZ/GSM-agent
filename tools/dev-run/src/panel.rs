@@ -2,8 +2,10 @@ use crate::{
     process::{self, Owner},
     release,
     session::{self, Workspace},
+    signing::Development,
 };
 use anyhow::{Context, Result, ensure};
+use gsm_release_package::ReleasePublicKey;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
@@ -66,7 +68,7 @@ pub fn status(workspace: &Workspace) -> Result<()> {
     Ok(())
 }
 
-pub fn start(workspace: &Workspace) -> Result<()> {
+pub fn start(workspace: &Workspace, public: Option<&ReleasePublicKey>) -> Result<()> {
     let _session = session::exclusive(&workspace.home.join("panel-session.lock"))?;
     let existing = owner(workspace)?;
     let backend = if let Some(owner) = &existing {
@@ -74,8 +76,12 @@ pub fn start(workspace: &Workspace) -> Result<()> {
         process::http_ready(port, "/api/v1/health").context("已启动的开发面板未就绪")?;
         owner.clone()
     } else {
+        let public = match public {
+            Some(key) => *key,
+            None => Development::resolve()?.public,
+        };
         stop_frontend(workspace)?;
-        launch_backend(workspace)?
+        launch_backend(workspace, &public)?
     };
     let frontend = match ensure_frontend(workspace, &backend) {
         Ok(frontend) => frontend,
@@ -96,10 +102,11 @@ pub fn start(workspace: &Workspace) -> Result<()> {
     Ok(())
 }
 
-fn launch_backend(workspace: &Workspace) -> Result<Owner> {
+fn launch_backend(workspace: &Workspace, public: &ReleasePublicKey) -> Result<Owner> {
     let source = release::panel_root(&workspace.root)?;
     let _build = session::exclusive(&workspace.home.join("build.lock"))?;
-    let release::PanelBuild { binary, .. } = release::build_panel(&source, &workspace.home)?;
+    let release::PanelBuild { binary, .. } =
+        release::build_panel(&source, &workspace.home, public)?;
     let data = workspace.home.join("panel-data");
     let logs = logs(workspace);
     for path in [&data, &logs] {
@@ -116,6 +123,7 @@ fn launch_backend(workspace: &Workspace) -> Result<Owner> {
     let port = process::port()?;
     let configure = |command: &mut Command| {
         command
+            .env_remove(release::SIGNING_KEY_ENV)
             .env("GSM_PANEL_DATA_DIR", &data)
             .env("GSM_PANEL_LISTEN", format!("127.0.0.1:{port}"))
             .env_remove("GSM_PANEL_TLS_CERT")
@@ -188,6 +196,7 @@ fn ensure_frontend(workspace: &Workspace, backend: &Owner) -> Result<Owner> {
     }
     let web = release::panel_root(&workspace.root)?.join("web");
     let output = Command::new("node")
+        .env_remove(release::SIGNING_KEY_ENV)
         .args(["-p", "process.execPath"])
         .output()
         .context("无法找到 Node.js，请检查开发环境")?;

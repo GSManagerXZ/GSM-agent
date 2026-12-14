@@ -4,6 +4,25 @@ use std::{
     io::{self, IsTerminal, Write},
 };
 
+pub(crate) fn discard_pending_input() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let ok = unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) == 0 };
+    #[cfg(windows)]
+    let ok = unsafe {
+        use windows_sys::Win32::System::Console::{
+            FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE,
+        };
+        FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE)) != 0
+    };
+    if !ok {
+        bail!(
+            "无法清理等待期间输入的按键；请从本机交互终端重新开始确认：{}",
+            io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub terminal: bool,
@@ -93,11 +112,7 @@ impl Theme {
     }
 
     pub fn section(&self, title: &str) {
-        println!(
-            "\n{} {}",
-            self.cyan_bold("::"),
-            self.bold(visible(title))
-        );
+        println!("\n{} {}", self.cyan_bold("::"), self.bold(visible(title)));
     }
 
     pub fn kv(&self, label: &str, value: impl fmt::Display) {
@@ -216,7 +231,10 @@ pub struct LiveRegion {
 impl LiveRegion {
     pub fn new() -> Self {
         let mut stdout = io::stdout().lock();
-        let cursor_hidden = stdout.write_all(b"\x1b[?25l").and_then(|()| stdout.flush()).is_ok();
+        let cursor_hidden = stdout
+            .write_all(b"\x1b[?25l")
+            .and_then(|()| stdout.flush())
+            .is_ok();
         Self {
             rendered_lines: 0,
             cursor_hidden,
@@ -423,8 +441,8 @@ impl InputSession {
             }
             if (0xDC00..=0xDFFF).contains(&ch) {
                 if let Some(high) = self.high_surrogate.take() {
-                    let scalar = 0x10000
-                        + (((u32::from(high) - 0xD800) << 10) | (u32::from(ch) - 0xDC00));
+                    let scalar =
+                        0x10000 + (((u32::from(high) - 0xD800) << 10) | (u32::from(ch) - 0xDC00));
                     if let Some(decoded) = char::from_u32(scalar) {
                         return Ok(Key::Char(decoded));
                     }
@@ -508,13 +526,7 @@ impl Drop for InputSession {
 fn read_byte() -> Result<Option<u8>> {
     let mut byte = 0u8;
     loop {
-        let n = unsafe {
-            libc::read(
-                libc::STDIN_FILENO,
-                (&mut byte as *mut u8).cast(),
-                1,
-            )
-        };
+        let n = unsafe { libc::read(libc::STDIN_FILENO, (&mut byte as *mut u8).cast(), 1) };
         if n == 1 {
             return Ok(Some(byte));
         }
@@ -561,9 +573,7 @@ fn decode_stream_key(
 }
 
 #[cfg(any(not(windows), test))]
-fn parse_escape_sequence(
-    poll_next: &mut impl FnMut(i32) -> Result<Option<u8>>,
-) -> Result<Key> {
+fn parse_escape_sequence(poll_next: &mut impl FnMut(i32) -> Result<Option<u8>>) -> Result<Key> {
     let Some(second) = poll_next(35)? else {
         return Ok(Key::Esc);
     };

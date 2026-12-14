@@ -103,13 +103,22 @@ fn bundle_with_manifest(
     Ok(())
 }
 
-fn test_signing_key() -> Result<(ring::pkcs8::Document, ReleasePublicKey)> {
-    use ring::signature::{Ed25519KeyPair, KeyPair};
-    let doc = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
-        .map_err(|_| anyhow::anyhow!("无法生成测试私钥"))?;
-    let key = Ed25519KeyPair::from_pkcs8(doc.as_ref())
-        .map_err(|_| anyhow::anyhow!("无法读取测试私钥"))?;
-    Ok((doc, key.public_key().as_ref().try_into()?))
+fn test_signing_key(other: bool) -> Result<(Vec<u8>, ReleasePublicKey)> {
+    // RFC 8032 的公开向量，仅供隔离夹具使用。
+    let seed = if other {
+        "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+    } else {
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    };
+    let mut doc = vec![
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    for pair in seed.as_bytes().chunks_exact(2) {
+        doc.push(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?);
+    }
+    let public = release_public_key_from_pkcs8(&doc)?;
+    Ok((doc, public))
 }
 
 #[test]
@@ -181,8 +190,8 @@ fn unsigned_snapshot_validates_every_payload_without_reopening_the_source() -> R
 #[test]
 fn verified_package_stages_from_the_same_private_snapshot() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let (key, public) = test_signing_key()?;
-    let (_, other) = test_signing_key()?;
+    let (key, public) = test_signing_key(false)?;
+    let (_, other) = test_signing_key(true)?;
     let path = temp.path().join("signed.bundle");
     for (format, version) in [(Format::Zip, 1), (Format::TarGz, 2)] {
         let mut data = fixture(format);
@@ -246,8 +255,8 @@ fn signature_rejects_wrong_keys_forgery_and_manifest_changes() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("bundle");
     let format = Format::Zip;
-    let (key, public) = test_signing_key()?;
-    let (wrong_key, wrong_public) = test_signing_key()?;
+    let (key, public) = test_signing_key(false)?;
+    let (wrong_key, wrong_public) = test_signing_key(true)?;
     let mut data = fixture(format);
     let manifest = serde_json::to_vec_pretty(&data.manifest)?;
     let envelope = sign_release_manifest(&manifest, key.as_ref())?;
@@ -299,10 +308,48 @@ fn signature_rejects_wrong_keys_forgery_and_manifest_changes() -> Result<()> {
 }
 
 #[test]
+fn only_completely_absent_signature_can_use_unsigned_exception() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("candidate.archive");
+    let (owner, public) = test_signing_key(false)?;
+    let (_, wrong) = test_signing_key(true)?;
+    for format in [Format::Zip, Format::TarGz] {
+        let mut fixture = fixture(format);
+        let open = |key| Package::open_classified_for(&path, format.os(), ARCH, key);
+        bundle(&path, format, &fixture)?;
+        let (_, status) = open(&public)?;
+        assert_eq!(status, SignatureStatus::Absent);
+        status.require(true, true)?;
+        assert!(status.require(false, true).is_err());
+        assert!(status.require(true, false).is_err());
+        fixture.payload.push((
+            RELEASE_SIGNATURE_PATH.into(),
+            sign_release_manifest(&serde_json::to_vec_pretty(&fixture.manifest)?, &owner)?,
+        ));
+        bundle(&path, format, &fixture)?;
+        let (verified, status) = open(&public)?;
+        assert_eq!(status, SignatureStatus::Verified(release_key_id(&public)));
+        status.require(false, false)?;
+        verified.verify_payloads()?;
+        assert!(open(&wrong).is_err());
+        fixture.payload.last_mut().unwrap().1 = b"{}".to_vec();
+        bundle(&path, format, &fixture)?;
+        assert!(open(&public).is_err());
+    }
+    assert!(parse_public_key(&"00".repeat(32)).is_err());
+    assert!(parse_public_key(&"ff".repeat(32)).is_err());
+    assert_eq!(
+        parse_public_key("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")?,
+        public
+    );
+    Ok(())
+}
+
+#[test]
 fn signed_manifest_does_not_bypass_payload_hashes_or_reserved_entry_rules() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("bundle");
-    let (key, public) = test_signing_key()?;
+    let (key, public) = test_signing_key(false)?;
     for format in [Format::Zip, Format::TarGz] {
         let mut data = fixture(format);
         let manifest = serde_json::to_vec_pretty(&data.manifest)?;

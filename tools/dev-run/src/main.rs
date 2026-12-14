@@ -4,9 +4,11 @@ mod process;
 mod release;
 mod session;
 mod setup_entry;
+mod signing;
 
 use anyhow::{Result, bail, ensure};
 use release::{Plugin, Selection};
+use signing::Development;
 use std::{
     collections::BTreeSet,
     io::{self, Write},
@@ -25,7 +27,14 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let usage = "用法：gsm-dev-run --workspace <Agent 源码目录> [--with-panel] [--package-only <输出目录> [agent|panel|both]]";
+    let usage = "用法：gsm-dev-run --workspace <Agent 源码目录> [--with-panel] [--package-only <输出目录> [agent|panel|both] [--require-signature]]\n离线签名：gsm-dev-run --sign-package <原归档> <新归档> <原归档SHA-256>";
+    if args.first().is_some_and(|arg| arg == "--sign-package") {
+        ensure!(args.len() == 4, "{usage}");
+        let expected = args[3].to_str().unwrap_or_default();
+        let sha = release::offline_sign(Path::new(&args[1]), Path::new(&args[2]), expected)?;
+        println!("已核验并离线签名，新归档 SHA-256：{sha}");
+        return Ok(());
+    }
     ensure!(args.len() >= 2 && args[0] == "--workspace", "{usage}");
     let root = Path::new(&args[1]);
     let mut rest = &args[2..];
@@ -34,6 +43,10 @@ fn run() -> Result<()> {
         rest = &rest[1..];
     }
     if !rest.is_empty() {
+        let require_signature = rest.last().is_some_and(|arg| arg == "--require-signature");
+        if require_signature {
+            rest = &rest[..rest.len() - 1];
+        }
         ensure!(
             matches!(rest.len(), 2 | 3) && rest[0] == "--package-only",
             "{usage}"
@@ -59,16 +72,18 @@ fn run() -> Result<()> {
         let panel = (scope != "agent")
             .then(|| release::panel_root(&workspace.root))
             .transpose()?;
-        let package = release::build_selected(
+        let package = release::build_publication(
             &workspace.root,
             &workspace.home,
             &output,
             &selection,
             panel.as_deref(),
+            require_signature,
         )?;
         println!(
-            "离线压缩包：{}\n同目录安装入口：{}",
+            "离线压缩包：{}\n原归档 SHA-256：{}\n同目录安装入口：{}",
             package.archive.display(),
+            package.archive_sha256,
             package.setup_entry.display()
         );
         return Ok(());
@@ -88,17 +103,22 @@ fn run() -> Result<()> {
             return Ok(());
         };
         let result = match answer.as_str() {
-            "1" => workspace
-                .start()
-                .and_then(|()| log_view::follow(&workspace.logs())),
+            "1" => (|| {
+                let identity = Development::resolve()?;
+                workspace.start(&identity)?;
+                drop(identity);
+                log_view::follow(&workspace.logs())
+            })(),
             "2" => build_menu(&workspace),
             "3" => advanced(&workspace),
-            "5" if with_panel => {
-                panel::start(&workspace).and_then(|()| log_view::follow(&panel::logs(&workspace)))
-            }
+            "5" if with_panel => panel::start(&workspace, None)
+                .and_then(|()| log_view::follow(&panel::logs(&workspace))),
             "6" if with_panel => (|| {
-                workspace.start()?;
-                panel::start(&workspace)
+                let identity = Development::resolve()?;
+                workspace.start(&identity)?;
+                let public = identity.public;
+                drop(identity);
+                panel::start(&workspace, Some(&public))
                     .map_err(|error| error.context("Agent 和调试客户端已启动，面板未启动"))?;
                 log_view::follow_many(&[&workspace.logs(), &panel::logs(&workspace)])
             })(),
@@ -246,12 +266,13 @@ fn panel_build_menu(workspace: &session::Workspace) -> Result<()> {
         _ => bail!("请输入菜单中的编号"),
     };
     let panel = release::panel_root(&workspace.root)?;
-    let package = release::build_selected(
+    let identity = Development::resolve()?;
+    let package = release::build_development(
         &workspace.root,
-        &workspace.home,
         &workspace.home,
         &selection,
         Some(&panel),
+        &identity,
     )?;
     println!(
         "离线压缩包：{}\n同目录安装入口：{}\n未应用更新。",
@@ -304,7 +325,16 @@ fn build_menu(workspace: &session::Workspace) -> Result<()> {
         Some("0" | "") | None => return Ok(()),
         _ => bail!("请输入菜单中的编号"),
     };
-    let release = release::build(&workspace.root, &workspace.home, &selection)?;
+    let identity = Development::resolve()?;
+    let release = release::build_development(
+        &workspace.root,
+        &workspace.home,
+        &selection,
+        None,
+        &identity,
+    )?;
+    let public = identity.public;
+    drop(identity);
     println!(
         "\n离线压缩包：{}\n同目录安装入口：{}",
         release.archive.display(),
@@ -321,6 +351,7 @@ fn build_menu(workspace: &session::Workspace) -> Result<()> {
     workspace.update(
         &selection,
         &release,
+        &public,
         explicit_plugins,
         || confirm("是否应用到当前开发环境？[y/N] "),
         |id, running| {

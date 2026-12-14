@@ -1,8 +1,10 @@
 use crate::{
     process::{self, Owner},
     release::{self, Binary, Release, Selection},
+    signing::Development,
 };
 use anyhow::{Context, Result, anyhow, ensure};
+use gsm_release_package::{ReleasePublicKey, VerifiedPackage};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
@@ -181,6 +183,7 @@ impl Workspace {
         let mut command = Command::new(&agent.path);
         command
             .current_dir(&self.home)
+            .env_remove(release::SIGNING_KEY_ENV)
             .arg("--state")
             .arg(&self.state);
         command
@@ -341,7 +344,7 @@ impl Workspace {
         Ok(owner)
     }
 
-    pub fn start(&self) -> Result<()> {
+    pub fn start(&self, identity: &Development) -> Result<()> {
         let _lock = self.lock()?;
         let mut config = self.config()?;
         let was_new = config.agent.is_none();
@@ -350,7 +353,7 @@ impl Workspace {
             self.ensure_agent_stopped_for_repair()?;
             println!("已选 Agent 文件缺失，正在从当前源码重新构建……");
             config.agent = Some(
-                release::rebuild_agent(&self.root, &self.home)
+                release::rebuild_agent(&self.root, &self.home, &identity.public)
                     .context("恢复 Agent 构建失败；未改变已选构建")?,
             );
             None
@@ -365,7 +368,7 @@ impl Workspace {
                 println!("正在按当前工作区源码检查调试客户端（含前端页面）……");
             }
             Some(
-                release::current_client(&self.root, &self.home, selected)
+                release::current_client(&self.root, &self.home, selected, &identity.public)
                     .context("调试客户端构建检查失败；未切换正在运行的客户端")?,
             )
         } else {
@@ -386,8 +389,11 @@ impl Workspace {
                     vec![]
                 },
             };
-            let release = release::build(&self.root, &self.home, &selection)?;
+            let release =
+                release::build_development(&self.root, &self.home, &selection, None, identity)?;
+            let package = release.verify_for_development(&identity.public)?;
             let updated = candidate_config(&config, &release)?;
+            verify_core_candidates(&config, &updated, &package)?;
             if was_new && !selection.plugins.is_empty() {
                 let agent = updated.agent.as_ref().context("初次安装缺少 Agent")?;
                 let snapshot = tempfile::tempdir_in(&self.home)?;
@@ -408,6 +414,10 @@ impl Workspace {
                         describe(&self.restore(agent, &path))
                     ));
                 }
+                #[cfg(target_os = "linux")]
+                if plan.targets.contains_key("file.manager") {
+                    self.save_file_setup_entry(&release)?;
+                }
             } else {
                 save_config = true;
             }
@@ -422,7 +432,7 @@ impl Workspace {
         let agent = config.agent.as_ref().context("缺少 Agent 构建")?;
         #[cfg(target_os = "linux")]
         if running.is_none() && self.home.join("file-executor-paused").try_exists()? {
-            self.set_file_executor_running(true)?;
+            self.set_file_executor_running(true, Some(&identity.public))?;
             fs::remove_file(self.home.join("file-executor-paused"))?;
         }
         let new_agent = running.is_none();
@@ -552,7 +562,7 @@ impl Workspace {
             process::stop_client(&client)?;
         }
         #[cfg(target_os = "linux")]
-        self.set_file_executor_running(false)?;
+        self.set_file_executor_running(false, None)?;
         println!("本工作区的 GSM 进程已停止，配置和授权已保留。");
         Ok(())
     }
@@ -585,7 +595,11 @@ impl Workspace {
     }
 
     #[cfg(target_os = "linux")]
-    fn set_file_executor_running(&self, running: bool) -> Result<()> {
+    fn set_file_executor_running(
+        &self,
+        running: bool,
+        public: Option<&ReleasePublicKey>,
+    ) -> Result<()> {
         #[derive(Deserialize)]
         struct Identity {
             #[serde(alias = "nodeId")]
@@ -607,12 +621,14 @@ impl Workspace {
             return Ok(());
         }
         let helper = tempfile::tempdir_in(&self.home)?;
-        let script = release::build_file_executor_manager(&self.root, &self.home, helper.path())?;
+        let script =
+            release::build_file_executor_manager(&self.root, &self.home, helper.path(), public)?;
         if !running {
             // 先记下恢复意图；即使管理员操作中途失败，下次启动也会尝试恢复。
             release::write_json(&self.home.join("file-executor-paused"), &true)?;
         }
         let status = Command::new("/bin/bash")
+            .env_remove(release::SIGNING_KEY_ENV)
             .arg(script)
             .arg(if running {
                 "--dev-file-resume"
@@ -859,6 +875,7 @@ impl Workspace {
             );
         }
         let status = Command::new("/bin/bash")
+            .env_remove(release::SIGNING_KEY_ENV)
             .arg(script)
             .arg("--dev-file-revoke")
             .arg(&self.state)
@@ -883,6 +900,7 @@ impl Workspace {
     fn grant_files(&self, node_id: &str, root: &Path) -> Result<()> {
         let script = self.file_setup_entry()?;
         let status = Command::new("/bin/bash")
+            .env_remove(release::SIGNING_KEY_ENV)
             .arg(script)
             .arg("--dev-file-grant")
             .arg(&self.state)
@@ -936,16 +954,21 @@ impl Workspace {
         release: &Release,
         ids: impl IntoIterator<Item = &'a str>,
     ) -> Result<()> {
-        let paths: Vec<_> = ids
-            .into_iter()
-            .map(|id| release.stage.join("plugins").join(id))
-            .collect();
-        if paths.is_empty() && operation == "apply" {
+        let ids: Vec<_> = ids.into_iter().collect();
+        if ids.is_empty() && operation == "apply" {
             return Ok(());
         }
         let mut args = vec![OsStr::new("plugin"), OsStr::new(operation)];
-        for path in &paths {
-            args.extend([OsStr::new("--package"), path.as_os_str()]);
+        if !ids.is_empty() {
+            args.extend([
+                OsStr::new("--archive"),
+                release.archive.as_os_str(),
+                OsStr::new("--archive-sha256"),
+                OsStr::new(&release.archive_sha256),
+            ]);
+            for id in ids {
+                args.extend([OsStr::new("--component"), OsStr::new(id)]);
+            }
         }
         let output = self.local(agent, args)?;
         if operation == "preflight" {
@@ -966,6 +989,7 @@ impl Workspace {
         &self,
         selection: &Selection,
         release: &Release,
+        public: &ReleasePublicKey,
         explicit_plugins: bool,
         confirm: impl FnOnce() -> Result<bool>,
         confirm_enable: impl FnMut(&str, bool) -> Result<bool>,
@@ -973,7 +997,9 @@ impl Workspace {
         let _lock = self.lock()?;
         let old = self.config()?;
         let repair_agent = selected_missing(&old.agent)?;
+        let package = release.verify_for_development(public)?;
         let next = candidate_config(&old, release)?;
+        verify_core_candidates(&old, &next, &package)?;
         let agent = match next.agent.as_ref() {
             Some(agent) if !repair_agent || !agent.missing()? => agent,
             _ => {
@@ -1042,6 +1068,12 @@ impl Workspace {
             return Ok(());
         }
         plan.confirm_new_workers(running.is_some(), confirm_enable)?;
+        // 用户确认期间的变化不得应用；插件和文件执行器随后仍走各自原安装入口校验。
+        ensure!(
+            release::digest(&release.archive)? == package.fingerprint(),
+            "确认后归档发生变化；未应用更新"
+        );
+        verify_core_candidates(&old, &next, &package)?;
         if repair_agent {
             self.ensure_agent_stopped_for_repair()?;
         }
@@ -1241,11 +1273,22 @@ impl Workspace {
 
     #[cfg(target_os = "linux")]
     fn save_file_setup_entry(&self, release: &Release) -> Result<()> {
-        release::write_json(
-            &self.home.join("file-manager-setup.json"),
-            &release.setup_entry,
-        )
-        .context("插件已应用，但未能记录匹配的安装入口；重新应用同一构建可重试")
+        let save = || -> Result<()> {
+            let directory = release.archive.parent().context("签名归档缺少目录")?;
+            ensure!(
+                release.setup_entry.parent() == Some(directory)
+                    && directory
+                        .canonicalize()?
+                        .starts_with(self.home.canonicalize()?)
+                    && fs::symlink_metadata(&release.setup_entry)?.is_file(),
+                "安装入口不是当前工作区内与签名归档同目录的普通文件"
+            );
+            release::write_json(
+                &self.home.join("file-manager-setup.json"),
+                &release.setup_entry,
+            )
+        };
+        save().context("插件已应用，但未能记录匹配的安装入口；重新应用同一构建可重试")
     }
 
     fn probes<'a>(
@@ -1324,6 +1367,30 @@ fn candidate_config(old: &Config, release: &Release) -> Result<Config> {
         });
     }
     Ok(next)
+}
+
+fn verify_core_candidates(old: &Config, next: &Config, package: &VerifiedPackage) -> Result<()> {
+    for (id, before, after) in [
+        ("gsm-agent", &old.agent, &next.agent),
+        ("gsm-dev-client", &old.client, &next.client),
+    ] {
+        if changed(before, after) {
+            let actual = after.as_ref().context("缺少所选核心构建")?;
+            let expected = package
+                .manifest()
+                .components
+                .iter()
+                .find(|component| component.id == id)
+                .and_then(|component| component.files.first())
+                .context("签名归档缺少所选核心组件")?;
+            ensure!(
+                actual.sha256 == expected.sha256
+                    && release::digest(&actual.path)? == expected.sha256,
+                "本地核心候选与已签名载荷不符；未应用更新"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn changed(old: &Option<Binary>, new: &Option<Binary>) -> bool {
@@ -1541,6 +1608,7 @@ mod tests {
         let release = Release {
             setup_entry: PathBuf::new(),
             archive: PathBuf::new(),
+            archive_sha256: String::new(),
             stage: PathBuf::new(),
             components: selected
                 .iter()
@@ -1646,6 +1714,7 @@ mod tests {
         let mut release = Release {
             setup_entry: PathBuf::new(),
             archive: PathBuf::new(),
+            archive_sha256: String::new(),
             stage: PathBuf::new(),
             components: selection
                 .plugins
@@ -1748,6 +1817,7 @@ mod tests {
         let release = Release {
             setup_entry: PathBuf::new(),
             archive: PathBuf::new(),
+            archive_sha256: String::new(),
             stage: tmp.path().into(),
             components: vec![release::Component {
                 id: "gsm-agent".into(),
@@ -1789,6 +1859,33 @@ mod tests {
         assert!(workspace.ensure_agent_stopped_for_repair().is_err());
         drop(file);
         assert!(workspace.ensure_agent_stopped_for_repair().is_ok());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_grant_records_only_the_matching_release_entry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let workspace = Workspace::open(tmp.path())?;
+        let directory = workspace.home.join("release");
+        fs::create_dir(&directory)?;
+        let archive = directory.join("agent.tar.gz");
+        let expected = directory.join("setup.sh");
+        let mut release = Release {
+            stage: directory.join("payload"),
+            archive,
+            archive_sha256: String::new(),
+            setup_entry: tmp.path().join("setup.sh"),
+            components: vec![],
+        };
+        fs::write(&release.setup_entry, b"wrong")?;
+        assert!(workspace.save_file_setup_entry(&release).is_err());
+        assert!(workspace.file_setup_entry().is_err());
+        release.setup_entry = expected.clone();
+        assert!(workspace.save_file_setup_entry(&release).is_err());
+        fs::write(&expected, b"matching")?;
+        workspace.save_file_setup_entry(&release)?;
+        assert_eq!(workspace.file_setup_entry()?, expected);
         Ok(())
     }
 

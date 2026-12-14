@@ -160,6 +160,7 @@ pub fn detached(exe: &Path, state: &Path) -> Command {
     let mut command = Command::new(exe);
     command
         .current_dir(state)
+        .env_remove(crate::release::SIGNING_KEY_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -330,6 +331,7 @@ pub fn open_browser(url: &str) {
     use std::io::IsTerminal;
     if std::io::stdin().is_terminal() {
         let _ = command
+            .env_remove(crate::release::SIGNING_KEY_ENV)
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

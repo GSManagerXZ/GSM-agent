@@ -101,7 +101,7 @@ pub(super) fn refresh_policy(service: &Service) -> Result<()> {
 pub(super) fn process(installation: &Installation, request: UpdateRequest) -> Result<()> {
     let service = &installation.service;
     let prepared = prepare(installation, request.clone());
-    let (mut intent, raw) = match prepared {
+    let (mut intent, package) = match prepared {
         Ok(value) => value,
         Err(error) => {
             eprintln!("文件组合预检失败：{error:#}");
@@ -132,7 +132,7 @@ pub(super) fn process(installation: &Installation, request: UpdateRequest) -> Re
     }
     persist(&service.management().join(JOURNAL), &intent, false)?;
     sync(&service.management())?;
-    if let Err(error) = apply(installation, &mut intent, &raw) {
+    if let Err(error) = apply(installation, &mut intent, &package) {
         eprintln!("文件组合切换失败，按原事务核对：{error:#}");
     }
     // 即使写入阶段记录后目录刷新失败，也只相信重新读取的受保护日志。
@@ -143,7 +143,7 @@ pub(super) fn process(installation: &Installation, request: UpdateRequest) -> Re
 fn prepare(
     installation: &Installation,
     request: UpdateRequest,
-) -> Result<(BundleIntent, gsm_release_package::Staged)> {
+) -> Result<(BundleIntent, VerifiedPackage)> {
     let service = &installation.service;
     let original = request
         .file_bundle
@@ -209,7 +209,7 @@ fn prepare(
     drop(output);
     // 先依据由本机安装的可信归档摘要校验私有副本，再以 root 解析归档；不信任上传者自报值。
     state::verify_digest(&path, &request.archive_sha256)?;
-    let package = Package::open_pinned_for(&path, OS, ARCH)?;
+    let package = Package::open_verified_for(&path, OS, ARCH, &[build_public_key()?])?;
     ensure!(
         package.fingerprint() == request.archive_sha256 && file_bundle(package.manifest()),
         "原归档不是精确的 Linux x86_64 v2 文件组件组合"
@@ -235,7 +235,6 @@ fn prepare(
         .context("缺少执行器摘要")?
         .sha256
         .clone();
-    let raw = package.stage(&FILE_BUNDLE)?;
     ensure!(
         executor.path == "bin/gsm-file-executor" && plugin.path == "plugins/file.manager",
         "文件组件的固定归档入口不匹配"
@@ -250,46 +249,31 @@ fn prepare(
             phase: Phase::Quiescing,
             original_plugin: None,
         },
-        raw,
+        package,
     ))
 }
 
 fn apply(
     installation: &Installation,
     intent: &mut BundleIntent,
-    raw: &gsm_release_package::Staged,
+    package: &VerifiedPackage,
 ) -> Result<()> {
     let service = &installation.service;
     let build = &intent.record.agent;
     let original = baseline(intent)?.clone();
     let node = bound_node(service, &intent.node_id)?;
     let peer = file_manager::service_peer()?;
-    let stage = tempfile::Builder::new()
-        .prefix("file-bundle-worker-")
-        .tempdir_in(service.management())?;
-    service.prepare_staging(stage.path())?;
-    let worker = stage.path().join("file.manager");
-    fs::create_dir(&worker)?;
-    let src = raw.path().join("plugins/file.manager");
-    // 原包 stage 已逐文件校验；只给低权 CLI 读取插件候选，不开放 root 解析目录。
-    for entry in fs::read_dir(&src)? {
-        use std::os::unix::fs::PermissionsExt;
-        let entry = entry?;
-        ensure!(entry.file_type()?.is_file(), "插件暂存中出现非常规载荷");
-        let path = worker.join(entry.file_name());
-        fs::copy(entry.path(), &path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
-    }
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755))?;
+    let raw = package.stage(&FILE_BUNDLE)?;
+    let stage = installation.archive_for_agent(package)?;
     installation.agent(
         build,
-        [
-            std::ffi::OsStr::new("plugin"),
-            "preflight".as_ref(),
-            "--package".as_ref(),
-            worker.as_os_str(),
-        ],
+        crate::install::archive_args(
+            "preflight",
+            stage.path(),
+            package.fingerprint(),
+            None,
+            [FILE_BUNDLE[0]],
+        ),
     )?;
     check_online_identity(installation, intent, false)?;
     file_bundle_hold(service, &intent.request.task_id, true)?;
@@ -330,12 +314,13 @@ fn apply(
 
     installation.agent(
         &intent.record.agent,
-        [
-            std::ffi::OsStr::new("plugin"),
-            "apply".as_ref(),
-            "--package".as_ref(),
-            worker.as_os_str(),
-        ],
+        crate::install::archive_args(
+            "apply",
+            stage.path(),
+            package.fingerprint(),
+            None,
+            [FILE_BUNDLE[0]],
+        ),
     )?;
     verify_catalog(installation, intent, true)?;
     sync_node(service)?;

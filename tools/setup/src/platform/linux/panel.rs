@@ -87,13 +87,14 @@ pub fn command(executable: &Path) -> Result<Command> {
         .current_dir(ROOT)
         .env_clear()
         .env("GSM_PANEL_DATA_DIR", data())
-        .env("GSM_PANEL_SETTINGS", Path::new(ROOT).join(SETTINGS));
+        .env("GSM_PANEL_SETTINGS", Path::new(ROOT).join(SETTINGS))
+        .env(crate::plugin_policy::PANEL_ENV, policy_path());
     Ok(command)
 }
 
 fn unit() -> String {
     format!(
-        "# GSManager Panel setup registration\n[Unit]\nDescription=GSManager Panel\nAfter=network.target\n\n[Service]\nType=exec\nUser={USER}\nGroup={USER}\nNoNewPrivileges=yes\nUMask=0077\nWorkingDirectory={ROOT}\nEnvironment={}\nEnvironment={}\nEnvironment={}\nExecStart=:{}\nTimeoutStopSec=30s\n",
+        "# GSManager Panel setup registration\n[Unit]\nDescription=GSManager Panel\nAfter=network.target\n\n[Service]\nType=exec\nUser={USER}\nGroup={USER}\nNoNewPrivileges=yes\nUMask=0077\nWorkingDirectory={ROOT}\nEnvironment={}\nEnvironment={}\nEnvironment={}\nEnvironment={}\nExecStart=:{}\nTimeoutStopSec=30s\n",
         quote_systemd(std::ffi::OsStr::new(&format!(
             "GSM_PANEL_DATA_DIR={}",
             data().display()
@@ -102,6 +103,7 @@ fn unit() -> String {
             "GSM_PANEL_SETTINGS={ROOT}/{SETTINGS}"
         ))),
         updater_environment(),
+        policy_environment(),
         quote_systemd(binary().as_os_str())
     )
 }
@@ -111,6 +113,7 @@ enum Registration {
     Absent,
     Legacy,
     Previous,
+    WithoutSigningPolicy,
     Current,
 }
 
@@ -129,8 +132,37 @@ fn updater_environment() -> String {
     )))
 }
 
+fn policy_path() -> PathBuf {
+    Path::new(ROOT).join(gsm_release_package::policy::linux::LOCK_FILE)
+}
+
+fn policy_environment() -> String {
+    quote_systemd(std::ffi::OsStr::new(&format!(
+        "{}={}",
+        crate::plugin_policy::PANEL_ENV,
+        policy_path().display()
+    )))
+}
+
+fn without_signing_unit(current: &str) -> String {
+    current.replace(&format!("Environment={}\n", policy_environment()), "")
+}
+
 fn previous_unit(current: &str) -> String {
-    current.replace(&format!("Environment={}\n", updater_environment()), "")
+    without_signing_unit(current).replace(&format!("Environment={}\n", updater_environment()), "")
+}
+
+pub(crate) fn policy_environment_ready(pid: u32) -> Result<bool> {
+    let expected = format!(
+        "{}={}",
+        crate::plugin_policy::PANEL_ENV,
+        policy_path().display()
+    );
+    let actual =
+        fs::read(format!("/proc/{pid}/environ")).context("无法核对正在运行面板的签名策略环境")?;
+    Ok(actual
+        .split(|byte| *byte == 0)
+        .any(|item| item == expected.as_bytes()))
 }
 
 fn legacy_unit(previous: &str) -> String {
@@ -144,6 +176,9 @@ fn registration_content(content: &str) -> Result<Registration> {
     let current = unit();
     if content == current {
         return Ok(Registration::Current);
+    }
+    if content == without_signing_unit(&current) {
+        return Ok(Registration::WithoutSigningPolicy);
     }
     let old = previous_unit(&current);
     if content == old {
@@ -184,9 +219,19 @@ fn needs_reload(disk: Registration, values: &BTreeMap<String, String>) -> Result
     let reload = property("NeedDaemonReload");
     let stopped = matches!(active, "inactive" | "failed") && pid == "0";
     match (disk, load, fragment, reload) {
-        (Registration::Current | Registration::Previous, "loaded", UNIT, "no") => Ok(false),
+        (
+            Registration::Current | Registration::Previous | Registration::WithoutSigningPolicy,
+            "loaded",
+            UNIT,
+            "no",
+        ) => Ok(false),
         (Registration::Legacy, "loaded", UNIT, "no" | "yes")
-        | (Registration::Current | Registration::Previous, "loaded", UNIT, "yes") => Ok(true),
+        | (
+            Registration::Current | Registration::Previous | Registration::WithoutSigningPolicy,
+            "loaded",
+            UNIT,
+            "yes",
+        ) => Ok(true),
         // 旧单元导致 bad-setting；写入修正版后中断也会留下相同缓存。
         (disk, "bad-setting", UNIT, _) if disk != Registration::Absent && stopped => Ok(true),
         (disk, "not-found", "", _) if active == "inactive" && pid == "0" => {
@@ -201,12 +246,16 @@ fn needs_reload(disk: Registration, values: &BTreeMap<String, String>) -> Result
 fn properties(allow_reload: bool) -> Result<BTreeMap<String, String>> {
     let on_disk = registration()?;
     let mut values = query()?;
-    if needs_reload(on_disk, &values)? || (allow_reload && on_disk == Registration::Previous) {
+    let migration = matches!(
+        on_disk,
+        Registration::Legacy | Registration::Previous | Registration::WithoutSigningPolicy
+    );
+    if needs_reload(on_disk, &values)? || (allow_reload && migration) {
         ensure!(
             allow_reload,
             "面板 systemd 已核对自有单元但尚未同步；请使用菜单「更新运行环境」或恢复未完成事务"
         );
-        if matches!(on_disk, Registration::Legacy | Registration::Previous) {
+        if migration {
             publish_unit(true)?;
         }
         systemctl(&["daemon-reload"]).context("重新加载面板 systemd 登记失败")?;
@@ -232,7 +281,7 @@ fn publish_unit(replace_legacy: bool) -> Result<()> {
         ensure!(
             matches!(
                 registration()?,
-                Registration::Legacy | Registration::Previous
+                Registration::Legacy | Registration::Previous | Registration::WithoutSigningPolicy
             ),
             "面板旧单元已变化，未覆盖；请重新核对"
         );

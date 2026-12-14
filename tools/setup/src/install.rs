@@ -1,5 +1,8 @@
 use crate::{
-    archive::{Component, PinnedPackage, ReleaseManifest, Staged, maintenance::UpdateRequest},
+    archive::{
+        Component, PinnedPackage, ReleaseManifest, SignatureStatus, Staged, VerifiedPackage,
+        build_public_key, maintenance::UpdateRequest, policy::PluginPolicy, release_key_id,
+    },
     platform::{Service, Status},
     state::{self, AGENT, Build, CLIENT, Files, Record, Transaction},
 };
@@ -756,7 +759,18 @@ impl Installation {
         let _lock = self.lock()?;
         self.no_pending()?;
         self.need_record()?;
-        package.check_target(std::env::consts::OS, std::env::consts::ARCH)?;
+        let verified = crate::archive::Package::open_verified_for(
+            package.path(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            &[build_public_key()?],
+        )?;
+        ensure!(
+            verified.fingerprint() == package.fingerprint(),
+            "文件执行器原包在确认后改变"
+        );
+        verified.verify_payloads()?;
+        let package = verified;
         let component = package
             .manifest()
             .components
@@ -912,50 +926,76 @@ impl Installation {
         Ok(())
     }
 
-    /// 本机菜单持有安装锁，并已从同一个包快照核验所有选中载荷。
+    /// 本机菜单持有安装锁，并保留授权、摘要与组件来源相同的归档快照。
     pub fn apply_staged_locked(
         &self,
-        manifest: &ReleaseManifest,
+        package: &PinnedPackage,
+        signature: &SignatureStatus,
         staged: &Staged,
         ids: &BTreeSet<String>,
         enable_docker: bool,
         file_root: Option<&Path>,
+        disable_unsigned: bool,
+        unsigned_generation: Option<&str>,
     ) -> Result<()> {
         self.apply_inner(
-            manifest,
+            package,
+            signature,
             |_| Ok(staged),
             ids,
-            (enable_docker, file_root),
+            (
+                enable_docker,
+                file_root,
+                disable_unsigned,
+                unsigned_generation,
+            ),
             None,
         )
     }
 
-    /// 调用方已持有本机安装锁，且只传入核对过交接摘要的私有快照。
     pub(super) fn apply_agent_update_locked(
         &self,
-        package: &PinnedPackage,
+        package: &VerifiedPackage,
         request: &UpdateRequest,
         node_id: &str,
     ) -> Result<()> {
         request.validate()?;
+        ensure!(
+            package.fingerprint() == request.archive_sha256,
+            "独立更新的原包摘要已改变"
+        );
         self.apply_inner(
-            package.manifest(),
+            package,
+            &SignatureStatus::Verified(package.key_id().to_owned()),
             |ids| package.stage(ids),
             &BTreeSet::from([AGENT.into()]),
-            (false, None),
+            (false, None, false, None),
             Some((request, node_id)),
         )
     }
 
     fn apply_inner<S: std::borrow::Borrow<Staged>>(
         &self,
-        manifest: &ReleaseManifest,
+        package: &PinnedPackage,
+        signature: &SignatureStatus,
         stage_package: impl FnOnce(&[&str]) -> Result<S>,
         ids: &BTreeSet<String>,
-        options: (bool, Option<&Path>),
+        options: (bool, Option<&Path>, bool, Option<&str>),
         remote: Option<(&UpdateRequest, &str)>,
     ) -> Result<()> {
-        let (enable_docker, file_root) = options;
+        let (enable_docker, file_root, disable_unsigned, unsigned_generation) = options;
+        let lock_agent = disable_unsigned && ids.contains(AGENT);
+        let manifest = package.manifest();
+        PluginPolicy::read(self.service.root())?;
+        let authorize = || -> Result<()> {
+            let now = check_signing(package, signature, ids, self.service.root(), lock_agent)?;
+            ensure!(
+                now.as_deref() == unsigned_generation,
+                "本机未签名例外已改变；请重新选择归档"
+            );
+            Ok(())
+        };
+        authorize()?;
         let registered = crate::platform::discover()?;
         if let Some(service) = &registered {
             ensure!(
@@ -1009,6 +1049,7 @@ impl Installation {
         let _ = &mut id_list;
         let raw = stage_package(&id_list).context("选定载荷未通过校验，未应用更新")?;
         let raw = raw.borrow();
+        authorize()?;
         if remote.is_none() {
             self.no_pending()?;
             self.service.prepare_root()?;
@@ -1066,7 +1107,14 @@ impl Installation {
                 .is_none_or(|old| Some(old) != component_build(c).ok())
         });
         if chosen.is_empty() {
-            println!("所选组件均无变化，未修改安装。");
+            if lock_agent {
+                self.verify_signing_agent(&self.files.binary(AGENT))?;
+                crate::plugin_policy::lock(
+                    crate::plugin_policy::Target::Agent,
+                    self.service.root(),
+                )?;
+            }
+            println!("所选组件的程序和数据均无变化。");
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -1131,15 +1179,19 @@ impl Installation {
                 .clone()
                 .or_else(|| old.as_ref().and_then(|record| record.client.clone())),
         };
+        let plugin_archive = (!plugins.is_empty())
+            .then(|| self.archive_for_agent(package))
+            .transpose()?;
         if agent.is_some() || !plugins.is_empty() {
             let candidate = chosen.iter().copied().find(|c| c.id == AGENT);
             self.preflight(
                 raw.path(),
                 candidate,
                 &next.agent,
+                plugin_archive
+                    .as_ref()
+                    .map(|file| (file.path(), package.fingerprint(), unsigned_generation)),
                 &plugins,
-                (&before, &manifests),
-                remote.is_some(),
             )
             .context("选定方案预检失败；未停止或切换现有 Agent")?;
         }
@@ -1185,6 +1237,10 @@ impl Installation {
                 "预检后原 Agent 已变化，未开始切换"
             );
         }
+        authorize()?;
+        if lock_agent {
+            crate::plugin_policy::lock(crate::plugin_policy::Target::Agent, self.service.root())?;
+        }
         let mut tx = Transaction {
             old,
             next,
@@ -1228,17 +1284,23 @@ impl Installation {
                     )?;
                 }
             }
-            if !plugins.is_empty() {
-                let staging = self.stage_plugins(raw.path(), &plugins)?;
-                let mut args = vec![OsString::from("plugin"), OsString::from("apply")];
+            if let Some(archive) = &plugin_archive {
+                authorize()?;
                 for component in &plugins {
                     self.service
                         .prepare_plugin_owner(&component.id, targets[&component.id].1)?;
-                    args.push(OsString::from("--package"));
-                    args.push(staging.join(&component.path).into_os_string());
                 }
-                self.agent(&tx.next.agent, args)
-                    .context("未能应用选定的插件")?;
+                self.agent(
+                    &tx.next.agent,
+                    archive_args(
+                        "apply",
+                        archive.path(),
+                        package.fingerprint(),
+                        unsigned_generation,
+                        plugins.iter().map(|c| c.id.as_str()),
+                    ),
+                )
+                .context("未能从原归档应用选定的插件")?;
                 for (id, (_, enabled)) in &targets {
                     if !before.contains_key(id)
                         && !(cfg!(target_os = "linux") && id == FILE_PLUGIN)
@@ -1267,8 +1329,9 @@ impl Installation {
             };
             let should_run = tx.old.is_none() || tx.was_running;
             let restarting = tx.agent_change && tx.was_running;
-            if tx.old.is_none() {
-                crate::package_updater::deploy(&self.service).context("未能部署远程更新执行器")?;
+            if tx.agent_change && remote.is_none() {
+                crate::package_updater::deploy(&self.service)
+                    .context("未能部署同批强制验签的远程更新执行器")?;
             }
             if tx.old.is_none() || restarting {
                 self.service.start().context("无法启动候选 Agent")?;
@@ -1476,17 +1539,14 @@ impl Installation {
         original: &Path,
         framework: Option<&Component>,
         build: &Build,
+        archive: Option<(&Path, &str, Option<&str>)>,
         plugins: &[&Component],
-        plugins_before: (&Plugins, &BTreeMap<String, Manifest>),
-        remote: bool,
     ) -> Result<()> {
-        let (before, manifests) = plugins_before;
         let staged = tempfile::Builder::new()
             .prefix("preflight-")
             .tempdir_in(self.service.management())?;
         self.service.prepare_staging(staged.path())?;
-        Self::copy_plugins(original, staged.path(), plugins)?;
-        let mut command = if let Some(framework) = framework {
+        let executable = if let Some(framework) = framework {
             let candidate = staged.path().join(state::executable(AGENT));
             state::publish_binary(
                 &original.join(&framework.path),
@@ -1494,85 +1554,74 @@ impl Installation {
                 &build.digest,
                 false,
             )?;
-            if remote {
-                let output = self
-                    .service
-                    .agent_command_for(&candidate)?
-                    .arg("package-update-preflight")
-                    .output()
-                    .context("无法检测候选 Agent 的更新回执协议")?;
-                let version: serde_json::Value = serde_json::from_slice(&output.stdout)
-                    .context("候选 Agent 未提供兼容的更新回执协议")?;
-                ensure!(
-                    output.status.success() && version == serde_json::json!({"handoffVersion": 1}),
-                    "候选 Agent 不支持当前更新回执协议"
-                );
-            }
-            self.service.agent_command_for(&candidate)?
+            candidate
         } else {
             self.files.verify_build(AGENT, build)?;
-            self.service.agent_command()?
+            self.files.binary(AGENT)
         };
-        command.args(["plugin", "preflight"]);
-        for plugin in plugins {
-            command
-                .arg("--package")
-                .arg(staged.path().join(&plugin.path));
+        self.verify_signing_agent(&executable)?;
+        let mut command = self.service.agent_command_for(&executable)?;
+        if let Some((archive, sha, generation)) = archive {
+            command.args(archive_args(
+                "preflight",
+                archive,
+                sha,
+                generation,
+                plugins.iter().map(|c| c.id.as_str()),
+            ));
+        } else {
+            command.args(["plugin", "preflight"]);
         }
         let output = command.output().context("无法运行目标 Agent 的离线预检")?;
-        if output.status.success() {
-            let reply: Preflight = serde_json::from_slice(&output.stdout)
-                .context("目标 Agent 未返回有效的预检回执")?;
-            ensure!(reply.compatible, "目标 Agent 未确认此方案兼容");
-            return Ok(());
-        }
-        let reason = String::from_utf8_lossy(&output.stderr);
-        if output.status.code() == Some(2) && reason.contains("unrecognized subcommand 'preflight'")
-        {
-            ensure!(
-                manifests.values().all(is_legacy_manifest)
-                    && before.values().all(|p| p.enabled
-                        && !p.uninstall_pending
-                        && p.stopping_generations.is_empty()
-                        && p.manifest.as_ref().is_none_or(is_legacy_manifest)),
-                "目标框架缺少插件管理预检功能，不能保证新版清单和启停状态；请先选择支持插件管理的新框架"
-            );
-            return Ok(());
-        }
-        bail!("目标框架拒绝此方案（{}）：{}", output.status, reason.trim());
-    }
-
-    fn stage_plugins(&self, original: &Path, plugins: &[&Component]) -> Result<PathBuf> {
-        let staged = self.files.staging();
-        fs::create_dir(&staged)?;
-        self.service.prepare_staging(&staged)?;
-        Self::copy_plugins(original, &staged, plugins)?;
-        Ok(staged)
-    }
-
-    fn copy_plugins(original: &Path, staged: &Path, plugins: &[&Component]) -> Result<()> {
-        for plugin in plugins {
-            for file in &plugin.files {
-                let target = staged.join(&file.path);
-                let parent = target.parent().context("插件载荷缺少父目录")?;
-                fs::create_dir_all(parent)?;
-                let input = original.join(&file.path);
-                ensure!(state::regular(&input)?, "缺少已核验的插件载荷");
-                fs::copy(input, &target)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&target, fs::Permissions::from_mode(0o644))?;
-                    let mut dir = parent;
-                    while dir != staged {
-                        fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
-                        dir = dir.parent().context("插件的暂存路径不在暂存根内")?;
-                    }
-                }
-                state::verify_digest(&target, &file.sha256)?;
-            }
-        }
+        ensure!(
+            output.status.success(),
+            "目标框架拒绝此方案（{}）：{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let reply: Preflight =
+            serde_json::from_slice(&output.stdout).context("目标 Agent 未返回有效预检回执")?;
+        ensure!(reply.compatible, "目标 Agent 未确认此方案兼容");
         Ok(())
+    }
+
+    pub(crate) fn verify_signing_agent(&self, executable: &Path) -> Result<()> {
+        let output = self
+            .service
+            .agent_command_for(executable)?
+            .arg("package-update-preflight")
+            .output()
+            .context("无法核对 Agent 的所有者签名能力")?;
+        let key_id = release_key_id(&build_public_key()?);
+        let info: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+        ensure!(
+            output.status.success()
+                && info["handoffVersion"] == 1
+                && info["pluginSigningProtocol"] == 1
+                && info["pluginSigningKeyId"] == key_id,
+            "目标 Agent 不支持同一所有者的强制验签；请先使用同批可信安装器更新 Agent 本体"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn archive_for_agent(
+        &self,
+        package: &PinnedPackage,
+    ) -> Result<tempfile::NamedTempFile> {
+        let mut archive = tempfile::Builder::new()
+            .prefix("verified-original-")
+            .tempfile_in(self.service.management())?;
+        package.copy_snapshot(archive.as_file_mut())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            archive
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o644))?;
+        }
+        archive.as_file().sync_all()?;
+        state::verify_digest(archive.path(), package.fingerprint())?;
+        Ok(archive)
     }
 
     pub fn deploy_package_updater(&self) -> Result<()> {
@@ -2018,13 +2067,55 @@ pub fn component_build(component: &Component) -> Result<Build> {
     })
 }
 
-fn is_legacy_manifest(m: &Manifest) -> bool {
-    m.name.is_none()
-        && m.description.is_none()
-        && m.default_enabled.is_none()
-        && m.supported_targets.is_empty()
-        && m.dependencies.is_empty()
-        && m.agent_version_requirement.is_none()
+pub(crate) fn archive_args<'a>(
+    action: &str,
+    path: &Path,
+    sha: &str,
+    unsigned_generation: Option<&str>,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Vec<OsString> {
+    let mut args = vec![
+        "plugin".into(),
+        action.into(),
+        "--archive".into(),
+        path.into(),
+        "--archive-sha256".into(),
+        sha.into(),
+    ];
+    for id in ids {
+        args.extend([OsString::from("--component"), id.into()]);
+    }
+    if let Some(generation) = unsigned_generation {
+        args.extend(["--unsigned-policy-generation".into(), generation.into()]);
+    }
+    args
+}
+
+pub(crate) fn check_signing(
+    package: &PinnedPackage,
+    signature: &SignatureStatus,
+    ids: &BTreeSet<String>,
+    root: &Path,
+    locked: bool,
+) -> Result<Option<String>> {
+    if let Some(key_id) = signature.key_id() {
+        ensure!(
+            key_id == release_key_id(&build_public_key()?),
+            "原归档与安装器的受信所有者不符"
+        );
+        return Ok(None);
+    }
+    let ordinary = !ids.is_empty()
+        && ids.iter().all(|id| {
+            package.manifest().components.iter().any(|c| {
+                &c.id == id
+                    && c.kind == "plugin"
+                    && !(cfg!(target_os = "linux") && c.id == FILE_PLUGIN)
+            })
+        });
+    let policy = PluginPolicy::read(root)?;
+    signature.require(!locked && ordinary && policy.allow_unsigned(), ordinary)?;
+    Ok(policy.unsigned_generation)
 }
 
 fn target_plugin_enabled(

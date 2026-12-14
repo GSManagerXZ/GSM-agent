@@ -949,8 +949,14 @@ pub(crate) fn development(source: &Path, args: &[std::ffi::OsString]) -> Result<
         _ => (),
     }
     // 开发封包只使用同一次构建生成的固定文件，不从同目录多个候选中猜测。
-    let archive = crate::archive::Package::open(&source.join("gsm-agent-linux-x86_64.tar.gz"))
-        .context("无法打开此开发入口对应的 Linux 离线包")?;
+    let archive = crate::archive::Package::open_verified_for(
+        &source.join("gsm-agent-linux-x86_64.tar.gz"),
+        "linux",
+        "x86_64",
+        &[crate::archive::build_public_key()?],
+    )
+    .context("此开发入口对应的 Linux 文件执行器未通过受信发行者签名核验")?;
+    archive.verify_payloads()?;
     let component = archive
         .manifest()
         .components

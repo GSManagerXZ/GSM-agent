@@ -18,11 +18,13 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use gsm_release_package::{
-    Package, PinnedPackage,
+    Package, VerifiedPackage, build_public_key,
     maintenance::{
         MAX_HANDOFF_BYTES, REQUEST_DIRECTORY, REQUEST_FILE, UPDATER_FILENAME,
-        UPDATER_RESULTS_DIRECTORY, UpdateReceipt, UpdateRequest, canonical_task_id,
+        UPDATER_RESULTS_DIRECTORY, UPDATER_SIGNING_REGISTRATION, UpdateReceipt, UpdateRequest,
+        UpdaterSigningRegistration, canonical_task_id,
     },
+    release_key_id,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -83,6 +85,7 @@ fn results(service: &Service) -> PathBuf {
 
 /// 装机或手动更新运行环境调用，调用方持有安装锁。
 pub(super) fn deploy(service: &Service) -> Result<()> {
+    let key = build_public_key()?;
     os::verify_management(service)?;
     ensure!(
         !state::regular(&service.management().join(INTENT))?,
@@ -109,6 +112,14 @@ pub(super) fn deploy(service: &Service) -> Result<()> {
         os::ensure_results(service)?;
         #[cfg(target_os = "linux")]
         file_bundle::deploy(service)?;
+        state::write_settings(
+            &results(service).join(UPDATER_SIGNING_REGISTRATION),
+            &UpdaterSigningRegistration {
+                version: 1,
+                key_id: release_key_id(&key),
+                updater_sha256: digest,
+            },
+        )?;
         Ok(())
     })();
     if let Err(error) = deployed {
@@ -144,6 +155,7 @@ pub(super) fn uninstall(service: &Service) -> Result<()> {
         #[cfg(target_os = "linux")]
         file_bundle::remove_policy(service)?;
         let directory = results(service);
+        state::remove_file(&directory.join(UPDATER_SIGNING_REGISTRATION))?;
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -215,7 +227,10 @@ pub(super) fn process_request_locked(installation: &Installation) -> Result<()> 
                     &request,
                     false,
                     false,
-                    Some("远程更新预检未通过：请核对包摘要、目标平台及原 Agent 状态".into()),
+                    Some(
+                        "远程更新预检未通过：请核对受信所有者签名、包摘要、目标平台及原 Agent 状态"
+                            .into(),
+                    ),
                 ),
             );
         }
@@ -273,7 +288,7 @@ fn decode_request(file: impl Read) -> Result<UpdateRequest> {
 fn prepare(
     installation: &Installation,
     request: &UpdateRequest,
-) -> Result<(Intent, PinnedPackage)> {
+) -> Result<(Intent, VerifiedPackage)> {
     ensure!(
         installation.files.transaction()?.is_none(),
         "存在其他未完成的安装事务，须先从安装入口收尾"
@@ -313,7 +328,7 @@ fn verify_upload(
     controlled: &Path,
     archive: impl Read,
     request: &UpdateRequest,
-) -> Result<(PinnedPackage, Build)> {
+) -> Result<(VerifiedPackage, Build)> {
     let staging = tempfile::Builder::new()
         .prefix("verified-package-")
         .tempdir_in(controlled)?;
@@ -324,7 +339,8 @@ fn verify_upload(
         "压缩包超过大小上限"
     );
     drop(copy);
-    let package = Package::open_pinned_for(&path, OS, ARCH).context("包目标或清单无效")?;
+    let package = Package::open_verified_for(&path, OS, ARCH, &[build_public_key()?])
+        .context("原包未通过独立更新器的受信签名或目标核验")?;
     ensure!(
         package.fingerprint() == request.archive_sha256,
         "封存包与请求摘要不符"
@@ -335,6 +351,7 @@ fn verify_upload(
         .iter()
         .find(|component| component.id == AGENT && component.kind == "agent")
         .context("包未提供 Agent 组件")?;
+    package.verify_payloads()?;
     let candidate = component_build(component)?;
     Ok((package, candidate))
 }

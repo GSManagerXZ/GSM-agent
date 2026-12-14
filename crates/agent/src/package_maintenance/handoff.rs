@@ -3,7 +3,8 @@ use anyhow::{Context, Result, ensure};
 use gsm_release_package::maintenance::{
     FILE_BUNDLE, FILE_BUNDLE_UNRESOLVED, FileBundleBaseline, FileBundlePolicy,
     FileBundleUnresolved, MAX_HANDOFF_BYTES, REQUEST_DIRECTORY, REQUEST_FILE, UPDATER_DIRECTORY,
-    UPDATER_FILENAME, UPDATER_RESULTS_DIRECTORY, UpdateReceipt, UpdateRequest,
+    UPDATER_FILENAME, UPDATER_RESULTS_DIRECTORY, UPDATER_SIGNING_REGISTRATION, UpdateReceipt,
+    UpdateRequest, UpdaterSigningRegistration,
 };
 use serde::de::DeserializeOwned;
 use std::{
@@ -146,6 +147,19 @@ impl Handoff {
         }
     }
 
+    pub(super) fn require_signing_updater(&self) -> Result<()> {
+        let key = gsm_release_package::build_public_key()?;
+        let path = self.results.join(UPDATER_SIGNING_REGISTRATION);
+        let registration = read_small::<UpdaterSigningRegistration>(&path)?
+            .context("尚未部署同批强制验签的独立更新器")?;
+        protected(&path)?;
+        protected(&self.program)?;
+        registration.confirm(
+            &gsm_release_package::release_key_id(&key),
+            &store::sha256_file(&self.program)?,
+        )
+    }
+
     pub(super) fn publish(
         &self,
         task_id: String,
@@ -153,6 +167,7 @@ impl Handoff {
         archive_sha256: String,
         file_bundle: Option<FileBundleBaseline>,
     ) -> Result<()> {
+        self.require_signing_updater()?;
         let request = UpdateRequest {
             task_id,
             upload_id,
@@ -207,6 +222,7 @@ impl Handoff {
                 return Ok(());
             }
             launcher.last_try = Some(Instant::now());
+            self.require_signing_updater()?;
             store::check_file(&self.program)?;
             protected(&self.program)?;
             // updater 不属于 Agent 或 Runner 的 Job。保留宿主外部 Job 的 OS 管理约束，

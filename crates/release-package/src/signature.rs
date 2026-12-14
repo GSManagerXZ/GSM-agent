@@ -21,6 +21,39 @@ struct Envelope {
     signature: String,
 }
 
+pub fn parse_public_key(hex: &str) -> Result<ReleasePublicKey> {
+    ensure!(
+        hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "受信发行公钥须为 64 个十六进制字符"
+    );
+    let mut key = [0; 32];
+    for (byte, pair) in key.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+    }
+    let point = curve25519_dalek::edwards::CompressedEdwardsY(key)
+        .decompress()
+        .context("受信发行公钥不是有效的 Ed25519 点")?;
+    ensure!(
+        point.compress().to_bytes() == key && !point.is_small_order() && point.is_torsion_free(),
+        "受信发行公钥不是规范的 Ed25519 主阶子群点"
+    );
+    Ok(key)
+}
+
+pub fn build_public_key() -> Result<ReleasePublicKey> {
+    use std::sync::OnceLock;
+    static KEY: OnceLock<Result<ReleasePublicKey, String>> = OnceLock::new();
+    KEY.get_or_init(|| {
+        option_env!("GSM_RELEASE_PUBLIC_KEY_HEX")
+            .context("本构建未配置受信发行公钥 GSM_RELEASE_PUBLIC_KEY_HEX")
+            .and_then(parse_public_key)
+            .map_err(|error| error.to_string())
+    })
+    .as_ref()
+    .copied()
+    .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
 /// 原始公钥的 SHA-256，使用小写十六进制表示。
 pub fn release_key_id(public_key: &ReleasePublicKey) -> String {
     format!("{:x}", Sha256::digest(public_key))

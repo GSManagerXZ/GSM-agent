@@ -9,7 +9,7 @@ use super::{
     widgets::{Badge, MultiSelectItem, SelectItem, confirm, multi_select, select},
 };
 use crate::{
-    archive::{self, Component, Package},
+    archive::{self, Component, Package, build_public_key},
     install, panel, platform,
     state::{self, AGENT, CLIENT},
     transport::Transport,
@@ -262,11 +262,11 @@ impl Menu {
                 None => "未安装，可选择安装",
             };
 
-            let default_checked = selectable && first && component.default_selected();
+            let default_checked = preselected(component, first, selectable);
             if selectable {
                 any_eligible = true;
             }
-            if first && selectable && !component.default_selected() {
+            if first && selectable && !default_checked {
                 extra_notes.push("首装默认不勾选；如需安装请在列表中按空格键勾选。".into());
             }
 
@@ -510,6 +510,30 @@ impl Menu {
         let file_root: Option<PathBuf> = None;
 
         let _lock = platform::installation_lock()?;
+        let (pinned, signature) =
+            Package::open_classified_for(package.path(), OS, ARCH, &build_public_key()?)?;
+        ensure!(
+            pinned.fingerprint() == package.fingerprint(),
+            "原归档在选择后改变；请重新选择"
+        );
+        let unsigned_generation = install::check_signing(
+            &pinned,
+            &signature,
+            &ids,
+            self.installation.service.root(),
+            self.disable_unsigned && ids.contains(AGENT),
+        )?;
+        pinned.verify_payloads()?;
+        if let Some(key) = signature.key_id() {
+            self.theme.kv("已验证所有者指纹", key);
+        } else {
+            self.theme
+                .warn("此包完全无签名；当前本机例外只允许安装所选普通插件。");
+        }
+        if self.disable_unsigned {
+            self.theme
+                .warn("本次仅为勾选的 Agent 本体或面板部署永久锁；未勾选的组件不受影响。");
+        }
         let agent_previously_installed = self.installation.files.record()?.is_some();
         let panel_previously_installed = panel::record()?.is_some();
         let register_after_commit = should_register_local_node(
@@ -553,9 +577,6 @@ impl Menu {
                 network.listen
             ));
         }
-        self.theme.warn(
-            "请仅确认来自可信渠道的离线包；载荷 SHA-256 摘要用于完整性核对，不代表发行方签名。",
-        );
         if !confirm(&self.theme, "确认开始安装 / 应用所选变更？", false)? {
             self.theme.info("已取消，未修改安装。");
             return Ok(());
@@ -570,7 +591,18 @@ impl Menu {
         }
         #[cfg(windows)]
         let _ = &mut stage_ids;
-        let staged = package
+        let checked = install::check_signing(
+            &pinned,
+            &signature,
+            &ids,
+            self.installation.service.root(),
+            self.disable_unsigned && ids.contains(AGENT),
+        )?;
+        ensure!(
+            checked == unsigned_generation,
+            "本机未签名例外已改变；请重新选择归档"
+        );
+        let staged = pinned
             .stage(&stage_ids)
             .context("选中载荷校验失败，未应用任何组件")?;
         #[cfg(target_os = "linux")]
@@ -596,7 +628,7 @@ impl Menu {
         let panel_changed = agent_ids.remove(panel::ID);
         drop(reservations);
         if panel_changed {
-            let component = package
+            let component = pinned
                 .manifest()
                 .components
                 .iter()
@@ -606,16 +638,20 @@ impl Menu {
                 panel::candidate(component)?,
                 &staged.path().join(&component.path),
                 panel_network,
+                self.disable_unsigned,
             )?;
         }
         if !agent_ids.is_empty() {
             self.installation
                 .apply_staged_locked(
-                    package.manifest(),
+                    &pinned,
+                    &signature,
                     &staged,
                     &agent_ids,
                     enable_docker,
                     file_root.as_deref(),
+                    self.disable_unsigned,
+                    unsigned_generation.as_deref(),
                 )
                 .with_context(|| {
                     if panel_changed {
@@ -1133,9 +1169,38 @@ fn component_rank(component: &Component) -> u8 {
     }
 }
 
+fn preselected(component: &Component, first_install: bool, selectable: bool) -> bool {
+    first_install && selectable && component.id != CLIENT && component.default_selected()
+}
+
 #[cfg(test)]
-mod network_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn only_selectable_first_install_defaults_are_checked_and_client_is_opt_in() -> Result<()> {
+        for (id, kind, package_default, expected) in [
+            (AGENT, "agent", None, true),
+            (panel::ID, "panel", None, true),
+            (CLIENT, "devClient", None, false),
+            ("demo.echo", "plugin", Some(false), false),
+            ("network.egress", "plugin", None, true),
+            (install::FILE_PLUGIN, "plugin", None, true),
+        ] {
+            let mut json = serde_json::json!({
+                "id": id, "kind": kind, "version": "1.0.0", "path": "example",
+                "dependencies": [], "files": [],
+            });
+            if let Some(value) = package_default {
+                json["defaultSelected"] = value.into();
+            }
+            let component: Component = serde_json::from_value(json)?;
+            assert_eq!(preselected(&component, true, true), expected, "{id}");
+            assert!(!preselected(&component, false, true), "{id}");
+            assert!(!preselected(&component, true, false), "{id}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn canonicalizes_ipv4_mapped_ipv6_without_changing_native_ipv6() {

@@ -1,5 +1,8 @@
-use super::{Binary, digest, executable, snapshot_binary};
+use super::{
+    Binary, PUBLIC_KEY_ENV, SIGNING_KEY_ENV, digest, executable, public_hex, snapshot_binary,
+};
 use anyhow::{Context, Result, ensure};
+use gsm_release_package::{ReleasePublicKey, release_key_id};
 use serde::Deserialize;
 use std::{
     env,
@@ -21,9 +24,12 @@ pub fn panel_root(agent: &Path) -> Result<PathBuf> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Info {
     pub version: String,
     pub schema: u32,
+    pub plugin_signing_protocol: Option<u32>,
+    pub plugin_signing_key_id: Option<String>,
 }
 
 pub struct PanelBuild {
@@ -31,8 +37,25 @@ pub struct PanelBuild {
     pub schema: u32,
 }
 
+fn go_build(root: &Path, goarch: &str, public: &ReleasePublicKey) -> Command {
+    let mut command = Command::new("go");
+    let hex = public_hex(public);
+    command
+        .current_dir(root)
+        .env_remove(SIGNING_KEY_ENV)
+        .env(PUBLIC_KEY_ENV, &hex)
+        .env("CGO_ENABLED", "0")
+        .env("GOOS", env::consts::OS)
+        .env("GOARCH", goarch)
+        .args(["build", "-mod=readonly", "-trimpath", "-ldflags"])
+        .arg(format!(
+            "-X github.com/GSManagerXZ/GSM-panel/internal/systemupgrade.ReleasePublicKeyHex={hex}"
+        ));
+    command
+}
+
 // 调用方持有工作区构建锁，前端打包和 Go 嵌入必须读取同一次产物。
-pub fn build_panel(root: &Path, home: &Path) -> Result<PanelBuild> {
+pub fn build_panel(root: &Path, home: &Path, public: &ReleasePublicKey) -> Result<PanelBuild> {
     let web = root.join("web");
     for args in [&["ci"][..], &["run", "build"][..]] {
         let mut npm = if cfg!(windows) {
@@ -61,13 +84,8 @@ pub fn build_panel(root: &Path, home: &Path) -> Result<PanelBuild> {
         "x86_64" => "amd64",
         arch => anyhow::bail!("面板未发布 {arch} 构建"),
     };
-    let status = Command::new("go")
-        .current_dir(root)
-        .env_remove(super::SIGNING_KEY_ENV)
-        .env("CGO_ENABLED", "0")
-        .env("GOOS", env::consts::OS)
-        .env("GOARCH", goarch)
-        .args(["build", "-mod=readonly", "-trimpath", "-o"])
+    let status = go_build(root, goarch, public)
+        .arg("-o")
         .arg(&source)
         .arg(".")
         .status()
@@ -87,8 +105,14 @@ pub fn build_panel(root: &Path, home: &Path) -> Result<PanelBuild> {
         !info.version.is_empty() && info.schema > 0,
         "面板构建版本或数据库版本不合法"
     );
+    let key_id = release_key_id(public);
+    ensure!(
+        info.plugin_signing_protocol == Some(1)
+            && info.plugin_signing_key_id.as_deref() == Some(key_id.as_str()),
+        "面板构建未报告同一所有者的强制签名策略"
+    );
     let sha256 = digest(&source)?;
-    let path = snapshot_binary(&home.join("panels"), &source, &name, &sha256)?;
+    let path = snapshot_binary(&home.join("panels").join(key_id), &source, &name, &sha256)?;
     Ok(PanelBuild {
         binary: Binary {
             path,
@@ -97,4 +121,26 @@ pub fn build_panel(root: &Path, home: &Path) -> Result<PanelBuild> {
         },
         schema: info.schema,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_key_changes_go_linker_input() {
+        for key in [[1; 32], [2; 32]] {
+            let hex = public_hex(&key);
+            let command = go_build(Path::new("."), "amd64", &key);
+            assert!(command.get_args().any(|arg| {
+                arg.to_string_lossy()
+                    .ends_with(&format!("ReleasePublicKeyHex={hex}"))
+            }));
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(name, value)| name == SIGNING_KEY_ENV && value.is_none())
+            );
+        }
+    }
 }

@@ -5,7 +5,7 @@ use crate::{
     state,
 };
 use anyhow::{Context, Result, ensure};
-use gsm_release_package::{Package, ReleasePublicKey, Staged, VerifiedPackage};
+use gsm_release_package::{Package, Staged, VerifiedPackage, build_public_key};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -93,20 +93,8 @@ fn hex(text: &str, size: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(crate) fn parse_key(text: &str) -> Result<ReleasePublicKey> {
-    let text = text.trim_end_matches(['\r', '\n']);
-    ensure!(
-        hex(text, 64),
-        "受信发行公钥须为 64 位小写十六进制（原始 32 字节 Ed25519 公钥）"
-    );
-    let mut key = [0; 32];
-    for (i, byte) in key.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)?;
-    }
-    Ok(key)
-}
-
 pub(super) fn deploy_locked() -> Result<()> {
+    let key = build_public_key()?;
     ensure!(ARCH == "x86_64", "面板网页更新执行器仅支持 x86_64");
     let root = directory()?;
     ensure!(os::updater_layout(&root, true)?, "面板更新目录部署未完成");
@@ -119,24 +107,17 @@ pub(super) fn deploy_locked() -> Result<()> {
     if !exists || state::verify_digest(&target, &digest).is_err() {
         state::publish_binary(&source, &target, &digest, exists)?;
     }
-    os::register_updater(&root)
-}
-
-pub(super) fn write_trust_locked(key: Option<&str>) -> Result<()> {
-    let root = directory()?;
+    // 兼容仍读取 trust.hex 的面板；它只镜像构建公钥，不再是执行器的信任根。
     let path = root.join(TRUST);
     os::updater_file(&path)?;
-    if let Some(key) = key {
-        parse_key(key)?;
-        let mut temp = tempfile::NamedTempFile::new_in(&root)?;
-        writeln!(temp, "{key}")?;
-        os::updater_readable(temp.as_file())?;
-        temp.as_file().sync_all()?;
-        os::move_updater_file(&temp.into_temp_path(), &path, true)?;
-    } else {
-        state::remove_file(&path)?;
-    }
-    sync_dir(&root)
+    let key = key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut temp = tempfile::NamedTempFile::new_in(&root)?;
+    writeln!(temp, "{key}")?;
+    os::updater_readable(temp.as_file())?;
+    temp.as_file().sync_all()?;
+    os::move_updater_file(&temp.into_temp_path(), &path, true)?;
+    sync_dir(&root)?;
+    os::register_updater(&root)
 }
 
 pub(super) fn pending() -> Result<bool> {
@@ -318,19 +299,7 @@ fn read_intake<T>(path: &Path, max: u64, read: impl FnOnce(File) -> Result<T>) -
     Ok(result)
 }
 
-fn trust(root: &Path) -> Result<ReleasePublicKey> {
-    let path = root.join(TRUST);
-    ensure!(
-        os::updater_file(&path)?,
-        "未配置受信发行公钥；请从本机安装入口配置"
-    );
-    let mut text = String::new();
-    File::open(&path)?.take(129).read_to_string(&mut text)?;
-    ensure!(text.len() <= 128, "受信发行公钥文件超过上限");
-    parse_key(&text)
-}
-
-fn apply(root: &Path, archive: &Path, intent_path: &Path, request: &Request) -> Result<()> {
+fn apply(_root: &Path, archive: &Path, intent_path: &Path, request: &Request) -> Result<()> {
     ensure!(!panel::pending()?, "上次面板安装事务尚未恢复");
     let previous = panel::record()?.context("没有已登记的面板安装")?;
     ensure!(
@@ -338,10 +307,11 @@ fn apply(root: &Path, archive: &Path, intent_path: &Path, request: &Request) -> 
         "已装面板构建已变化，请重新预检"
     );
     panel::verify_running(&previous)?;
-    let key = trust(root)?;
+    let key = build_public_key()?;
     let package = read_intake(archive, MAX_ARCHIVE, |file| {
         Package::open_verified_file_for(file, OS, ARCH, &[key])
     })?;
+    package.verify_payloads()?;
     let (candidate, staged, source) = stage(&package, &previous, request)?;
     if previous == candidate {
         return Ok(());
@@ -512,9 +482,7 @@ mod tests {
             broken[name] = json!(bad);
             assert!(decode_request(&serde_json::to_vec(&broken)?).is_err());
         }
-        assert_eq!(parse_key(&format!("{}\r\n", "ab".repeat(32)))?, [0xab; 32]);
-        assert!(parse_key(&format!(" {}", "ab".repeat(32))).is_err());
-        assert!(parse_key(&"AB".repeat(32)).is_err());
+        assert!(gsm_release_package::parse_public_key(&"00".repeat(32)).is_err());
         Ok(())
     }
 

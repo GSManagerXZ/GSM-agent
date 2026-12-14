@@ -1,7 +1,7 @@
 import {element} from './schema.js';
 import {GET_TASK, request, progressText} from './file-protocol.mjs';
 import {AGENT, OWNER, POLICY, BEGIN, UPLOAD, PREPARE, APPLY, applyFrame, beginFrame, digest, directSelection, grantUrl, nameOfAction,
-  newRequestId, parsePreview, sendArchive, state, taskDone, taskId, taskLookup, toggleComponent, uploadDone, uploadId, verifyTask} from './package-protocol.mjs';
+  canUsePreview, signingPolicy, newRequestId, sendArchive, state, taskDone, taskId, taskLookup, toggleComponent, uploadDone, uploadId, verifyTask, viewPreview} from './package-protocol.mjs';
 
 const states = {READY:'票据已签发', IN_PROGRESS:'正在接收', COMPLETE:'归档已收齐', EXPIRED:'票据已过期', QUEUED:'排队中', RUNNING:'执行中',
   SUCCEEDED:'成功', FAILED:'失败', CANCELLED:'已取消', OUTCOME_UNKNOWN:'结果待核对'};
@@ -15,9 +15,10 @@ export function attachPackageMaintenance(root, {call, explain, inspect, targetNa
   let snapshot, boot, policy, active = false, busy = false, reading = false, policyBusy = false, retryAt = 0, timer = 0, epoch = 0;
   let upload, preparation, application, preview, stopUpload, lastFrame, directUpdate, selected = new Set();
   const usable = () => active && root.isConnected && snapshot?.connected;
-  const uploadAllowed = () => policy?.acceptsUnsignedArchives === true || Boolean(policy?.trustedKeyIds?.length);
+  const uploadAllowed = () => Boolean(signingPolicy(policy));
+  const coreAllowed = () => signingPolicy(policy)?.coreUpdateSupported === true;
   const pending = (record) => record && (!taskDone(record.state) || record.state === 'OUTCOME_UNKNOWN');
-  const canApply = () => usable() && uploadAllowed() && !directUpdate && !busy && !rawBusy() && !pending(preparation) && !pending(application) && Boolean(preview);
+  const canApply = () => usable() && canUsePreview(preview, policy) && !directUpdate && !busy && !rawBusy() && !pending(preparation) && !pending(application);
   const status = (text) => { parts.status.textContent = text; };
   const failure = (reply) => explain(reply) || '未取得有效回执。';
   const haveOriginal = () => Boolean(upload || preparation || application);
@@ -36,13 +37,14 @@ export function attachPackageMaintenance(root, {call, explain, inspect, targetNa
     parts.cancel.disabled = !stopUpload || stopUpload.signal.aborted;
     parts.prepare.disabled = !enabled || Boolean(directUpdate) || upload?.state !== 'COMPLETE' || pending(preparation) || pending(application) || Boolean(preview);
     parts.recheck.disabled = !ready || !haveOriginal() || reading || busy;
-    parts.apply.disabled = !canApply() || !selected.size || (selected.has(AGENT) && policy?.supportsAgentUpdate !== true);
+    parts.apply.disabled = !canApply() || !selected.size || (selected.has(AGENT) && !coreAllowed());
     parts.inspect.disabled = !lastFrame;
     parts['lookup-task'].disabled = !ready || busy || reading || lockNew() || !taskId(parts['lookup-id'].value.trim());
     parts['lookup-upload'].disabled = !ready || busy || reading || lockNew() || !uploadId(parts['lookup-id'].value.trim());
-    parts.policy.textContent = policy
-      ? `包大小上限：${policy.maxArchiveBytes} B · Agent 本体更新：${policy.supportsAgentUpdate === true ? '可用' : '未部署本机更新执行器'}${policy.acceptsUnsignedArchives ? '' : uploadAllowed() ? ' · 此旧版节点要求已签名包。' : ' · 此旧版节点不支持无签名包，请先离线升级。'}`
-      : '请先读取当前节点的包上传策略。';
+    const signing = signingPolicy(policy);
+    parts.policy.textContent = signing
+      ? `包大小上限：${policy.maxArchiveBytes} B · Agent 本体更新：${coreAllowed() ? '可用' : '未部署兼容的本机更新执行器'} · 受信所有者：${signing.trustedKeyId} · ${signing.allowUnsigned ? '本机允许完全无签名的普通插件' : '只接受受信签名的包'}`
+      : policy ? '节点未报告可核实的强制签名能力；请先用同批离线入口升级。旧任务仍可查询。' : '请先读取当前节点的包上传策略。';
     parts.transport.textContent = snapshot?.fileTransferHttp
       ? '此节点明确启用了 HTTP；浏览器将明文直传包。'
       : '浏览器将通过 HTTPS 直传；若浏览器不信任节点证书，节点指纹不能替代浏览器授信。';
@@ -59,7 +61,7 @@ export function attachPackageMaintenance(root, {call, explain, inspect, targetNa
     ].filter(Boolean).join('\n') : '';
     for (const input of parts.preview.querySelectorAll('input')) {
       input.checked = selected.has(input.value);
-      input.disabled = !canApply() || input.dataset.selectable !== '1' || (input.value === AGENT && policy?.supportsAgentUpdate !== true);
+      input.disabled = !canApply() || input.dataset.selectable !== '1' || (input.value === AGENT && !coreAllowed());
     }
     onControls();
   }
@@ -181,9 +183,18 @@ export function attachPackageMaintenance(root, {call, explain, inspect, targetNa
     const next = state(result.state);
     record.taskId = result.taskId; record.requestId = result.requestId;
     const previous = record.state;
+    let previewProblem = '';
     if (record.action === 'package.prepare' && next === 'SUCCEEDED') {
-      const value = parsePreview(result, record.upload, policy?.acceptsUnsignedArchives ? undefined : policy?.trustedKeyIds);
-      showPreview(value, directUpdate ? null : '可在分步维护中手动选择要应用的组件。');
+      // 先落下原任务状态，旧预览缺少签名字段时仍可按编号查看/对账；
+      // 但 viewPreview 不会返回可应用的预览，canApply/submit 仍会拒绝。
+      record.state = next;
+      const viewed = viewPreview(result, record.upload, policy);
+      if (viewed.preview) {
+        showPreview(viewed.preview, directUpdate ? null : '可在分步维护中手动选择要应用的组件。');
+      } else {
+        showPreview(null);
+        previewProblem = viewed.problem;
+      }
     }
     if (record.action === 'package.apply' && taskDone(next)) {
       const output = result.output;
@@ -202,7 +213,7 @@ export function attachPackageMaintenance(root, {call, explain, inspect, targetNa
       }
     }
     record.state = next;
-    record.problem = [result.error, next === 'OUTCOME_UNKNOWN' && '原任务还没有确定结果；客户端不会重新提交。'].filter(Boolean).join(' ');
+    record.problem = [result.error, previewProblem, next === 'OUTCOME_UNKNOWN' && '原任务还没有确定结果；客户端不会重新提交。'].filter(Boolean).join(' ');
   }
 
   async function checkTask(record) {
@@ -250,13 +261,14 @@ export function attachPackageMaintenance(root, {call, explain, inspect, targetNa
       void submit(PREPARE, request(PREPARE, {requestId:newRequestId(), uploadId:upload.id}));
     };
     if (flow.step === 'received') {
+      if (!uploadAllowed()) return finish('节点签名能力当前不可确认；未提交预览。');
       if (upload.state === 'COMPLETE') prepare('first-plan');
       else if (uploadDone(upload.state)) finish('归档未成功封存；未更新。');
       return;
     }
     if (flow.step === 'first-plan' || flow.step === 'plugin-plan') {
       if (pending(preparation)) return;
-      if (preparation?.state !== 'SUCCEEDED' || !preview) {
+      if (preparation?.state !== 'SUCCEEDED' || !canUsePreview(preview, policy)) {
         finish('包核验未通过，未应用当前阶段。');
         return;
       }
@@ -292,6 +304,10 @@ export function attachPackageMaintenance(root, {call, explain, inspect, targetNa
   async function submit(method, frame) {
     if (!usable() || busy || rawBusy()) return;
     const input = JSON.parse(frame.message);
+    if (!uploadAllowed() || (method === APPLY && (!canUsePreview(preview, policy) || (input.componentIds?.includes(AGENT) && !coreAllowed())))) {
+      status('当前节点的签名能力或原预览不可用；未提交任何变更。');
+      return;
+    }
     const record = {action:nameOfAction(method), requestId:input.requestId, state:'WAITING',
       ...(method === PREPARE ? {upload:{id:upload.id, sha256:upload.sha256}} : {sha256:input.archiveSha256, componentIds:input.componentIds})};
     if (method === PREPARE) preparation = record;

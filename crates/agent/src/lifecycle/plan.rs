@@ -101,24 +101,25 @@ pub(super) fn plan(store: &Store, old: &Snapshot, change: Change) -> Result<Plan
     };
     let next = &mut plan.next;
     match change {
+        Change::ApplyArchive { .. } => bail!("归档选择尚未按同一快照完成验签"),
+        Change::ApplyAuthorized { packages } => {
+            apply_packages(
+                store,
+                next,
+                &mut plan.recover,
+                packages
+                    .into_iter()
+                    .map(|(path, digest)| (path, Some(digest))),
+            )?;
+        }
+        #[cfg(test)]
         Change::Apply { packages } => {
-            ensure!(
-                !packages.is_empty() && packages.len() <= 64,
-                "apply requires 1 to 64 package paths"
-            );
-            let mut touched = BTreeSet::new();
-            for path in packages {
-                let active = store
-                    .stage(&path)
-                    .with_context(|| format!("prepare {}", path.display()))?;
-                let id = active.manifest.plugin_id.clone();
-                ensure!(
-                    touched.insert(id.clone()),
-                    "package batch has duplicate plugin: {id}"
-                );
-                install(next, id.clone(), active)?;
-                plan.recover.insert(id);
-            }
+            apply_packages(
+                store,
+                next,
+                &mut plan.recover,
+                packages.into_iter().map(|path| (path, None)),
+            )?;
         }
         Change::Reload { .. } => bail!("reload requires the running Agent lifecycle"),
         Change::SetEnabled { id, enabled } => {
@@ -162,7 +163,7 @@ pub(super) fn plan(store: &Store, old: &Snapshot, change: Change) -> Result<Plan
             entry.previous = Some(std::mem::replace(&mut entry.active, previous));
         }
         Change::Restore { snapshot } => {
-            store.validate(&snapshot, true)?;
+            store.validate_restore(&snapshot, old)?;
             for (id, entry) in &snapshot.plugins {
                 if entry.enabled {
                     check_compatibility(&entry.active.manifest)
@@ -189,6 +190,27 @@ pub(super) fn plan(store: &Store, old: &Snapshot, change: Change) -> Result<Plan
     }
     deps::validate(&deps::graph(next))?;
     Ok(plan)
+}
+
+fn apply_packages(
+    store: &Store,
+    next: &mut Snapshot,
+    touched: &mut BTreeSet<String>,
+    packages: impl ExactSizeIterator<Item = (PathBuf, Option<String>)>,
+) -> Result<()> {
+    ensure!(
+        (1..=64).contains(&packages.len()),
+        "一次必须应用 1 至 64 个插件"
+    );
+    for (path, digest) in packages {
+        let active = store
+            .stage(&path, digest.as_deref())
+            .with_context(|| format!("无法暂存 {}", path.display()))?;
+        let id = active.manifest.plugin_id.clone();
+        ensure!(touched.insert(id.clone()), "重复选择插件 {id}");
+        install(next, id, active)?;
+    }
+    Ok(())
 }
 
 fn installed<'a>(snapshot: &'a mut Snapshot, id: &str) -> Result<&'a mut Installed> {

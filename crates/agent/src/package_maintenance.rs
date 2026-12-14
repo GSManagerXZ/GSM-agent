@@ -5,6 +5,7 @@ use crate::{
     VERSION,
     lifecycle::Runtime,
     node::{task_error_status, task_status},
+    plugin_release::{StagedPlugins, ordinary_plugin},
     store::valid_identifier,
     tasks::{Claimed, Target},
     worker::InvokeError,
@@ -13,11 +14,13 @@ use anyhow::{Context, Result, ensure};
 use gsm_node_api::{PackageMaintenance, TransferBody, TransferGrant, proto};
 use gsm_plugin_sdk::{CallCode, Object, TaskState};
 use gsm_release_package::{
-    Package, PinnedPackage,
+    Package, PinnedPackage, SignatureStatus, build_public_key,
     maintenance::{
         FILE_BUNDLE, FileBundleBaseline, FileBundleOutcome, FileBundlePolicy, canonical_task_id,
         file_bundle,
     },
+    policy::PluginPolicy,
+    release_key_id,
 };
 use handoff::Handoff;
 use serde::{Deserialize, Serialize};
@@ -80,9 +83,13 @@ impl LocalUpdate {
 struct Preparation {
     upload_id: String,
     archive_sha256: String,
-    // 兼容从旧节点版本保存的预览结构；当前任务不依赖发行签名。
+    // 缺字段的旧预览仍可查询，但不能用于新的切换。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publisher_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsigned_policy_generation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_bundle: Option<FileBundlePreview>,
     components: Vec<ComponentPreview>,
@@ -267,14 +274,15 @@ impl Packages {
             .and_then(|v| v.as_str())
             .context("缺少原包上传编号")?
             .to_owned();
-        let (package, _retention) = self.inspect_upload(upload_id.clone(), None).await?;
+        let (package, signature, _retention) = self.inspect_upload(upload_id.clone(), None).await?;
+        let state = self.handoff.state.clone();
         let installed = self.runtime.status().plugins;
         let has_file_executor = package
             .manifest()
             .components
             .iter()
             .any(|c| c.kind == "fileExecutor");
-        let supports_agent_update = self.handoff.registered().ok().flatten().is_some();
+        let supports_agent_update = self.core_update_supported();
         let exact_file_bundle = file_bundle(package.manifest());
         let file_bundle = if exact_file_bundle {
             self.trusted_file_policy()
@@ -307,6 +315,16 @@ impl Packages {
         tokio::task::spawn_blocking(move || {
             // 完整包可能分阶段应用，先核对全部字节，避免坏插件载荷在 Agent 已重启后才发现。
             package.verify_payloads()?;
+            let unsigned_policy_generation = if signature == SignatureStatus::Absent {
+                let policy = PluginPolicy::for_state(&state)?;
+                signature.require(
+                    policy.allow_unsigned(),
+                    !exact_file_bundle && package.manifest().components.iter().any(ordinary_plugin),
+                )?;
+                policy.unsigned_generation
+            } else {
+                None
+            };
             let file_compatibility = exact_file_bundle.then(|| {
                 package
                     .plugin_manifest(FILE_BUNDLE[0])
@@ -346,7 +364,10 @@ impl Packages {
                             prior.map(|plugin| plugin.digest.clone()),
                         )
                     };
-                    let problem = if exact_file_bundle {
+                    let problem = if signature == SignatureStatus::Absent && !ordinary_plugin(item)
+                    {
+                        Some("该组件必须使用受信所有者签名".into())
+                    } else if exact_file_bundle {
                         file_problem.clone()
                     } else {
                         selection_problem(
@@ -386,10 +407,15 @@ impl Packages {
                     }
                 })
                 .collect();
+            if let Some(expected) = &unsigned_policy_generation {
+                PluginPolicy::for_state(&state)?.require_generation(expected)?;
+            }
             object(Preparation {
                 upload_id,
                 archive_sha256: package.fingerprint().into(),
-                publisher_key_id: None,
+                signature_status: Some(signature.label().into()),
+                publisher_key_id: signature.key_id().map(str::to_owned),
+                unsigned_policy_generation,
                 file_bundle: file_bundle.filter(|_| file_problem.is_none()),
                 components,
             })
@@ -440,14 +466,24 @@ impl Packages {
             prepared.archive_sha256 == apply.archive_sha256,
             "应用请求的摘要与预览不一致"
         );
-        let (package, _retention) = self
+        let (package, signature, _retention) = self
             .inspect_upload(
                 prepared.upload_id.clone(),
                 Some(apply.archive_sha256.clone()),
             )
             .await?;
+        ensure!(
+            prepared.signature_status.as_deref() == Some(signature.label())
+                && prepared.publisher_key_id.as_deref() == signature.key_id(),
+            "原预览的发行签名判定缺失或已改变；请重新预览"
+        );
+        ensure!(
+            (signature == SignatureStatus::Absent) == prepared.unsigned_policy_generation.is_some(),
+            "原预览未绑定有效的本机例外代次；请重新预览"
+        );
         let selected = apply.component_ids;
         if file_bundle(package.manifest()) || selected.as_slice() == FILE_BUNDLE {
+            signature.require(false, false)?;
             ensure!(
                 file_bundle(package.manifest()) && selected.as_slice() == FILE_BUNDLE,
                 "文件执行器组合包必须同时选择 file.manager 与 gsm-file-executor"
@@ -495,6 +531,11 @@ impl Packages {
             return Ok(None);
         }
         if selected.iter().any(|id| id == "gsm-agent") {
+            signature.require(false, false)?;
+            ensure!(
+                self.core_update_supported(),
+                "节点尚未配备强制验签的独立更新器；请从本机安装入口更新运行环境"
+            );
             ensure!(
                 selected == ["gsm-agent"],
                 "请单独提交 Agent 本体；插件可用同一预览另行热更新"
@@ -571,33 +612,36 @@ impl Packages {
             pinned.insert(id.clone(), preview.current_digest.clone());
         }
         let ids = selected.clone();
+        let state = self.handoff.state.clone();
         let staged = tokio::task::spawn_blocking(move || {
-            for id in &ids {
-                package.plugin_manifest(id)?.compatibility(
-                    OS,
-                    ARCH,
-                    VERSION,
-                    gsm_plugin_sdk::IPC_MAJOR,
-                )?;
-            }
-            package.stage(&ids.iter().map(String::as_str).collect::<Vec<_>>())
+            StagedPlugins::new(
+                &package,
+                signature,
+                &ids,
+                &state,
+                prepared.unsigned_policy_generation.as_deref(),
+            )
         })
         .await
         .context("包载荷暂存任务中断")??;
-        // 暂存的目录保持到候选校验、切换和旧路由保护事务返回结果。
-        let packages = selected
-            .iter()
-            .map(|id| staged.path().join("plugins").join(id))
-            .collect();
         self.runtime
-            .apply_selected(packages, pinned)
+            .apply_selected(staged, pinned)
             .await
             .context("未应用所选插件")?;
         object(serde_json::json!({"applied": selected, "agentRestarted": false, "archiveSha256": apply.archive_sha256})).map(Some)
     }
 
+    fn core_update_supported(&self) -> bool {
+        self.handoff
+            .registered()
+            .ok()
+            .flatten()
+            .is_some_and(|handoff| handoff.require_signing_updater().is_ok())
+    }
+
     fn trusted_file_policy(&self) -> Option<FileBundlePolicy> {
         let handoff = self.handoff.registered().ok().flatten()?;
+        handoff.require_signing_updater().ok()?;
         if handoff.is_pending()
             || !self.runtime.status().plugins.iter().any(|p| {
                 p.plugin_id == FILE_BUNDLE[0] && !p.uninstall_pending && (!p.enabled || p.ready)
@@ -616,7 +660,7 @@ impl Packages {
         &self,
         id: String,
         expected: Option<String>,
-    ) -> Result<(PinnedPackage, Received)> {
+    ) -> Result<(PinnedPackage, SignatureStatus, Received)> {
         let uploads = self.uploads()?.clone();
         tokio::task::spawn_blocking(move || {
             let received = uploads
@@ -629,12 +673,13 @@ impl Packages {
                 (1..=MAX_ARCHIVE_BYTES).contains(&received.size),
                 "封存的归档长度超出发行包限制"
             );
-            let package = Package::open_pinned_for(&received.path, OS, ARCH)?;
+            let (package, signature) =
+                Package::open_classified_for(&received.path, OS, ARCH, &build_public_key()?)?;
             ensure!(
                 package.fingerprint() == received.sha256,
                 "封存包与上传摘要不一致"
             );
-            Ok((package, received))
+            Ok((package, signature, received))
         })
         .await
         .context("包验证任务中断")?
@@ -689,16 +734,35 @@ impl PackageMaintenance for Packages {
         &self.endpoint
     }
 
+    #[allow(deprecated)]
     fn policy(&self) -> proto::PackagePolicy {
+        let signing = build_public_key()
+            .ok()
+            .zip(PluginPolicy::for_state(&self.handoff.state).ok())
+            .map(|(key, policy)| proto::PluginSigningPolicy {
+                version: 1,
+                trusted_key_id: release_key_id(&key),
+                allow_unsigned: policy.allow_unsigned(),
+                unsigned_locked: policy.locked,
+                core_update_supported: self.core_update_supported(),
+            });
         proto::PackagePolicy {
             max_archive_bytes: MAX_ARCHIVE_BYTES,
-            supports_agent_update: self.handoff.registered().ok().flatten().is_some(),
-            trusted_key_ids: Vec::new(),
-            accepts_unsigned_archives: true,
-            trusted_file_bundle_sha256: self
-                .trusted_file_policy()
+            supports_agent_update: signing
+                .as_ref()
+                .is_some_and(|policy| policy.core_update_supported),
+            trusted_key_ids: signing
+                .iter()
+                .map(|policy| policy.trusted_key_id.clone())
+                .collect(),
+            // 旧布尔字段无法区分核心、特权组件与普通插件，不能用它宣布任何免签能力。
+            accepts_unsigned_archives: false,
+            trusted_file_bundle_sha256: signing
+                .as_ref()
+                .and_then(|_| self.trusted_file_policy())
                 .map(|policy| policy.trusted_archive_sha256)
                 .unwrap_or_default(),
+            plugin_signing: signing,
         }
     }
 

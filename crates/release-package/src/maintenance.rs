@@ -15,7 +15,26 @@ pub const UPDATER_FILENAME: &str = "gsm-package-updater.exe";
 pub const UPDATER_FILENAME: &str = "gsm-package-updater";
 pub const UPDATER_COMMAND: &str = "--agent-package-update";
 pub const MAX_HANDOFF_BYTES: u64 = 16 * 1024;
+pub const UPDATER_SIGNING_REGISTRATION: &str = "signing-updater-v1.json";
 pub const FILE_BUNDLE_POLICY: &str = "file-bundle-policy-v1.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdaterSigningRegistration {
+    pub version: u32,
+    pub key_id: String,
+    pub updater_sha256: String,
+}
+
+impl UpdaterSigningRegistration {
+    pub fn confirm(&self, key_id: &str, updater_sha256: &str) -> Result<()> {
+        ensure!(
+            self.version == 1 && self.key_id == key_id && self.updater_sha256 == updater_sha256,
+            "独立更新器与签名能力登记不符，请从本机安装入口更新运行环境"
+        );
+        Ok(())
+    }
+}
 pub const FILE_BUNDLE_UNRESOLVED: &str = "file-bundle-unresolved-v1.json";
 
 #[derive(Serialize, Deserialize)]

@@ -8,7 +8,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[cfg(any(target_os = "linux",test))]
+#[cfg(any(target_os = "linux", test))]
 mod docker_plan;
 #[cfg(target_os = "linux")]
 pub(crate) use os::docker;
@@ -23,6 +23,8 @@ pub(crate) use os::{
 #[path = "platform/windows.rs"]
 mod os;
 pub(crate) use os::panel;
+#[cfg(windows)]
+pub(crate) use os::write_policy_lock;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg(target_os = "linux")]

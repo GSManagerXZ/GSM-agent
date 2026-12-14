@@ -129,6 +129,54 @@ pub(super) fn is_admin() -> Result<bool> {
     }
     Ok(elevation.TokenIsElevated != 0)
 }
+
+pub(crate) fn write_policy_lock(target: crate::plugin_policy::Target, root: &Path) -> Result<()> {
+    use crate::plugin_policy::{LOCK_HELPER, Target};
+    use gsm_release_package::policy::windows as policy;
+    use windows_sys::Win32::{
+        System::Threading::GetExitCodeProcess,
+        UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+    };
+    let (name, registered) = match target {
+        Target::Agent => ("agent", policy::Target::Agent),
+        Target::Panel => ("panel", policy::Target::Panel),
+    };
+    let normalized = policy::directory_name(registered, root)?;
+    if is_admin()? {
+        return policy::write(registered, root, None);
+    }
+    let exe = wide(std::env::current_exe()?.as_os_str());
+    let verb = wide(OsStr::new("runas"));
+    // 路径经过严格规范核对（无引号及尾反斜杠）。提升后的模式仅写选中组件的固定注册表键，绝不访问此路径。
+    let args = wide(OsStr::new(&format!(
+        "{LOCK_HELPER} {name} \"{normalized}\""
+    )));
+    let mut request = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: verb.as_ptr(),
+        lpFile: exe.as_ptr(),
+        lpParameters: args.as_ptr(),
+        ..Default::default()
+    };
+    ensure!(
+        unsafe { ShellExecuteExW(&mut request) } != 0 && !request.hProcess.is_null(),
+        "未获系统管理员确认或无法启动部署锁帮助程序：{}",
+        io::Error::last_os_error()
+    );
+    let process = Handle(request.hProcess);
+    ensure!(
+        wait(process.0, Duration::from_secs(120))?,
+        "等待部署锁回执超时；请先读取实际状态，不要盲目重试"
+    );
+    let mut code = 0;
+    ensure!(
+        unsafe { GetExitCodeProcess(process.0, &mut code) } != 0 && code == 0,
+        "部署锁帮助程序未确认成功；请检查现有标记与权限"
+    );
+    Ok(())
+}
+
 fn local_app_data() -> Result<PathBuf> {
     let mut path = null_mut();
     let result = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, null_mut(), &mut path) };

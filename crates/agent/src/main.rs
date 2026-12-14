@@ -3,6 +3,7 @@ mod lifecycle;
 mod node;
 mod package_maintenance;
 mod plugin_management;
+mod plugin_release;
 mod privacy;
 mod store;
 mod tasks;
@@ -92,12 +93,12 @@ enum Command {
 enum Plugin {
     Status,
     Apply {
-        #[arg(long = "package", required = true)]
-        packages: Vec<PathBuf>,
+        #[command(flatten)]
+        archive: PluginArchiveArgs,
     },
     Preflight {
-        #[arg(long = "package")]
-        packages: Vec<PathBuf>,
+        #[command(flatten)]
+        archive: PluginArchiveArgs,
         #[arg(long)]
         snapshot: Option<PathBuf>,
     },
@@ -148,6 +149,33 @@ enum Plugin {
     },
 }
 
+#[derive(clap::Args)]
+struct PluginArchiveArgs {
+    #[arg(long, requires_all = ["archive_sha256", "component"])]
+    archive: Option<PathBuf>,
+    #[arg(long, requires = "archive")]
+    archive_sha256: Option<String>,
+    #[arg(long, requires = "archive")]
+    component: Vec<String>,
+    #[arg(long, hide = true, requires = "archive")]
+    unsigned_policy_generation: Option<String>,
+}
+
+impl PluginArchiveArgs {
+    fn selection(self) -> Result<Option<plugin_release::ArchiveSelection>> {
+        self.archive
+            .map(|archive| {
+                Ok(plugin_release::ArchiveSelection {
+                    archive: std::path::absolute(archive)?,
+                    archive_sha256: self.archive_sha256.context("缺少原归档 SHA-256")?,
+                    component_ids: self.component,
+                    unsigned_policy_generation: self.unsigned_policy_generation,
+                })
+            })
+            .transpose()
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run(Cli::parse()).await {
@@ -165,7 +193,10 @@ async fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
     if matches!(cli.command, Command::PackageUpdatePreflight) {
-        return print_json(json!({"handoffVersion":1}));
+        let key = gsm_release_package::build_public_key()?;
+        return print_json(
+            json!({"handoffVersion":1,"pluginSigningProtocol":1,"pluginSigningKeyId":gsm_release_package::release_key_id(&key)}),
+        );
     }
     let state_path = cli.state.map(Ok).unwrap_or_else(default_state)?;
     match &cli.command {
@@ -189,7 +220,7 @@ async fn run(cli: Cli) -> Result<()> {
         _ => (),
     }
     if let Command::Plugin {
-        command: Plugin::Preflight { packages, snapshot },
+        command: Plugin::Preflight { archive, snapshot },
     } = cli.command
     {
         let store = store::Store::new(&state_path);
@@ -197,7 +228,14 @@ async fn run(cli: Cli) -> Result<()> {
             Some(path) => store::read_json(&path)?,
             None => store.load()?,
         };
-        lifecycle::preflight(&store, snapshot, &packages)?;
+        let staged = archive
+            .selection()?
+            .map(|selection| selection.stage(&state_path))
+            .transpose()?;
+        let sources: Vec<_> = staged
+            .as_ref()
+            .map_or_else(Vec::new, |item| item.sources().into_keys().collect());
+        lifecycle::preflight(&store, snapshot, &sources)?;
         return print_json(json!({"compatible":true}));
     }
     let state = privacy::open(&state_path)?;
@@ -354,8 +392,8 @@ async fn serve(
         api_minor: 8,
     };
     let build = store::sha256_file(&std::env::current_exe()?)?;
-    let runtime = lifecycle::Runtime::open_with_boot_id(state, boot_id.clone(), log.clone())
-        .await?;
+    let runtime =
+        lifecycle::Runtime::open_with_boot_id(state, boot_id.clone(), log.clone()).await?;
     identity.publish_access(state, &endpoint)?;
     let control_dir = admin::publish(state, boot_id.clone(), build.clone(), local_endpoint)?;
     let packages = match package_maintenance::Packages::open(
@@ -620,11 +658,10 @@ async fn plugin(state: &Path, command: Plugin) -> Result<()> {
                 store::write_json(&path, &snapshot)
             };
         }
-        Plugin::Apply { packages } => Change::Apply {
-            packages: packages
-                .into_iter()
-                .map(std::path::absolute)
-                .collect::<std::io::Result<_>>()?,
+        Plugin::Apply { archive } => Change::ApplyArchive {
+            selection: archive
+                .selection()?
+                .context("必须提供 --archive、--archive-sha256 及 --component，不能使用裸目录")?,
         },
         Plugin::Preflight { .. } => unreachable!(),
         Plugin::Enable { id } => Change::SetEnabled { id, enabled: true },

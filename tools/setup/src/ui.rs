@@ -6,8 +6,8 @@ mod widgets;
 use crate::{
     install::{self, Installation},
     panel::{self, PanelOverview, PanelState},
-    panel_updater,
     platform::{self, Service, Status},
+    plugin_policy::{self, EnableConfirmation, Target as PolicyTarget},
     state::Record,
     transport::Transport,
 };
@@ -34,9 +34,10 @@ pub(super) struct Menu {
     pub(super) installation: Installation,
     pub(super) discovered: bool,
     pub(super) theme: Theme,
+    disable_unsigned: bool,
 }
 
-pub fn run(source: &Path) -> Result<()> {
+pub fn run(source: &Path, disable_unsigned: bool) -> Result<()> {
     let discovered = platform::discover()?;
     let managed = discovered.is_some();
     let service = match discovered {
@@ -54,6 +55,7 @@ pub fn run(source: &Path) -> Result<()> {
         installation: Installation::new(service),
         discovered: managed,
         theme,
+        disable_unsigned,
     }
     .run()
 }
@@ -560,17 +562,25 @@ impl Menu {
     fn component_runtime(&self, agent: bool, has_panel: bool) -> Result<()> {
         match (agent, has_panel) {
             (true, true) => {
-                let items = vec![
+                let mut items = vec![
                     SelectItem::new("Agent 节点运行环境")
                         .with_summary("更新节点宿主权限、资源委派或远程更新执行器"),
                     SelectItem::new("面板网页升级运行环境")
-                        .with_summary("配置面板网页升级信任公钥并部署面板更新执行器"),
-                    SelectItem::new("返回主菜单"),
+                        .with_summary("同步构建内置所有者身份并部署面板更新执行器"),
                 ];
+                if self.disable_unsigned {
+                    items.push(SelectItem::new("分别锁定 Agent 和面板两项部署"));
+                }
+                items.push(SelectItem::new("返回主菜单"));
                 match select(&self.theme, "选择要更新运行环境的组件", &items, 0, true)?
                 {
                     Some(0) => self.update_runtime(),
                     Some(1) => self.update_panel_runtime(),
+                    Some(2) if self.disable_unsigned => {
+                        self.update_runtime()?;
+                        self.update_panel_runtime()
+                            .context("面板环境尚未完成；已成功写入的 Agent 锁不会回退")
+                    }
                     _ => Ok(()),
                 }
             }
@@ -580,50 +590,67 @@ impl Menu {
     }
 
     fn update_panel_runtime(&self) -> Result<()> {
-        let items = vec![
-            SelectItem::new("保留当前公钥设置并刷新面板更新执行器"),
-            SelectItem::new("填写或更换 64 位小写十六进制发行公钥"),
-            SelectItem::new("撤销网页升级信任公钥（拒绝网页端自升级）"),
-            SelectItem::new("返回"),
-        ];
-        let Some(choice) = select(&self.theme, "面板网页升级信任设置", &items, 0, true)?
-        else {
-            return Ok(());
-        };
-        let owned_key: String;
-        let change: Option<Option<&str>> = match choice {
-            0 => None,
-            1 => {
-                let Some(raw) = ask_input(
-                    &self.theme,
-                    "请输入 64 位小写十六进制发行公钥（直接回车取消返回）：",
-                )?
-                else {
-                    return Ok(());
-                };
-                if raw.is_empty() {
-                    return Ok(());
-                }
-                panel_updater::parse_key(&raw)?;
-                owned_key = raw;
-                Some(Some(owned_key.as_str()))
-            }
-            2 => Some(None),
-            _ => return Ok(()),
-        };
+        if self.disable_unsigned {
+            self.theme
+                .warn("将为所选面板部署永久禁用未签名插件安装；此入口没有解锁操作。");
+        }
         if !confirm(
             &self.theme,
-            "部署面板网页更新执行器并应用以上信任设置？",
+            "使用构建内置所有者公钥更新面板运行环境？",
             false,
         )? {
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
         let restart = confirm(
             &self.theme,
-            "已运行的旧安装首次补接需重启一次。是否现在重启运行中的面板？（已停止面板不会启动）",
+            "是否重启正在运行的面板，以接入新的受管服务环境？已停止的面板不会启动。",
             false,
         )?;
-        panel::refresh_runtime(change, restart)
+        #[cfg(windows)]
+        let restart = false;
+        panel::refresh_runtime(self.disable_unsigned, restart)
+    }
+
+    fn agent_signing_runtime(&self) -> Result<()> {
+        let root = self.installation.service.root();
+        let current = crate::archive::policy::PluginPolicy::read(root)?;
+        if self.disable_unsigned {
+            self.theme
+                .warn("将为所选 Agent 部署永久禁用未签名插件安装；现有运行不受影响。");
+            if confirm(&self.theme, "确认写入该 Agent 的不可逆部署锁？", false)? {
+                let _lock = platform::installation_lock()?;
+                self.installation
+                    .verify_signing_agent(&self.installation.files.binary(crate::state::AGENT))?;
+                plugin_policy::lock(PolicyTarget::Agent, root)?;
+            }
+            return Ok(());
+        }
+        if current.locked {
+            self.theme
+                .info("由于环境安全因素，此节点已禁用未签名插件安装。");
+            return Ok(());
+        }
+        let enabled = !current.allow_unsigned();
+        let confirmation = if enabled {
+            self.theme.warn("普通插件以节点运行账号权限执行。开启后无法区分从未签名与被剥离签名，且不会逐包确认。必须等待至少 10 秒后主动确认。");
+            let challenge = EnableConfirmation::begin()?;
+            challenge.wait();
+            term::discard_pending_input()?;
+            if !confirm(&self.theme, "确认允许未签名普通插件？", false)? {
+                return Ok(());
+            }
+            Some(challenge.approve()?)
+        } else {
+            if !confirm(&self.theme, "立即关闭未签名普通插件例外？", false)? {
+                return Ok(());
+            }
+            None
+        };
+        let _lock = platform::installation_lock()?;
+        self.installation
+            .verify_signing_agent(&self.installation.files.binary(crate::state::AGENT))?;
+        plugin_policy::set_agent_exception(root, enabled, confirmation)
     }
 
     fn component_advanced(&mut self, agent: bool, has_panel: bool) -> Result<()> {
@@ -937,6 +964,9 @@ impl Menu {
     }
 
     fn update_runtime(&self) -> Result<()> {
+        if self.disable_unsigned {
+            return self.agent_signing_runtime();
+        }
         #[cfg(target_os = "linux")]
         {
             let items = vec![
@@ -948,6 +978,8 @@ impl Menu {
                     .with_summary("配置与核验普通进程 Runner 的 systemd cgroup v2 资源委派"),
                 SelectItem::new("节点远程更新执行器")
                     .with_summary("部署或更新用于包直传热升级的独立更新执行器"),
+                SelectItem::new("未签名普通插件例外")
+                    .with_summary("查看并修改此节点的例外；只需本机确认，不重启已运行组件"),
                 SelectItem::new("返回"),
             ];
             match select(
@@ -959,6 +991,7 @@ impl Menu {
             )? {
                 Some(0) => {}
                 Some(3) => return self.update_package_updater(),
+                Some(4) => return self.agent_signing_runtime(),
                 Some(2) => {
                     use crate::platform::NativeDelegationStatus::*;
                     let plan = self.installation.native_delegation_plan()?;
@@ -1099,12 +1132,15 @@ impl Menu {
             let items = vec![
                 SelectItem::new("部署或更新节点远程更新执行器")
                     .with_summary("支持通过客户端或面板直传离线包更新本节点"),
+                SelectItem::new("未签名普通插件例外")
+                    .with_summary("此节点的例外；仅提升后的本机安装器交互终端可修改"),
                 SelectItem::new("返回"),
             ];
-            if select(&self.theme, "更新运行环境", &items, 0, true)? == Some(0) {
-                self.update_package_updater()?;
+            match select(&self.theme, "更新运行环境", &items, 0, true)? {
+                Some(0) => self.update_package_updater(),
+                Some(1) => self.agent_signing_runtime(),
+                _ => Ok(()),
             }
-            Ok(())
         }
     }
 
@@ -1748,9 +1784,16 @@ mod tests {
             } else {
                 assert_eq!(enabled, Some(true), "{id}");
             }
+            match id {
+                id if id.starts_with("demo.") => {
+                    assert_eq!(plugin["defaultSelected"].as_bool(), Some(false), "{id}");
+                }
+                "network.egress" | install::FILE_PLUGIN => {
+                    assert!(plugin["defaultSelected"].as_bool().unwrap_or(true), "{id}");
+                }
+                _ => {}
+            }
         }
-        assert_eq!(manifest["plugins"][5]["defaultSelected"], false);
-        assert_eq!(manifest["plugins"][6]["defaultSelected"], false);
         Ok(())
     }
 

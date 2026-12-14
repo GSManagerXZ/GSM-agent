@@ -6,6 +6,8 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+const MANAGED_RECORDS: &str = "managed-plugin-records";
+
 #[cfg(target_os = "linux")]
 mod worker_identity;
 #[cfg(windows)]
@@ -93,7 +95,54 @@ impl Store {
 
     pub fn save(&self, snapshot: &Snapshot) -> Result<()> {
         self.validate(snapshot, false)?;
+        // 只留存上次已提交的版本；尚未提交的候选不进入恢复记录。
+        let old = self.load()?;
+        for (id, item) in old
+            .plugins
+            .iter()
+            .filter(|(_, item)| !item.uninstall_pending)
+        {
+            let next = snapshot.plugins.get(id);
+            for package in std::iter::once(&item.active).chain(item.previous.iter()) {
+                if next.is_some_and(|item| {
+                    &item.active == package || item.previous.as_ref() == Some(package)
+                }) {
+                    continue;
+                }
+                let record = self.admission(package);
+                if record.try_exists()? {
+                    let admitted: Package = read_json(&record)?;
+                    ensure!(&admitted == package, "已登记的插件版本记录与快照不符");
+                } else if self.verify(package).is_ok() {
+                    ensure_dir(&self.state.join(MANAGED_RECORDS))?;
+                    ensure_dir(record.parent().context("受管插件记录缺少目录")?)?;
+                    write_json(&record, package)?;
+                }
+            }
+        }
         write_json(&self.state.join("active-plugins.json"), snapshot)
+    }
+
+    fn admission(&self, package: &Package) -> PathBuf {
+        self.managed_records(&package.manifest.plugin_id)
+            .join(format!("{}.json", package.digest))
+    }
+
+    pub fn validate_restore(&self, snapshot: &Snapshot, current: &Snapshot) -> Result<()> {
+        self.validate(snapshot, true)?;
+        for (id, item) in &snapshot.plugins {
+            for package in std::iter::once(&item.active).chain(item.previous.iter()) {
+                if current.plugins.get(id).is_some_and(|old| {
+                    &old.active == package || old.previous.as_ref() == Some(package)
+                }) {
+                    continue;
+                }
+                let record: Package = read_json(&self.admission(package))
+                    .context("恢复只接受已经登记的插件版本，不接受外部载荷")?;
+                ensure!(&record == package, "恢复载荷与受管版本记录不匹配");
+            }
+        }
+        Ok(())
     }
 
     pub fn validate(&self, snapshot: &Snapshot, check_payload: bool) -> Result<()> {
@@ -130,7 +179,7 @@ impl Store {
         Ok(manifest)
     }
 
-    pub fn stage(&self, source: &Path) -> Result<Package> {
+    pub fn stage(&self, source: &Path, expected: Option<&str>) -> Result<Package> {
         let manifest = self.inspect(source)?;
         check_compatibility(&manifest)?;
         let source_binary = source.join(&manifest.entry);
@@ -152,6 +201,10 @@ impl Store {
         File::options().write(true).open(&binary)?.sync_all()?;
         let binary_sha256 = sha256_file(&binary)?;
         let digest = package_digest(&manifest, &binary_sha256)?;
+        ensure!(
+            expected.is_none_or(|expected| expected == digest),
+            "暂存插件在写入前与已验证组件摘要不符"
+        );
         let package = Package {
             manifest,
             digest,
@@ -257,7 +310,33 @@ impl Store {
                 sync_directory(&self.state.join("plugins"))?;
             }
         }
+        let records = self.managed_records(id);
+        if records.try_exists()? {
+            check_dir(&self.state.join(MANAGED_RECORDS))?;
+            check_dir(&records)?;
+            for entry in fs::read_dir(&records)? {
+                let entry = entry?;
+                let file = entry.path();
+                ensure!(
+                    file.file_stem()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(is_digest)
+                        && file.extension().is_some_and(|ext| ext == "json"),
+                    "受管插件记录中存在未知文件"
+                );
+                check_file(&file)?;
+                fs::remove_file(file)?;
+            }
+            fs::remove_dir(&records)?;
+            sync_directory(&self.state.join(MANAGED_RECORDS))?;
+        }
         Ok(())
+    }
+
+    fn managed_records(&self, id: &str) -> PathBuf {
+        self.state
+            .join(MANAGED_RECORDS)
+            .join(hex::encode(Sha256::digest(id)))
     }
 
     fn bucket(&self, id: &str) -> PathBuf {
@@ -400,11 +479,32 @@ mod tests {
         };
         let manifest_path = package.path().join("plugin.json");
         write_json(&manifest_path, &manifest)?;
-        assert!(store.stage(package.path()).is_err());
+        assert!(store.stage(package.path(), None).is_err());
         manifest.entry = "worker".into();
         write_json(&manifest_path, &manifest)?;
-        let ok = store.stage(package.path())?;
-        assert_eq!(ok, store.stage(package.path())?);
+        assert!(store.stage(package.path(), Some(&"00".repeat(32))).is_err());
+        let ok = store.stage(package.path(), None)?;
+        assert_eq!(ok, store.stage(package.path(), Some(&ok.digest))?);
+        let snapshot = Snapshot {
+            plugins: BTreeMap::from([(
+                ok.manifest.plugin_id.clone(),
+                Installed {
+                    active: ok.clone(),
+                    previous: None,
+                    enabled: false,
+                    uninstall_pending: false,
+                },
+            )]),
+        };
+        assert!(
+            store
+                .validate_restore(&snapshot, &Snapshot::default())
+                .is_err()
+        );
+        store.save(&snapshot)?;
+        store.validate_restore(&snapshot, &store.load()?)?;
+        store.save(&Snapshot::default())?;
+        store.validate_restore(&snapshot, &Snapshot::default())?;
         fs::write(store.verify(&ok)?, b"changed")?;
         assert!(store.verify(&ok).is_err());
         Ok(())

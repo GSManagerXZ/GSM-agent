@@ -4,12 +4,13 @@ mod store;
 
 pub use panel::{PanelBuild, build_panel, panel_root};
 
+use crate::signing::Development;
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, write::GzEncoder};
 use gsm_plugin_manifest::{Dependency as PluginDependency, Manifest, Target};
 use gsm_release_package::{
-    Package, RELEASE_SIGNATURE_PATH, ReleasePublicKey, release_public_key_from_pkcs8,
-    sign_release_manifest,
+    Package, RELEASE_SIGNATURE_PATH, ReleasePublicKey, VerifiedPackage, parse_public_key,
+    release_public_key_from_pkcs8, sign_archive, sign_release_manifest,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -22,9 +23,10 @@ use std::{
     process::Command,
 };
 
-const SIGNING_KEY_ENV: &str = "GSM_RELEASE_SIGNING_KEY";
+pub(crate) const SIGNING_KEY_ENV: &str = "GSM_RELEASE_SIGNING_KEY";
+pub(crate) const PUBLIC_KEY_ENV: &str = "GSM_RELEASE_PUBLIC_KEY_HEX";
 const RELEASE_MANIFEST_PATH: &str = "release-manifest.json";
-const MAX_SIGNING_KEY_BYTES: u64 = 4096;
+pub(crate) const MAX_SIGNING_KEY_BYTES: u64 = 4096;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,8 +168,22 @@ impl Selection {
 pub struct Release {
     pub stage: PathBuf,
     pub archive: PathBuf,
+    pub archive_sha256: String,
     pub setup_entry: PathBuf,
     pub components: Vec<Component>,
+}
+
+impl Release {
+    pub fn verify_for_development(&self, public: &ReleasePublicKey) -> Result<VerifiedPackage> {
+        let package = Package::open_verified_for(&self.archive, OS, ARCH, &[*public])
+            .context("应用本地开发归档前必须通过受信所有者签名；未应用更新")?;
+        ensure!(
+            package.fingerprint() == self.archive_sha256,
+            "本次构建的归档在发布后发生变化；未应用更新"
+        );
+        package.verify_payloads()?;
+        Ok(package)
+    }
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
@@ -300,8 +316,16 @@ fn cargo(root: &Path) -> Command {
     command
 }
 
-fn cargo_build(root: &Path, target_triple: &str, packages: &[&str]) -> Result<()> {
+fn cargo_build(
+    root: &Path,
+    target_triple: &str,
+    packages: &[&str],
+    public: Option<&ReleasePublicKey>,
+) -> Result<()> {
     let mut command = cargo(root);
+    if let Some(public) = public {
+        command.env(PUBLIC_KEY_ENV, public_hex(public));
+    }
     command.args(["build", "--locked", "--release", "--target", target_triple]);
     for package in packages {
         command.arg("--package").arg(package);
@@ -314,10 +338,15 @@ fn cargo_build(root: &Path, target_triple: &str, packages: &[&str]) -> Result<()
 const HOST_TARGET: &str = env!("GSM_DEV_TARGET");
 
 #[cfg(target_os = "linux")]
-pub fn build_file_executor_manager(root: &Path, home: &Path, output: &Path) -> Result<PathBuf> {
+pub fn build_file_executor_manager(
+    root: &Path,
+    home: &Path,
+    output: &Path,
+    public: Option<&ReleasePublicKey>,
+) -> Result<PathBuf> {
     let _lock = crate::session::exclusive(&home.join("build.lock"))?;
     let metadata = cargo_metadata(root)?;
-    cargo_build(root, HOST_TARGET, &["gsm-setup"])?;
+    cargo_build(root, HOST_TARGET, &["gsm-setup"], public)?;
     crate::setup_entry::publish(&metadata.release_dir(HOST_TARGET).join("gsm-setup"), output)
 }
 
@@ -382,12 +411,24 @@ impl Binary {
 }
 
 // 菜单 1 仅构建需要的开发程序，不构建安装器，不产生发行包。
-pub fn current_client(root: &Path, home: &Path, selected: &Binary) -> Result<Binary> {
-    current_binary(root, home, "gsm-dev-client", "clients", Some(selected))
+pub fn current_client(
+    root: &Path,
+    home: &Path,
+    selected: &Binary,
+    public: &ReleasePublicKey,
+) -> Result<Binary> {
+    current_binary(
+        root,
+        home,
+        "gsm-dev-client",
+        "clients",
+        Some(selected),
+        public,
+    )
 }
 
-pub fn rebuild_agent(root: &Path, home: &Path) -> Result<Binary> {
-    current_binary(root, home, "gsm-agent", "agents", None)
+pub fn rebuild_agent(root: &Path, home: &Path, public: &ReleasePublicKey) -> Result<Binary> {
+    current_binary(root, home, "gsm-agent", "agents", None, public)
 }
 
 fn current_binary(
@@ -396,10 +437,11 @@ fn current_binary(
     id: &str,
     cache: &str,
     selected: Option<&Binary>,
+    public: &ReleasePublicKey,
 ) -> Result<Binary> {
     let _lock = crate::session::exclusive(&home.join("build.lock"))?;
     let metadata = cargo_metadata(root)?;
-    cargo_build(root, HOST_TARGET, &[id])?;
+    cargo_build(root, HOST_TARGET, &[id], Some(public))?;
     let name = executable(id);
     let source = metadata.release_dir(HOST_TARGET).join(&name);
     let sha256 = digest(&source)?;
@@ -482,45 +524,72 @@ fn bundle(stage: &Path, output: &Path, paths: &[&str], os: &str) -> Result<()> {
     Ok(())
 }
 
-fn write_release_manifest(
-    stage: &Path,
-    manifest: &ReleaseManifest<'_>,
-    key_path: Option<&Path>,
-) -> Result<Option<ReleasePublicKey>> {
-    let mut bytes = serde_json::to_vec_pretty(manifest)?;
-    bytes.push(b'\n');
-    let public = if let Some(path) = key_path {
-        // 路径和私钥内容均不进入日志、制品或子进程参数。
-        ensure!(!path.as_os_str().is_empty(), "未提供发行签名私钥文件");
-        let meta = fs::metadata(path).context("无法读取发行签名私钥文件")?;
-        ensure!(meta.is_file(), "发行签名私钥须是普通文件");
-        let file = File::open(path).context("无法打开发行签名私钥文件")?;
-        let mut key = Vec::new();
-        file.take(MAX_SIGNING_KEY_BYTES + 1)
-            .read_to_end(&mut key)
-            .context("无法读取发行签名私钥内容")?;
+fn configured_public_key() -> Result<ReleasePublicKey> {
+    let text = std::env::var(PUBLIC_KEY_ENV)
+        .context("需要构建输入 GSM_RELEASE_PUBLIC_KEY_HEX（仅 32 字节原始公钥）")?;
+    parse_public_key(&text)
+}
+
+fn public_hex(public: &ReleasePublicKey) -> String {
+    public.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn read_signing_key(path: &Path) -> Result<Vec<u8>> {
+    // 路径和私钥内容不进入日志、制品或子进程参数。
+    ensure!(!path.as_os_str().is_empty(), "未提供发行签名私钥文件");
+    let meta = fs::symlink_metadata(path).context("无法读取发行签名私钥文件")?;
+    ensure!(meta.is_file(), "发行签名私钥须是非链接普通文件");
+    let file = File::open(path).context("无法打开发行签名私钥文件")?;
+    let mut key = Vec::new();
+    file.take(MAX_SIGNING_KEY_BYTES + 1)
+        .read_to_end(&mut key)
+        .context("无法读取发行签名私钥内容")?;
+    ensure!(
+        !key.is_empty() && key.len() as u64 <= MAX_SIGNING_KEY_BYTES,
+        "发行签名私钥为空或超过大小上限"
+    );
+    Ok(key)
+}
+
+fn owner_key(required: bool, public: &ReleasePublicKey) -> Result<Option<Vec<u8>>> {
+    let key = std::env::var_os(SIGNING_KEY_ENV);
+    explicit_owner_key(key.as_deref().map(Path::new), required, public)
+}
+
+fn explicit_owner_key(
+    path: Option<&Path>,
+    required: bool,
+    public: &ReleasePublicKey,
+) -> Result<Option<Vec<u8>>> {
+    let key = path.map(read_signing_key).transpose()?;
+    ensure!(
+        !required || key.is_some(),
+        "正式签名要求 GSM_RELEASE_SIGNING_KEY 指向本机所有者 PKCS#8 DER 文件"
+    );
+    if let Some(bytes) = &key {
         ensure!(
-            !key.is_empty() && key.len() as u64 <= MAX_SIGNING_KEY_BYTES,
-            "发行签名私钥为空或超过大小上限"
+            release_public_key_from_pkcs8(bytes)? == *public,
+            "签名私钥与 GSM_RELEASE_PUBLIC_KEY_HEX 的所有者不匹配"
         );
-        let public = release_public_key_from_pkcs8(&key)?;
-        let signature = sign_release_manifest(&bytes, &key)?;
-        fs::write(stage.join(RELEASE_SIGNATURE_PATH), signature)?;
-        Some(public)
-    } else {
-        None
-    };
-    fs::write(stage.join(RELEASE_MANIFEST_PATH), &bytes)?;
-    Ok(public)
+    }
+    Ok(key)
+}
+
+pub fn offline_sign(input: &Path, output: &Path, expected_sha: &str) -> Result<String> {
+    let key = owner_key(true, &configured_public_key()?)?.context("缺少本机发行私钥")?;
+    sign_archive(input, output, expected_sha, &key)
 }
 
 fn bundle_release(
     stage: &Path,
     archive: &Path,
     manifest: &ReleaseManifest<'_>,
-    key_path: Option<&Path>,
-) -> Result<()> {
-    let public = write_release_manifest(stage, manifest, key_path)?;
+    public: &ReleasePublicKey,
+    key: Option<&[u8]>,
+) -> Result<String> {
+    let mut bytes = serde_json::to_vec_pretty(manifest)?;
+    bytes.push(b'\n');
+    fs::write(stage.join(RELEASE_MANIFEST_PATH), &bytes)?;
     let mut paths: Vec<_> = manifest
         .files
         .iter()
@@ -528,33 +597,82 @@ fn bundle_release(
         .map(|payload| payload.path.as_str())
         .collect();
     paths.push(RELEASE_MANIFEST_PATH);
-    if public.is_some() {
+    if let Some(key) = key {
+        let signature = sign_release_manifest(&bytes, key)?;
+        fs::write(stage.join(RELEASE_SIGNATURE_PATH), signature)?;
         paths.push(RELEASE_SIGNATURE_PATH);
     }
     paths.sort_unstable();
     bundle(stage, archive, &paths, manifest.os)?;
-    // 发布前用独立读取路径验证最终归档确实包含同一份已签名清单。
-    if let Some(public) = public {
-        Package::open_verified_for(archive, manifest.os, manifest.arch, &[public])
-            .context("生成的归档无法通过发行签名校验")?;
+    // 必须用编译时传入的公开信任根重开最终归档，不能重新从待签私钥推导信任根。
+    let package = if key.is_some() {
+        let (package, signature) =
+            Package::open_classified_for(archive, manifest.os, manifest.arch, public)
+                .context("生成的归档无法通过发行签名校验")?;
+        signature.require(false, false)?;
+        package
+    } else {
+        Package::open_pinned_for(archive, manifest.os, manifest.arch)?
+    };
+    package.verify_payloads()?;
+    for component in package
+        .manifest()
+        .components
+        .iter()
+        .filter(|c| c.kind == "plugin")
+    {
+        package.plugin_manifest(&component.id)?;
     }
-    Ok(())
+    Ok(package.fingerprint().into())
 }
 
-pub fn build(root: &Path, home: &Path, selected: &Selection) -> Result<Release> {
-    build_to(root, home, home, selected)
+pub fn build_development(
+    root: &Path,
+    home: &Path,
+    selected: &Selection,
+    panel: Option<&Path>,
+    identity: &Development,
+) -> Result<Release> {
+    build_selected(
+        root,
+        home,
+        home,
+        selected,
+        panel,
+        &identity.public,
+        Some(&identity.key),
+    )
 }
 
-pub fn build_to(root: &Path, home: &Path, output: &Path, selected: &Selection) -> Result<Release> {
-    build_selected(root, home, output, selected, None)
-}
-
-pub fn build_selected(
+pub fn build_publication(
     root: &Path,
     home: &Path,
     output: &Path,
     selected: &Selection,
     panel: Option<&Path>,
+    require_signature: bool,
+) -> Result<Release> {
+    let public = configured_public_key()?;
+    let signing_key = owner_key(require_signature, &public)?;
+    build_selected(
+        root,
+        home,
+        output,
+        selected,
+        panel,
+        &public,
+        signing_key.as_deref(),
+    )
+}
+
+fn build_selected(
+    root: &Path,
+    home: &Path,
+    output: &Path,
+    selected: &Selection,
+    panel: Option<&Path>,
+    public: &ReleasePublicKey,
+    signing_key: Option<&[u8]>,
 ) -> Result<Release> {
     for plugin in &selected.plugins {
         if let Some(reason) = plugin.target_issue(OS, ARCH) {
@@ -589,9 +707,9 @@ pub fn build_selected(
     );
     // 安装入口在压缩包外；插件单包与仅框架包也必须能直接交付给用户。
     packages.push("gsm-setup");
-    cargo_build(root, HOST_TARGET, &packages)?;
+    cargo_build(root, HOST_TARGET, &packages, Some(public))?;
     if selected.client {
-        cargo_build(root, HOST_TARGET, &["gsm-dev-client"])?;
+        cargo_build(root, HOST_TARGET, &["gsm-dev-client"], Some(public))?;
     }
     let host = metadata.release_dir(HOST_TARGET);
     let releases = output.join("releases");
@@ -658,7 +776,7 @@ pub fn build_selected(
     }
     if OS == "linux" && selected.plugins.iter().any(|p| p.id == "file.manager") {
         let triple = "x86_64-unknown-linux-musl";
-        cargo_build(root, triple, &["gsm-file-access"])
+        cargo_build(root, triple, &["gsm-file-access"], Some(public))
             .context("无法构建静态 Linux 文件执行器；请检查 musl 工具链")?;
         let path = "bin/gsm-file-executor";
         let source = metadata.release_dir(triple).join("gsm-file-executor");
@@ -689,7 +807,7 @@ pub fn build_selected(
         }
     }
     if let Some(root) = panel {
-        let built = build_panel(root, home)?;
+        let built = build_panel(root, home, public)?;
         let path = format!("bin/{}", executable("gsm-panel"));
         let file = copy(&stage, &built.binary.path, &path)?;
         ensure!(file.sha256 == built.binary.sha256, "面板缓存摘要发生变化");
@@ -729,12 +847,12 @@ pub fn build_selected(
         },
         if OS == "windows" { "zip" } else { "tar.gz" }
     );
-    let key_path = std::env::var_os(SIGNING_KEY_ENV).map(PathBuf::from);
-    bundle_release(
+    let archive_sha256 = bundle_release(
         &stage,
         &candidate.path().join(&archive_name),
         &manifest,
-        key_path.as_deref(),
+        public,
+        signing_key,
     )
     .context("离线压缩包生成失败；未应用更新")?;
     let entry = crate::setup_entry::publish(&host.join(executable("gsm-setup")), candidate.path())?;
@@ -743,6 +861,7 @@ pub fn build_selected(
     Ok(Release {
         stage: path.join("payload"),
         archive: path.join(archive_name),
+        archive_sha256,
         setup_entry: path.join(entry_name),
         components,
     })
@@ -871,9 +990,14 @@ mod tests {
                     assert_eq!(
                         plugin.target_issue(os, arch).is_none(),
                         match plugin.id.as_str() {
-                            "terminal.pty" | "process.native" | "network.egress"
-                            | "file.manager" | "steam.deployment" | "node.monitor" | "java.runtime" =>
-                                arch == "x86_64",
+                            "terminal.pty"
+                            | "process.native"
+                            | "network.egress"
+                            | "file.manager"
+                            | "steam.deployment"
+                            | "node.monitor"
+                            | "java.runtime"
+                            | "minecraft.deployment" => arch == "x86_64",
                             "process.docker" => os == "linux" && arch == "x86_64",
                             _ => true,
                         },
@@ -881,6 +1005,11 @@ mod tests {
                         plugin.id,
                     );
                 }
+            }
+            match plugin.id.as_str() {
+                "network.egress" | "file.manager" => assert!(plugin.default_selected()),
+                "demo.echo" | "demo.identity" => assert!(!plugin.default_selected()),
+                _ => (),
             }
             if plugin.id == "java.runtime" {
                 assert!(!plugin.default_selected());
@@ -914,10 +1043,19 @@ mod tests {
             .filter(|c| {
                 !matches!(
                     c.id.as_str(),
-                    "network.egress" | "file.manager" | "steam.deployment" | "java.runtime"
+                    "network.egress"
+                        | "file.manager"
+                        | "steam.deployment"
+                        | "java.runtime"
+                        | "minecraft.deployment"
                 )
             })
             .cloned()
+            .map(|mut component| {
+                // 旧格式没有显式默认选择字段。
+                component.default_selected = None;
+                component
+            })
             .collect();
         assert_eq!(format_version(&old_components), 1);
         assert!(
@@ -995,7 +1133,7 @@ mod tests {
             let egress = package.plugin_manifest("network.egress")?;
             assert_eq!(package.manifest().format_version, 2);
             assert!(
-                !package
+                package
                     .manifest()
                     .components
                     .iter()
@@ -1099,15 +1237,17 @@ mod tests {
         }
         let public = release_public_key_from_pkcs8(&pkcs8)?;
         assert_eq!(
-            public
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>(),
+            public_hex(&public),
             "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
         );
         let temp = tempfile::tempdir()?;
-        let key_path = temp.path().join("test-key.der");
+        let other = release_public_key_from_pkcs8(&crate::signing::generate()?)?;
+        let key_path = temp.path().join("explicit-publication-test.pk8");
         fs::write(&key_path, &pkcs8)?;
+        assert!(explicit_owner_key(None, false, &public)?.is_none());
+        assert!(explicit_owner_key(None, true, &public).is_err());
+        assert!(explicit_owner_key(Some(&key_path), true, &public)?.is_some());
+        assert!(explicit_owner_key(Some(&key_path), false, &other).is_err());
         for (os, name) in [("windows", "bin/gsm-agent.exe"), ("linux", "bin/gsm-agent")] {
             let stage = temp.path().join(os);
             fs::create_dir_all(stage.join("bin"))?;
@@ -1132,30 +1272,70 @@ mod tests {
                 files: vec![],
             };
             let unsigned = temp.path().join(format!("{os}-unsigned"));
-            bundle_release(&stage, &unsigned, &manifest, None)?;
+            let unsigned_sha = bundle_release(&stage, &unsigned, &manifest, &public, None)?;
             let before = fs::read(stage.join(RELEASE_MANIFEST_PATH))?;
             assert!(!stage.join(RELEASE_SIGNATURE_PATH).exists());
             Package::open_for(&unsigned, os, ARCH)?;
             assert!(Package::open_verified(&unsigned, &[public]).is_err());
 
             let signed = temp.path().join(format!("{os}-signed"));
-            bundle_release(&stage, &signed, &manifest, Some(&key_path))?;
+            assert!(bundle_release(&stage, &signed, &manifest, &other, Some(&pkcs8)).is_err());
+            bundle_release(&stage, &signed, &manifest, &public, Some(&pkcs8))?;
             assert_eq!(fs::read(stage.join(RELEASE_MANIFEST_PATH))?, before);
             let signature = fs::read(stage.join(RELEASE_SIGNATURE_PATH))?;
             assert_eq!(signature, sign_release_manifest(&before, &pkcs8)?);
+            assert!(Package::open_verified_for(&signed, os, ARCH, &[other]).is_err());
             let verified = Package::open_verified_for(&signed, os, ARCH, &[public])?;
             assert_eq!(
                 verified.key_id(),
                 gsm_release_package::release_key_id(&public)
             );
+            if os == OS {
+                let mut release = Release {
+                    stage: stage.clone(),
+                    archive: signed.clone(),
+                    archive_sha256: digest(&signed)?,
+                    setup_entry: PathBuf::new(),
+                    components: vec![],
+                };
+                release.verify_for_development(&public)?;
+                assert!(release.verify_for_development(&other).is_err());
+                release.archive_sha256 = unsigned_sha.clone();
+                assert!(release.verify_for_development(&public).is_err());
+            }
             assert!(verified.manifest().files.is_empty());
             let staging = verified.stage(&["gsm-agent"])?;
             assert_eq!(fs::read(staging.path().join(name))?, b"test Agent payload");
 
-            let missing_key = temp.path().join("sensitive-test-path-not-to-log");
+            let offline = temp.path().join(format!("{os}-offline"));
+            let offline_sha = sign_archive(&unsigned, &offline, &unsigned_sha, &pkcs8)?;
+            assert_eq!(offline_sha, digest(&offline)?);
+            Package::open_verified(&offline, &[public])?.verify_payloads()?;
+            assert_eq!(digest(&unsigned)?, unsigned_sha);
             let failed = temp.path().join(format!("{os}-failed"));
-            let error = bundle_release(&stage, &failed, &manifest, Some(&missing_key)).unwrap_err();
-            assert!(!format!("{error:#}").contains("sensitive-test-path-not-to-log"));
+            assert!(sign_archive(&signed, &failed, &digest(&signed)?, &pkcs8).is_err());
+            assert!(sign_archive(&unsigned, &offline, &unsigned_sha, &pkcs8).is_err());
+            assert!(sign_archive(&unsigned, &failed, &"0".repeat(64), &pkcs8).is_err());
+            fs::write(stage.join(name), b"altered")?;
+            let altered = temp.path().join(format!("{os}-altered"));
+            bundle(&stage, &altered, &[name, RELEASE_MANIFEST_PATH], os)?;
+            assert!(sign_archive(&altered, &failed, &digest(&altered)?, &pkcs8).is_err());
+            bundle(
+                &stage,
+                &altered,
+                &[name, RELEASE_MANIFEST_PATH, RELEASE_SIGNATURE_PATH],
+                os,
+            )?;
+            assert!(
+                Package::open_verified_for(&altered, os, ARCH, &[public])?
+                    .verify_payloads()
+                    .is_err()
+            );
+            let missing_key = temp.path().join("sensitive-test-path-not-to-log");
+            assert!(
+                !format!("{:#}", read_signing_key(&missing_key).unwrap_err())
+                    .contains("sensitive-test-path-not-to-log")
+            );
             assert!(!failed.exists());
         }
         Ok(())

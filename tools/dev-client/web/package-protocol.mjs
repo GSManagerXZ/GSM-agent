@@ -60,13 +60,27 @@ export function verifyTask(record, result) {
   return result;
 }
 
-export function parsePreview(result, upload, expectedPublisherKeys) {
+export function signingPolicy(policy) {
+  const value = policy?.pluginSigning;
+  if (value?.version !== 1 || !digest(value.trustedKeyId)) return null;
+  return {...value, allowUnsigned:value.allowUnsigned === true && value.unsignedLocked !== true};
+}
+
+export function canUsePreview(value, policy) {
+  const signing = signingPolicy(policy);
+  return Boolean(signing && ((value?.signatureStatus === 'verified' && value.publisherKeyId === signing.trustedKeyId) ||
+    (value?.signatureStatus === 'absent' && !value.publisherKeyId && signing.allowUnsigned)));
+}
+
+export function parsePreview(result, upload, policy) {
   if (state(result.state) !== 'SUCCEEDED') return null;
   const value = result.output;
   if (!uploadId(value?.uploadId) || !digest(value.archiveSha256) || !Array.isArray(value.components) ||
-      (upload && (upload.id !== value.uploadId || upload.sha256 !== value.archiveSha256)) ||
-      (expectedPublisherKeys && !expectedPublisherKeys.includes(value.publisherKeyId))) {
+      (upload && (upload.id !== value.uploadId || upload.sha256 !== value.archiveSha256))) {
     throw new Error('包预览回执与原上传不匹配。');
+  }
+  if (signingPolicy(policy) && !canUsePreview(value, policy)) {
+    throw new Error('包预览缺少当前节点认可的签名判定；不可应用，可重新预览。');
   }
   const ids = new Set();
   for (const row of value.components) {
@@ -75,7 +89,22 @@ export function parsePreview(result, upload, expectedPublisherKeys) {
     }
     ids.add(row.id);
   }
-  return {...value, taskId:result.taskId};
+  const components = value.signatureStatus === 'absent'
+    ? value.components.map((row) => row.kind === 'plugin' ? row : {...row, selectable:false})
+    : value.components;
+  return {...value, components, taskId:result.taskId};
+}
+
+/**
+ * 查看原任务时的只读预览：保留原任务状态展示，但预览不可用时返回 null/problem，
+ * 不改变 parsePreview 的验签判定，也不让调用方取得可应用的预览。
+ */
+export function viewPreview(result, upload, policy) {
+  try {
+    return {preview:parsePreview(result, upload, policy), problem:''};
+  } catch (error) {
+    return {preview:null, problem:error instanceof Error ? error.message : String(error)};
+  }
 }
 
 export function toggleComponent(selected, component, checked) {

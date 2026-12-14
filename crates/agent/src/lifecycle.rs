@@ -12,6 +12,7 @@ mod tests;
 pub use dependencies::{DependencyError, DependencyErrorKind};
 pub use plan::preflight;
 
+use crate::plugin_release::{ArchiveSelection, StagedPlugins};
 use crate::store::{Manifest, Package, Snapshot, Store, check_compatibility};
 use crate::tasks::{TaskStore, WorkerTasks};
 use crate::worker::{InvokeError, StopOutcome, Worker, stream};
@@ -32,13 +33,38 @@ use tokio::sync::{Mutex, Notify};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", tag = "operation")]
 pub enum Change {
-    Apply { packages: Vec<PathBuf> },
-    Reload { id: String },
-    Rollback { id: String },
-    Uninstall { id: String },
-    Restore { snapshot: Snapshot },
-    SetEnabled { id: String, enabled: bool },
-    ForceStop { id: String, generation: u64 },
+    ApplyArchive {
+        selection: ArchiveSelection,
+    },
+    #[serde(skip)]
+    ApplyAuthorized {
+        packages: BTreeMap<PathBuf, String>,
+    },
+    #[cfg(test)]
+    #[serde(skip)]
+    Apply {
+        packages: Vec<PathBuf>,
+    },
+    Reload {
+        id: String,
+    },
+    Rollback {
+        id: String,
+    },
+    Uninstall {
+        id: String,
+    },
+    Restore {
+        snapshot: Snapshot,
+    },
+    SetEnabled {
+        id: String,
+        enabled: bool,
+    },
+    ForceStop {
+        id: String,
+        generation: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -123,11 +149,7 @@ impl Runtime {
         Self::open_with_boot_id(state, uuid::Uuid::new_v4().to_string(), log).await
     }
 
-    pub async fn open_with_boot_id(
-        state: &Path,
-        boot_id: String,
-        log: Log,
-    ) -> Result<Arc<Self>> {
+    pub async fn open_with_boot_id(state: &Path, boot_id: String, log: Log) -> Result<Arc<Self>> {
         let store = Store::new(state);
         let snapshot = store.load()?;
         let task_store = TaskStore::open(state.join("tasks.sqlite3"))
@@ -402,7 +424,7 @@ impl Runtime {
 
     pub(crate) async fn apply_selected(
         self: &Arc<Self>,
-        packages: Vec<PathBuf>,
+        staged: StagedPlugins,
         preview: BTreeMap<String, Option<String>>,
     ) -> Result<Status> {
         let _serialization = self.mutation.lock().await;
@@ -422,13 +444,36 @@ impl Runtime {
             }
             visible.prune_stopping();
         }
-        self.apply_change(Change::Apply { packages }, false).await
+        self.apply_staged(&staged).await
+    }
+
+    async fn apply_staged(self: &Arc<Self>, staged: &StagedPlugins) -> Result<Status> {
+        self.apply_checked(
+            Change::ApplyAuthorized {
+                packages: staged.sources(),
+            },
+            false,
+            Some(staged),
+        )
+        .await
+    }
+
+    pub(crate) fn state_directory(&self) -> &Path {
+        self.store.state_directory()
     }
 
     async fn execute(self: &Arc<Self>, change: Change) -> Result<Status> {
-        if let Change::ForceStop { id, generation } = change {
-            return self.force_stop(&id, generation).await;
-        }
+        let change = match change {
+            Change::ForceStop { id, generation } => return self.force_stop(&id, generation).await,
+            change => change,
+        };
+        let staged = if let Change::ApplyArchive { selection } = &change {
+            let selection = selection.clone();
+            let state = self.state_directory().to_owned();
+            Some(tokio::task::spawn_blocking(move || selection.stage(&state)).await??)
+        } else {
+            None
+        };
         let _serialization = self.mutation.lock().await;
         {
             let mut visible = self.visible.write().unwrap();
@@ -438,7 +483,11 @@ impl Runtime {
         if let Change::Reload { id } = &change {
             return self.reload_plugin(id, false).await;
         }
-        self.apply_change(change, false).await
+        if let Some(staged) = staged {
+            self.apply_staged(&staged).await
+        } else {
+            self.apply_change(change, false).await
+        }
     }
 
     // 调用者持有生命周期写锁，允许重载在同一操作中复用启用路径。
@@ -447,6 +496,17 @@ impl Runtime {
         change: Change,
         private_config: bool,
     ) -> Result<Status> {
+        self.apply_checked(change, private_config, None).await
+    }
+
+    async fn apply_checked(
+        self: &Arc<Self>,
+        change: Change,
+        private_config: bool,
+        staged: Option<&StagedPlugins>,
+    ) -> Result<Status> {
+        let authorize = || staged.map_or(Ok(()), |item| item.authorize(self.state_directory()));
+        authorize()?;
         let old = self.snapshot();
         let removed = uninstall_target(&change);
         let plan = plan::plan(&self.store, &old, change)?;
@@ -470,6 +530,7 @@ impl Runtime {
         let mut candidates = BTreeMap::new();
         let staged: Result<()> = async {
             for id in order.iter().copied().filter(|id| needed.contains(id)) {
+                authorize()?;
                 // 尚未完成的交互停机不能通过重新启用绕过。
                 if !self.visible.read().unwrap().is_ready(id) {
                     ensure!(
@@ -495,6 +556,7 @@ impl Runtime {
                 );
             }
             if next != old {
+                authorize()?;
                 self.store.save(&next)?;
             }
             Ok(())
@@ -1042,12 +1104,27 @@ pub async fn offline_change(lease: &crate::admin::OfflineLease, change: Change) 
     if matches!(change, Change::Reload { .. }) {
         bail!("cannot reload while Agent is stopped");
     }
+    let (change, staged) = if let Change::ApplyArchive { selection } = change {
+        let staged = selection.stage(store.state_directory())?;
+        staged.authorize(store.state_directory())?;
+        (
+            Change::ApplyAuthorized {
+                packages: staged.sources(),
+            },
+            Some(staged),
+        )
+    } else {
+        (change, None)
+    };
     let old = store.load()?;
     let removed = uninstall_target(&change);
     let plan = plan::plan(&store, &old, change)?;
     let mut next = plan.next;
     prepare_owner_removal(&store, &old, &next, removed.as_deref()).await?;
     if old != next {
+        if let Some(staged) = &staged {
+            staged.authorize(store.state_directory())?;
+        }
         store.save(&next)?;
     }
     if let Some(id) = plan.uninstall {

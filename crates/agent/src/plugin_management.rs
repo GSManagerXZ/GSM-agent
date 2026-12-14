@@ -2,10 +2,14 @@ use crate::lifecycle::{
     Change, PluginStatus, Runtime,
     plugin_config::{ConfigError, ConfigMode, ConfigOutcome},
 };
-use crate::{VERSION, store::valid_identifier};
+use crate::{
+    VERSION,
+    plugin_release::{ArchiveSelection, ordinary_plugin},
+    store::valid_identifier,
+};
 use gsm_node_api::{PluginManagement, proto as p};
 use gsm_plugin_manifest::{CompatibilityError, Manifest, Target};
-use gsm_release_package::{self as archive, Package, Staged};
+use gsm_release_package::{self as archive, Package, build_public_key, policy::PluginPolicy};
 use std::{
     collections::BTreeSet,
     env::consts::{ARCH, OS},
@@ -117,40 +121,28 @@ impl PluginAdmin {
         if let Some(problem) = self.candidate(&manifest) {
             return Ok(self.mutation_reply(req.request_id, &req.plugin_id, Some(problem)));
         }
-        let id = req.plugin_id.clone();
-        let staged: Result<Staged, _> = self
-            .scan(move |_| package.stage_plugin_for(&id, OS, ARCH))
-            .await?;
-        let staged = match staged {
-            Ok(staged) => staged,
-            Err(error) => {
-                let problem = make_problem(
-                    p::PluginProblemCode::InvalidPackage,
-                    format!("无法核验或暂存所选插件包：{error:#}"),
-                );
-                return Ok(self.mutation_reply(req.request_id, &req.plugin_id, Some(problem)));
-            }
+        let selection = ArchiveSelection {
+            archive: package.path().to_owned(),
+            archive_sha256: req.archive_sha256,
+            component_ids: vec![req.plugin_id.clone()],
+            unsigned_policy_generation: None,
         };
-        let source = staged.path().join("plugins").join(&req.plugin_id);
-        // 暂存目录始终活到宿主操作产生回执，不由 RPC 连接持有。
-        let reply = self
+        Ok(self
             .mutate(
                 req.request_id,
                 req.plugin_id,
-                Change::Apply {
-                    packages: vec![source],
-                },
+                Change::ApplyArchive { selection },
             )
-            .await;
-        drop(staged);
-        Ok(reply)
+            .await)
     }
 }
 
 #[tonic::async_trait]
 impl PluginManagement for PluginAdmin {
     async fn list_plugins(&self) -> Result<p::PluginInventory, Status> {
-        let (candidates, catalog_problems) = self.scan(load_candidates).await?;
+        let state = self.runtime.state_directory().to_owned();
+        let (candidates, catalog_problems) =
+            self.scan(move |path| load_candidates(path, &state)).await?;
         Ok(p::PluginInventory {
             boot_id: self.boot_id.clone(),
             agent_version: VERSION.into(),
@@ -165,7 +157,9 @@ impl PluginManagement for PluginAdmin {
             candidates: candidates
                 .into_iter()
                 .map(|candidate| {
-                    let problem = self.candidate(&candidate.manifest);
+                    let problem = self
+                        .candidate(&candidate.manifest)
+                        .or(candidate.signing_problem);
                     p::PluginCandidate {
                         metadata: Some(metadata(candidate.manifest)),
                         archive_sha256: candidate.archive_sha256,
@@ -354,9 +348,10 @@ struct Candidate {
     manifest: Manifest,
     archive_sha256: String,
     package_digest: String,
+    signing_problem: Option<p::PluginProblem>,
 }
 
-fn load_candidates(path: &Path) -> (Vec<Candidate>, Vec<p::PluginProblem>) {
+fn load_candidates(path: &Path, state: &Path) -> (Vec<Candidate>, Vec<p::PluginProblem>) {
     let discovery = match archive::discover_all(path) {
         Ok(value) => value,
         Err(error) => return (vec![], vec![catalog_error(error)]),
@@ -375,6 +370,22 @@ fn load_candidates(path: &Path) -> (Vec<Candidate>, Vec<p::PluginProblem>) {
     let mut seen = BTreeSet::new();
     let mut candidates = Vec::new();
     for package in discovery.packages {
+        let signing = (|| -> anyhow::Result<_> {
+            let manifest = package.manifest();
+            let (pinned, signature) = Package::open_classified_for(
+                package.path(),
+                &manifest.os,
+                &manifest.arch,
+                &build_public_key()?,
+            )?;
+            anyhow::ensure!(
+                pinned.fingerprint() == package.fingerprint(),
+                "候选扫描期间归档改变"
+            );
+            let allowed =
+                signature.key_id().is_none() && PluginPolicy::for_state(state)?.allow_unsigned();
+            Ok((signature, allowed))
+        })();
         for item in package
             .manifest()
             .components
@@ -392,6 +403,18 @@ fn load_candidates(path: &Path) -> (Vec<Candidate>, Vec<p::PluginProblem>) {
                     manifest,
                     archive_sha256: package.fingerprint().into(),
                     package_digest: digest.clone(),
+                    signing_problem: match &signing {
+                        Ok((status, allowed)) => status
+                            .require(
+                                *allowed,
+                                ordinary_plugin(item)
+                                    && !archive::maintenance::file_bundle(package.manifest()),
+                            )
+                            .err()
+                            .map(|e| e.to_string()),
+                        Err(error) => Some(error.to_string()),
+                    }
+                    .map(|problem| make_problem(p::PluginProblemCode::InvalidPackage, problem)),
                 }),
                 Err(error) => problems.push(make_problem(
                     p::PluginProblemCode::InvalidPackage,

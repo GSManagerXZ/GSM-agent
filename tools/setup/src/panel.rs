@@ -2,6 +2,7 @@ use crate::{
     archive::Component,
     install, panel_updater,
     platform::{self, panel as os},
+    plugin_policy::{self, Target},
     state::{self, Build},
 };
 use anyhow::{Context, Result, ensure};
@@ -288,13 +289,20 @@ pub fn candidate(component: &Component) -> Result<Record> {
     Ok(result)
 }
 
-fn verify_release_info(json: &[u8], expected: &Record, require_web_protocol: bool) -> Result<()> {
+fn verify_release_info(
+    json: &[u8],
+    expected: &Record,
+    require_web_protocol: bool,
+    signing_key_id: &str,
+) -> Result<()> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Info {
         version: String,
         schema: u32,
         panel_upgrade_protocol: Option<u32>,
+        plugin_signing_protocol: Option<u32>,
+        plugin_signing_key_id: Option<String>,
     }
     let info: Info = serde_json::from_slice(json).context("面板候选返回无效构建信息")?;
     ensure!(
@@ -305,10 +313,16 @@ fn verify_release_info(json: &[u8], expected: &Record, require_web_protocol: boo
         !require_web_protocol || info.panel_upgrade_protocol == Some(1),
         "候选面板不支持网页升级结果对账；请使用统一安装入口执行离线更新或回退"
     );
+    ensure!(
+        info.plugin_signing_protocol == Some(1)
+            && info.plugin_signing_key_id.as_deref() == Some(signing_key_id),
+        "候选面板缺少同一所有者的插件签名策略，未切换程序"
+    );
     Ok(())
 }
 
 fn verify_metadata(path: &Path, expected: &Record, require_web_protocol: bool) -> Result<()> {
+    let signing_key_id = crate::archive::release_key_id(&crate::archive::build_public_key()?);
     state::verify_digest(path, &expected.build.digest)?;
     let result = os::command(path)?
         .arg("release-info")
@@ -319,7 +333,12 @@ fn verify_metadata(path: &Path, expected: &Record, require_web_protocol: bool) -
         "面板候选未通过静态检查：{}",
         String::from_utf8_lossy(&result.stderr).trim()
     );
-    verify_release_info(&result.stdout, expected, require_web_protocol)
+    verify_release_info(
+        &result.stdout,
+        expected,
+        require_web_protocol,
+        &signing_key_id,
+    )
 }
 
 fn cache(src: &Path, build: &Record) -> Result<PathBuf> {
@@ -363,15 +382,15 @@ pub fn apply_locked(
     candidate: Record,
     source: &Path,
     initial_network: Option<Network>,
+    disable_unsigned: bool,
 ) -> Result<()> {
     panel_updater::ensure_idle()?;
-    apply_locked_with_network(
-        candidate,
-        source,
-        initial_network,
-        false,
-        panel_updater::deploy_locked,
-    )
+    apply_locked_with_network(candidate, source, initial_network, false, || {
+        if disable_unsigned {
+            plugin_policy::lock(Target::Panel, &os::root()?)?;
+        }
+        panel_updater::deploy_locked()
+    })
 }
 
 pub(super) fn apply_locked_with(
@@ -391,13 +410,17 @@ fn apply_locked_with_network(
     before_switch: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     ensure!(!pending()?, "面板有未完成事务，请先恢复");
+    plugin_policy::panel_locked(&os::root()?)?;
     let old = record()?;
     compatible(old.as_ref(), &candidate)?;
     if old.as_ref() == Some(&candidate) {
-        state::verify_digest(&binary()?, &candidate.build.digest)?;
+        verify_metadata(&binary()?, &candidate, require_running)?;
         os::prepare()?;
         before_switch()?;
-        println!("面板已是同版本、同构建；未重启。");
+        os::register()?;
+        println!(
+            "面板已是同版本、同构建；未重启。如旧进程尚未加载新服务环境，请从「更新运行环境」确认重启。"
+        );
         return Ok(());
     }
     if let Some(old) = &old {
@@ -650,26 +673,45 @@ pub fn power(action: &str) -> Result<()> {
     status()
 }
 
-pub fn refresh_runtime(key: Option<Option<&str>>, restart_running: bool) -> Result<()> {
+pub fn refresh_runtime(disable_unsigned: bool, restart_running: bool) -> Result<()> {
     let _lock = platform::installation_lock()?;
     ensure!(!pending()?, "请先恢复未完成的面板事务");
     panel_updater::ensure_idle()?;
     let build = record()?.context("尚未安装面板")?;
-    state::verify_digest(&binary()?, &build.build.digest)?;
+    let root = os::root()?;
+    plugin_policy::panel_locked(&root)?;
+    verify_metadata(&binary()?, &build, true)?;
+    let pid = os::pid()?;
+    #[cfg(target_os = "linux")]
+    if disable_unsigned
+        && !restart_running
+        && let Some(pid) = pid
+    {
+        ensure!(
+            os::policy_environment_ready(pid)?,
+            "原面板进程未加载受管锁路径；请确认仅重启面板后再配置部署锁"
+        );
+    }
     os::prepare()?;
     network()?;
-    let running = os::pid()?.is_some();
     panel_updater::deploy_locked()?;
-    if let Some(key) = key {
-        panel_updater::write_trust_locked(key)?;
-    }
     os::register()?;
-    if running && restart_running {
+    if disable_unsigned {
+        plugin_policy::lock(Target::Panel, &root)?;
+    }
+    if pid.is_some() && restart_running {
         os::stop()?;
         start_build(&build)
             .context("面板程序和数据未更换，但运行环境生效后未能恢复原进程，请从本机入口启动")?;
     }
-    println!("已核对面板网页更新运行环境。未配置受信公钥时拒绝网页更新。");
+    #[cfg(target_os = "linux")]
+    if disable_unsigned && let Some(pid) = os::pid()? {
+        ensure!(
+            os::policy_environment_ready(pid)?,
+            "已写入部署锁，但未核实当前面板加载了受管策略路径"
+        );
+    }
+    println!("已核对面板网页更新运行环境；只接受此安装器的受信所有者签名。");
     status()
 }
 
@@ -804,32 +846,28 @@ mod tests {
     }
 
     #[test]
-    fn web_candidate_must_support_receipt_protocol_but_offline_rollback_can_use_legacy()
-    -> Result<()> {
+    fn panel_candidate_requires_same_owner_and_cannot_downgrade_signing() -> Result<()> {
         let candidate = build("1", 2);
-        let legacy = br#"{"version":"1","schema":2}"#;
-        verify_release_info(legacy, &candidate, false)?;
-        assert!(verify_release_info(legacy, &candidate, true).is_err());
+        let key = "ab".repeat(32);
+        let legacy = br#"{"version":"1","schema":2,"panelUpgradeProtocol":1}"#;
+        assert!(verify_release_info(legacy, &candidate, false, &key).is_err());
+        assert!(verify_release_info(legacy, &candidate, true, &key).is_err());
+        let mut info = serde_json::json!({"version":"1","schema":2,"panelUpgradeProtocol":1,
+            "pluginSigningProtocol":1,"pluginSigningKeyId":key});
+        verify_release_info(&serde_json::to_vec(&info)?, &candidate, true, &key)?;
         assert!(
             verify_release_info(
-                br#"{"version":"1","schema":2,"panelUpgradeProtocol":2}"#,
+                &serde_json::to_vec(&info)?,
                 &candidate,
-                true
+                false,
+                &"cd".repeat(32)
             )
             .is_err()
         );
-        assert!(
-            verify_release_info(
-                br#"{"version":"1","schema":3,"panelUpgradeProtocol":1}"#,
-                &candidate,
-                true
-            )
-            .is_err()
-        );
-        verify_release_info(
-            br#"{"version":"1","schema":2,"panelUpgradeProtocol":1}"#,
-            &candidate,
-            true,
-        )
+        info["panelUpgradeProtocol"] = 2.into();
+        assert!(verify_release_info(&serde_json::to_vec(&info)?, &candidate, true, &key).is_err());
+        info["schema"] = 3.into();
+        assert!(verify_release_info(&serde_json::to_vec(&info)?, &candidate, false, &key).is_err());
+        Ok(())
     }
 }

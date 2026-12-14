@@ -4,6 +4,7 @@ mod package_updater;
 mod panel;
 mod panel_updater;
 mod platform;
+mod plugin_policy;
 mod state;
 mod transport;
 mod ui;
@@ -12,18 +13,24 @@ use anyhow::{Context, Result, ensure};
 use std::{ffi::OsStr, io::IsTerminal, path::PathBuf, process::ExitCode};
 
 fn source_dir() -> Result<Option<(PathBuf, Vec<std::ffi::OsString>)>> {
-    let mut args = std::env::args_os().skip(1);
-    let directory = match args.next() {
+    let mut args = std::env::args_os().skip(1).peekable();
+    let directory = match args.peek() {
         None => std::env::current_exe()?
             .parent()
             .context("安装入口没有父目录")?
             .to_owned(),
         Some(arg) if arg == OsStr::new("--source-dir") => {
+            args.next();
             PathBuf::from(args.next().context("--source-dir 需要一个目录")?)
         }
+        #[cfg(windows)]
+        Some(arg) if arg == OsStr::new(plugin_policy::DISABLE_ARG) => std::env::current_exe()?
+            .parent()
+            .context("安装入口没有父目录")?
+            .to_owned(),
         Some(arg) if arg == OsStr::new("--help") || arg == OsStr::new("-h") => {
             println!(
-                "GSManager 离线安装与管理\n将离线包放在安装入口旁。Linux 发行脚本以 --source-dir 传入此目录。"
+                "GSManager 离线安装与管理\n将离线包放在安装入口旁。--disable-unsigned-plugins 仅为选中组件设置不可逆的部署锁。"
             );
             return Ok(None);
         }
@@ -32,7 +39,7 @@ fn source_dir() -> Result<Option<(PathBuf, Vec<std::ffi::OsString>)>> {
     let rest: Vec<std::ffi::OsString> = args.collect();
     if rest.len() == 1 && (rest[0] == OsStr::new("--help") || rest[0] == OsStr::new("-h")) {
         println!(
-            "GSManager 离线安装与管理\n将离线包放在安装入口旁。Linux 发行脚本以 --source-dir 传入此目录。"
+            "GSManager 离线安装与管理\n将离线包放在安装入口旁。--disable-unsigned-plugins 仅为选中组件设置不可逆的部署锁。"
         );
         return Ok(None);
     }
@@ -64,18 +71,31 @@ fn run() -> Result<()> {
             }
         }
     }
+    if args.len() == 1 && args[0] == OsStr::new(plugin_policy::DISABLE_ARG) {
+        return ui::run(&source, true);
+    }
     if !args.is_empty() {
         #[cfg(target_os = "linux")]
         return platform::file_manager::development(&source, &args);
         #[cfg(not(target_os = "linux"))]
         anyhow::bail!("安装入口参数过多");
     }
-    ui::run(&source)
+    ui::run(&source, false)
 }
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
+    #[cfg(windows)]
+    if command.as_deref().and_then(OsStr::to_str) == Some(plugin_policy::LOCK_HELPER) {
+        return match plugin_policy::elevated_lock(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("部署锁未完成：{error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let entry = match command.as_deref().and_then(OsStr::to_str) {
         Some(archive::maintenance::UPDATER_COMMAND) => {
             Some(package_updater::run as fn() -> Result<()>)

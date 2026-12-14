@@ -107,6 +107,13 @@ impl PackageMaintenance for Probe {
             trusted_key_ids: vec![],
             accepts_unsigned_archives: true,
             trusted_file_bundle_sha256: vec![],
+            plugin_signing: Some(proto::PluginSigningPolicy {
+                version: 1,
+                trusted_key_id: KEY.into(),
+                allow_unsigned: false,
+                unsigned_locked: false,
+                core_update_supported: true,
+            }),
         }
     }
     async fn begin_upload(
@@ -231,7 +238,7 @@ impl TaskManagement for Probe {
                 self.prepara.lock().unwrap().clone(),
                 proto::TaskState::Succeeded,
                 Some(json!({
-                    "uploadId":UPLOAD, "archiveSha256":SHA, "publisherKeyId":KEY,
+                    "uploadId":UPLOAD, "archiveSha256":SHA, "signatureStatus":"verified", "publisherKeyId":KEY,
                     "components":[{"id":"gsm-agent","kind":"agent","version":"2.0","currentVersion":"1.0","selectable":true},
                         {"id":"demo.echo","kind":"plugin","version":"1.1","currentVersion":"1.0","selectable":true},
                         {"id":"demo.other","kind":"plugin","version":"2.0","currentVersion":null,"selectable":true},

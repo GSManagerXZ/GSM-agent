@@ -6,6 +6,10 @@
 
 代码改动完成后，交付本任务对应的平台安装套件或独立编译文件，并分别报告构建、交付和验证状态。执行本次任务明确要求的验收；未列明的运行实测默认不执行。标为「待验收」的用例只保留记录，本次不执行，除非负责人另行要求。
 
+## 已交付：开发启动器自动签名与首装默认项
+
+Windows/Linux x86_64 开发工具和同批签名离线套件已构建交付，未做运行实测。使用、回退、制品摘要和自动化结果见[统一使用文档](usage.md#dev-auto-sign-install-defaults)。
+
 ## 本轮 Agent 子任务：实例 CPU 绑定、Docker 网络与停止输入
 
 按 [Panel 当轮任务](../../GSM-panel/docs/development.md)联动，仅适配原生与 Docker 插件。既有 Steam 实机验收另保留在 [Panel 使用文档](../../GSM-panel/docs/usage.md)。

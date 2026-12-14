@@ -394,6 +394,21 @@ Windows 若在很深的源码目录遇到 MSVC `LNK1181`，先用较短的独立
 - **待验收 / 验收未通过**：本轮明确要求的实测尚未执行、未跑齐或失败。相应记录列出缺少或失败的平台、路径及限制，不能把它们算作通过。
 - **实测通过**：仅适用于记录中列出的制品摘要、平台和实测用例。实测仅在本轮明确要求或开发者提前说明必要性和范围时于隔离环境执行；有结果才记录复现入口、实际结果和清理情况。
 
+<a id="agent-full-8cf5d98"></a>
+
+### 双平台 Agent 完整离线包（2026-12-14）
+
+从 Agent 提交 `8cf5d98ee571ec60a37efcb5c8ea4bd2c0eb3e3b` 和干净构建缓存重编。两个包都包含 Agent `0.8.0`、调试客户端和本平台兼容插件，不含 Panel；Linux 另含 `process.docker` 和静态文件执行器。使用原所有者签名。旧 Agent 单独安装包及项目专属构建缓存已清理，原运行载荷、共享工具链和含 Panel 的合包保留。
+
+| 平台 | 离线归档及 SHA-256 | 同目录入口及 SHA-256 |
+| --- | --- | --- |
+| Windows x86_64 | [ZIP](../dist/完整包/windows-x86_64/gsm-agent-windows-x86_64.zip) `e372c927bda32f3fcf08f5ab2a106440e045919cc40afc747c0aa527873e13a9` | [EXE](../dist/完整包/windows-x86_64/gsm-setup.exe) `3bb6d330529acdd2d472e26a6c4f1d9bb8b6a0694b607c3d69340eb8d47e822e` |
+| Linux x86_64（glibc ≥ 2.28） | [TAR.GZ](../dist/完整包/linux-x86_64/gsm-agent-linux-x86_64.tar.gz) `b2638f0b25431ebd9332d6e86a9209de760b0f34ea461866d2e4b6c9c32fb465` | [SH](../dist/完整包/linux-x86_64/gsm-setup.sh) `d4b362697b19f82d458020b5d3cac2510236601cd1b868e3189867e195a8c100` |
+
+两个文件放在同一目录，不手工解压。Windows 双击入口，Linux 执行 `bash gsm-setup.sh`。首装按[安装向导](#install)操作；已有节点从[更新菜单](#update)选择组件，更新失败时先查看管理入口报告，不用旧安装包覆盖配置。
+
+**已构建交付，未实测。** 核对两个归档的发行签名、组件清单、全部载荷和安装入口：Windows 12 个组件、27 个载荷；Linux 14 个组件、30 个载荷，并核对脚本内嵌程序、glibc 版本与静态文件执行器。未安装、未升级、未启停服务或运行游戏部署流程。可用[摘要清单](../dist/完整包/SHA256SUMS)核对交付文件。
+
 <a id="dev-auto-sign-install-defaults"></a>
 
 ### 开发自动签名与首装默认项（2026-12-14）

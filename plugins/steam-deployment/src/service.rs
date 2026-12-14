@@ -1343,6 +1343,7 @@ mod tests {
         ));
         // 即使文件名正确，只要清单内部身份或结构不可靠，就不能归一成 public。
         for broken in [
+            r#""AppState" { "app\id" "896660" }"#,
             r#""AppState" {}"#,
             r#""AppState" { "appid" "896661" "UserConfig" { "BetaKey" "public" } }"#,
             r#""AppState" { "appid" "896660" "UserConfig" { "BetaKey" "beta"#,
@@ -1887,12 +1888,18 @@ mod tests {
         const OBJECT_BETA_KEY: &str =
             r#""AppState" { "appid" "896660" "UserConfig" { "BetaKey" {} } }"#;
         // 下载已确认退出；坏清单或错置清单均不得触发下一阶段。
-        for broken in [
+        for (broken, branch) in [
             r#""AppState" { "appid" "896660" "UserConfig" "" }"#,
             OBJECT_BETA_KEY,
             r#""AppState" { "appid" "896661" }"#,
             r#""AppState" {}"#,
-        ] {
+            r#""AppState" { "app\id" "896660" }"#,
+        ]
+        .into_iter()
+        .flat_map(|broken| [(broken, None), (broken, Some("public"))])
+        {
+            let mut game = game.clone();
+            game.branch = branch.map(str::to_owned);
             std::fs::write(&manifest, broken).unwrap();
             let mut profiles = Vec::new();
             let result = download_stages(
@@ -1902,7 +1909,7 @@ mod tests {
                 Action::Install,
                 app,
                 true,
-                Some("public".into()),
+                game.branch.clone(),
                 confirmed_download(&mut profiles),
                 || verify_install(&scope, &game, &proof),
             )

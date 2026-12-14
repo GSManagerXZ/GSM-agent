@@ -386,6 +386,15 @@ impl Menu {
             let check_result = (|| -> Result<()> {
                 if !selected_agent_side.is_empty() {
                     install::validate_dependencies(&selected_agent_side, record.as_ref())?;
+                    // 新插件的授权稍后询问，此处先检查可满足的组合，已装插件保持原启用态。
+                    install::validate_plugin_dependencies(
+                        plugin_manifests
+                            .values()
+                            .filter(|m| chosen.contains(&m.plugin_id)),
+                        &plugins,
+                        true,
+                        true,
+                    )?;
                 }
                 let target_framework = if chosen.contains(AGENT) {
                     bundled_framework
@@ -521,6 +530,14 @@ impl Menu {
         }
         #[cfg(not(target_os = "linux"))]
         let file_root: Option<PathBuf> = None;
+        install::validate_plugin_dependencies(
+            plugin_manifests
+                .values()
+                .filter(|m| ids.contains(&m.plugin_id)),
+            &plugins,
+            enable_docker,
+            file_root.is_some(),
+        )?;
 
         let _lock = platform::installation_lock()?;
         let (pinned, signature) =

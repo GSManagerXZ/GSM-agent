@@ -116,6 +116,9 @@
       "defaultEnabled": true,
       "agentVersionRequirement": ">=0.8.0",
       "dependencies": [{"id":"process.native", "versionRequirement":">=0.3.3"}],
+      "platformDependencies": {
+        "linux": [{"id":"process.docker", "versionRequirement":">=0.2.13"}]
+      },
       "supportedTargets": [
         {"os": "windows", "arch": "x86_64"},
         {"os": "linux", "arch": "x86_64"}

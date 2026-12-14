@@ -1194,6 +1194,17 @@ impl Installation {
         }
         let (old, before) = self.overview()?;
         ensure!(before_record == old, "安装在读取包期间变化，请重开选择菜单");
+        let manifests = chosen
+            .iter()
+            .filter(|c| c.kind == "plugin")
+            .map(|c| Ok((c.id.clone(), package.plugin_manifest(&c.id)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let enabled = validate_plugin_dependencies(
+            manifests.values(),
+            &before,
+            enable_docker,
+            file_root.is_some(),
+        )?;
         let status = self.service.status()?;
         ensure!(
             !matches!(status, Status::Starting | Status::Stopping),
@@ -1293,23 +1304,9 @@ impl Installation {
             .copied()
             .filter(|c| c.kind == "plugin")
             .collect();
-        let mut manifests = BTreeMap::new();
         let targets = plugins
             .iter()
-            .map(|c| {
-                let manifest: Manifest =
-                    state::read(&raw.path().join(&c.path).join("plugin.json"))?
-                        .context("已核验的暂存包缺少插件清单")?;
-                let enabled = target_plugin_enabled(
-                    &c.id,
-                    manifest.default_enabled.unwrap_or(true),
-                    before.get(&c.id).map(|plugin| plugin.enabled),
-                    enable_docker,
-                    file_root.is_some(),
-                );
-                manifests.insert(c.id.clone(), manifest);
-                Ok((c.id.clone(), (component_build(c)?, enabled)))
-            })
+            .map(|c| Ok((c.id.clone(), (component_build(c)?, enabled[&c.id]))))
             .collect::<Result<BTreeMap<_, _>>>()?;
         ensure!(plugins.len() <= 64, "一次最多选择 64 个插件；可分批处理");
         let next = Record {
@@ -2496,6 +2493,70 @@ pub(crate) fn check_signing(
     Ok(policy.unsigned_generation)
 }
 
+pub fn validate_plugin_dependencies<'a>(
+    selected: impl IntoIterator<Item = &'a Manifest>,
+    installed: &Plugins,
+    enable_docker: bool,
+    file_authorized: bool,
+) -> Result<BTreeMap<String, bool>> {
+    let selected: BTreeMap<_, _> = selected
+        .into_iter()
+        .map(|m| (m.plugin_id.as_str(), m))
+        .collect();
+    let enabled: BTreeMap<_, _> = selected
+        .values()
+        .map(|m| {
+            let active = target_plugin_enabled(
+                &m.plugin_id,
+                m.default_enabled.unwrap_or(true),
+                installed.get(&m.plugin_id).map(|p| p.enabled),
+                enable_docker,
+                file_authorized,
+            );
+            (m.plugin_id.clone(), active)
+        })
+        .collect();
+    for manifest in selected.values().filter(|m| enabled[&m.plugin_id]) {
+        for dep in &manifest.dependencies {
+            let id = dep.id.as_str();
+            let target = selected
+                .get(id)
+                .map(|m| (m.version.as_str(), enabled[id]))
+                .or_else(|| {
+                    installed
+                        .get(id)
+                        .filter(|p| !p.uninstall_pending)
+                        .map(|p| (p.plugin_version.as_str(), p.enabled))
+                });
+            let requirement = dep.version_requirement.as_deref();
+            ensure!(
+                target.is_some_and(|(v, _)| requirement
+                    .is_none_or(|req| gsm_plugin_manifest::dependency_version_matches(req, v))),
+                "{} 需要 {}{}（{}）；请返回同时勾选安装或更新 {}",
+                manifest.plugin_id,
+                id,
+                requirement.map(|r| format!(" {r}")).unwrap_or_default(),
+                target
+                    .map(|(v, _)| format!("候选版本 {v}"))
+                    .unwrap_or_else(|| "未安装".into()),
+                id
+            );
+            ensure!(
+                target.is_some_and(|(_, active)| active),
+                "{} 需要启用 {}，但该插件将处于禁用状态；请返回调整勾选，或{}",
+                manifest.plugin_id,
+                id,
+                if id == DOCKER_PLUGIN {
+                    "确认 Docker 授权并启用 process.docker（已安装时请先在「管理插件」中启用）"
+                } else {
+                    "完成所需授权并在「管理插件」中启用该插件"
+                }
+            );
+        }
+    }
+    Ok(enabled)
+}
+
 fn target_plugin_enabled(
     id: &str,
     default_enabled: bool,
@@ -2599,6 +2660,67 @@ pub fn status_text(status: &Status) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steam_checks_final_dependency_versions_and_enablement() -> Result<()> {
+        let manifest = |id: &str, version: &str| Manifest {
+            plugin_id: id.into(),
+            version: version.into(),
+            default_enabled: Some(true),
+            ..Default::default()
+        };
+        let native = manifest("process.native", "0.3.8");
+        let docker = manifest(DOCKER_PLUGIN, "0.2.13");
+        let mut steam = manifest("steam.deployment", "0.1.8");
+        steam.dependencies = [("process.native", ">=0.3.3"), (DOCKER_PLUGIN, ">=0.2.13")]
+            .map(|(id, req)| gsm_plugin_manifest::Dependency {
+                id: id.into(),
+                version_requirement: Some(req.into()),
+            })
+            .into();
+        let check_disabled = |error: anyhow::Error| {
+            let message = error.to_string();
+            assert!(
+                message.contains(DOCKER_PLUGIN)
+                    && message.contains("禁用")
+                    && message.contains("Docker 授权"),
+                "{message}"
+            );
+        };
+        let all = [&steam, &native, &docker];
+        check_disabled(
+            validate_plugin_dependencies(all, &Plugins::new(), false, false).unwrap_err(),
+        );
+        validate_plugin_dependencies(all, &Plugins::new(), true, false)?;
+        let missing =
+            validate_plugin_dependencies([&steam, &native], &Plugins::new(), false, false)
+                .unwrap_err();
+        assert!(missing.to_string().contains("未安装"));
+
+        let installed = |m: &Manifest, enabled: bool| -> Result<Plugin> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "pluginId":m.plugin_id, "pluginVersion":m.version, "digest":"a".repeat(64),
+                "ready":enabled, "enabled":enabled
+            }))?)
+        };
+        let mut plugins = Plugins::from([
+            (native.plugin_id.clone(), installed(&native, true)?),
+            (docker.plugin_id.clone(), installed(&docker, false)?),
+        ]);
+        check_disabled(validate_plugin_dependencies([&steam], &plugins, false, false).unwrap_err());
+        check_disabled(
+            validate_plugin_dependencies([&steam, &docker], &plugins, true, false).unwrap_err(),
+        );
+        plugins.insert(docker.plugin_id.clone(), installed(&docker, true)?);
+        validate_plugin_dependencies([&steam], &plugins, false, false)?;
+        plugins.get_mut(DOCKER_PLUGIN).unwrap().plugin_version = "0.2.12".into();
+        let error = validate_plugin_dependencies([&steam], &plugins, false, false).unwrap_err();
+        assert!(error.to_string().contains("process.docker >=0.2.13"));
+        validate_plugin_dependencies([&steam, &docker], &plugins, false, false)?;
+        plugins.insert(steam.plugin_id.clone(), installed(&steam, false)?);
+        validate_plugin_dependencies([&steam], &plugins, false, false)?;
+        Ok(())
+    }
 
     #[test]
     fn accepts_new_disabled_plugin_without_worker_but_rejects_an_accidental_launch() -> Result<()> {

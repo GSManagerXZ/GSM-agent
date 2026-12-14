@@ -394,6 +394,24 @@ Windows 若在很深的源码目录遇到 MSVC `LNK1181`，先用较短的独立
 - **待验收 / 验收未通过**：本轮明确要求的实测尚未执行、未跑齐或失败。相应记录列出缺少或失败的平台、路径及限制，不能把它们算作通过。
 - **实测通过**：仅适用于记录中列出的制品摘要、平台和实测用例。实测仅在本轮明确要求或开发者提前说明必要性和范围时于隔离环境执行；有结果才记录复现入口、实际结果和清理情况。
 
+<a id="linux-ci-file-executor-20261214"></a>
+
+### Linux CI 文件执行器首装修复（2026-12-14）
+
+**Linux 首装文件授权实测通过。** [主仓打包 Action #49260466286](https://github.com/GSManagerXZ/GSManager4/actions/runs/49260466286) 从 `main` 的 `393230d` 手动触发，Linux、Windows x86_64 制品均签名并上传到 Actions，未发布 GitHub Release。Linux 组合包含 Agent `0.8.0`、Panel `0.1.8`、`file.manager` `0.2.0`。
+
+| Linux x86_64 制品 | SHA-256 |
+| --- | --- |
+| [完整离线包](../target/delivery/gsm-ci-musl-20261214/linux-x86_64/gsmanager-linux-x86_64.tar.gz) | `d535b3612d9d4e7cc05ac5a43283517c023e1bf4df1ee63a6937b9f6eedec80a` |
+| [同目录安装脚本](../target/delivery/gsm-ci-musl-20261214/linux-x86_64/gsm-setup.sh) | `ee00d106192d49a06730231b95ab3e3a45c4fd4ef6558d9928ceb8b74ddf097f` |
+| [文件管理更新包](../target/delivery/gsm-ci-musl-20261214/linux-x86_64/gsm-plugin-file.manager-0.2.0-linux-x86_64.tar.gz) | `c77e18d4b23d84e683c2fe1a8f7287f17135bc25de74f3f959a72cd73f777e0a` |
+
+首装只把完整包和同批脚本放在同一目录，不解开 TAR.GZ，执行 `sudo bash gsm-setup.sh`，保留「节点文件管理」勾选并确认授权目录。若旧包已回退但面板仍在，可用新包进入「从离线包安装 / 更新组件」，选 Agent 和所需插件，保留原面板；已有 Agent 按[文件管理](#file-manager)的存量授权步骤操作。不需要安装 musl 加载器、关闭隔离或覆盖现有执行器。若暂不需要文件管理，可以取消勾选，只安装其他组件。
+
+- **原因和构建核对：** Ubuntu 22.04 的 `musl-gcc` 为 Rust 的静态 PIE 写入了 `PT_INTERP=/lib/ld-musl-x86_64.so.1`。恢复 Rust 默认 musl 链接后仍是静态 PIE；CI 上传前从最终签名全包及文件管理更新包提取执行器，检查 x86-64 ELF 无 `PT_INTERP`、无 `DT_NEEDED` 且两份载荷一致。门禁回归放行正确静态 PIE，拒绝动态 ELF、执行器缺失和两份载荷不一致，也拒绝原报障全包。下载后核对全部 13 项 [Linux 制品摘要](../target/delivery/gsm-ci-musl-20261214/linux-x86_64/SHA256SUMS-linux-x86_64.txt)。
+- **真实首装对照：** 在指定测试机的两个独立 Ubuntu 22.04 / systemd 249 客体，分别用原包和上述签名全包的同批入口，经交互终端同机首装 Agent 与面板，保持默认勾选文件管理并确认授权。原包的文件执行器报 `203/EXEC`，Agent 回退，面板仍运行。新包安装完成，Agent、面板、文件执行器服务和 socket 均运行；实际执行器与包内 SHA-256 `33db7c882a25565c05c259f78fa499b6a7cc7fd885832b718c47fc13decc8166` 一致。核对独立 `RootDirectory`、非 root、`NoNewPrivs=1`、能力掩码 `0xb`、`/proc`、`/sys`、`/dev` 不可见或为空，以及 `/data` 的 `nosuid,nodev,noexec`。真实 TLS gRPC 创建、写入并读回授权目录内的文件，指向授权外哨兵的链接被拒，哨兵摘要不变。
+- **清理和范围：** 通过同一入口全卸修复版，授权目录中的文件保留；两个客体和远端临时目录均已清理，测试宿主原 Agent 与 Panel 的 PID、运行状态未变。未改演示服务器，未实测存量升级、独立插件包安装或 Windows 安装；[Windows 制品](https://github.com/GSManagerXZ/GSManager4/actions/runs/49260466286/artifacts/16739166728)仅通过 CI 签名打包。
+
 <a id="agent-full-8cf5d98"></a>
 
 ### 双平台 Agent 完整离线包（2026-12-14）

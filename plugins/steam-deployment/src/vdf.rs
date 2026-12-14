@@ -416,7 +416,8 @@ pub(crate) fn parse_manifest_beta_key(
     let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let mut scan = Scan::Space;
     let mut buf = Vec::new();
-    let mut pending_key: Option<Vec<u8>> = None;
+    let mut escaped = false;
+    let mut pending_key: Option<(Vec<u8>, bool)> = None;
     let mut beta_key: Option<Vec<u8>> = None;
     let mut depth: usize = 0;
     // 0：位于 AppState 外；1：位于 AppState 根块内；2：位于 AppState → UserConfig 内。
@@ -430,10 +431,11 @@ pub(crate) fn parse_manifest_beta_key(
                 b' ' | b'\t' | b'\r' | b'\n' => (),
                 b'"' => {
                     buf.clear();
+                    escaped = false;
                     scan = Scan::Quoted;
                 }
                 b'{' => {
-                    let name = pending_key.take().ok_or(ManifestParseError)?;
+                    let name = manifest_key(pending_key.take().ok_or(ManifestParseError)?)?;
                     if stage == 0 && depth == 0 && eq(&name, b"appstate") {
                         if app_state_closed {
                             return Err(ManifestParseError);
@@ -467,6 +469,7 @@ pub(crate) fn parse_manifest_beta_key(
                     scan = Scan::Space;
                     let token = mem::take(&mut buf);
                     if let Some(key) = pending_key.take() {
+                        let key = manifest_key(key)?;
                         if depth == 0 {
                             return Err(ManifestParseError);
                         }
@@ -485,16 +488,19 @@ pub(crate) fn parse_manifest_beta_key(
                             beta_key = Some(token);
                         }
                     } else {
-                        pending_key = Some(token);
+                        pending_key = Some((token, escaped));
                     }
                 }
                 b'\\' => {
                     if stage == 1
                         && depth == 1
-                        && pending_key.as_deref().is_some_and(|key| eq(key, b"appid"))
+                        && pending_key
+                            .as_ref()
+                            .is_some_and(|(key, _)| eq(key, b"appid"))
                     {
                         return Err(ManifestParseError);
                     }
+                    escaped = true;
                     scan = Scan::Backslash;
                 }
                 b'\0' => return Err(ManifestParseError),
@@ -528,6 +534,18 @@ pub(crate) fn parse_manifest_beta_key(
         let value = value.trim();
         (!value.is_empty()).then(|| value.to_owned())
     }))
+}
+
+fn manifest_key((key, escaped): (Vec<u8>, bool)) -> Result<Vec<u8>, ManifestParseError> {
+    if escaped
+        && (eq(&key, b"appstate")
+            || eq(&key, b"appid")
+            || eq(&key, b"userconfig")
+            || eq(&key, b"betakey"))
+    {
+        return Err(ManifestParseError);
+    }
+    Ok(key)
 }
 
 fn eq(left: &[u8], right: &[u8]) -> bool {
@@ -913,6 +931,37 @@ mod tests {
                 "{invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn manifest_rejects_escaped_critical_keys() {
+        for invalid in [
+            r#""AppState" { "app\id" "896660" }"#,
+            r#""App\State" { "appid" "896660" }"#,
+            r#""AppState" { "appid" "896660" "User\Config" { "BetaKey" "beta" } }"#,
+            r#""AppState" { "appid" "896660" "UserConfig" { "Beta\Key" "beta" } }"#,
+            r#""AppState" { "APP\ID" "896660" }"#,
+        ] {
+            assert_eq!(
+                parse_manifest_beta_key(MANIFEST_APP_ID, invalid),
+                Err(ManifestParseError),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_allows_escapes_in_unrelated_keys_and_values() {
+        let valid = r#""AppState" {
+            "appid" "896660"
+            "extra\\key" "quoted\"value"
+            "installdir" "C:\\Games\\Valheim"
+            "UserConfig" { "BetaKey" "public-test" }
+        }"#;
+        assert_eq!(
+            parse_manifest_beta_key(MANIFEST_APP_ID, valid),
+            Ok(Some("public-test".into()))
+        );
     }
 
     #[test]

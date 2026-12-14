@@ -2,8 +2,10 @@ use crate::{
     accounts::{Account, BoundLogin, LoginChoice},
     challenge::Broker,
     drive::{self, error},
+    launch::TransientDisposition,
     steamcmd::{self, Action},
     storage::{AccountLease, DeploymentReceipt, Storage},
+    vdf::{self, AppBranchesParser},
 };
 use gsm_file_access::{DirectoryProof, clear_host_directory, host_directory_proof};
 #[cfg(target_os = "linux")]
@@ -16,6 +18,7 @@ use gsm_steam_maintenance::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    io::Read,
     num::NonZeroU32,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -29,13 +32,19 @@ use crate::windows::Run;
 
 pub(crate) type Result<T> = std::result::Result<T, CallError>;
 
+/// 读取安装清单的上限；正常的 `appmanifest` 远小于此值。
+const MANIFEST_LIMIT: u64 = 1024 * 1024;
+/// Linux 分支查询预检的单步上限；同时受 90 秒总预算剩余时间约束。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const BRANCHES_PREFLIGHT_LIMIT: Duration = Duration::from_secs(15);
+
 pub(crate) struct Service {
     pub(crate) storage: Storage,
     pub(crate) broker: Broker,
     state: PathBuf,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Environment {
     pub(crate) steamcmd_directory: Option<PathBuf>,
@@ -49,6 +58,20 @@ pub(crate) struct AuthRequest {
     pub(crate) account_id: Option<Uuid>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct BranchQuery {
+    pub(crate) app_id: String,
+    #[serde(default)]
+    pub(crate) environment: Environment,
+}
+
+impl BranchQuery {
+    pub(crate) fn app_id(&self) -> Result<NonZeroU32> {
+        steamcmd::app_id(&self.app_id).ok_or_else(|| CallError::invalid("Steam AppID 无效"))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Game {
@@ -59,6 +82,9 @@ pub(crate) struct Game {
     pub(crate) revision: Option<String>,
     #[serde(default)]
     pub(crate) confirm_reinstall: bool,
+    /// 指定 Steam 分支；省略时不序列化到 helper 请求，保持与旧版的兼容。
+    #[serde(default)]
+    pub(crate) branch: Option<String>,
 }
 
 impl Game {
@@ -70,14 +96,16 @@ impl Game {
                 .parse::<u64>()
                 .is_ok_and(|revision| revision != 0 && revision.to_string() == value)
         });
+        let branch = self.branch.as_deref().is_none_or(protocol::is_valid_branch);
         if !self.directory.is_absolute()
             || steamcmd::app_id(&self.app_id).is_none()
+            || !branch
             || (create && (self.instance_id.is_some() || self.revision.is_some()))
             || (!create && (!instance || !revision))
             || self.confirm_reinstall != (self.action == Action::Reinstall)
         {
             return Err(CallError::invalid(
-                "Steam AppID、绝对路径、实例版本与部署动作不匹配",
+                "Steam AppID、分支、绝对路径、实例版本与部署动作不匹配",
             ));
         }
         Ok(())
@@ -112,7 +140,8 @@ impl Service {
             require_app_info(&image)?;
             let ready = image.get("imageId").and_then(Value::as_str).is_some();
             Ok(
-                json!({"ready":ready, "platform":"linux", "image":image.get("image"), "imageId":image.get("imageId")}),
+                json!({"ready":ready, "platform":"linux", "image":image.get("image"), "imageId":image.get("imageId"),
+                    "inspectAppInfo":supports(&image, "inspectAppInfo"), "betaBranch":supports(&image, "betaBranch")}),
             )
         }
         #[cfg(windows)]
@@ -122,9 +151,201 @@ impl Service {
             let key = tool.probe_key().map_err(unavailable)?;
             let ready = self.storage.probe_matches(&key).map_err(unavailable)?;
             Ok(
-                json!({"ready":ready, "platform":"windows", "probeRequired":!ready, "steamcmdDirectory":tool.directory()}),
+                json!({"ready":ready, "platform":"windows", "probeRequired":!ready, "steamcmdDirectory":tool.directory(),
+                    "inspectAppInfo":true, "betaBranch":true}),
             )
         }
+    }
+
+    /// 只读查询公开分支：不占目录、不绑定账号，从入口统一受 90 秒总预算约束。
+    pub(crate) async fn run_branches(
+        &self,
+        query: BranchQuery,
+        context: &TaskContext,
+    ) -> Result<Value> {
+        let task = task_id(context)?;
+        let app_id = query.app_id()?;
+        // 预检、准备、启动、读取与停机确认共用这一个总预算，各阶段只使用其中的剩余时间。
+        let budget = drive::BranchBudget::for_branches(tokio::time::Instant::now());
+        drive::phase(context, "listingBranches").await;
+        if context.is_cancellation_requested() {
+            return Err(context.complete_cancelled());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if query.environment.steamcmd_directory.is_some() {
+                return Err(CallError::invalid("Linux 节点不使用 Windows SteamCMD 目录"));
+            }
+            let image = run_branch_preflight(
+                crate::linux::preflight(&context.bridge),
+                context.cancelled(),
+                || context.complete_cancelled(),
+                budget.run_deadline(),
+            )
+            .await?;
+            require_app_info_inspect(&image)?;
+            if image.get("imageId").and_then(Value::as_str).is_none() {
+                return Err(unavailable(
+                    "[STEAM_IMAGE_MISSING] 本节点未找到所需的 Steam 镜像；请手动拉取后重新检查",
+                ));
+            }
+        }
+        // 临时目录名由任务确定：首次停机未确认而保留后，`operation.reconcile` 能据此精确清理。
+        let nonce = branch_transient_nonce(task);
+        with_transient_nonce(&self.storage, nonce, |work_dir| async move {
+            self.inspect_branches(
+                app_id,
+                task,
+                nonce,
+                &query.environment,
+                &work_dir,
+                context,
+                budget,
+            )
+            .await
+        })
+        .await
+    }
+
+    /// 运行一次匿名的应用元数据检查；不占目录租约，也不核对实例提供方。
+    #[allow(clippy::too_many_arguments)]
+    async fn inspect_branches(
+        &self,
+        app_id: NonZeroU32,
+        task: Uuid,
+        nonce: Uuid,
+        environment: &Environment,
+        work_dir: &Path,
+        context: &TaskContext,
+        budget: drive::BranchBudget,
+    ) -> (Result<Value>, TransientDisposition) {
+        let mut parser = AppBranchesParser::new(app_id);
+        let request = RunRequest {
+            task_id: task,
+            nonce,
+            account_id: None,
+            login_name: None,
+            stage: Stage::InspectAppInfo { app_id },
+        };
+        let mut run = match self
+            .start_branch_inspect(context, environment, request, work_dir, budget)
+            .await
+        {
+            (Ok(run), _) => run,
+            (Err(failure), disposition) => return (Err(failure), disposition),
+        };
+        if let Err(failure) =
+            drive::inspect_app_info(&mut run, app_id, &mut parser, context, budget).await
+        {
+            return (Err(failure), TransientDisposition::ClearNow);
+        }
+        let branches = match parser.finish() {
+            Ok(branches) => branches,
+            Err(overflow) => {
+                return (
+                    Err(error(
+                        CallCode::Unavailable,
+                        format!("[STEAM_BRANCH_LIST_OVERFLOW] {overflow}"),
+                    )),
+                    TransientDisposition::ClearNow,
+                );
+            }
+        };
+        if branches.is_empty() {
+            return (
+                Ok(
+                    json!({"appId":app_id.to_string(),"available":false,"reason":"anonymousAppInfoDenied","branches":[]}),
+                ),
+                TransientDisposition::ClearNow,
+            );
+        }
+        let public_build_id = branches
+            .iter()
+            .find(|branch| branch.name == "public")
+            .map_or("", |branch| branch.build_id.as_str());
+        (
+            Ok(
+                json!({"appId":app_id.to_string(),"available":true,"publicBuildId":public_build_id,"branches":branches}),
+            ),
+            TransientDisposition::ClearNow,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn start_branch_inspect(
+        &self,
+        context: &TaskContext,
+        environment: &Environment,
+        request: RunRequest,
+        work_dir: &Path,
+        budget: drive::BranchBudget,
+    ) -> (Result<Run>, TransientDisposition) {
+        if context.is_cancellation_requested() {
+            return (
+                Err(context.complete_cancelled()),
+                TransientDisposition::ClearNow,
+            );
+        }
+        if budget.expired_for_run(tokio::time::Instant::now()) {
+            return (
+                Err(drive::branch_list_timeout()),
+                TransientDisposition::ClearNow,
+            );
+        }
+        let run = start(context, environment, request, work_dir, None).await;
+        (run, TransientDisposition::ClearNow)
+    }
+
+    /// Windows 的同步准备（定位工具、复制私有副本、刷盘、建用户目录）放在阻塞线程；
+    /// 取消或到达执行截止点立即返回，迟到的准备不会启动进程。
+    #[cfg(windows)]
+    async fn start_branch_inspect(
+        &self,
+        context: &TaskContext,
+        environment: &Environment,
+        request: RunRequest,
+        work_dir: &Path,
+        budget: drive::BranchBudget,
+    ) -> (Result<Run>, TransientDisposition) {
+        if !request.validate() {
+            return (
+                Err(CallError::invalid("SteamCMD 运行阶段和账号参数不匹配")),
+                TransientDisposition::ClearNow,
+            );
+        }
+        let Some(steamcmd_dir) = environment.steamcmd_directory.clone() else {
+            return (
+                Err(error(
+                    CallCode::Unavailable,
+                    "节点尚未配置 Windows SteamCMD 安装目录",
+                )),
+                TransientDisposition::ClearNow,
+            );
+        };
+        let args = match crate::windows::launch_args(&request, work_dir, None) {
+            Ok(args) => args,
+            Err(failure) => return (Err(failure), TransientDisposition::ClearNow),
+        };
+        let profile = work_dir.to_owned();
+        let nonce = request.nonce;
+        let storage = self.storage.clone();
+        crate::launch::prepare_and_spawn(
+            move |handle: &crate::launch::PrepareHandle| {
+                let tool = crate::windows::Tool::locate(&steamcmd_dir).map_err(unavailable)?;
+                tool.prepare_run(nonce, &profile, args, || handle.is_abandoned())
+                    .map_err(windows_start_error)
+            },
+            // 迟到的准备不再启动进程，只丢弃副本并清理自己占用的临时目录。
+            move || {
+                let _ = storage.clear_transient(nonce);
+            },
+            |prepared| prepared.spawn().map_err(windows_start_error),
+            || context.is_cancellation_requested(),
+            context.cancelled(),
+            || context.complete_cancelled(),
+            budget,
+        )
+        .await
     }
 
     pub(crate) async fn probe(
@@ -204,7 +425,7 @@ impl Service {
                 nonce,
                 account_id: Some(id),
                 login_name: Some(request.login_name.clone()),
-                stage,
+                stage: stage.clone(),
             };
             let run = start(
                 context,
@@ -435,8 +656,9 @@ impl Service {
             game.action,
             app,
             cfg!(target_os = "linux"),
+            game.branch.clone(),
             |launch, profile, verifying| {
-                let (environment, scope, game, proof) = (&environment, &scope, &game, &proof);
+                let (environment, scope) = (&environment, &scope);
                 async move {
                     let phase = if verifying {
                         "connectingForVerification"
@@ -449,13 +671,14 @@ impl Service {
                     }
                     let mut run =
                         start(context, environment, launch, &profile, Some(scope.path())).await?;
-                    drive::download(&mut run, app, context, verifying).await?;
-                    verify_install(scope, game, proof)
+                    drive::download(&mut run, app, context, verifying).await
                 }
             },
+            // 下载进程确认结束后才核验安装清单；核验结果只决定任务结论，不再左右匿名 transient 的去留。
+            || verify_install(&scope, &game, &proof),
         )
         .await;
-        let receipt = result.and_then(|()| {
+        let receipt = result.and_then(|branch| {
             if context.is_cancellation_requested() {
                 return Err(context.complete_cancelled());
             }
@@ -468,6 +691,7 @@ impl Service {
                     owns_all,
                 })
                 .map_err(unknown_error)
+                .map(|()| branch)
         });
         if !unknown(&receipt) {
             maintenance
@@ -475,9 +699,9 @@ impl Service {
                 .and_then(|mut guard| guard.release(task, &scope))
                 .map_err(unknown_error)?;
         }
-        receipt?;
+        let branch = receipt?;
         Ok(
-            json!({"completed":true,"appId":game.app_id,"directory":scope.path(),"accountId":account_id}),
+            json!({"completed":true,"appId":game.app_id,"directory":scope.path(),"accountId":account_id,"branch":branch}),
         )
     }
 
@@ -493,7 +717,7 @@ impl Service {
             || old.state != TaskState::OutcomeUnknown
             || !matches!(
                 old.action.as_str(),
-                "auth.run" | "environment.probe" | "deployment.run"
+                "auth.run" | "environment.probe" | "deployment.run" | "branches.list"
             )
         {
             return Err(CallError::invalid("只能核对本插件结果未知的原 Steam 任务"));
@@ -509,14 +733,18 @@ impl Service {
             )
             .await
             .map_err(unavailable)?;
-        match tokio::time::timeout(Duration::from_secs(60), stream.recv()).await {
+        // 只有原任务的 helper 明确回报已清理，才继续处理本插件自己的遗留状态。
+        let failure = match tokio::time::timeout(Duration::from_secs(60), stream.recv()).await {
             Ok(Ok(Some(BridgeMessage::Event(event))))
                 if event.get("type").and_then(Value::as_str) == Some("cleaned") =>
             {
-                ()
+                None
             }
-            Ok(Err(failure)) => return Err(unknown_error(failure)),
-            _ => return Err(unknown_error("没有确认原 Steam helper 已清理")),
+            Ok(Err(failure)) => Some(unknown_error(failure)),
+            _ => Some(unknown_error("没有确认原 Steam helper 已清理")),
+        };
+        if let Some(failure) = failure {
+            return Err(failure);
         }
         let book = Store::new(&self.state);
         let mut guard = book.lock().map_err(unknown_error)?;
@@ -525,6 +753,21 @@ impl Service {
             guard
                 .release(original, &lease.scope)
                 .map_err(unknown_error)?;
+        }
+        drop(guard);
+        if old.action == "branches.list" {
+            // 分支查询不占目录租约；首次停机未确认而保留的临时目录按原任务确定性定位，
+            // 目录不存在时视为已清理，重复核对与失败后重试都安全。
+            self.storage
+                .clear_transient(branch_transient_nonce(original))
+                .map_err(|failure| {
+                    error(
+                        CallCode::OutcomeUnknown,
+                        format!(
+                            "原 Steam helper 已清理，但分支查询的临时目录未能删除：{failure:#}；请检查节点状态目录后重新核对"
+                        ),
+                    )
+                })?;
         }
         Ok(
             json!({"originalTaskId":original,"helperCleaned":true,"leaseReleased":original_lease.is_some(),"originalOutcome":"outcomeUnknown"}),
@@ -551,20 +794,77 @@ impl Service {
     }
 }
 
-async fn download_stages<F: Future<Output = Result<()>>>(
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+async fn run_branch_preflight<T, E: std::fmt::Display>(
+    work: impl Future<Output = std::result::Result<T, E>>,
+    cancel: impl Future<Output = ()>,
+    cancelled: impl FnOnce() -> CallError,
+    deadline: tokio::time::Instant,
+) -> Result<T> {
+    let limit = (tokio::time::Instant::now() + BRANCHES_PREFLIGHT_LIMIT).min(deadline);
+    match drive::until_interrupted(work, cancel, limit).await {
+        drive::Progress::Done(Ok(value)) => Ok(value),
+        drive::Progress::Done(Err(failure)) => Err(unavailable(failure)),
+        drive::Progress::Interrupted(drive::Interrupt::Cancelled) => Err(cancelled()),
+        drive::Progress::Interrupted(drive::Interrupt::Expired) => Err(error(
+            CallCode::Unavailable,
+            "[STEAM_BRANCH_LIST_TIMEOUT] Steam 公开分支查询预检超时；请检查节点 Docker 状态后重试",
+        )),
+    }
+}
+
+/// 为 `branches.list` 任务确定性派生专属临时目录标识（RFC 4122 v5 形状）：
+/// 不依赖易失内存或额外目录租约，也不与 `Uuid::new_v4()` 产生的一次性 nonce 碰撞，
+/// 便于 Linux `operation.reconcile` 在收到 `cleaned` 后精确清理原临时目录。
+pub(crate) fn branch_transient_nonce(task: Uuid) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"gsm.steam.deployment.branches.transient.v1:")
+        .chain_update(task.as_bytes())
+        .finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+async fn with_transient_nonce<T, F: Future<Output = (Result<T>, TransientDisposition)>>(
+    storage: &Storage,
+    nonce: Uuid,
+    run: impl FnOnce(PathBuf) -> F,
+) -> Result<T> {
+    let work_dir = storage.transient(nonce).map_err(unavailable)?;
+    let (outcome, disposition) = run(work_dir).await;
+    // 结果未知时保留目录等待核对；已移交给迟到准备线程时调用方不再触碰目录。
+    if !unknown(&outcome) && disposition == TransientDisposition::ClearNow {
+        storage.clear_transient(nonce).map_err(unavailable)?;
+    }
+    outcome
+}
+
+/// 逐阶段下载，每个阶段下载结束后核验安装。两步的结果分开处理：
+/// - 匿名 transient 的去留只取决于下载进程的收尾。停机未确认（`OutcomeUnknown`）时保留目录等待核对；
+///   进程确认退出后即清理，之后的安装核验无论成功与否都不再占用它。
+/// - 安装核验只决定任务结论；核验失败（含结果未知）不进入下一阶段，部署目录租约仍由调用方按结论处置。
+#[allow(clippy::too_many_arguments)]
+async fn download_stages<T, F: Future<Output = Result<()>>>(
     storage: &Storage,
     task: Uuid,
     account: Option<&(AccountLease, Account)>,
     action: Action,
     app: NonZeroU32,
     linux: bool,
-    mut execute: impl FnMut(RunRequest, PathBuf, bool) -> F,
-) -> Result<()> {
+    branch: Option<String>,
+    mut download: impl FnMut(RunRequest, PathBuf, bool) -> F,
+    mut verify: impl FnMut() -> Result<T>,
+) -> Result<T> {
     let stages = if linux && action == Action::Install {
         &[Action::Update, Action::Validate][..]
     } else {
         std::slice::from_ref(&action)
     };
+    let mut value = None;
     for (index, stage) in stages.iter().enumerate() {
         // 目录占用和账号租约属于整个任务，helper 与匿名缓存则按每次调用隔离。
         let nonce = Uuid::new_v4();
@@ -577,15 +877,17 @@ async fn download_stages<F: Future<Output = Result<()>>>(
             nonce,
             account_id: account.map(|(_, details)| details.account_id),
             login_name: account.map(|(_, details)| details.login_name.clone()),
-            stage: stage.downloads(app),
+            // 同一任务的各阶段使用相同分支，未指定时不向 helper 传该字段。
+            stage: stage.downloads(app, branch.clone()),
         };
-        let result = execute(launch, profile, index > 0).await;
-        if account.is_none() && !unknown(&result) {
+        let downloaded = download(launch, profile, index > 0).await;
+        if account.is_none() && !unknown(&downloaded) {
             storage.clear_transient(nonce).map_err(unknown_error)?;
         }
-        result?;
+        downloaded?;
+        value = Some(verify()?);
     }
-    Ok(())
+    value.ok_or_else(|| error(CallCode::Internal, "Steam 部署没有可执行的下载阶段"))
 }
 
 fn directory_error(step: &str, cause: impl Into<anyhow::Error>) -> CallError {
@@ -604,7 +906,39 @@ fn directory_error(step: &str, cause: impl Into<anyhow::Error>) -> CallError {
     unavailable(format!("{step}部署目录失败：{cause:#}"))
 }
 
-fn verify_install(scope: &Scope, game: &Game, proof: &DirectoryProof) -> Result<()> {
+/// 返回目标 AppID 安装清单中的实际分支；缺失或为空的 `BetaKey` 按 `public` 解释。
+fn installed_branch(game_dir: &Path, app_id: &str) -> Result<String> {
+    let manifest = game_dir
+        .join("steamapps")
+        .join(format!("appmanifest_{app_id}.acf"));
+    if !std::fs::symlink_metadata(&manifest).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+        return Err(error(
+            CallCode::OutcomeUnknown,
+            "SteamCMD 已退出，但部署目录中未找到此 AppID 对应的安装清单；请核对，不要重复提交",
+        ));
+    }
+    let mut content = Vec::new();
+    let read = std::fs::File::open(&manifest)
+        .and_then(|file| file.take(MANIFEST_LIMIT + 1).read_to_end(&mut content));
+    if !read.is_ok_and(|read| read as u64 <= MANIFEST_LIMIT) {
+        return Err(error(
+            CallCode::OutcomeUnknown,
+            "SteamCMD 已退出，但无法读取此 AppID 对应的安装清单，未核验安装分支；请核对，不要重复提交",
+        ));
+    }
+    let malformed = || {
+        error(
+            CallCode::OutcomeUnknown,
+            "SteamCMD 已退出，但安装清单损坏或不能确认其 AppID 与请求一致，未核验安装分支；请核对原任务，不要重复提交",
+        )
+    };
+    let text = std::str::from_utf8(&content).map_err(|_| malformed())?;
+    let beta_key = vdf::parse_manifest_beta_key(app_id, text).map_err(|_| malformed())?;
+    Ok(beta_key.unwrap_or_else(|| "public".to_owned()))
+}
+
+/// 核对目标目录和安装清单；只有显式指定分支时才要求清单与请求一致。
+fn verify_install(scope: &Scope, game: &Game, proof: &DirectoryProof) -> Result<String> {
     let current = Scope::capture(scope.path()).map_err(unknown_error)?;
     if !scope.matches_directory(&current)
         || host_directory_proof(scope.path()).map_err(unknown_error)? != *proof
@@ -619,25 +953,51 @@ fn verify_install(scope: &Scope, game: &Game, proof: &DirectoryProof) -> Result<
     } else {
         scope.path().to_owned()
     };
-    let manifest = game_dir
-        .join("steamapps")
-        .join(format!("appmanifest_{}.acf", game.app_id));
-    if !std::fs::symlink_metadata(manifest).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+    let actual = installed_branch(&game_dir, &game.app_id)?;
+    if let Some(requested) = game.branch.as_deref()
+        && actual != requested
+    {
         return Err(error(
-            CallCode::OutcomeUnknown,
-            "SteamCMD 已退出，但部署目录中未找到此 AppID 对应的安装清单；请核对，不要重复提交",
+            CallCode::Unavailable,
+            format!(
+                "[STEAM_BRANCH_MISMATCH] Steam 分支未生效（请求 {requested}，安装清单为 {actual}）；文件已保留，请核对分支名或访问权限后重试"
+            ),
         ));
+    }
+    Ok(actual)
+}
+
+fn require_app_info(reply: &gsm_plugin_sdk::Object) -> Result<()> {
+    require_capability(reply, "prefetchAppInfo", "Steam 应用配置预取", "0.2.8")
+}
+
+fn require_beta_branch(reply: &gsm_plugin_sdk::Object) -> Result<()> {
+    require_capability(reply, "betaBranch", "Steam 分支下载", "0.2.13")
+}
+
+/// 只有 Linux 经 Docker helper 查询分支时需要核对；Windows 直接运行节点私有 SteamCMD。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn require_app_info_inspect(reply: &gsm_plugin_sdk::Object) -> Result<()> {
+    require_capability(reply, "inspectAppInfo", "Steam 应用分支查询", "0.2.13")
+}
+
+/// 能力位必须显式为 true；旧 helper 的回执没有这些字段。
+fn require_capability(
+    reply: &gsm_plugin_sdk::Object,
+    capability: &str,
+    feature: &str,
+    version: &str,
+) -> Result<()> {
+    if !supports(reply, capability) {
+        return Err(unavailable(format!(
+            "Docker helper 未确认支持 {feature}；请将 process.docker 更新至 {version} 或更高版本后重试"
+        )));
     }
     Ok(())
 }
 
-fn require_app_info(reply: &gsm_plugin_sdk::Object) -> Result<()> {
-    if reply.get("prefetchAppInfo") != Some(&Value::Bool(true)) {
-        return Err(unavailable(
-            "Docker helper 未确认支持 Steam 应用配置预取；请将 process.docker 更新至 0.2.8 或更高版本后重试",
-        ));
-    }
-    Ok(())
+fn supports(reply: &gsm_plugin_sdk::Object, capability: &str) -> bool {
+    reply.get(capability) == Some(&Value::Bool(true))
 }
 
 async fn check_providers(context: &TaskContext, task: Uuid, game: &Game) -> Result<()> {
@@ -692,6 +1052,10 @@ async fn check_providers(context: &TaskContext, task: Uuid, game: &Game) -> Resu
                 // 不能仅依赖先前的环境探测；重装清空目录前也要核对当前 helper。
                 if *provider == protocol::DOCKER {
                     require_app_info(&result)?;
+                    // 未指定分支的部署不要求新能力，旧 helper 0.2.8 仍可完成。
+                    if game.branch.is_some() {
+                        require_beta_branch(&result)?;
+                    }
                 }
             }
             _ => return Err(failure()),
@@ -778,6 +1142,19 @@ fn tool(environment: &Environment) -> Result<crate::windows::Tool> {
     crate::windows::Tool::locate(path).map_err(unavailable)
 }
 
+#[cfg(windows)]
+fn windows_start_error(cause: anyhow::Error) -> CallError {
+    let code = cause
+        .downcast_ref::<std::io::Error>()
+        .and_then(|e| e.raw_os_error());
+    let reason = code
+        .map(|code| format!("（系统错误 {code}）"))
+        .unwrap_or_default();
+    unavailable(format!(
+        "[STEAM_START_FAILED] 无法启动节点私有 SteamCMD 会话{reason}；请检查工具、运行目录与控制台权限后重试"
+    ))
+}
+
 async fn start(
     context: &TaskContext,
     environment: &Environment,
@@ -791,22 +1168,10 @@ async fn start(
     #[cfg(windows)]
     {
         let _ = context;
-        let target = match request.stage {
-            Stage::Login | Stage::VerifyLogin => Some(profile),
-            Stage::Probe | Stage::Download { .. } => target,
-        }
-        .map(crate::windows::tool_path);
-        let args = request
-            .stage
-            .args(target.as_deref(), request.login_name.as_deref())
-            .ok_or_else(|| CallError::invalid("SteamCMD 参数、路径或登录名无效"))?;
+        let args = crate::windows::launch_args(&request, profile, target)?;
         tool(environment)?
             .run(request.nonce, profile, args)
-            .map_err(|cause| {
-                let code = cause.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error());
-                let reason = code.map(|code| format!("（系统错误 {code}）")).unwrap_or_default();
-                unavailable(format!("[STEAM_START_FAILED] 无法启动节点私有 SteamCMD 会话{reason}；请检查工具、运行目录与控制台权限后重试"))
-            })
+            .map_err(windows_start_error)
     }
     #[cfg(target_os = "linux")]
     {
@@ -849,6 +1214,7 @@ fn unknown<T>(result: &Result<T>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     fn private_state() -> (tempfile::TempDir, Storage) {
         let temp = tempfile::tempdir().unwrap();
@@ -874,6 +1240,404 @@ mod tests {
         assert!(require_app_info(json!({"prefetchAppInfo":true}).as_object().unwrap()).is_ok());
     }
 
+    #[test]
+    fn branch_capabilities_require_a_helper_that_advertises_them() {
+        let legacy = json!({"safe":true,"prefetchAppInfo":true,"imageId":"fixture"});
+        assert!(require_app_info(legacy.as_object().unwrap()).is_ok());
+        let checks: [fn(&gsm_plugin_sdk::Object) -> Result<()>; 2] =
+            [require_beta_branch, require_app_info_inspect];
+        for check in checks {
+            let failure = check(legacy.as_object().unwrap()).unwrap_err();
+            assert!(matches!(failure.code, CallCode::Unavailable));
+            assert!(
+                failure
+                    .message
+                    .contains("process.docker 更新至 0.2.13 或更高版本"),
+                "{}",
+                failure.message
+            );
+        }
+        for partial in [
+            json!({"betaBranch":true}),
+            json!({"inspectAppInfo":true}),
+            json!({"betaBranch":"true","inspectAppInfo":1}),
+        ] {
+            let reply = partial.as_object().unwrap();
+            assert_eq!(
+                require_beta_branch(reply).is_ok(),
+                partial["betaBranch"] == json!(true),
+                "{partial}"
+            );
+            assert_eq!(
+                require_app_info_inspect(reply).is_ok(),
+                partial["inspectAppInfo"] == json!(true)
+            );
+        }
+        let current = json!({"prefetchAppInfo":true,"betaBranch":true,"inspectAppInfo":true});
+        let reply = current.as_object().unwrap();
+        assert!(require_app_info(reply).is_ok());
+        assert!(require_beta_branch(reply).is_ok());
+        assert!(require_app_info_inspect(reply).is_ok());
+        assert!(supports(reply, "betaBranch") && supports(reply, "inspectAppInfo"));
+        assert!(!supports(legacy.as_object().unwrap(), "inspectAppInfo"));
+        assert!(!supports(legacy.as_object().unwrap(), "betaBranch"));
+    }
+
+    #[test]
+    fn installed_branch_comes_from_the_manifest_and_mismatch_is_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let scope = Scope::capture(temp.path()).unwrap();
+        let proof = host_directory_proof(scope.path()).unwrap();
+        let game = |branch: Option<&str>| Game {
+            action: Action::Install,
+            app_id: "896660".into(),
+            directory: temp.path().to_owned(),
+            instance_id: None,
+            revision: None,
+            confirm_reinstall: false,
+            branch: branch.map(str::to_owned),
+        };
+        // 清单路径以校验后的目录为准：临时目录本身可能经过符号链接。
+        let manifests = if cfg!(target_os = "linux") {
+            scope.path().join("server").join("steamapps")
+        } else {
+            scope.path().join("steamapps")
+        };
+        std::fs::create_dir_all(&manifests).unwrap();
+        let manifest = manifests.join("appmanifest_896660.acf");
+        let missing = verify_install(&scope, &game(None), &proof).unwrap_err();
+        assert!(matches!(missing.code, CallCode::OutcomeUnknown));
+        for (content, actual) in [
+            (r#""AppState" { "appid" "896660" }"#, "public"),
+            (
+                r#""AppState" { "appid" "896660" "UserConfig" { "betakey" "" } }"#,
+                "public",
+            ),
+            (
+                r#""AppState" { "appid" "896660" "UserConfig" { "BetaKey" "beta-1.2_pre" } }"#,
+                "beta-1.2_pre",
+            ),
+        ] {
+            std::fs::write(&manifest, content).unwrap();
+            let other = if actual == "public" { "beta" } else { "public" };
+            let installed = |branch| match verify_install(&scope, &game(branch), &proof) {
+                Ok(found) => assert!(found == actual, "{found}"),
+                Err(failure) => panic!("{:?} {}", failure.code, failure.message),
+            };
+            installed(None);
+            installed(Some(actual));
+            let mismatch = verify_install(&scope, &game(Some(other)), &proof).unwrap_err();
+            assert!(matches!(mismatch.code, CallCode::Unavailable));
+            assert!(
+                mismatch
+                    .message
+                    .starts_with("[STEAM_BRANCH_MISMATCH] Steam 分支未生效")
+            );
+        }
+        std::fs::write(&manifest, "").unwrap();
+        assert!(matches!(
+            verify_install(&scope, &game(None), &proof)
+                .unwrap_err()
+                .code,
+            CallCode::OutcomeUnknown
+        ));
+        // 即使文件名正确，只要清单内部身份或结构不可靠，就不能归一成 public。
+        for broken in [
+            r#""AppState" {}"#,
+            r#""AppState" { "appid" "896661" "UserConfig" { "BetaKey" "public" } }"#,
+            r#""AppState" { "appid" "896660" "UserConfig" { "BetaKey" "beta"#,
+            r#""AppState" { "appid" "896660" "UserConfig" { "BetaKey" "beta" }"#,
+            r#""AppState" { "appid" "896660" } }"#,
+            r#""UserConfig" { "BetaKey" "beta" }"#,
+            // 错误类型不是缺键或空字符串。
+            r#""AppState" { "appid" "896660" "UserConfig" "" }"#,
+            r#""AppState" { "appid" "896660" "UserConfig" "public" }"#,
+            r#""AppState" { "appid" "896660" "UserConfig" { "BetaKey" {} } }"#,
+            r#""AppState" { "appid" "896660" "UserConfig" { "BetaKey" "public" "BetaKey" {} } }"#,
+        ] {
+            std::fs::write(&manifest, broken).unwrap();
+            for requested in [None, Some("public"), Some("beta")] {
+                let failure = verify_install(&scope, &game(requested), &proof).unwrap_err();
+                assert!(
+                    matches!(failure.code, CallCode::OutcomeUnknown),
+                    "{broken:?} requested={requested:?} got {:?}",
+                    failure.code
+                );
+            }
+        }
+        std::fs::write(&manifest, vec![b'x'; MANIFEST_LIMIT as usize + 1]).unwrap();
+        let oversized = verify_install(&scope, &game(None), &proof).unwrap_err();
+        assert!(matches!(oversized.code, CallCode::OutcomeUnknown));
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::create_dir(&manifest).unwrap();
+        assert!(verify_install(&scope, &game(None), &proof).is_err());
+    }
+
+    #[test]
+    fn verify_install_rejects_invalid_utf8_manifest_even_for_public_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let scope = Scope::capture(temp.path()).unwrap();
+        let proof = host_directory_proof(scope.path()).unwrap();
+        let manifests = if cfg!(target_os = "linux") {
+            scope.path().join("server").join("steamapps")
+        } else {
+            scope.path().join("steamapps")
+        };
+        std::fs::create_dir_all(&manifests).unwrap();
+        let manifest = manifests.join("appmanifest_896660.acf");
+        std::fs::write(
+            &manifest,
+            b"\"AppState\" { \"appid\" \"896660\" \"UserConfig\" { \"BetaK\xffy\" \"beta\" } }",
+        )
+        .unwrap();
+        for requested in [Some("public"), None, Some("beta")] {
+            let game = Game {
+                action: Action::Install,
+                app_id: "896660".into(),
+                directory: temp.path().to_owned(),
+                instance_id: None,
+                revision: None,
+                confirm_reinstall: false,
+                branch: requested.map(str::to_owned),
+            };
+            let failure = verify_install(&scope, &game, &proof).unwrap_err();
+            assert!(
+                matches!(failure.code, CallCode::OutcomeUnknown),
+                "requested={requested:?} got {:?}: {}",
+                failure.code,
+                failure.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_stream_interruption_clears_transient_only_when_stop_confirms_cleanup() {
+        let (_temp, storage) = private_state();
+        let budget = drive::BranchBudget::for_branches(tokio::time::Instant::now());
+        let cleaned_nonce = Uuid::new_v4();
+        let cleaned = with_transient_nonce(&storage, cleaned_nonce, |dir| {
+            assert!(dir.is_dir());
+            async {
+                (
+                    drive::settle_inspect(
+                        drive::Progress::Done(Err(anyhow::anyhow!("stream broken"))),
+                        || error(CallCode::Cancelled, ""),
+                        || std::future::ready(Ok(())),
+                        budget,
+                    )
+                    .await,
+                    TransientDisposition::ClearNow,
+                )
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(cleaned.code, CallCode::Unavailable));
+        assert!(!storage.transient_path(cleaned_nonce).exists());
+
+        let retained_nonce = Uuid::new_v4();
+        let unconfirmed = with_transient_nonce(&storage, retained_nonce, |dir| {
+            assert!(dir.is_dir());
+            async {
+                (
+                    drive::settle_inspect(
+                        drive::Progress::Done(Err(anyhow::anyhow!("stream broken"))),
+                        || error(CallCode::Cancelled, ""),
+                        || std::future::ready(Err(anyhow::anyhow!("reconcile failed"))),
+                        budget,
+                    )
+                    .await,
+                    TransientDisposition::ClearNow,
+                )
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(unconfirmed.code, CallCode::OutcomeUnknown));
+        assert!(storage.transient_path(retained_nonce).is_dir());
+        storage.clear_transient(retained_nonce).unwrap();
+    }
+
+    #[tokio::test]
+    async fn transient_directory_is_cleared_only_by_its_confirmed_owner() {
+        let (_temp, storage) = private_state();
+        // 明确结束且已无进程：由当前调用清理。
+        let nonce = Uuid::new_v4();
+        let value = with_transient_nonce(&storage, nonce, |dir| async move {
+            assert!(dir.is_dir());
+            (Ok(7), TransientDisposition::ClearNow)
+        })
+        .await;
+        assert_eq!(value.ok(), Some(7));
+        assert!(!storage.transient_path(nonce).exists());
+
+        // 结果未知（如停机未确认）：即使调用方声称可以清理，也保留目录等待核对。
+        let nonce = Uuid::new_v4();
+        let failure = with_transient_nonce(&storage, nonce, |_| async {
+            (
+                Err::<(), _>(error(CallCode::OutcomeUnknown, "fixture")),
+                TransientDisposition::ClearNow,
+            )
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(failure.code, CallCode::OutcomeUnknown));
+        assert!(storage.transient_path(nonce).is_dir());
+
+        // 清理所有权已交给迟到的准备线程：结果已知，调用方也不触碰目录。
+        let nonce = Uuid::new_v4();
+        let failure = with_transient_nonce(&storage, nonce, |_| async {
+            (
+                Err::<(), _>(error(CallCode::Cancelled, "")),
+                TransientDisposition::HandedOff,
+            )
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(failure.code, CallCode::Cancelled));
+        assert!(storage.transient_path(nonce).is_dir());
+        storage.clear_transient(nonce).unwrap();
+
+        // 清理失败如实报告，不伪报成功。
+        let nonce = Uuid::new_v4();
+        let blocked = storage.transient_path(nonce);
+        let failure = with_transient_nonce(&storage, nonce, |dir| async move {
+            std::fs::remove_dir(&dir).unwrap();
+            std::fs::write(&dir, b"fixture").unwrap();
+            (Ok(()), TransientDisposition::ClearNow)
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(failure.code, CallCode::Unavailable));
+        assert!(blocked.is_file());
+        std::fs::remove_file(&blocked).unwrap();
+    }
+
+    #[test]
+    fn branch_transient_nonce_is_deterministic_private_and_distinct_per_task() {
+        let task = Uuid::new_v4();
+        let nonce = branch_transient_nonce(task);
+        assert_eq!(nonce, branch_transient_nonce(task));
+        assert_ne!(nonce, branch_transient_nonce(Uuid::new_v4()));
+        assert_eq!(nonce.get_version_num(), 5);
+        assert_eq!(nonce.get_variant(), uuid::Variant::RFC4122);
+        assert_ne!(nonce, task);
+        // 重新打开同一状态目录后，原任务仍能恢复出同一个临时目录名。
+        let (temp, storage) = private_state();
+        storage.transient(nonce).unwrap();
+        let reopened = Storage::open(temp.path()).unwrap();
+        assert!(
+            reopened
+                .transient_path(branch_transient_nonce(task))
+                .is_dir()
+        );
+        assert!(
+            reopened
+                .clear_transient(branch_transient_nonce(task))
+                .is_ok()
+        );
+        assert!(!reopened.transient_path(nonce).exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn branch_preflight_cancels_immediately_and_shares_the_overall_deadline() {
+        // 1) preflight 期间取消立即返回 Cancelled。
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let run_deadline = tokio::time::Instant::now() + drive::BRANCHES_LIMIT;
+        let running = tokio::spawn(run_branch_preflight(
+            std::future::pending::<std::result::Result<(), &str>>(),
+            async {
+                let _ = cancel_rx.await;
+            },
+            || error(CallCode::Cancelled, ""),
+            run_deadline,
+        ));
+        tokio::task::yield_now().await;
+        assert!(!running.is_finished());
+        cancel_tx.send(()).unwrap();
+        let cancelled = running.await.unwrap().unwrap_err();
+        assert!(matches!(cancelled.code, CallCode::Cancelled));
+
+        // 2) preflight 单步受 min(15s, 剩余预算) 约束。
+        let short_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let short = tokio::spawn(run_branch_preflight(
+            std::future::pending::<std::result::Result<(), &str>>(),
+            std::future::pending(),
+            || error(CallCode::Cancelled, ""),
+            short_deadline,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert!(!short.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let failure = short.await.unwrap().unwrap_err();
+        assert!(matches!(failure.code, CallCode::Unavailable));
+        assert!(failure.message.starts_with("[STEAM_BRANCH_LIST_TIMEOUT]"));
+
+        let long_deadline = tokio::time::Instant::now() + drive::BRANCHES_LIMIT;
+        let capped = tokio::spawn(run_branch_preflight(
+            std::future::pending::<std::result::Result<(), &str>>(),
+            std::future::pending(),
+            || error(CallCode::Cancelled, ""),
+            long_deadline,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(BRANCHES_PREFLIGHT_LIMIT - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!capped.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let failure = capped.await.unwrap().unwrap_err();
+        assert!(matches!(failure.code, CallCode::Unavailable));
+        assert!(failure.message.starts_with("[STEAM_BRANCH_LIST_TIMEOUT]"));
+
+        // 3) 预检消耗 10 秒后，准备、启动与读取只能使用 run_deadline 之内的剩余 65 秒预算。
+        let start = tokio::time::Instant::now();
+        let budget = drive::BranchBudget::for_branches(start);
+        let preflight_cost = Duration::from_secs(10);
+        let preflight = tokio::spawn(run_branch_preflight(
+            async move {
+                tokio::time::sleep(preflight_cost).await;
+                Ok::<_, &str>(())
+            },
+            std::future::pending(),
+            || error(CallCode::Cancelled, ""),
+            budget.run_deadline(),
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(preflight_cost).await;
+        assert!(preflight.await.unwrap().is_ok());
+
+        let remaining = budget.run_deadline() - tokio::time::Instant::now();
+        assert_eq!(
+            remaining,
+            drive::BRANCHES_LIMIT - drive::BRANCHES_STOP_RESERVE - preflight_cost
+        );
+        let inspect = tokio::spawn(drive::until_interrupted(
+            std::future::pending::<()>(),
+            std::future::pending(),
+            budget.run_deadline(),
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(remaining - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!inspect.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            inspect.await.unwrap(),
+            drive::Progress::Interrupted(drive::Interrupt::Expired)
+        );
+        assert_eq!(
+            tokio::time::Instant::now() - start,
+            drive::BRANCHES_LIMIT - drive::BRANCHES_STOP_RESERVE
+        );
+        // 停机预留恰好覆盖到总预算终点。
+        assert_eq!(
+            budget.stop_deadline(tokio::time::Instant::now()) - start,
+            drive::BRANCHES_LIMIT
+        );
+    }
+
     #[tokio::test]
     async fn only_linux_install_runs_two_helpers_and_cleans_between_them() {
         let (_temp, storage) = private_state();
@@ -895,6 +1659,7 @@ mod tests {
                     action,
                     app,
                     linux,
+                    None,
                     |request, profile, verifying| {
                         assert!(request.validate() && request.account_id.is_none());
                         assert_eq!(request.task_id, task);
@@ -903,6 +1668,13 @@ mod tests {
                         last = Some(profile);
                         assert_eq!(verifying, !stages.is_empty());
                         assert_eq!(json!(request)["stage"]["prefetchAppInfo"], true);
+                        // 未指定分支时请求里没有该字段，旧 helper 0.2.8 仍能解析。
+                        assert!(
+                            serde_json::to_value(&request.stage)
+                                .unwrap()
+                                .get("branch")
+                                .is_none()
+                        );
                         let Stage::Download {
                             app_id, validate, ..
                         } = request.stage
@@ -913,6 +1685,7 @@ mod tests {
                         stages.push(validate);
                         std::future::ready(Ok(()))
                     },
+                    || Ok::<_, CallError>(()),
                 )
                 .await;
                 assert!(result.is_ok());
@@ -927,6 +1700,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_download_stage_carries_the_same_requested_branch() {
+        let (_temp, storage) = private_state();
+        let app = steamcmd::app_id("2394010").unwrap();
+        let target = if cfg!(windows) {
+            Path::new(r"C:\Game Servers\server")
+        } else {
+            Path::new("/data/server")
+        };
+        for linux in [false, true] {
+            for action in [
+                Action::Install,
+                Action::Update,
+                Action::Validate,
+                Action::Reinstall,
+            ] {
+                let mut stages = Vec::new();
+                let validated = Cell::new(None);
+                let result = download_stages(
+                    &storage,
+                    Uuid::new_v4(),
+                    None,
+                    action,
+                    app,
+                    linux,
+                    Some("beta-1.2_pre".into()),
+                    |request, profile, verifying| {
+                        assert!(request.validate() && profile.is_dir());
+                        assert_eq!(verifying, !stages.is_empty());
+                        let Stage::Download {
+                            validate, branch, ..
+                        } = request.stage.clone()
+                        else {
+                            panic!("下载阶段必须带上请求的分支")
+                        };
+                        assert_eq!(branch.as_deref(), Some("beta-1.2_pre"));
+                        let args = request.stage.args(Some(target), None).unwrap();
+                        let update = args.iter().position(|arg| arg == "+app_update").unwrap();
+                        assert_eq!(
+                            &args[update + 1..update + 4],
+                            &["2394010", "-beta", "beta-1.2_pre"]
+                        );
+                        assert_eq!(args.iter().any(|arg| arg == "validate"), validate);
+                        stages.push(validate);
+                        validated.set(Some(validate));
+                        std::future::ready(Ok::<_, CallError>(()))
+                    },
+                    || Ok::<_, CallError>(validated.get().expect("下载结束后才核验")),
+                )
+                .await;
+                let expected: Vec<bool> = match action {
+                    Action::Install if linux => vec![false, true],
+                    Action::Update => vec![false],
+                    _ => vec![true],
+                };
+                assert!(result.is_ok_and(|last| last == *expected.last().unwrap()));
+                assert_eq!(stages, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn either_stage_stops_on_failure_cancellation_or_unknown_without_replay() {
         let (_temp, storage) = private_state();
         let app = steamcmd::app_id("2394010").unwrap();
@@ -936,6 +1770,7 @@ mod tests {
                 CallCode::Cancelled,
                 CallCode::OutcomeUnknown,
             ] {
+                // 下载本身失败：只有停机未确认才保留匿名 transient。
                 let mut profiles = Vec::new();
                 let result = download_stages(
                     &storage,
@@ -944,6 +1779,7 @@ mod tests {
                     Action::Install,
                     app,
                     true,
+                    None,
                     |_, profile, _| {
                         profiles.push(profile);
                         std::future::ready(if profiles.len() == fail_at {
@@ -952,6 +1788,7 @@ mod tests {
                             Ok(())
                         })
                     },
+                    || Ok::<(), _>(()),
                 )
                 .await;
                 assert_eq!(profiles.len(), fail_at);
@@ -963,8 +1800,181 @@ mod tests {
                     profiles.last().unwrap().exists(),
                     matches!(code, CallCode::OutcomeUnknown)
                 );
+
+                // 下载已确认退出后核验失败：结论原样返回且不进入下一阶段；
+                // 匿名 transient 已随下载收尾清理，不因核验结果未知而泄漏。
+                let mut profiles = Vec::new();
+                let checks = Cell::new(0);
+                let result = download_stages(
+                    &storage,
+                    Uuid::new_v4(),
+                    None,
+                    Action::Install,
+                    app,
+                    true,
+                    None,
+                    |_, profile, _| {
+                        assert!(profile.is_dir());
+                        profiles.push(profile);
+                        std::future::ready(Ok(()))
+                    },
+                    || {
+                        checks.set(checks.get() + 1);
+                        if checks.get() == fail_at {
+                            Err(error(code, "安装核验未通过"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .await;
+                assert_eq!(checks.get(), fail_at, "核验失败后不得进入下一阶段");
+                assert_eq!(profiles.len(), fail_at);
+                assert_eq!(
+                    std::mem::discriminant(&result.unwrap_err().code),
+                    std::mem::discriminant(&code)
+                );
+                assert!(profiles.iter().all(|profile| !profile.exists()));
             }
         }
+    }
+
+    /// 真实的部署目录与清单路径；`verify_install` 按 Linux 容器布局到 `server` 下读取清单。
+    fn installed_game(app_id: &str) -> (tempfile::TempDir, Scope, DirectoryProof, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let scope = Scope::capture(temp.path()).unwrap();
+        let proof = host_directory_proof(scope.path()).unwrap();
+        let game_dir = if cfg!(target_os = "linux") {
+            scope.path().join("server")
+        } else {
+            scope.path().to_owned()
+        };
+        let manifests = game_dir.join("steamapps");
+        std::fs::create_dir_all(&manifests).unwrap();
+        (
+            temp,
+            scope,
+            proof,
+            manifests.join(format!("appmanifest_{app_id}.acf")),
+        )
+    }
+
+    /// 模拟已确认退出的 SteamCMD 下载步骤：只记录本次调用的运行目录并报告成功。
+    fn confirmed_download(
+        profiles: &'_ mut Vec<PathBuf>,
+    ) -> impl FnMut(RunRequest, PathBuf, bool) -> std::future::Ready<Result<()>> + '_ {
+        move |_, profile, _: bool| {
+            assert!(profile.is_dir());
+            profiles.push(profile);
+            std::future::ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupt_manifest_reports_unknown_without_leaking_the_anonymous_transient() {
+        let (_state, storage) = private_state();
+        let app = steamcmd::app_id("896660").unwrap();
+        let (_temp, scope, proof, manifest) = installed_game("896660");
+        let game = Game {
+            action: Action::Install,
+            app_id: "896660".into(),
+            directory: scope.path().to_owned(),
+            instance_id: None,
+            revision: None,
+            confirm_reinstall: false,
+            branch: Some("public".into()),
+        };
+        const OBJECT_BETA_KEY: &str =
+            r#""AppState" { "appid" "896660" "UserConfig" { "BetaKey" {} } }"#;
+        // 下载已确认退出；坏清单或错置清单均不得触发下一阶段。
+        for broken in [
+            r#""AppState" { "appid" "896660" "UserConfig" "" }"#,
+            OBJECT_BETA_KEY,
+            r#""AppState" { "appid" "896661" }"#,
+            r#""AppState" {}"#,
+        ] {
+            std::fs::write(&manifest, broken).unwrap();
+            let mut profiles = Vec::new();
+            let result = download_stages(
+                &storage,
+                Uuid::new_v4(),
+                None,
+                Action::Install,
+                app,
+                true,
+                Some("public".into()),
+                confirmed_download(&mut profiles),
+                || verify_install(&scope, &game, &proof),
+            )
+            .await;
+            let failure = result.unwrap_err();
+            assert!(failure.message.contains("安装清单"), "{}", failure.message);
+            assert!(
+                matches!(failure.code, CallCode::OutcomeUnknown),
+                "{:?}",
+                failure.code
+            );
+            // 核验未通过：不进入验证阶段；下载已确认退出，匿名 transient 照常清理。
+            assert_eq!(profiles.len(), 1, "核验失败后不得进入下一阶段");
+            assert!(
+                !profiles[0].exists(),
+                "下载已确认退出，匿名 transient 不得因核验结果未知而保留"
+            );
+        }
+
+        // 对照：目标清单合法且缺省 BetaKey，显式 public 通过，两个阶段各自清理匿名 transient。
+        std::fs::write(&manifest, r#""AppState" { "appid" "896660" }"#).unwrap();
+        let mut profiles = Vec::new();
+        let installed = download_stages(
+            &storage,
+            Uuid::new_v4(),
+            None,
+            Action::Install,
+            app,
+            true,
+            Some("public".into()),
+            confirmed_download(&mut profiles),
+            || verify_install(&scope, &game, &proof),
+        )
+        .await;
+        assert_eq!(installed.ok().as_deref(), Some("public"));
+        assert_eq!(profiles.len(), 2);
+        assert!(profiles.iter().all(|profile| !profile.exists()));
+
+        // 账号部署的核验未知同样止于本阶段；账号 profile 不是匿名 transient，不得清理。
+        std::fs::write(&manifest, OBJECT_BETA_KEY).unwrap();
+        let account_id = Uuid::new_v4();
+        let lease = storage.lock_account(account_id).unwrap();
+        lease.prepare().unwrap();
+        let account = (
+            lease,
+            Account {
+                account_id,
+                login_name: "fixture".into(),
+                authenticated_at_ms: 1,
+            },
+        );
+        let mut profiles = Vec::new();
+        let result = download_stages(
+            &storage,
+            Uuid::new_v4(),
+            Some(&account),
+            Action::Install,
+            app,
+            true,
+            Some("public".into()),
+            confirmed_download(&mut profiles),
+            || verify_install(&scope, &game, &proof),
+        )
+        .await;
+        assert!(matches!(result.unwrap_err().code, CallCode::OutcomeUnknown));
+        assert_eq!(
+            profiles.len(),
+            1,
+            "账号部署的核验失败后同样不得进入下一阶段"
+        );
+        assert_eq!(profiles[0], account.0.runtime);
+        assert!(account.0.runtime.is_dir());
     }
 
     #[tokio::test]
@@ -991,9 +2001,11 @@ mod tests {
                 Action::Install,
                 app,
                 true,
+                Some("beta".into()),
                 |request, profile, second| {
                     assert_eq!(request.account_id, Some(account_id));
                     assert_eq!(request.login_name.as_deref(), Some("fixture"));
+                    assert_eq!(json!(request)["stage"]["branch"], "beta");
                     assert_eq!(profile, account.0.runtime);
                     verifying.set(second);
                     async move {
@@ -1003,6 +2015,7 @@ mod tests {
                         Ok(())
                     }
                 },
+                || Ok::<_, CallError>(()),
             )
             .await;
             drop(account);
@@ -1042,6 +2055,7 @@ mod tests {
             instance_id: Some(Uuid::new_v4()),
             revision: Some("1".into()),
             confirm_reinstall: false,
+            branch: None,
         };
         assert!(game.validate().is_err());
         game.confirm_reinstall = true;
@@ -1055,6 +2069,43 @@ mod tests {
         assert!(game.validate().is_ok());
         game.app_id = "1 +quit".into();
         assert!(game.validate().is_err());
+    }
+
+    #[test]
+    fn game_branch_is_optional_and_rejects_steamcmd_switches() {
+        let directory = if cfg!(windows) {
+            PathBuf::from(r"C:\Games\steam")
+        } else {
+            PathBuf::from("/srv/steam")
+        };
+        let mut wire = json!({"action":"install","appId":"232250","directory":directory});
+        for omitted in [None, Some(json!(null))] {
+            if let Some(branch) = omitted {
+                wire["branch"] = branch;
+            }
+            let game: Game = serde_json::from_value(wire.clone()).unwrap();
+            assert!(game.branch.is_none());
+            assert!(game.validate().is_ok());
+            let Stage::Download { branch, .. } = game
+                .action
+                .downloads(steamcmd::app_id(&game.app_id).unwrap(), game.branch.clone())
+            else {
+                panic!()
+            };
+            assert!(branch.is_none());
+        }
+        for branch in ["public", "beta", "previous-1.2_build"] {
+            wire["branch"] = branch.into();
+            let game: Game = serde_json::from_value(wire.clone()).unwrap();
+            assert!(game.validate().is_ok(), "{branch}");
+        }
+        for branch in ["-beta", "+quit", "a b", "", "分支", &"x".repeat(65)] {
+            wire["branch"] = branch.into();
+            let game: Game = serde_json::from_value(wire.clone()).unwrap();
+            assert!(game.validate().is_err(), "{branch:?}");
+        }
+        wire["branch"] = 7.into();
+        assert!(serde_json::from_value::<Game>(wire).is_err());
     }
 }
 

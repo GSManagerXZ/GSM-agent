@@ -119,14 +119,29 @@ impl Service {
         self.steam_check(request)
             .await
             .map_err(|error| BridgeError::new("unavailable", error.message))?;
-        stream
-            .send_event(
-                json!({"safe":true,"prefetchAppInfo":true})
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
-            )
-            .await
+        stream.send_event(check_reply()).await
+    }
+}
+
+/// 安全结论与 helper 能力位一起返回；旧部署插件忽略未知字段。
+fn check_reply() -> Object {
+    json!({"safe":true,"prefetchAppInfo":true,"betaBranch":true,"inspectAppInfo":true})
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_advertises_app_info_and_branch_capabilities() {
+        let reply = check_reply();
+        assert_eq!(reply.len(), 4);
+        for capability in ["safe", "prefetchAppInfo", "betaBranch", "inspectAppInfo"] {
+            assert_eq!(reply[capability], Value::Bool(true), "{capability}");
+        }
     }
 }
 

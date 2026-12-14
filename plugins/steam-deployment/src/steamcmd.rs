@@ -23,11 +23,17 @@ pub(crate) fn app_id(value: &str) -> Option<NonZeroU32> {
 pub(crate) use gsm_steam_maintenance::protocol::is_login_name as login_name;
 
 impl Action {
-    pub(crate) fn downloads(self, app_id: NonZeroU32) -> gsm_steam_maintenance::protocol::Stage {
+    /// 指定分支时传给 SteamCMD `-beta`；未指定时请求格式与旧 helper 兼容。
+    pub(crate) fn downloads(
+        self,
+        app_id: NonZeroU32,
+        branch: Option<String>,
+    ) -> gsm_steam_maintenance::protocol::Stage {
         gsm_steam_maintenance::protocol::Stage::Download {
             app_id,
             validate: self != Self::Update,
             prefetch_app_info: true,
+            branch,
         }
     }
 }
@@ -39,7 +45,7 @@ fn install_args(
     target: &Path,
     account: Option<&str>,
 ) -> Option<Vec<String>> {
-    action.downloads(app_id).args(Some(target), account)
+    action.downloads(app_id, None).args(Some(target), account)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +153,35 @@ impl Escape {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetadataQuote {
+    Outside,
+    Quoted,
+    Escaped,
+}
+
+fn scan_vdf_quotes(bytes: &[u8], mut state: MetadataQuote) -> Option<MetadataQuote> {
+    for &byte in bytes {
+        state = match (state, byte) {
+            (MetadataQuote::Outside, b'"') => MetadataQuote::Quoted,
+            (MetadataQuote::Outside, b' ' | b'\t') => MetadataQuote::Outside,
+            (MetadataQuote::Outside, _) => return None,
+            (MetadataQuote::Quoted, b'"') => MetadataQuote::Outside,
+            (MetadataQuote::Quoted, b'\\') => MetadataQuote::Escaped,
+            (MetadataQuote::Quoted, _) => MetadataQuote::Quoted,
+            (MetadataQuote::Escaped, _) => MetadataQuote::Quoted,
+        };
+    }
+    Some(state)
+}
+
+fn is_quoted_app_id(bytes: &[u8]) -> bool {
+    bytes.len() > 2
+        && bytes[0] == b'"'
+        && bytes[bytes.len() - 1] == b'"'
+        && bytes[1..bytes.len() - 1].iter().all(u8::is_ascii_digit)
+}
+
 pub(crate) struct Output {
     app: Option<NonZeroU32>,
     pub(crate) verification_pass: bool,
@@ -154,6 +189,10 @@ pub(crate) struct Output {
     escape: Escape,
     completed: bool,
     error: Option<Rejection>,
+    // 正在读取的应用元数据块及其花括号深度；0 表示只见到块名。
+    info_block: Option<usize>,
+    // 仅在元数据对象内（深度 > 0）追踪被终端硬折行延续的双引号字符串状态。
+    metadata_quote: MetadataQuote,
     partial: Vec<u8>,
     discarding: bool,
 }
@@ -173,6 +212,8 @@ impl Output {
             escape: Escape::Text,
             completed: false,
             error: None,
+            info_block: None,
+            metadata_quote: MetadataQuote::Outside,
             partial: Vec::with_capacity(4096),
             discarding: false,
         }
@@ -186,7 +227,9 @@ impl Output {
                 continue;
             }
             if matches!(byte, b'\r' | b'\n') {
-                if !self.discarding && !self.partial.is_empty() {
+                if self.discarding {
+                    self.metadata_quote = MetadataQuote::Outside;
+                } else if !self.partial.is_empty() {
                     progress = self.line_end().or(progress);
                 }
                 self.discarding = false;
@@ -200,6 +243,9 @@ impl Output {
             }
         }
         progress.or_else(|| {
+            if self.app.is_some() && self.metadata_quote != MetadataQuote::Outside {
+                return None;
+            }
             let line = std::str::from_utf8(&self.partial).ok()?.trim();
             self.startup_progress(line)
         })
@@ -215,9 +261,14 @@ impl Output {
 
     fn line_end(&mut self) -> Option<TaskProgress> {
         let mut line = std::mem::take(&mut self.partial);
-        let event = std::str::from_utf8(&line)
-            .ok()
-            .and_then(|line| self.observe(line.trim()));
+        // app_info_print 的双引号值及其被终端折行的续行不是进程信号。
+        let event = if self.app.is_some() && self.metadata_line(&line) {
+            None
+        } else {
+            std::str::from_utf8(&line)
+                .ok()
+                .and_then(|line| self.observe(line.trim()))
+        };
         line.zeroize();
         self.partial = line;
         event
@@ -227,11 +278,68 @@ impl Output {
         self.partial.zeroize();
     }
 
-    fn observe(&mut self, line: &str) -> Option<TaskProgress> {
-        // app_info_print 的引号内可能含有 FAILED (...) 等普通文本。
-        if self.app.is_some() && line.starts_with('"') && line.ends_with('"') {
-            return None;
+    /// 仅屏蔽引号包裹的 VDF 元数据行、块结构花括号，以及元数据对象内被终端硬折行延续的双引号字符串；
+    /// 块内或未闭合块后的非引号行（如 `ERROR!`、`FAILED (`、`Success!`）绝不屏蔽。
+    fn metadata_line(&mut self, raw: &[u8]) -> bool {
+        if self.metadata_quote != MetadataQuote::Outside {
+            return match scan_vdf_quotes(raw, self.metadata_quote) {
+                Some(next) => {
+                    self.metadata_quote = next;
+                    true
+                }
+                None => {
+                    self.metadata_quote = MetadataQuote::Outside;
+                    false
+                }
+            };
         }
+        let line = raw.trim_ascii();
+        if line.is_empty() {
+            return false;
+        }
+        if let Some(depth) = self.info_block {
+            if depth == 0 {
+                match line {
+                    b"{" => {
+                        self.info_block = Some(1);
+                        return true;
+                    }
+                    b"{}" => {
+                        self.info_block = None;
+                        return true;
+                    }
+                    // 只有块名而没有正文时回到普通识别，后面的行仍可能是真正的错误。
+                    _ => self.info_block = None,
+                }
+            } else {
+                match line {
+                    b"{" => {
+                        self.info_block = Some(depth + 1);
+                        return true;
+                    }
+                    b"}" => {
+                        self.info_block = (depth > 1).then_some(depth - 1);
+                        return true;
+                    }
+                    b"{}" => return true,
+                    _ => {
+                        if let Some(next) = scan_vdf_quotes(line, MetadataQuote::Outside) {
+                            self.metadata_quote = next;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        if is_quoted_app_id(line) {
+            self.info_block = Some(0);
+            return true;
+        }
+        scan_vdf_quotes(line, MetadataQuote::Outside) == Some(MetadataQuote::Outside)
+    }
+
+    fn observe(&mut self, line: &str) -> Option<TaskProgress> {
         if let Some(error) = install_rejection(line, self.app).or_else(|| rejection(line)) {
             if self.error.is_none_or(|error| error == Rejection::Install) {
                 self.error = Some(error);
@@ -255,7 +363,7 @@ impl Output {
     }
 
     pub(crate) fn finish(mut self, exited_successfully: bool) -> Result<bool, Rejection> {
-        if !self.discarding {
+        if !self.discarding && !self.partial.is_empty() {
             self.line_end();
         }
         if let Some(error) = self.error {
@@ -555,9 +663,138 @@ mod tests {
         }
         assert!(install_args(id, Action::Install, path, Some("name +quit")).is_none());
         assert!(install_args(id, Action::Reinstall, Path::new("relative"), None).is_none());
+        // 分支紧跟 app_update 的 AppID，位于 validate 之前；不合法的分支名构造不出参数。
+        for action in [
+            Action::Install,
+            Action::Update,
+            Action::Validate,
+            Action::Reinstall,
+        ] {
+            let stage = action.downloads(id, Some("beta".into()));
+            let args = stage.args(Some(path), Some("Account_2")).unwrap();
+            let update = args.iter().position(|arg| arg == "+app_update").unwrap();
+            assert_eq!(&args[update + 1..update + 4], &["232250", "-beta", "beta"]);
+            assert_eq!(
+                args.iter().filter(|arg| *arg == "validate").count(),
+                usize::from(action != Action::Update)
+            );
+            assert_eq!(args.last().map(String::as_str), Some("+quit"));
+            assert!(
+                action
+                    .downloads(id, Some("-beta".into()))
+                    .args(Some(path), None)
+                    .is_none()
+            );
+            assert!(
+                action
+                    .downloads(id, Some("+quit".into()))
+                    .args(Some(path), None)
+                    .is_none()
+            );
+        }
         for invalid in ["0", "+1", "01", "1.0", "4294967296", "1 +quit"] {
             assert!(app_id(invalid).is_none());
         }
+    }
+
+    #[test]
+    fn metadata_block_lines_are_not_signals_even_when_wrapped_by_a_console() {
+        // 块名 → 花括号 → 被折行的长描述（续行含失败关键字）→ 块结束。
+        let mut wrapped = Output::new(app_id("896660").unwrap());
+        wrapped.read(
+            "\"896660\"\r\n{\r\n\t\"description\"\t\t\"long text that a console wraps here and\r\n keeps FAILED (No Connection) ERROR!\"\r\n\t\"error\"\t\"ERROR! Failed to install app '896660' (Missing configuration)\"\r\n}\r\nSuccess! App '896660' fully installed.\r\n".as_bytes(),
+        );
+        assert_eq!(wrapped.finish(true), Ok(true));
+        // 块结束之后（以及只有块名没有正文时）的失败仍然被识别。
+        for (body, expected) in [
+            (
+                "\"896660\"\r\n{}\r\nERROR! Failed (No subscription)\r\n",
+                Err(Rejection::NoSubscription),
+            ),
+            (
+                "\"896660\"\r\n{\r\n\t\"common\"\r\n\t{\r\n\t}\r\n}\r\nLogging in user 'anonymous' to Steam Public...FAILED (Invalid Password)\r\n",
+                Err(Rejection::Authentication),
+            ),
+            (
+                "\"896660\"\r\nERROR! Failed to install app '896660' (Disk Full)\r\n",
+                Err(Rejection::DiskFull),
+            ),
+            (
+                "\"896660\"\r\n{\r\n}\r\nConnecting anonymously to Steam Public...FAILED (No Connection)\r\n",
+                Err(Rejection::Connection),
+            ),
+        ] {
+            let mut output = Output::new(app_id("896660").unwrap());
+            for chunk in body.as_bytes().chunks(5) {
+                output.read(chunk);
+            }
+            assert_eq!(output.finish(false), expected, "{body:?}");
+        }
+        // 探测阶段没有目标应用，不涉及元数据块。
+        let mut probe = Output::probe();
+        probe.read(
+            b"\"896660\"\r\n{\r\n}\r\nLoading Steam API...OK\r\nUnloading Steam API...OK\r\n",
+        );
+        assert_eq!(probe.finish(true), Ok(true));
+    }
+
+    #[test]
+    fn unclosed_metadata_block_and_unquoted_lines_do_not_swallow_real_errors() {
+        // 1) 未闭合元数据块后出现真实错误：无论退出码为 0 还是非 0，都必须识别专用错误码。
+        let unclosed =
+            "\"896660\"\r\n{\r\nERROR! Failed to install app '896660' (No subscription)\r\n";
+        for exited in [true, false] {
+            let mut output = Output::new(app_id("896660").unwrap());
+            for chunk in unclosed.as_bytes().chunks(7) {
+                output.read(chunk);
+            }
+            assert_eq!(output.finish(exited), Err(Rejection::NoSubscription));
+        }
+
+        // 2) 元数据块内非引号行夹入真实错误或成功信号（即便块随后闭合）也必须识别。
+        for (body, exited, expected) in [
+            (
+                "\"896660\"\r\n{\r\n\t\"common\"\r\n\t{\r\nERROR! Failed to install app '896660' (No subscription)\r\n\t\t\"name\"\t\"Valheim\"\r\n\t}\r\n}\r\n",
+                true,
+                Err(Rejection::NoSubscription),
+            ),
+            (
+                "\"896660\"\r\n{\r\n\t\"name\"\t\"Valheim\"\r\nConnecting anonymously to Steam Public...FAILED (No Connection)\r\n}\r\n",
+                false,
+                Err(Rejection::Connection),
+            ),
+            (
+                "\"896660\"\r\n{\r\n\t\"name\"\t\"Valheim\"\r\nSuccess! App '896660' fully installed.\r\n",
+                true,
+                Ok(true),
+            ),
+            (
+                "\"a\" FAILED (Invalid Password) \"b\"\r\n",
+                true,
+                Err(Rejection::Authentication),
+            ),
+        ] {
+            let mut output = Output::new(app_id("896660").unwrap());
+            for chunk in body.as_bytes().chunks(5) {
+                output.read(chunk);
+            }
+            assert_eq!(output.finish(exited), expected, "{body:?}");
+        }
+
+        // 3) ConPTY 硬折行切开的引号内长值（含转义引号、折行处反斜杠、多行延续）仍被正确忽略。
+        let wrapped = "\"896660\"\r\n{\r\n\
+            \t\"description\"\t\t\"long line wrapped before\\\r\n\
+            \"FAILED (Invalid Password)\\\" and continued\r\n\
+            FAILED (Timeout) ERROR! Failed to install app '896660' (No subscription)\r\n\
+            tail\"\r\n\
+            \t\"single\"\t\t\"FAILED (Invalid Password)\"\r\n\
+            }\r\n\
+            Success! App '896660' fully installed.\r\n";
+        let mut output = Output::new(app_id("896660").unwrap());
+        for chunk in wrapped.as_bytes().chunks(9) {
+            output.read(chunk);
+        }
+        assert_eq!(output.finish(true), Ok(true));
     }
 
     #[test]

@@ -93,6 +93,21 @@
 
 更新不加 `validate`；首次安装、校验、重装加 `validate`。SteamCMD 参数独立传递，并按 [Valve 的顺序](https://developer.valvesoftware.com/wiki/SteamCMD#Downloading_an_App)先设置安装目录再登录。重装只接受有首次部署证明且最初为空的独占目录；先核对原运行停止、目录身份和认证，再清理其内容，保留目录本身。遇到链接、子挂载、目录替换或无法核实共享关系时拒绝或保留未决记录；不能把部分清理报成成功。任务未知时保留已下载内容与原任务号，不重新创建实例。禁用/卸载 Steam 插件不会撤销 Valve 授权，也不会停止正常游戏。回退先结束 Steam 任务、核对占用及遗留 helper，再从同一安装入口移除 Steam 插件或安装可信旧包；不要先换回不认识维护占用的实例提供方。
 
+### 公开分支查询与指定分支部署（`steam.deployment` 0.1.8 / `process.docker` 0.2.13）
+
+在上一版之上增加两项 Agent 接口能力，正式 Panel 页面另行接线：匿名查看某个 AppID 的公开分支，以及在安装、更新、校验、重装时显式指定分支。未填 `branch` 时发往 SteamCMD 和 helper 的请求格式与 0.1.7 相同。另有一项对所有部署生效的变化：每个下载阶段退出后都会读取安装清单，清单缺失、损坏或编码非法时即使未指定分支也返回结果未知。Windows x86_64 使用节点私有 SteamCMD；Linux x86_64 需要 `process.docker` ≥ 0.2.13 才开放分支查询与指定分支，旧 helper 仍可完成未指定分支的部署。
+
+| 动作 | 请求与回执要点 |
+| --- | --- |
+| `environment.get` | 回执新增 `inspectAppInfo`、`betaBranch` 能力位，为 `false` 时不要提交对应的分支请求。Windows 恒为 `true`；Linux 由 helper 预检返回。 |
+| `branches.submit`（`branches.list`） | `{appId,environment?}`。只读、匿名，不占安装目录、不绑定账号；整个查询含停机确认限 90 秒，可协作取消。成功回 `{appId,available:true,publicBuildId,branches:[{name,buildId,description,timeUpdated,licenseRequired}]}`，`public` 排在最前。应用元数据不公开时回 `{appId,available:false,reason:"anonymousAppInfoDenied",branches:[]}`，不算失败。 |
+| `deployment.submit`（`deployment.run`） | `game.branch` 可选：1–64 位字母、数字、`.`、`_`、`-`，不以 `-` 开头。显式填 `public` 同样向 SteamCMD 传 `-beta public`。成功回执增加实际安装的 `branch`。 |
+| Linux `operation.reconcile` | 原任务为结果未知的 `branches.list` 时也可核对：helper 确认已清理后删除该任务的临时目录。 |
+
+失败与重试：`[STEAM_BRANCH_LIST_TIMEOUT]`（90 秒总预算内未完成，含停机确认）、`[STEAM_BRANCH_LIST_FAILED]`、`[STEAM_BRANCH_LIST_OVERFLOW]`、`[STEAM_CONNECTION_FAILED]`，以及提示「process.docker 更新至 0.2.13 或更高版本」，均表示当前不可用，可以稍后重试；`[STEAM_IMAGE_MISSING]` 需先手动准备镜像。`OutcomeUnknown` 表示不能确认原操作结果——停机未确认、安装清单缺失、损坏或编码非法、目标目录身份改变——此时不要重发，先用 `operation.get` 查询原任务，Linux 再用 `operation.reconcile` 核对；结果未知期间目录占用保留。`[STEAM_BRANCH_MISMATCH]` 表示 SteamCMD 已退出但清单分支与请求不一致，已下载文件保留，请核对分支名或访问权限后重试，不会自动改用 public。分支名只拦截会被 SteamCMD 当作开关或命令的写法（如 `-beta`、`+quit`、含空白），返回 `InvalidArgument`。
+
+更新与回退：用同平台同次构建的离线插件包及安装入口，在 **4 从同目录离线包安装**中选择 `steam.deployment`（Linux 同时选择 `process.docker`）更新，更新前确认在途任务已到终态。回退时从同一入口安装可信的 `steam.deployment` 0.1.7（Linux 的 `process.docker` 0.2.11）插件包，不删除游戏目录或账号缓存；旧插件不接受带 `branch` 的请求，回退后客户端应省略该字段。
+
 ### Windows 冷缓存配置预取与 Linux 首装阶段提示（`steam.deployment` 0.1.6）
 
 本版集成 [PR #2](https://github.com/GSManagerXZ/GSM-agent/pull/2) 的 Windows 修复，并在与上游同步时保留本地 0.1.6 的实现和回归测试。Windows 下载阶段在登录后、`app_update` 前依次请求 `app_info_update 1` 和 `app_info_print <AppID>`，再执行原下载或带校验下载，处理私有 SteamCMD 缓存缺少应用配置时的 `Missing configuration`。仅作用于 Windows 下载阶段，认证、登录缓存核验、探测、Linux helper、成功判定及任务重试策略不变。
@@ -393,6 +408,17 @@ Windows 若在很深的源码目录遇到 MSVC `LNK1181`，先用较短的独立
 - **构建与核对：** Rust 和 Go 独立核对两份归档的原所有者签名、清单和全部载荷（Windows 13 个组件、28 个载荷；Linux 15 个组件、31 个载荷），确认插件预选元数据。Linux 核对入口脚本、同批内嵌 ELF、glibc 版本及静态文件执行器；Linux 只使用公钥构建，归档回传本机后签名。
 - **自动化：** Windows/Linux 开发工具各 26 项通过，覆盖首建并发、密钥复用、错钥和篡改拒绝、仅打包发布、Panel 公钥注入。安装器 Windows 39 项、Linux 67 项通过（分别 2、4 项既有夹具默认忽略），覆盖首装预选、可选兼容性、存量默认不改及授权门槛；Linux 验包基础回归另有 23 项通过。
 - **已构建交付，未实测。** 未执行真实安装、升级、启停服务或文件目录授权，未改动现有节点。独立开发工具首次下载到 Linux 后，如无执行权限可用 `chmod +x` 赋予权限。
+
+<a id="steam-branches"></a>
+
+### Steam 公开分支候选（`steam.deployment` 0.1.8 / `process.docker` 0.2.13，2026-12-14）
+
+**源码候选：未构建发行包，未实测。** 分支 `feat/steam-public-branches` 已对齐 `origin/main` `8d761a8`，`process.docker` 在上游 0.2.12 之上递增为 0.2.13，`steam.deployment` 为 0.1.8；发行清单、`Cargo.toml` 与 `Cargo.lock` 一致。本版还没有安装包，不要用旧包代替：复审通过后从[开发菜单](#development-menu) `2 → 指定插件` 构建 Windows x86_64 与 Linux x86_64 的插件更新包及同目录入口，再在这里补文件链接、SHA-256 和构建标识。用户路径与回退见[Steam 公开分支](#steam-deployment)。
+
+- **构建与静态核对（Linux x86_64 开发机）：** `git diff --check`、本功能 13 个 Rust 文件的格式检查、`cargo check --target x86_64-pc-windows-msvc --tests -p gsm-plugin-steam-deployment` 通过。
+- **局部自动化：** `gsm-steam-maintenance` 6 项；`gsm-plugin-steam-deployment` 单测 71 项、认证桥接 1 项、分支桥接 11 项；`gsm-plugin-process-docker` 80 项（跳过 `direct_kill_does_not_target_a_replaced_run`）；`gsm-agent -- --test-threads=1` 单测 47 项，均通过。覆盖分支名校验、匿名查询与控制台折行、断流和取消后的停机确认、两阶段清理、损坏与非法编码的安装清单，以及准备线程收尾后调用方被丢弃时的清理交接。
+- **变基前的验证记录（基线 `6adc770`）：** `gsm-plugin-process-docker` 单测 78 项、文档测试 1 项通过，`reconcile::tests_stop_command::direct_kill_does_not_target_a_replaced_run` 失败：它期望的错误文案不在生产代码中，在未改动的 `9c989f7` 和上游 `6adc770` 上同样失败。打包工具 `gsm-dev-run` 单测 18 项通过，`release::tests::plugin_packaging_round_trips_verified_metadata` 失败：上游新增的 `minecraft.deployment` 只支持 x86_64，但该测试的仅 x86_64 名单没有它，上游 `6adc770` 上同样失败。这两项都与本功能的改动无关，本轮未修。安装器 `gsm-setup` 单测 65 项通过。`gsm-agent` 的 10 项正式包验收用例、`gsm-setup` 的 4 项和 1 项需要真实 SteamCMD 的 Soldat 用例是既有 ignore，未运行。
+- **未实测：** 没有运行真实 SteamCMD、Docker helper 或任何节点，没有安装或启停服务；Windows 只做了交叉编译检查。
 
 <a id="plugin-config-verification"></a>
 

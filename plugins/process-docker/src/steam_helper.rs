@@ -190,13 +190,17 @@ async fn engine(service: &Service) -> Result<(Engine, String)> {
 }
 
 async fn preflight(service: &Service, stream: &mut BridgeStream) -> Result<()> {
+    let reply = preflight_reply(service).await?;
+    send(stream, &reply).await
+}
+
+/// 镜像检查和能力位一起返回；部署插件据此决定是否开放分支查询与指定分支下载。
+async fn preflight_reply(service: &Service) -> Result<Value> {
     let (engine, _) = engine(service).await?;
     let image_id = engine.steam_image().await?;
-    send(
-        stream,
-        &json!({"imageId":image_id,"image":steam::IMAGE,"prefetchAppInfo":true}),
+    Ok(
+        json!({"imageId":image_id,"image":steam::IMAGE,"prefetchAppInfo":true,"betaBranch":true,"inspectAppInfo":true}),
     )
-    .await
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -326,6 +330,15 @@ fn directory_for(service: &Service, request: &RunRequest) -> Result<Option<PathB
     Ok(Some(scope.path().to_owned()))
 }
 
+// 登录与下载使用固定目录；探测和应用元数据检查不挂载任何游戏目录。
+fn install_dir(stage: &Stage, work_dir: Option<&Path>) -> Option<&'static Path> {
+    match stage {
+        Stage::Login | Stage::VerifyLogin => Some(Path::new("/var/lib/gsm-steam")),
+        Stage::Download { .. } => work_dir.map(|_| Path::new("/data/server")),
+        Stage::Probe | Stage::InspectAppInfo { .. } => None,
+    }
+}
+
 async fn run(service: &Service, request: RunRequest, stream: &mut BridgeStream) -> Result<()> {
     let (engine, id) = engine(service).await?;
     let image = engine
@@ -339,11 +352,8 @@ async fn run(service: &Service, request: RunRequest, stream: &mut BridgeStream) 
         record.load()?.is_none(),
         "同一 Steam helper 已有原记录，不能重新创建"
     );
-    let install_dir = match request.stage {
-        Stage::Login | Stage::VerifyLogin => Some(Path::new("/var/lib/gsm-steam")),
-        Stage::Download { .. } => work_dir.as_ref().map(|_| Path::new("/data/server")),
-        Stage::Probe => None,
-    };
+    // 应用元数据检查与探测一样不认领工作目录，也不挂载游戏目录。
+    let install_dir = install_dir(&request.stage, work_dir.as_deref());
     let args = request
         .stage
         .args(install_dir, request.login_name.as_deref())
@@ -374,6 +384,7 @@ async fn run(service: &Service, request: RunRequest, stream: &mut BridgeStream) 
             "Docker 插件运行环境已改变，未启动 Steam helper"
         );
         service.store.ensure_marker()?;
+        // 探测与元数据检查只接受匿名请求，不会进入账号冲突检查。
         if let Some(account) = request.account_id {
             ensure!(
                 !has_unfinished(service.store.node_state(), Some(account))?,
@@ -643,6 +654,208 @@ async fn remove(
         "没有确认原 Steam helper 容器已清理"
     );
     record.phase(journal, Phase::Cleaned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{engine::steam::IMAGE, model::Settings};
+    use std::num::NonZeroU32;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+        time::timeout,
+    };
+
+    const APP: NonZeroU32 = NonZeroU32::new(896660).unwrap();
+
+    fn service() -> (tempfile::TempDir, Service, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let node_file = root.path().join("node-identity.json");
+        fs::write(&node_file, json!({"nodeId":Uuid::new_v4()}).to_string()).unwrap();
+        fs::set_permissions(&node_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let socket = root.path().join("engine.sock");
+        let service = Service::new(
+            root.path(),
+            &Settings {
+                socket_path: socket.clone(),
+            },
+        )
+        .unwrap();
+        (root, service, socket)
+    }
+
+    fn inspect() -> RunRequest {
+        RunRequest {
+            task_id: Uuid::new_v4(),
+            nonce: Uuid::new_v4(),
+            account_id: None,
+            login_name: None,
+            stage: Stage::InspectAppInfo { app_id: APP },
+        }
+    }
+
+    // 每个请求各占一条连接：读出请求行后按给定内容应答。
+    async fn answer(listener: &UnixListener, status: &str, headers: &str, body: String) -> String {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let path = line.split_whitespace().nth(1).unwrap().to_owned();
+        loop {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+        let wire = format!(
+            "HTTP/1.1 {status}\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(wire.as_bytes()).await.unwrap();
+        path
+    }
+
+    #[test]
+    fn app_info_inspection_claims_no_directory_and_mounts_no_game() {
+        let stage = Stage::InspectAppInfo { app_id: APP };
+        let game = Path::new("/srv/game");
+        for work_dir in [None, Some(game)] {
+            assert!(install_dir(&stage, work_dir).is_none());
+            assert!(stage.args(work_dir, None).is_some());
+        }
+        let download = Stage::Download {
+            app_id: APP,
+            validate: true,
+            prefetch_app_info: true,
+            branch: Some("beta".into()),
+        };
+        assert_eq!(
+            install_dir(&download, Some(game)),
+            Some(Path::new("/data/server"))
+        );
+        assert!(install_dir(&download, None).is_none());
+        for login in [Stage::Login, Stage::VerifyLogin] {
+            assert_eq!(
+                install_dir(&login, None),
+                Some(Path::new("/var/lib/gsm-steam"))
+            );
+        }
+        assert!(install_dir(&Stage::Probe, Some(game)).is_none());
+
+        let (_root, service, _socket) = service();
+        assert!(directory_for(&service, &inspect()).unwrap().is_none());
+        let mut orphan = inspect();
+        orphan.stage = download;
+        assert!(directory_for(&service, &orphan).is_err());
+    }
+
+    async fn probe_engine(listener: &UnixListener) {
+        assert_eq!(
+            answer(listener, "200 OK", "API-Version: 1.44\r\n", "OK".into()).await,
+            "/_ping"
+        );
+        assert_eq!(
+            answer(
+                listener,
+                "200 OK",
+                "",
+                json!({"Version":"fixture","ApiVersion":"1.44","MinAPIVersion":"1.43","Os":"linux"})
+                    .to_string()
+            )
+            .await,
+            "/version"
+        );
+        assert_eq!(
+            answer(
+                listener,
+                "200 OK",
+                "",
+                json!({"ID":"fixture-engine","OSType":"linux","ServerVersion":"fixture"})
+                    .to_string()
+            )
+            .await,
+            "/v1.44/info"
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_reports_the_local_image_and_branch_capabilities() {
+        let (_root, service, socket) = service();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let image = format!("sha256:{}", "a".repeat(64));
+        let server = tokio::spawn(async move {
+            probe_engine(&listener).await;
+            assert_eq!(
+                answer(
+                    &listener,
+                    "200 OK",
+                    "",
+                    json!([{"Id":image,"RepoTags":["xiaozhu674/game_container:steam-games-latest"]}])
+                        .to_string()
+                )
+                .await,
+                "/v1.44/images/json"
+            );
+            let digest = "a".repeat(64);
+            assert_eq!(
+                answer(
+                    &listener,
+                    "200 OK",
+                    "",
+                    json!({"Id":image,"Os":"linux","Architecture":"amd64"}).to_string()
+                )
+                .await,
+                format!("/v1.44/images/sha256%3A{digest}/json")
+            );
+        });
+        let limit = Duration::from_secs(5);
+        let reply = timeout(limit, preflight_reply(&service))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(limit, server).await.unwrap().unwrap();
+        assert_eq!(
+            reply["imageId"],
+            json!(format!("sha256:{}", "a".repeat(64)))
+        );
+        assert_eq!(reply["image"], json!(IMAGE));
+        for capability in ["prefetchAppInfo", "betaBranch", "inspectAppInfo"] {
+            assert_eq!(reply[capability], Value::Bool(true), "{capability}");
+        }
+        assert_eq!(reply.as_object().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn preflight_without_local_image_still_reports_capabilities() {
+        let (_root, service, socket) = service();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            probe_engine(&listener).await;
+            assert_eq!(
+                answer(
+                    &listener,
+                    "200 OK",
+                    "",
+                    json!([{"Id":format!("sha256:{}","b".repeat(64)),"RepoTags":["busybox:latest"]}])
+                        .to_string()
+                )
+                .await,
+                "/v1.44/images/json"
+            );
+        });
+        let limit = Duration::from_secs(5);
+        let reply = timeout(limit, preflight_reply(&service))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(limit, server).await.unwrap().unwrap();
+        assert!(reply["imageId"].is_null());
+        assert_eq!(reply["inspectAppInfo"], Value::Bool(true));
+        assert_eq!(reply["betaBranch"], Value::Bool(true));
+    }
 }
 
 async fn reconcile(service: &Service, nonce: Uuid) -> Result<()> {

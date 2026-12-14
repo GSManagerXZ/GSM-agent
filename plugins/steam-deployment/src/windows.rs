@@ -1,6 +1,8 @@
 use crate::challenge::Secret;
 use anyhow::{Context, Result, ensure};
+use gsm_plugin_sdk::CallError;
 use gsm_pty_runtime::{CreateSpec, PrivateSession};
+use gsm_steam_maintenance::protocol::{RunRequest, Stage};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -28,6 +30,57 @@ pub(crate) fn tool_path(path: &Path) -> PathBuf {
         plain
     } else {
         path.to_owned()
+    }
+}
+
+/// 准备阶段被调用方撤离中止时的哨兵错误；不向外暴露为用户启动失败。
+#[derive(Debug)]
+struct PrepareAborted;
+
+impl std::fmt::Display for PrepareAborted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SteamCMD 启动准备已中止")
+    }
+}
+
+impl std::error::Error for PrepareAborted {}
+
+fn check_active(aborted: &impl Fn() -> bool) -> Result<()> {
+    if aborted() {
+        return Err(PrepareAborted.into());
+    }
+    Ok(())
+}
+
+fn copy_interruptible(
+    source: &mut impl Read,
+    target: &mut impl Write,
+    aborted: &impl Fn() -> bool,
+) -> Result<()> {
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        check_active(aborted)?;
+        let read = match source.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        check_active(aborted)?;
+        target.write_all(&buffer[..read])?;
+    }
+}
+
+/// 已完成磁盘复制与环境目录准备的启动规格；本身不持有文件句柄，也不启动子进程。
+pub(crate) struct PreparedRun {
+    spec: CreateSpec,
+    environment: BTreeMap<String, OsString>,
+}
+
+impl PreparedRun {
+    /// 仅在调用方复核未取消且未超期后，实际拉起私有控制台子进程。
+    pub(crate) fn spawn(self) -> Result<Run> {
+        Run::start(PrivateSession::spawn(&self.spec, &self.environment)?)
     }
 }
 
@@ -70,15 +123,25 @@ impl Tool {
         Ok(format!("{:x}", Sha256::digest(serial.as_bytes())))
     }
 
-    /// 发行安装目录提供工具入口，不与账号或游戏目录共用运行配置。
-    pub(crate) fn run(&self, operation: Uuid, profile: &Path, args: Vec<String>) -> Result<Run> {
+    /// 仅准备私有 SteamCMD 副本与隔离环境变量，绝不在准备线程内启动子进程。
+    pub(crate) fn prepare_run(
+        &self,
+        operation: Uuid,
+        profile: &Path,
+        args: Vec<String>,
+        aborted: impl Fn() -> bool,
+    ) -> Result<PreparedRun> {
+        check_active(&aborted)?;
         let profile = tool_path(profile);
         let exe = profile.join("steamcmd.exe");
         if !exe.try_exists()? {
             let mut source = File::open(&self.0).context("节点 SteamCMD 已改变，未启动")?;
             let mut staged = tempfile::NamedTempFile::new_in(&profile)?;
-            std::io::copy(&mut source, &mut staged).context("准备账号私有 SteamCMD 入口失败")?;
+            copy_interruptible(&mut source, &mut staged, &aborted)
+                .context("准备账号私有 SteamCMD 入口失败")?;
+            check_active(&aborted)?;
             staged.as_file().sync_all()?;
+            check_active(&aborted)?;
             staged.persist_noclobber(&exe)?;
         }
         let mut environment = BTreeMap::<String, OsString>::new();
@@ -93,6 +156,7 @@ impl Tool {
             ("TEMP", "Temp"),
             ("TMP", "Temp"),
         ] {
+            check_active(&aborted)?;
             let directory = profile.join(suffix);
             fs::create_dir_all(&directory).context("准备 SteamCMD 私有用户目录失败")?;
             environment.insert(key.into(), directory.into_os_string());
@@ -114,8 +178,32 @@ impl Tool {
             cols: 160,
             rows: 30,
         };
-        Run::start(PrivateSession::spawn(&spec, &environment)?)
+        check_active(&aborted)?;
+        Ok(PreparedRun { spec, environment })
     }
+
+    /// 发行安装目录提供工具入口，不与账号或游戏目录共用运行配置。
+    pub(crate) fn run(&self, operation: Uuid, profile: &Path, args: Vec<String>) -> Result<Run> {
+        self.prepare_run(operation, profile, args, || false)?
+            .spawn()
+    }
+}
+
+/// 节点私有 SteamCMD 的命令行：登录与缓存核验以账号目录为工作目录，其余使用调用方给定的目标。
+pub(crate) fn launch_args(
+    request: &RunRequest,
+    profile: &Path,
+    target: Option<&Path>,
+) -> crate::service::Result<Vec<String>> {
+    let target = match request.stage {
+        Stage::Login | Stage::VerifyLogin => Some(profile),
+        Stage::Probe | Stage::InspectAppInfo { .. } | Stage::Download { .. } => target,
+    }
+    .map(tool_path);
+    request
+        .stage
+        .args(target.as_deref(), request.login_name.as_deref())
+        .ok_or_else(|| CallError::invalid("SteamCMD 参数、路径或登录名无效"))
 }
 
 type Input = (Secret, oneshot::Sender<std::io::Result<()>>);
@@ -244,7 +332,7 @@ mod tests {
         let target = Some(Path::new(directory));
         for login in [None, Some("Account_2")] {
             for (action, validate) in [(Action::Update, false), (Action::Install, true)] {
-                let stage = action.downloads(638500.try_into().unwrap());
+                let stage = action.downloads(638500.try_into().unwrap(), None);
                 let args = stage.args(target, login).unwrap();
                 let mut expected = vec![
                     "+force_install_dir",
@@ -266,6 +354,43 @@ mod tests {
                 assert!(stage.args(Some(Path::new("relative")), login).is_none());
             }
         }
+    }
+
+    #[test]
+    fn aborted_prepare_stops_before_persisting_the_private_copy_or_user_dirs() -> Result<()> {
+        let source_dir = tempfile::tempdir()?;
+        let source_exe = source_dir.path().join("steamcmd.exe");
+        let mut payload = vec![b'x'; 256 * 1024];
+        payload[0] = b'M';
+        payload[1] = b'Z';
+        fs::write(&source_exe, &payload)?;
+
+        let profile_dir = tempfile::tempdir()?;
+        let profile = profile_dir.path().canonicalize()?;
+        let tool = Tool::locate(source_dir.path())?;
+
+        // 入口已中止：不复制也不创建用户目录。
+        let aborted = tool.prepare_run(Uuid::new_v4(), &profile, vec!["+quit".into()], || true);
+        assert!(aborted.is_err());
+        assert!(!profile.join("steamcmd.exe").exists());
+        assert!(!profile.join("Roaming").exists());
+
+        // 复制进行到第二块时中止：临时文件随 drop 自动删除，不落盘 steamcmd.exe。
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let mid_abort = tool.prepare_run(Uuid::new_v4(), &profile, vec!["+quit".into()], || {
+            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 3
+        });
+        assert!(mid_abort.is_err());
+        assert!(!profile.join("steamcmd.exe").exists());
+        assert!(!profile.join("Roaming").exists());
+
+        // 正常完成准备后仅返回规格，不启动任何进程，且目录与副本就绪。
+        let prepared =
+            tool.prepare_run(Uuid::new_v4(), &profile, vec!["+quit".into()], || false)?;
+        assert!(profile.join("steamcmd.exe").is_file());
+        assert!(profile.join("Roaming").is_dir());
+        assert_eq!(prepared.spec.args, vec!["+quit"]);
+        Ok(())
     }
 
     #[tokio::test]
@@ -306,7 +431,7 @@ mod tests {
         fs::create_dir_all(&target)?;
         let id = 638500.try_into().unwrap();
         let args = Action::Install
-            .downloads(id)
+            .downloads(id, None)
             .args(Some(&target), None)
             .context("构建测试参数失败")?;
         let mut run = Tool::locate(Path::new(&source))?.run(Uuid::new_v4(), &profile, args)?;

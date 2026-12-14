@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 const MAX_ACCOUNTS_FILE: u64 = 1024 * 1024;
 
+#[derive(Clone)]
 pub(crate) struct Storage {
     root: PathBuf,
 }
@@ -96,9 +97,13 @@ impl Storage {
     }
 
     pub(crate) fn transient(&self, nonce: Uuid) -> Result<PathBuf> {
-        let runtime = self.root.join("transient").join(nonce.to_string());
+        let runtime = self.transient_path(nonce);
         private_dir(&runtime)?;
         Ok(runtime)
+    }
+
+    pub(crate) fn transient_path(&self, nonce: Uuid) -> PathBuf {
+        self.root.join("transient").join(nonce.to_string())
     }
 
     pub(crate) fn clear_transient(&self, nonce: Uuid) -> Result<()> {

@@ -15,7 +15,7 @@ use gsm_release_package::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env::consts::{ARCH, EXE_SUFFIX, OS},
     fs::{self, File},
     io::{self, BufReader, Read},
@@ -52,6 +52,8 @@ pub struct Plugin {
     pub supported_targets: Vec<Target>,
     #[serde(default)]
     pub dependencies: Vec<PluginDependency>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    platform_dependencies: BTreeMap<String, Vec<PluginDependency>>,
     pub agent_version_requirement: Option<String>,
 }
 
@@ -76,7 +78,12 @@ impl Plugin {
                 self.default_enabled
             },
             supported_targets: self.supported_targets.clone(),
-            dependencies: self.dependencies.clone(),
+            dependencies: self
+                .dependencies
+                .iter()
+                .chain(self.platform_dependencies.get(os).into_iter().flatten())
+                .cloned()
+                .collect(),
             agent_version_requirement: self.agent_version_requirement.clone(),
         }
     }
@@ -1024,6 +1031,24 @@ mod tests {
                 "demo.echo" | "demo.identity" => assert!(!plugin.default_selected()),
                 _ => (),
             }
+            if plugin.id == "steam.deployment" {
+                for os in ["linux", "windows"] {
+                    let json = serde_json::to_vec(&plugin.manifest(os, "x86_64"))?;
+                    let manifest: Manifest = serde_json::from_slice(&json)?;
+                    manifest.validate_metadata()?;
+                    let mut expected = vec![PluginDependency {
+                        id: "process.native".into(),
+                        version_requirement: Some(">=0.3.3".into()),
+                    }];
+                    if os == "linux" {
+                        expected.push(PluginDependency {
+                            id: "process.docker".into(),
+                            version_requirement: Some(">=0.2.13".into()),
+                        });
+                    }
+                    assert_eq!(manifest.dependencies, expected);
+                }
+            }
             if plugin.id == "java.runtime" {
                 assert!(!plugin.default_selected());
                 assert_eq!(plugin.dependencies[0].id, "network.egress");
@@ -1176,7 +1201,23 @@ mod tests {
             assert_eq!(steam.default_enabled, Some(true));
             assert!(steam.compatibility(OS, ARCH, "0.7.0", 1).is_err());
             steam.compatibility(OS, ARCH, "0.8.0", 1)?;
-            assert_eq!(steam.dependencies.len(), 1);
+            assert_eq!(steam.dependencies.len(), if OS == "linux" { 2 } else { 1 });
+            let component = package
+                .manifest()
+                .components
+                .iter()
+                .find(|c| c.id == "steam.deployment")
+                .unwrap();
+            assert_eq!(component.dependencies.len(), 1);
+            assert_eq!(component.dependencies[0].id, "gsm-agent");
+            assert_eq!(component.dependencies[0].ipc_major, Some(steam.ipc_major));
+            if OS == "linux" {
+                assert_eq!(steam.dependencies[1].id, "process.docker");
+                assert_eq!(
+                    steam.dependencies[1].version_requirement.as_deref(),
+                    Some(">=0.2.13")
+                );
+            }
             assert_eq!(steam.dependencies[0].id, "process.native");
             let requirement = steam.dependencies[0]
                 .version_requirement

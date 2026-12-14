@@ -300,6 +300,7 @@ fn read_intake<T>(path: &Path, max: u64, read: impl FnOnce(File) -> Result<T>) -
 }
 
 fn apply(_root: &Path, archive: &Path, intent_path: &Path, request: &Request) -> Result<()> {
+    panel::require_plugin_mode()?;
     ensure!(!panel::pending()?, "上次面板安装事务尚未恢复");
     let previous = panel::record()?.context("没有已登记的面板安装")?;
     ensure!(

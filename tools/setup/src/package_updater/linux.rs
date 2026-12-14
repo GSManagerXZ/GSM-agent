@@ -286,6 +286,22 @@ pub(super) fn verify_registration(service: &Service) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn quiesce(service: &Service) -> Result<()> {
+    for (name, content) in unit_contents(service)?.into_iter().skip(1) {
+        if check_unit(name, &content)? {
+            verify_loaded_unit(name, true)?;
+            ctl(&["stop", "--", name])?;
+        }
+    }
+    let [(name, content), ..] = unit_contents(service)?;
+    if check_unit(name, &content)? {
+        verify_loaded_unit(name, true)?;
+        // 安装锁保证旧执行器若仍存活，只可能在等待新事务，不能正在切换载荷。
+        ctl(&["stop", "--", name])?;
+    }
+    Ok(())
+}
+
 pub(super) fn register(service: &Service) -> Result<()> {
     let root = Path::new(UNIT_ROOT);
     check_registration(service)?;

@@ -11,10 +11,11 @@ use super::{
 use crate::{
     archive::{self, Component, Package, build_public_key},
     install, panel, platform,
+    plugin_policy::{self, Target as PolicyTarget},
     state::{self, AGENT, CLIENT},
     transport::Transport,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeMap,
     env::consts::{ARCH, OS},
@@ -95,6 +96,12 @@ impl Menu {
     }
 
     pub(super) fn update(&mut self, only_plugins: Option<()>) -> Result<()> {
+        let standard_agent = self.deployment.standard
+            || plugin_policy::standard(PolicyTarget::Agent, self.installation.service.root())
+                .unwrap_or(true);
+        if standard_agent && only_plugins.is_some() {
+            bail!("{}", crate::archive::policy::OFFLINE_UPDATE_REQUIRED);
+        }
         let Some(package) = self.package()? else {
             return Ok(());
         };
@@ -246,6 +253,10 @@ impl Menu {
                 core_component_label(component)
             };
 
+            if standard_agent && bundled_framework.is_none() && component.id != panel::ID {
+                selectable = false;
+                unselectable_reason = Some("标准部署需要包内兼容 Agent 本体".into());
+            }
             if agent_unknown && component.id != panel::ID {
                 selectable = false;
                 let msg = "当前 Agent 状态未能确认，此组件暂不可选".to_owned();
@@ -445,9 +456,11 @@ impl Menu {
                 self.theme.warn(PLAINTEXT_WARNING);
             }
         } else if !selected.is_empty() {
-            self.theme.info(
-                "仅应用已勾选变更：运行中的插件单独热更新，Agent 框架变化才重启一次，原先停止的服务保持停止。请先关闭正在占用待更新程序的调试客户端。",
-            );
+            self.theme.info(if standard_agent && ids.iter().any(|id| id != panel::ID) {
+                "标准部署只应用已勾选的可信覆盖项。标准节点应用插件变更时短暂重启 Agent；已停止的服务保持停止，不停止独立游戏进程。"
+            } else {
+                "仅应用已勾选变更：运行中的插件单独热更新，Agent 框架变化才重启一次，原先停止的服务保持停止。请先关闭正在占用待更新程序的调试客户端。"
+            });
         }
 
         #[cfg(target_os = "linux")]
@@ -516,12 +529,40 @@ impl Menu {
             pinned.fingerprint() == package.fingerprint(),
             "原归档在选择后改变；请重新选择"
         );
+        let standard_agent = ids.iter().any(|id| id != panel::ID)
+            && plugin_policy::require_complete(
+                PolicyTarget::Agent,
+                self.installation.service.root(),
+                self.deployment.standard,
+                ids.contains(AGENT),
+                &signature,
+            )?;
+        let standard_panel = ids.contains(panel::ID)
+            && plugin_policy::require_complete(
+                PolicyTarget::Panel,
+                &platform::panel::root()?,
+                self.deployment.standard,
+                true,
+                &signature,
+            )?;
+        if standard_agent || standard_panel {
+            let path = package.path().canonicalize()?;
+            ensure!(
+                path.parent() == Some(self.source.as_path()),
+                "标准覆盖只接受与安装入口放在同一目录的发布包"
+            );
+            #[cfg(windows)]
+            ensure!(
+                std::env::current_exe()?.canonicalize()?.parent() == path.parent(),
+                "标准覆盖不接受通过 --source-dir 指定其他目录"
+            );
+        }
         let unsigned_generation = install::check_signing(
             &pinned,
             &signature,
             &ids,
             self.installation.service.root(),
-            self.disable_unsigned && ids.contains(AGENT),
+            self.deployment.unsigned && ids.contains(AGENT),
         )?;
         pinned.verify_payloads()?;
         if let Some(key) = signature.key_id() {
@@ -530,9 +571,14 @@ impl Menu {
             self.theme
                 .warn("此包完全无签名；当前本机例外只允许安装所选普通插件。");
         }
-        if self.disable_unsigned {
+        if self.deployment.unsigned {
             self.theme
-                .warn("本次仅为勾选的 Agent 本体或面板部署永久锁；未勾选的组件不受影响。");
+                .warn("本次仅为勾选的 Agent 本体或面板锁定未签名例外；未勾选的组件不受影响。");
+        }
+        if self.deployment.standard {
+            self.theme.warn(
+                "覆盖成功后，仅为勾选的 Agent 本体或面板设置持久标准部署；未勾选的组件不受影响。",
+            );
         }
         let agent_previously_installed = self.installation.files.record()?.is_some();
         let panel_previously_installed = panel::record()?.is_some();
@@ -596,7 +642,7 @@ impl Menu {
             &signature,
             &ids,
             self.installation.service.root(),
-            self.disable_unsigned && ids.contains(AGENT),
+            self.deployment.unsigned && ids.contains(AGENT),
         )?;
         ensure!(
             checked == unsigned_generation,
@@ -638,7 +684,7 @@ impl Menu {
                 panel::candidate(component)?,
                 &staged.path().join(&component.path),
                 panel_network,
-                self.disable_unsigned,
+                self.deployment,
             )?;
         }
         if !agent_ids.is_empty() {
@@ -650,7 +696,7 @@ impl Menu {
                     &agent_ids,
                     enable_docker,
                     file_root.as_deref(),
-                    self.disable_unsigned,
+                    self.deployment,
                     unsigned_generation.as_deref(),
                 )
                 .with_context(|| {

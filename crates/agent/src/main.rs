@@ -5,6 +5,7 @@ mod package_maintenance;
 mod plugin_management;
 mod plugin_release;
 mod privacy;
+mod setup_payload;
 mod store;
 mod tasks;
 mod worker;
@@ -61,8 +62,11 @@ enum Command {
         plugin_package_dir: Option<PathBuf>,
     },
     Health,
+    ReleaseInfo,
     #[command(hide = true)]
     PackageUpdatePreflight,
+    #[command(hide = true)]
+    SetupPayloadTransaction,
     ConnectionInfo,
     RotateToken,
     ResignTls,
@@ -192,10 +196,16 @@ async fn run(cli: Cli) -> Result<()> {
         std::fs::write(output, DESCRIPTOR_SET)?;
         return Ok(());
     }
+    let standard_protocol = gsm_release_package::policy::STANDARD_DEPLOYMENT_PROTOCOL;
+    if matches!(cli.command, Command::ReleaseInfo) {
+        return print_json(
+            json!({"version":VERSION,"standardDeploymentProtocol":standard_protocol}),
+        );
+    }
     if matches!(cli.command, Command::PackageUpdatePreflight) {
         let key = gsm_release_package::build_public_key()?;
         return print_json(
-            json!({"handoffVersion":1,"pluginSigningProtocol":1,"pluginSigningKeyId":gsm_release_package::release_key_id(&key)}),
+            json!({"handoffVersion":1,"pluginSigningProtocol":1,"pluginSigningKeyId":gsm_release_package::release_key_id(&key),"standardDeploymentProtocol":standard_protocol}),
         );
     }
     let state_path = cli.state.map(Ok).unwrap_or_else(default_state)?;
@@ -289,6 +299,7 @@ async fn run(cli: Cli) -> Result<()> {
             admin::send::<()>(&state, &active, admin::Request::Stop).await
         }
         Command::Plugin { command } => plugin(&state, command).await,
+        Command::SetupPayloadTransaction => print_json(setup_payload::run(&state).await?),
         Command::Invoke {
             plugin_id,
             action,
@@ -296,6 +307,7 @@ async fn run(cli: Cli) -> Result<()> {
             request_id,
         } => invoke(&state, plugin_id, action, input, request_id).await,
         Command::Descriptor { .. }
+        | Command::ReleaseInfo
         | Command::PackageUpdatePreflight
         | Command::RotateToken
         | Command::ResignTls => unreachable!(),

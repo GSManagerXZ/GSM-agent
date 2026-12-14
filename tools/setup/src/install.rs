@@ -1,9 +1,13 @@
 use crate::{
     archive::{
         Component, PinnedPackage, ReleaseManifest, SignatureStatus, Staged, VerifiedPackage,
-        build_public_key, maintenance::UpdateRequest, policy::PluginPolicy, release_key_id,
+        build_public_key,
+        maintenance::UpdateRequest,
+        policy::{self, OfflineSelection, PluginPolicy, SetupPayload},
+        release_key_id,
     },
     platform::{Service, Status},
+    plugin_policy::{self, Options, Target},
     state::{self, AGENT, Build, CLIENT, Files, Record, Transaction},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -31,6 +35,7 @@ const OWNED_STATE: &[&str] = &[
     "active-node.json",
     "active-plugins.json",
     "agent.lock",
+    "plugin-payload.lock",
 ];
 
 #[derive(Clone, Debug, Deserialize)]
@@ -159,6 +164,78 @@ impl Installation {
             String::from_utf8_lossy(&output.stderr).trim()
         );
         Ok(output.stdout)
+    }
+
+    fn setup_payload(&self, build: &Build, operation: SetupPayload) -> Result<()> {
+        use std::io::Write;
+        self.files.verify_build(AGENT, build)?;
+        let mut command = if matches!(
+            operation,
+            SetupPayload::Remove { .. } | SetupPayload::Cleanup { .. }
+        ) {
+            self.service.owner_command()?
+        } else {
+            self.service.agent_command()?
+        };
+        let data = serde_json::to_vec(&operation)?;
+        ensure!(data.len() <= 16 * 1024, "受管载荷命令过大");
+        command
+            .arg(policy::SETUP_MUTATION)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        let output = {
+            use std::{
+                net::Shutdown,
+                os::{fd::OwnedFd, unix::net::UnixStream},
+            };
+            let (mut parent, child) = UnixStream::pair()?;
+            parent.write_all(&data)?;
+            parent.shutdown(Shutdown::Write)?;
+            command.stdin(OwnedFd::from(child)).output()?
+        };
+        #[cfg(windows)]
+        let output = {
+            let mut child = command.stdin(Stdio::piped()).spawn()?;
+            let write = child
+                .stdin
+                .take()
+                .context("缺少受管载荷通道")?
+                .write_all(&data);
+            let output = child.wait_with_output()?;
+            if output.status.success() {
+                write?;
+            }
+            output
+        };
+        ensure!(
+            output.status.success(),
+            "受管 Agent 载荷事务失败（{}）：{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(())
+    }
+
+    pub fn apply_standard_mode(&self) -> Result<()> {
+        let _installation = self.lock()?;
+        self.no_pending()?;
+        self.mark_standard_for(&self.need_record()?.agent)
+    }
+
+    fn mark_standard_for(&self, build: &Build) -> Result<()> {
+        self.files.verify_build(AGENT, build)?;
+        self.verify_standard_agent(&self.files.binary(AGENT))?;
+        let _payload = policy::try_payload_lock(&self.service.state())?;
+        ensure!(
+            !crate::package_updater::has_pending(&self.service)?,
+            "已有交接尚未对账，未设置新模式；请先从本机入口恢复原事务"
+        );
+        #[cfg(target_os = "linux")]
+        crate::package_updater::quiesce(&self.service)?;
+        crate::package_updater::deploy(&self.service)
+            .context("未能部署同批标准模式独立更新执行器；尚未设置新模式")?;
+        plugin_policy::mark_standard(Target::Agent, self.service.root())
     }
 
     pub fn health(&self, build: &Build) -> Result<Health> {
@@ -639,6 +716,9 @@ impl Installation {
 
     pub fn reload_or_remove(&self, id: &str, reload: bool) -> Result<()> {
         let _lock = self.lock()?;
+        if !reload {
+            policy::require_plugin_mode(&self.service.state())?;
+        }
         self.no_pending()?;
         let record = self.need_record()?;
         let before = self.plugins(&record.agent)?;
@@ -757,6 +837,7 @@ impl Installation {
     #[cfg(target_os = "linux")]
     pub fn update_file_executor(&self, package: &crate::archive::Package) -> Result<()> {
         let _lock = self.lock()?;
+        policy::require_plugin_mode(&self.service.state())?;
         self.no_pending()?;
         self.need_record()?;
         let verified = crate::archive::Package::open_verified_for(
@@ -935,7 +1016,7 @@ impl Installation {
         ids: &BTreeSet<String>,
         enable_docker: bool,
         file_root: Option<&Path>,
-        disable_unsigned: bool,
+        deployment: Options,
         unsigned_generation: Option<&str>,
     ) -> Result<()> {
         self.apply_inner(
@@ -943,12 +1024,7 @@ impl Installation {
             signature,
             |_| Ok(staged),
             ids,
-            (
-                enable_docker,
-                file_root,
-                disable_unsigned,
-                unsigned_generation,
-            ),
+            (enable_docker, file_root, deployment, unsigned_generation),
             None,
         )
     }
@@ -969,7 +1045,7 @@ impl Installation {
             &SignatureStatus::Verified(package.key_id().to_owned()),
             |ids| package.stage(ids),
             &BTreeSet::from([AGENT.into()]),
-            (false, None, false, None),
+            (false, None, Options::default(), None),
             Some((request, node_id)),
         )
     }
@@ -980,12 +1056,26 @@ impl Installation {
         signature: &SignatureStatus,
         stage_package: impl FnOnce(&[&str]) -> Result<S>,
         ids: &BTreeSet<String>,
-        options: (bool, Option<&Path>, bool, Option<&str>),
+        options: (bool, Option<&Path>, Options, Option<&str>),
         remote: Option<(&UpdateRequest, &str)>,
     ) -> Result<()> {
-        let (enable_docker, file_root, disable_unsigned, unsigned_generation) = options;
-        let lock_agent = disable_unsigned && ids.contains(AGENT);
+        let (enable_docker, file_root, deployment, unsigned_generation) = options;
+        let lock_agent = deployment.unsigned && ids.contains(AGENT);
+        let activate_standard = deployment.standard && ids.contains(AGENT);
         let manifest = package.manifest();
+        let already_standard = plugin_policy::standard(Target::Agent, self.service.root())?;
+        ensure!(
+            remote.is_none() || !already_standard,
+            "{}",
+            policy::OFFLINE_UPDATE_REQUIRED
+        );
+        let complete = plugin_policy::require_complete(
+            Target::Agent,
+            self.service.root(),
+            activate_standard,
+            ids.contains(AGENT),
+            signature,
+        )?;
         PluginPolicy::read(self.service.root())?;
         let authorize = || -> Result<()> {
             let now = check_signing(package, signature, ids, self.service.root(), lock_agent)?;
@@ -1062,12 +1152,43 @@ impl Installation {
         if let Some(old) = before_record.as_ref() {
             if !state::regular(&self.files.binary(AGENT))? {
                 ensure!(remote.is_none(), "远程更新不能修复缺失的原 Agent");
+                ensure!(
+                    !activate_standard || already_standard,
+                    "原 Agent 程序缺失。请先用同摘要的原归档修复，随后从「更新运行环境」启用标准部署"
+                );
+                if complete {
+                    let core = chosen
+                        .iter()
+                        .copied()
+                        .find(|c| c.id == AGENT)
+                        .context("未选择兼容 Agent 本体")?;
+                    self.preflight(raw.path(), Some(core), &old.agent, None, &[], true)?;
+                }
                 return self.repair_binary(old, &chosen, raw.path(), AGENT);
             }
             if old.client.is_some()
                 && !state::regular(&self.files.binary(CLIENT))?
                 && ids.contains(CLIENT)
             {
+                if complete {
+                    let core = chosen
+                        .iter()
+                        .copied()
+                        .find(|c| c.id == AGENT)
+                        .context("未选择兼容 Agent 本体")?;
+                    ensure!(
+                        component_build(core)? == old.agent && chosen.len() == 2,
+                        "请勾选已装同构建的 Agent 本体和原调试客户端；不得同时切换其他组件"
+                    );
+                    self.files.verify_build(AGENT, &old.agent)?;
+                    self.verify_standard_agent(&self.files.binary(AGENT))?;
+                    chosen.retain(|c| c.id == CLIENT);
+                    self.repair_binary(old, &chosen, raw.path(), CLIENT)?;
+                    if activate_standard {
+                        self.mark_standard_for(&old.agent)?;
+                    }
+                    return Ok(());
+                }
                 return self.repair_binary(old, &chosen, raw.path(), CLIENT);
             }
         }
@@ -1106,7 +1227,30 @@ impl Installation {
             installed_build(old.as_ref(), &before, &c.id)
                 .is_none_or(|old| Some(old) != component_build(c).ok())
         });
-        if chosen.is_empty() {
+        #[cfg(target_os = "linux")]
+        let executor_switch =
+            if let Some(component) = executor.filter(|_| complete && old.is_some()) {
+                let node = file_manager::node(&self.service.state())?;
+                file_manager::plan_offline_executor(
+                    &node,
+                    file_manager::service_peer()?,
+                    &component.files[0].sha256,
+                )?
+            } else {
+                None
+            };
+        #[cfg(windows)]
+        let executor_switch = None;
+        if chosen.is_empty() && executor_switch.is_none() {
+            if complete {
+                let build = &old.as_ref().context("缺少已装 Agent 记录")?.agent;
+                if activate_standard {
+                    self.mark_standard_for(build)?;
+                } else {
+                    self.files.verify_build(AGENT, build)?;
+                    self.verify_standard_agent(&self.files.binary(AGENT))?;
+                }
+            }
             if lock_agent {
                 self.verify_signing_agent(&self.files.binary(AGENT))?;
                 crate::plugin_policy::lock(
@@ -1118,9 +1262,12 @@ impl Installation {
             return Ok(());
         }
         #[cfg(target_os = "linux")]
-        let executor = executor.filter(|_| chosen.iter().any(|c| c.id == FILE_PLUGIN));
+        let executor = executor
+            .filter(|_| executor_switch.is_some() || chosen.iter().any(|c| c.id == FILE_PLUGIN));
         #[cfg(target_os = "linux")]
-        let retain_file_executor = if let Some(component) = executor.filter(|_| old.is_some()) {
+        let retain_file_executor = if let Some(component) =
+            executor.filter(|_| old.is_some() && executor_switch.is_none())
+        {
             let node = file_manager::node(&self.service.state())?;
             file_manager::retain_active_executor(
                 &node,
@@ -1182,7 +1329,7 @@ impl Installation {
         let plugin_archive = (!plugins.is_empty())
             .then(|| self.archive_for_agent(package))
             .transpose()?;
-        if agent.is_some() || !plugins.is_empty() {
+        if complete || agent.is_some() || !plugins.is_empty() {
             let candidate = chosen.iter().copied().find(|c| c.id == AGENT);
             self.preflight(
                 raw.path(),
@@ -1192,6 +1339,7 @@ impl Installation {
                     .as_ref()
                     .map(|file| (file.path(), package.fingerprint(), unsigned_generation)),
                 &plugins,
+                complete,
             )
             .context("选定方案预检失败；未停止或切换现有 Agent")?;
         }
@@ -1220,6 +1368,16 @@ impl Installation {
                 self.files.backup(id).display()
             );
         }
+        if executor_switch.is_some() {
+            ensure!(
+                !state::regular(&self.files.backup("gsm-file-executor"))?,
+                "发现没有对应事务的文件执行器备份"
+            );
+        }
+        ensure!(
+            !state::regular(&self.files.control.join(policy::SETUP_SNAPSHOT))?,
+            "发现没有对应事务的标准部署快照，请先核查处理"
+        );
         ensure!(
             !state::regular(&self.files.snapshot())?,
             "发现不明插件快照，不会覆盖：{}",
@@ -1241,6 +1399,12 @@ impl Installation {
         if lock_agent {
             crate::plugin_policy::lock(crate::plugin_policy::Target::Agent, self.service.root())?;
         }
+        if already_standard && let Some(old) = old.as_ref() {
+            self.files.verify_build(AGENT, &old.agent)?;
+            self.verify_standard_agent(&self.files.binary(AGENT))?;
+        }
+        let stop_for_offline_plugins =
+            complete && !plugins.is_empty() && agent.is_none() && was_running;
         let mut tx = Transaction {
             old,
             next,
@@ -1255,16 +1419,55 @@ impl Installation {
             applying: false,
             was_running,
             node_id: before_health.as_ref().map(|h| h.node_id.clone()),
+            offline_selection: (complete && !plugins.is_empty()).then(|| OfflineSelection {
+                archive_sha256: package.fingerprint().to_owned(),
+                plugin_ids: plugins
+                    .iter()
+                    .map(|component| component.id.clone())
+                    .collect(),
+            }),
+            stop_for_offline_plugins,
+            activate_standard: activate_standard && !already_standard,
+            guarded_switch_started: complete.then_some(false),
+            executor_switch,
         };
         self.files.journal(&tx)?;
         #[cfg(target_os = "linux")]
         let mut first_file_node = None;
         let result = (|| -> Result<()> {
             self.backup(&tx)?;
+            if tx.activate_standard {
+                let _payload = policy::try_payload_lock(&self.service.state())?;
+                ensure!(
+                    !crate::package_updater::has_pending(&self.service)?,
+                    "已有新交接，请先按原任务对账，未开始标准覆盖"
+                );
+                policy::set_standard_pending(self.service.root())?;
+            }
             tx.applying = true;
             self.files.journal(&tx)?;
-            if tx.agent_change && tx.was_running {
+            let restarting = (tx.agent_change || tx.stop_for_offline_plugins) && tx.was_running;
+            if restarting {
                 self.stop_checked().context("无法停止旧 Agent")?;
+            }
+            if tx.offline_selection.is_some()
+                && let Some(old) = &tx.old
+            {
+                // 停止前允许启停；恢复以真正停止后的快照为准，不能把同时保存的选择回退掉。
+                self.backup_offline_plugins(&old.agent)?;
+                check_plugins(
+                    &before,
+                    &self.plugins(&old.agent)?,
+                    &BTreeMap::new(),
+                    false,
+                    false,
+                    false,
+                )
+                .context("停止前插件选择发生变化；已保护实际选择，请重新确认覆盖")?;
+            }
+            if tx.guarded_switch_started.is_some() {
+                tx.guarded_switch_started = Some(true);
+                self.files.journal(&tx)?;
             }
             for (id, build) in [(AGENT, agent.as_ref()), (CLIENT, client.as_ref())] {
                 if let Some(build) = build {
@@ -1290,17 +1493,26 @@ impl Installation {
                     self.service
                         .prepare_plugin_owner(&component.id, targets[&component.id].1)?;
                 }
-                self.agent(
-                    &tx.next.agent,
-                    archive_args(
-                        "apply",
-                        archive.path(),
-                        package.fingerprint(),
-                        unsigned_generation,
-                        plugins.iter().map(|c| c.id.as_str()),
-                    ),
-                )
-                .context("未能从原归档应用选定的插件")?;
+                if tx.offline_selection.is_some() {
+                    self.setup_payload(
+                        &tx.next.agent,
+                        SetupPayload::Apply {
+                            archive: archive.path().to_owned(),
+                        },
+                    )?;
+                } else {
+                    self.agent(
+                        &tx.next.agent,
+                        archive_args(
+                            "apply",
+                            archive.path(),
+                            package.fingerprint(),
+                            unsigned_generation,
+                            plugins.iter().map(|c| c.id.as_str()),
+                        ),
+                    )
+                    .context("未能从原归档应用选定的插件")?;
+                }
                 for (id, (_, enabled)) in &targets {
                     if !before.contains_key(id)
                         && !(cfg!(target_os = "linux") && id == FILE_PLUGIN)
@@ -1328,8 +1540,7 @@ impl Installation {
                 None
             };
             let should_run = tx.old.is_none() || tx.was_running;
-            let restarting = tx.agent_change && tx.was_running;
-            if tx.agent_change && remote.is_none() {
+            if tx.agent_change && remote.is_none() && !activate_standard {
                 crate::package_updater::deploy(&self.service)
                     .context("未能部署同批强制验签的远程更新执行器")?;
             }
@@ -1346,7 +1557,21 @@ impl Installation {
                     first_file_node = Some(node.clone());
                 }
                 let digest = &component.files[0].sha256;
-                file_manager::publish_executor(&node, &raw.path().join(&component.path), digest)?;
+                let source = raw.path().join(&component.path);
+                if let Some(switch) = &tx.executor_switch {
+                    ensure!(
+                        switch.node == node && switch.candidate == *digest,
+                        "候选文件执行器与事务或节点身份不一致"
+                    );
+                    file_manager::switch_offline_executor(
+                        switch,
+                        file_manager::service_peer()?,
+                        &source,
+                        false,
+                    )?;
+                } else {
+                    file_manager::publish_executor(&node, &source, digest)?;
+                }
                 if let Some(root) = file_root {
                     file_manager::configure(
                         &node,
@@ -1384,7 +1609,7 @@ impl Installation {
                 &self.plugins(&tx.next.agent)?,
                 &targets,
                 should_run,
-                should_run && !tx.agent_change,
+                should_run && !restarting,
                 true,
             )?;
             self.files.save(&tx.next)?;
@@ -1411,9 +1636,8 @@ impl Installation {
                 )),
             };
         }
-        self.files
-            .cleanup_transaction()
-            .context("安装已提交，但清理未完成；请在管理菜单执行恢复")?;
+        self.finish_committed(&tx)
+            .context("离线覆盖已提交，但部署策略或事务清理未确认；请在管理菜单恢复原事务")?;
         #[cfg(target_os = "linux")]
         if retain_file_executor {
             println!("保留已核验的现有文件执行器和原授权；未重启文件执行器。");
@@ -1498,7 +1722,22 @@ impl Installation {
         Ok(())
     }
 
+    fn backup_offline_plugins(&self, build: &Build) -> Result<()> {
+        let bytes = self.agent(build, ["plugin", "snapshot", "-"])?;
+        ensure!(bytes.len() <= 8 * 1024 * 1024, "插件快照超出恢复上限");
+        let snapshot: serde_json::Value = serde_json::from_slice(&bytes)?;
+        state::write_settings(&self.files.control.join(policy::SETUP_SNAPSHOT), &snapshot)
+    }
+
     fn backup(&self, tx: &Transaction) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(switch) = &tx.executor_switch {
+            file_manager::backup_bound_build(
+                &switch.node,
+                &self.files.backup("gsm-file-executor"),
+                &switch.original,
+            )?;
+        }
         if let Some(old) = &tx.old {
             if tx.agent_change {
                 state::publish_binary(
@@ -1517,18 +1756,22 @@ impl Installation {
                 )?;
             }
             if tx.plugin_change {
-                self.agent(
-                    &old.agent,
-                    [
-                        OsStr::new("plugin"),
-                        OsStr::new("snapshot"),
-                        self.files.snapshot().as_os_str(),
-                    ],
-                )?;
-                ensure!(
-                    state::regular(&self.files.snapshot())?,
-                    "Agent 未落盘插件快照"
-                );
+                if tx.offline_selection.is_some() {
+                    self.backup_offline_plugins(&old.agent)?;
+                } else {
+                    self.agent(
+                        &old.agent,
+                        [
+                            OsStr::new("plugin"),
+                            OsStr::new("snapshot"),
+                            self.files.snapshot().as_os_str(),
+                        ],
+                    )?;
+                    ensure!(
+                        state::regular(&self.files.snapshot())?,
+                        "Agent 未落盘插件快照"
+                    );
+                }
             }
         }
         Ok(())
@@ -1541,6 +1784,7 @@ impl Installation {
         build: &Build,
         archive: Option<(&Path, &str, Option<&str>)>,
         plugins: &[&Component],
+        standard: bool,
     ) -> Result<()> {
         let staged = tempfile::Builder::new()
             .prefix("preflight-")
@@ -1560,6 +1804,9 @@ impl Installation {
             self.files.binary(AGENT)
         };
         self.verify_signing_agent(&executable)?;
+        if standard {
+            self.verify_standard_agent(&executable)?;
+        }
         let mut command = self.service.agent_command_for(&executable)?;
         if let Some((archive, sha, generation)) = archive {
             command.args(archive_args(
@@ -1604,6 +1851,22 @@ impl Installation {
         Ok(())
     }
 
+    fn verify_standard_agent(&self, executable: &Path) -> Result<()> {
+        let output = self
+            .service
+            .agent_command_for(executable)?
+            .arg("release-info")
+            .output()
+            .context("无法核对 Agent 的标准部署协议")?;
+        let info: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+        ensure!(
+            output.status.success()
+                && info["standardDeploymentProtocol"] == policy::STANDARD_DEPLOYMENT_PROTOCOL,
+            "目标 Agent 不支持标准部署协议；请使用同批可信离线包选中兼容的 Agent 本体"
+        );
+        Ok(())
+    }
+
     pub(crate) fn archive_for_agent(
         &self,
         package: &PinnedPackage,
@@ -1644,20 +1907,73 @@ impl Installation {
         Ok(())
     }
 
+    fn finish_committed(&self, tx: &Transaction) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(switch) = &tx.executor_switch {
+            let node = file_manager::node(&self.service.state())?;
+            ensure!(
+                node == switch.node
+                    && file_manager::bound_build(&node, file_manager::service_peer()?, false)?
+                        == (switch.candidate.clone(), switch.generation.clone()),
+                "提交的文件执行器或授权代次不符，保留恢复资料"
+            );
+        }
+        if tx.activate_standard {
+            self.mark_standard_for(&tx.next.agent)?;
+            policy::clear_standard_pending(self.service.root())?;
+        }
+        self.files.cleanup_transaction()
+    }
+
     pub(super) fn recover_locked(&self) -> Result<()> {
         let Some(mut tx) = self.files.transaction()? else {
             return Ok(());
         };
         let record = self.files.record()?;
-        if record.as_ref() == Some(&tx.next) || !tx.applying {
+        if record.as_ref() == Some(&tx.next) {
+            return self.finish_committed(&tx);
+        }
+        if !tx.applying {
+            if tx.activate_standard {
+                policy::clear_standard_pending(self.service.root())?;
+            }
             return self.files.cleanup_transaction();
         }
         ensure!(
             record == tx.old,
             "当前记录并非原版本或候选版本；不进行盲目恢复"
         );
-        if tx.agent_change {
+        if tx.guarded_switch_started == Some(false) {
+            if tx.activate_standard {
+                policy::clear_standard_pending(self.service.root())?;
+            }
+            if tx.was_running {
+                let old = tx.old.as_ref().context("恢复原运行状态缺少 Agent 记录")?;
+                if !running(&self.service.status()?) {
+                    self.service.start()?;
+                }
+                ensure!(
+                    Some(&self.wait_ready(&old.agent)?.node_id) == tx.node_id.as_ref(),
+                    "恢复后的节点身份与原事务不一致"
+                );
+            }
+            return self.files.cleanup_transaction();
+        }
+        if tx.agent_change || tx.stop_for_offline_plugins {
             self.stop_checked()?;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(switch) = &tx.executor_switch {
+            ensure!(
+                file_manager::node(&self.service.state())? == switch.node,
+                "恢复的文件执行器不属于当前节点"
+            );
+            file_manager::switch_offline_executor(
+                switch,
+                file_manager::service_peer()?,
+                &self.files.backup("gsm-file-executor"),
+                true,
+            )?;
         }
         if let Some(old) = &tx.old {
             if tx.agent_change {
@@ -1667,17 +1983,35 @@ impl Installation {
                 self.restore_binary(CLIENT, old.client.as_ref(), tx.next.client.as_ref())?;
             }
             if tx.plugin_change {
-                ensure!(state::regular(&self.files.snapshot())?, "缺少原插件快照");
-                self.agent(
-                    &old.agent,
-                    [
-                        OsStr::new("plugin"),
-                        OsStr::new("restore"),
-                        self.files.snapshot().as_os_str(),
-                    ],
-                )
-                .context("无法复原插件活动表")?;
-                self.remove_new_plugins(&old.agent, &tx.new_plugins)?;
+                let guarded = tx.offline_selection.is_some()
+                    && (!tx.activate_standard
+                        || self
+                            .verify_standard_agent(&self.files.binary(AGENT))
+                            .is_ok());
+                if guarded {
+                    self.setup_payload(&old.agent, SetupPayload::Restore)
+                        .context("无法按原事务复原插件活动表")?;
+                } else {
+                    let snapshot = if tx.offline_selection.is_some() {
+                        self.files.control.join(policy::SETUP_SNAPSHOT)
+                    } else {
+                        self.files.snapshot()
+                    };
+                    ensure!(state::regular(&snapshot)?, "缺少原插件快照");
+                    self.agent(
+                        &old.agent,
+                        [
+                            OsStr::new("plugin"),
+                            OsStr::new("restore"),
+                            snapshot.as_os_str(),
+                        ],
+                    )
+                    .context("无法复原插件活动表")?;
+                }
+                self.remove_new_plugins(&old.agent, &tx.new_plugins, guarded)?;
+            }
+            if tx.activate_standard {
+                policy::clear_standard_pending(self.service.root())?;
             }
             if tx.was_running {
                 if !running(&self.service.status()?) {
@@ -1708,8 +2042,17 @@ impl Installation {
                 file_manager::uninstall(&file_manager::node(&self.service.state())?)?;
             }
             if tx.plugin_change && state::regular(&self.files.binary(AGENT))? {
-                self.remove_all_plugins(&tx.next.agent)?;
-                self.remove_new_plugins(&tx.next.agent, &tx.new_plugins)?;
+                self.remove_all_plugins(
+                    &tx.next.agent,
+                    tx.offline_selection
+                        .as_ref()
+                        .map(|_| cleanup_payload as fn(String) -> SetupPayload),
+                )?;
+                self.remove_new_plugins(
+                    &tx.next.agent,
+                    &tx.new_plugins,
+                    tx.offline_selection.is_some(),
+                )?;
             }
             if !matches!(self.service.status()?, Status::Missing) {
                 self.service.unregister()?;
@@ -1719,6 +2062,9 @@ impl Installation {
                 self.restore_binary(CLIENT, None, tx.next.client.as_ref())?;
             }
             self.remove_owned_state()?;
+            if tx.activate_standard {
+                policy::clear_standard_pending(self.service.root())?;
+            }
         }
         tx.applying = false;
         self.files.journal(&tx)?;
@@ -1757,7 +2103,7 @@ impl Installation {
         Ok(())
     }
 
-    fn remove_new_plugins(&self, build: &Build, ids: &[String]) -> Result<()> {
+    fn remove_new_plugins(&self, build: &Build, ids: &[String], standard: bool) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -1767,13 +2113,21 @@ impl Installation {
                 !active.contains_key(id),
                 "候选 {id} 仍在活动表，拒绝清理可能在用的版本目录"
             );
-            self.agent(build, ["plugin", "uninstall", "--id", id])?;
+            if standard {
+                self.setup_payload(build, cleanup_payload(id.clone()))?;
+            } else {
+                self.agent(build, ["plugin", "uninstall", "--id", id])?;
+            }
             self.service.remove_plugin_owner(id)?;
         }
         Ok(())
     }
 
-    fn remove_all_plugins(&self, build: &Build) -> Result<()> {
+    fn remove_all_plugins(
+        &self,
+        build: &Build,
+        operation: Option<fn(String) -> SetupPayload>,
+    ) -> Result<()> {
         let mut remaining = self.plugins(build)?;
         while !remaining.is_empty() {
             let id = remaining
@@ -1787,7 +2141,11 @@ impl Installation {
                 })
                 .context("已装插件存在循环依赖，不能安全计算卸载顺序")?
                 .clone();
-            self.agent(build, ["plugin", "uninstall", "--id", &id])?;
+            if let Some(operation) = operation {
+                self.setup_payload(build, operation(id.clone()))?;
+            } else {
+                self.agent(build, ["plugin", "uninstall", "--id", &id])?;
+            }
             self.service.remove_plugin_owner(&id)?;
             remaining.remove(&id);
         }
@@ -1823,7 +2181,20 @@ impl Installation {
         self.ensure_no_foreign_agent()?;
         if let Some(record) = &record {
             if state::regular(&self.files.binary(AGENT))? {
-                self.remove_all_plugins(&record.agent)?;
+                let protected = !matches!(
+                    plugin_policy::standard(Target::Agent, self.service.root()),
+                    Ok(false)
+                );
+                let intent = self.files.control.join(policy::SETUP_REMOVAL);
+                if protected {
+                    state::write_settings(&intent, record)?;
+                }
+                let result =
+                    self.remove_all_plugins(&record.agent, protected.then_some(remove_payload));
+                if protected {
+                    state::remove_file(&intent)?;
+                }
+                result?;
             } else {
                 let catalog = self.files.root.join("state/active-plugins.json");
                 if let Some(value) = state::read::<serde_json::Value>(&catalog)? {
@@ -1991,6 +2362,13 @@ impl Installation {
         }
         waited
     }
+}
+
+fn cleanup_payload(id: String) -> SetupPayload {
+    SetupPayload::Cleanup { id }
+}
+fn remove_payload(id: String) -> SetupPayload {
+    SetupPayload::Remove { id }
 }
 
 fn select<'a>(manifest: &'a ReleaseManifest, ids: &BTreeSet<String>) -> Result<Vec<&'a Component>> {

@@ -14,7 +14,7 @@ pub(crate) const ROUTE_PREFIX: &str = "/gsm/package-upload";
 #[tonic::async_trait]
 pub trait PackageMaintenance: Send + Sync {
     fn endpoint(&self) -> &str;
-    fn policy(&self) -> proto::PackagePolicy;
+    fn policy(&self) -> Result<proto::PackagePolicy, Status>;
     async fn begin_upload(
         &self,
         request: proto::BeginPackageUploadRequest,

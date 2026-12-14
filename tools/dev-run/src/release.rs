@@ -744,6 +744,19 @@ fn build_selected(
             files: vec![file],
         });
         if id == "gsm-agent" {
+            let output = Command::new(stage.join(&path))
+                .env_remove(SIGNING_KEY_ENV)
+                .arg("release-info")
+                .output()
+                .context("无法核对打包 Agent 的标准部署协议")?;
+            let info: serde_json::Value =
+                serde_json::from_slice(&output.stdout).context("Agent 构建元数据无效")?;
+            ensure!(
+                output.status.success()
+                    && info["standardDeploymentProtocol"]
+                        == gsm_release_package::policy::STANDARD_DEPLOYMENT_PROTOCOL,
+                "Agent 构建未报告兼容的标准部署协议，未发布归档"
+            );
             let descriptor = "docs/agent-descriptor.bin";
             fs::create_dir_all(stage.join("docs"))?;
             let status = Command::new(stage.join(&path))
@@ -806,8 +819,8 @@ fn build_selected(
             files.push(payload(&stage, &path)?);
         }
     }
-    if let Some(root) = panel {
-        let built = build_panel(root, home, public)?;
+    if let Some(panel_root) = panel {
+        let built = build_panel(panel_root, home, public)?;
         let path = format!("bin/{}", executable("gsm-panel"));
         let file = copy(&stage, &built.binary.path, &path)?;
         ensure!(file.sha256 == built.binary.sha256, "面板缓存摘要发生变化");
@@ -823,7 +836,7 @@ fn build_selected(
             dependencies: vec![],
             files: vec![file],
         });
-        fs::copy(root.join("docs/usage.md"), stage.join("README.md"))?;
+        fs::copy(panel_root.join("docs/usage.md"), stage.join("README.md"))?;
     } else {
         fs::write(
             stage.join("README.md"),

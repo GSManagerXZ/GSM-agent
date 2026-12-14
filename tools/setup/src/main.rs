@@ -12,6 +12,8 @@ mod ui;
 use anyhow::{Context, Result, ensure};
 use std::{ffi::OsStr, io::IsTerminal, path::PathBuf, process::ExitCode};
 
+const HELP: &str = "GSManager 离线安装与管理\n将离线包放在安装入口旁。--disable-plugin-mode 为所选组件持久启用标准部署；--disable-unsigned-plugins 为所选组件独立锁定未签名插件例外。";
+
 fn source_dir() -> Result<Option<(PathBuf, Vec<std::ffi::OsString>)>> {
     let mut args = std::env::args_os().skip(1).peekable();
     let directory = match args.peek() {
@@ -24,23 +26,24 @@ fn source_dir() -> Result<Option<(PathBuf, Vec<std::ffi::OsString>)>> {
             PathBuf::from(args.next().context("--source-dir 需要一个目录")?)
         }
         #[cfg(windows)]
-        Some(arg) if arg == OsStr::new(plugin_policy::DISABLE_ARG) => std::env::current_exe()?
-            .parent()
-            .context("安装入口没有父目录")?
-            .to_owned(),
+        Some(arg)
+            if arg == OsStr::new(plugin_policy::DISABLE_ARG)
+                || arg == OsStr::new(plugin_policy::STANDARD_ARG) =>
+        {
+            std::env::current_exe()?
+                .parent()
+                .context("安装入口没有父目录")?
+                .to_owned()
+        }
         Some(arg) if arg == OsStr::new("--help") || arg == OsStr::new("-h") => {
-            println!(
-                "GSManager 离线安装与管理\n将离线包放在安装入口旁。--disable-unsigned-plugins 仅为选中组件设置不可逆的部署锁。"
-            );
+            println!("{HELP}");
             return Ok(None);
         }
         Some(arg) => anyhow::bail!("未知参数：{}", arg.to_string_lossy()),
     };
     let rest: Vec<std::ffi::OsString> = args.collect();
     if rest.len() == 1 && (rest[0] == OsStr::new("--help") || rest[0] == OsStr::new("-h")) {
-        println!(
-            "GSManager 离线安装与管理\n将离线包放在安装入口旁。--disable-unsigned-plugins 仅为选中组件设置不可逆的部署锁。"
-        );
+        println!("{HELP}");
         return Ok(None);
     }
     let directory = directory.canonicalize().context("无法定位离线包目录")?;
@@ -71,16 +74,25 @@ fn run() -> Result<()> {
             }
         }
     }
-    if args.len() == 1 && args[0] == OsStr::new(plugin_policy::DISABLE_ARG) {
-        return ui::run(&source, true);
-    }
-    if !args.is_empty() {
+    let mut policy = plugin_policy::Options::default();
+    if args.iter().any(|arg| {
+        arg == OsStr::new(plugin_policy::DISABLE_ARG)
+            || arg == OsStr::new(plugin_policy::STANDARD_ARG)
+    }) {
+        for arg in &args {
+            match arg.to_str() {
+                Some(plugin_policy::DISABLE_ARG) if !policy.unsigned => policy.unsigned = true,
+                Some(plugin_policy::STANDARD_ARG) if !policy.standard => policy.standard = true,
+                _ => anyhow::bail!("未知或重复的安装策略参数：{}", arg.to_string_lossy()),
+            }
+        }
+    } else if !args.is_empty() {
         #[cfg(target_os = "linux")]
         return platform::file_manager::development(&source, &args);
         #[cfg(not(target_os = "linux"))]
         anyhow::bail!("安装入口参数过多");
     }
-    ui::run(&source, false)
+    ui::run(&source, policy)
 }
 
 fn main() -> ExitCode {

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
+use gsm_release_package::policy::{OfflineSelection, SETUP_SNAPSHOT};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -50,6 +51,16 @@ impl Record {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct ExecutorSwitch {
+    pub node: String,
+    pub generation: String,
+    pub original: String,
+    pub candidate: String,
+    pub listening: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Transaction {
     pub old: Option<Record>,
     pub next: Record,
@@ -60,6 +71,16 @@ pub struct Transaction {
     pub applying: bool,
     pub was_running: bool,
     pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_selection: Option<OfflineSelection>,
+    #[serde(default)]
+    pub stop_for_offline_plugins: bool,
+    #[serde(default)]
+    pub activate_standard: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guarded_switch_started: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_switch: Option<ExecutorSwitch>,
 }
 
 impl Transaction {
@@ -101,6 +122,28 @@ impl Transaction {
                     && !self.was_running
                     && self.node_id.is_none(),
                 "首装事务信息不一致"
+            );
+        }
+        ensure!(
+            !self.stop_for_offline_plugins
+                || (self.offline_selection.is_some() && self.plugin_change),
+            "离线覆盖的停机事务缺少插件选择"
+        );
+        if let Some(selection) = &self.offline_selection {
+            ensure!(
+                self.plugin_change
+                    && valid_digest(&selection.archive_sha256)
+                    && (1..=64).contains(&selection.plugin_ids.len()),
+                "标准部署载荷选择无效"
+            );
+        }
+        if let Some(executor) = &self.executor_switch {
+            ensure!(
+                self.old.is_some()
+                    && valid_digest(&executor.original)
+                    && valid_digest(&executor.candidate)
+                    && executor.original != executor.candidate,
+                "执行器切换日志缺少有效原构建或候选摘要"
             );
         }
         ensure!(
@@ -170,7 +213,11 @@ impl Files {
     }
 
     pub fn journal(&self, tx: &Transaction) -> Result<()> {
-        write(&self.control.join(TRANSACTION), tx)
+        write_json(
+            &self.control.join(TRANSACTION),
+            tx,
+            tx.offline_selection.is_some(),
+        )
     }
 
     pub fn cleanup_transaction(&self) -> Result<()> {
@@ -183,8 +230,15 @@ impl Files {
         if tx.client_change && tx.old.as_ref().is_some_and(|old| old.client.is_some()) {
             remove_file(&self.backup(CLIENT))?;
         }
+        if tx.executor_switch.is_some() {
+            remove_file(&self.backup("gsm-file-executor"))?;
+        }
         if tx.plugin_change && tx.old.is_some() {
-            remove_file(&self.snapshot())?;
+            if tx.offline_selection.is_some() {
+                remove_file(&self.control.join(SETUP_SNAPSHOT))?;
+            } else {
+                remove_file(&self.snapshot())?;
+            }
         }
         if tx.plugin_change && directory(&self.staging())? {
             // 固定暂存目录仅由持久事务创建，不使用记录提供的任意路径。
@@ -458,6 +512,11 @@ mod tests {
             applying: true,
             was_running: false,
             node_id: None,
+            offline_selection: None,
+            stop_for_offline_plugins: false,
+            activate_standard: false,
+            guarded_switch_started: None,
+            executor_switch: None,
         };
         files.journal(&tx)?;
         files.cleanup_transaction()?;

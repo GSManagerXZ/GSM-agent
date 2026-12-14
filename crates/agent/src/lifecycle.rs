@@ -18,6 +18,7 @@ use crate::tasks::{TaskStore, WorkerTasks};
 use crate::worker::{InvokeError, StopOutcome, Worker, stream};
 use anyhow::{Context, Result, bail, ensure};
 use gsm_plugin_sdk::{Object, StreamError, StreamMethod};
+use gsm_release_package::policy::{require_plugin_mode, try_payload_lock};
 use gsm_runtime_log::Log;
 use rutis::host::{CtxHost, FiberView};
 use serde::{Deserialize, Serialize};
@@ -505,6 +506,9 @@ impl Runtime {
         private_config: bool,
         staged: Option<&StagedPlugins>,
     ) -> Result<Status> {
+        let _payload = payload_change(&change)
+            .then(|| payload_write(self.state_directory()))
+            .transpose()?;
         let authorize = || staged.map_or(Ok(()), |item| item.authorize(self.state_directory()));
         authorize()?;
         let old = self.snapshot();
@@ -1099,8 +1103,43 @@ pub async fn stop_owners(store: &Store, ids: &[String], check: bool) -> Result<(
     owners::stop(store, &store.load()?, ids, check).await
 }
 
+fn payload_change(change: &Change) -> bool {
+    !matches!(
+        change,
+        Change::SetEnabled { .. } | Change::ForceStop { .. } | Change::Reload { .. }
+    )
+}
+
+pub(crate) fn payload_write(state: &Path) -> Result<std::fs::File> {
+    let lock = try_payload_lock(state)?;
+    require_plugin_mode(state)?;
+    Ok(lock)
+}
+
 pub async fn offline_change(lease: &crate::admin::OfflineLease, change: Change) -> Result<Status> {
+    offline_change_inner(lease, change, false).await
+}
+
+pub(crate) async fn setup_change(
+    lease: &crate::admin::OfflineLease,
+    change: Change,
+) -> Result<Status> {
+    offline_change_inner(lease, change, true).await
+}
+
+async fn offline_change_inner(
+    lease: &crate::admin::OfflineLease,
+    change: Change,
+    setup_verified: bool,
+) -> Result<Status> {
     let store = Store::new(lease.state_directory());
+    let _payload = if !payload_change(&change) {
+        None
+    } else if setup_verified {
+        Some(try_payload_lock(store.state_directory())?)
+    } else {
+        Some(payload_write(store.state_directory())?)
+    };
     if matches!(change, Change::Reload { .. }) {
         bail!("cannot reload while Agent is stopped");
     }

@@ -164,6 +164,16 @@ fn verify_unit(name: &str, path: &Path, content: &str) -> Result<bool> {
     Ok(owned)
 }
 
+pub(crate) fn quiesce_updater(root: &Path) -> Result<()> {
+    let [service, watch, timer] = units(root)?;
+    for (name, content) in [watch, timer, service] {
+        if verify_unit(name, &Path::new(BASE).join(name), &content)? {
+            systemctl(&["stop", "--", name])?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn register_updater(root: &Path) -> Result<()> {
     ensure!(
         fs::symlink_metadata(executable()?)?.mode() & 0o111 == 0o111,

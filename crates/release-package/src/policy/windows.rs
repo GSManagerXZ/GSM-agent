@@ -12,17 +12,20 @@ use windows_sys::Win32::{
     System::Registry::*,
 };
 
-#[derive(Clone, Copy)]
-pub enum Target {
-    Agent,
-    Panel,
-}
+pub use super::Target;
 
 fn branch(target: Target, exception: bool) -> &'static str {
     match (target, exception) {
         (Target::Agent, false) => r"SOFTWARE\GSManager\Agent\PluginPolicy",
         (Target::Agent, true) => r"SOFTWARE\GSManager\Agent\PluginExceptions",
         (Target::Panel, _) => r"SOFTWARE\GSManager\Panel\PluginPolicy",
+    }
+}
+
+fn standard_branch(target: Target) -> &'static str {
+    match target {
+        Target::Agent => r"SOFTWARE\GSManager\Agent\StandardDeployment",
+        Target::Panel => r"SOFTWARE\GSManager\Panel\StandardDeployment",
     }
 }
 
@@ -133,8 +136,8 @@ fn protected(key: &Key) -> Result<()> {
     Ok(())
 }
 
-fn open(target: Target, exception: bool) -> Result<Option<Key>> {
-    let subkey = wide(OsStr::new(branch(target, exception)));
+fn open(branch: &str) -> Result<Option<Key>> {
+    let subkey = wide(OsStr::new(branch));
     let mut handle = ptr::null_mut();
     let code = unsafe {
         RegOpenKeyExW(
@@ -203,8 +206,16 @@ fn exception_value(item: Option<(u32, Vec<u8>)>) -> Result<Option<String>> {
 }
 
 pub fn read_lock(target: Target, path: &Path) -> Result<bool> {
+    read_flag(target, path, branch(target, false))
+}
+
+pub fn read_standard(target: Target, path: &Path) -> Result<bool> {
+    read_flag(target, path, standard_branch(target))
+}
+
+fn read_flag(target: Target, path: &Path, branch: &str) -> Result<bool> {
     let name = wide(OsStr::new(&directory_name(target, path)?));
-    let Some(key) = open(target, false)? else {
+    let Some(key) = open(branch)? else {
         return Ok(false);
     };
     lock_value(query(&key, &name)?)
@@ -212,7 +223,7 @@ pub fn read_lock(target: Target, path: &Path) -> Result<bool> {
 
 pub fn read_exception(path: &Path) -> Result<Option<String>> {
     let name = wide(OsStr::new(&directory_name(Target::Agent, path)?));
-    let Some(key) = open(Target::Agent, true)? else {
+    let Some(key) = open(branch(Target::Agent, true))? else {
         return Ok(None);
     };
     exception_value(query(&key, &name)?)
@@ -224,11 +235,19 @@ pub fn write(target: Target, path: &Path, exception: Option<bool>) -> Result<()>
         !matches!(target, Target::Panel) || exception.is_none(),
         "面板无本机例外写入口"
     );
-    let name = wide(OsStr::new(&directory_name(target, path)?));
-    let subkey = wide(OsStr::new(branch(target, exception.is_some())));
     if exception == Some(true) {
         ensure!(!read_lock(target, path)?, "此部署已禁用未签名插件安装");
     }
+    write_value(target, path, branch(target, exception.is_some()), exception)
+}
+
+pub fn write_standard(target: Target, path: &Path) -> Result<()> {
+    write_value(target, path, standard_branch(target), None)
+}
+
+fn write_value(target: Target, path: &Path, branch: &str, exception: Option<bool>) -> Result<()> {
+    let name = wide(OsStr::new(&directory_name(target, path)?));
+    let subkey = wide(OsStr::new(branch));
     // 不从既有第三方键继承写权限。已存在的键不得放宽或替换权限，只核对后使用。
     let sddl = wide(OsStr::new(
         "O:BAG:BAD:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;KR;;;BU)",
@@ -302,7 +321,7 @@ pub fn write(target: Target, path: &Path, exception: Option<bool>) -> Result<()>
     check(unsafe { RegFlushKey(key.0) })?;
     let verified = match exception {
         Some(value) => read_exception(path)?.is_some() == value,
-        None => read_lock(target, path)?,
+        None => read_flag(target, path, branch)?,
     };
     ensure!(verified, "写入后无法核实签名策略");
     Ok(())

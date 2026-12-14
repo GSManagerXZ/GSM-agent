@@ -1,5 +1,5 @@
 use crate::{
-    archive::Component,
+    archive::{Component, policy},
     install, panel_updater,
     platform::{self, panel as os},
     plugin_policy::{self, Target},
@@ -144,6 +144,8 @@ struct Update {
     old: Option<Record>,
     next: Record,
     running: bool,
+    #[serde(default)]
+    activate_standard: bool,
 }
 
 impl Record {
@@ -294,6 +296,7 @@ fn verify_release_info(
     expected: &Record,
     require_web_protocol: bool,
     signing_key_id: &str,
+    require_standard: bool,
 ) -> Result<()> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -303,6 +306,7 @@ fn verify_release_info(
         panel_upgrade_protocol: Option<u32>,
         plugin_signing_protocol: Option<u32>,
         plugin_signing_key_id: Option<String>,
+        standard_deployment_protocol: Option<u32>,
     }
     let info: Info = serde_json::from_slice(json).context("面板候选返回无效构建信息")?;
     ensure!(
@@ -318,10 +322,21 @@ fn verify_release_info(
             && info.plugin_signing_key_id.as_deref() == Some(signing_key_id),
         "候选面板缺少同一所有者的插件签名策略，未切换程序"
     );
+    ensure!(
+        !require_standard
+            || info.standard_deployment_protocol
+                == Some(crate::archive::policy::STANDARD_DEPLOYMENT_PROTOCOL),
+        "候选面板不支持标准部署协议；请使用同批可信离线包选中兼容的面板本体"
+    );
     Ok(())
 }
 
-fn verify_metadata(path: &Path, expected: &Record, require_web_protocol: bool) -> Result<()> {
+fn verify_metadata(
+    path: &Path,
+    expected: &Record,
+    require_web_protocol: bool,
+    require_standard: bool,
+) -> Result<()> {
     let signing_key_id = crate::archive::release_key_id(&crate::archive::build_public_key()?);
     state::verify_digest(path, &expected.build.digest)?;
     let result = os::command(path)?
@@ -338,6 +353,7 @@ fn verify_metadata(path: &Path, expected: &Record, require_web_protocol: bool) -
         expected,
         require_web_protocol,
         &signing_key_id,
+        require_standard,
     )
 }
 
@@ -382,15 +398,29 @@ pub fn apply_locked(
     candidate: Record,
     source: &Path,
     initial_network: Option<Network>,
-    disable_unsigned: bool,
+    deployment: plugin_policy::Options,
 ) -> Result<()> {
     panel_updater::ensure_idle()?;
-    apply_locked_with_network(candidate, source, initial_network, false, || {
-        if disable_unsigned {
-            plugin_policy::lock(Target::Panel, &os::root()?)?;
-        }
-        panel_updater::deploy_locked()
-    })
+    let root = os::root()?;
+    let active = plugin_policy::standard(Target::Panel, &root)?;
+    let activate = deployment.standard && !active;
+    apply_locked_with_network(
+        candidate,
+        source,
+        initial_network,
+        false,
+        active || activate,
+        activate,
+        || {
+            if deployment.unsigned {
+                plugin_policy::lock(Target::Panel, &root)?;
+            }
+            if !deployment.standard {
+                panel_updater::deploy_locked()?;
+            }
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn apply_locked_with(
@@ -399,7 +429,16 @@ pub(super) fn apply_locked_with(
     require_running: bool,
     before_switch: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    apply_locked_with_network(candidate, source, None, require_running, before_switch)
+    require_plugin_mode()?;
+    apply_locked_with_network(
+        candidate,
+        source,
+        None,
+        require_running,
+        false,
+        false,
+        before_switch,
+    )
 }
 
 fn apply_locked_with_network(
@@ -407,6 +446,8 @@ fn apply_locked_with_network(
     source: &Path,
     initial_network: Option<Network>,
     require_running: bool,
+    standard: bool,
+    activate_standard: bool,
     before_switch: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     ensure!(!pending()?, "面板有未完成事务，请先恢复");
@@ -414,17 +455,24 @@ fn apply_locked_with_network(
     let old = record()?;
     compatible(old.as_ref(), &candidate)?;
     if old.as_ref() == Some(&candidate) {
-        verify_metadata(&binary()?, &candidate, require_running)?;
+        verify_metadata(&binary()?, &candidate, require_running, standard)?;
         os::prepare()?;
         before_switch()?;
         os::register()?;
-        println!(
-            "面板已是同版本、同构建；未重启。如旧进程尚未加载新服务环境，请从「更新运行环境」确认重启。"
-        );
+        if activate_standard {
+            activate_standard_mode(&candidate, &os::root()?)?;
+        } else {
+            println!(
+                "面板已是同版本、同构建；未重启。如旧进程尚未加载新服务环境，请从「更新运行环境」确认重启。"
+            );
+        }
         return Ok(());
     }
     if let Some(old) = &old {
         state::verify_digest(&binary()?, &old.build.digest)?;
+        if plugin_policy::standard(Target::Panel, &os::root()?)? {
+            verify_metadata(&binary()?, old, false, true)?;
+        }
     } else {
         ensure!(
             !state::regular(&binary()?)?,
@@ -457,7 +505,7 @@ fn apply_locked_with_network(
     };
     network()?;
     let staged = cache(source, &candidate)?;
-    if let Err(error) = verify_metadata(&staged, &candidate, require_running) {
+    if let Err(error) = verify_metadata(&staged, &candidate, require_running, standard) {
         clear_verified_backup(&candidate)?;
         return Err(error);
     }
@@ -468,11 +516,16 @@ fn apply_locked_with_network(
         old,
         next: candidate,
         running,
+        activate_standard,
     };
     before_switch()?;
     panel_updater::write_json(&update_path()?, &tx, false, false)?;
     let outcome = (|| -> Result<()> {
         os::stop()?;
+        if tx.activate_standard {
+            panel_updater::ensure_idle()?;
+            policy::set_standard_pending(&os::root()?)?;
+        }
         install_binary(&tx.next)?;
         verify_network_with_candidate(&tx.next, &configured)?;
         os::register()?;
@@ -489,7 +542,6 @@ fn apply_locked_with_network(
             start_build(&tx.next)?;
         }
         panel_updater::write_json(&record_path()?, &tx.next, false, true)?;
-        finalize_update(&tx)?;
         Ok(())
     })();
     if let Err(error) = outcome {
@@ -506,6 +558,8 @@ fn apply_locked_with_network(
         }
         return Err(error).context("面板未完成本次切换，已按安装记录恢复");
     }
+    finish_committed(&tx)
+        .context("面板覆盖已提交，但部署策略或清理尚未确认；请在管理菜单恢复原事务")?;
     println!(
         "面板 {} 已应用；{}。",
         tx.next.build.version,
@@ -548,21 +602,26 @@ pub(super) fn recover_locked() -> Result<()> {
     if recovery_committed(current.as_ref(), &tx)? {
         state::verify_digest(&binary()?, &tx.next.build.digest)?;
         if tx.running || tx.old.is_none() {
-            start_build(&tx.next)?;
+            restore_running(&tx.next)?;
         }
+        return finish_committed(&tx);
+    }
+    verify_known_binary(&tx)?;
+    os::stop()?;
+    if let Some(old) = &tx.old {
+        install_binary(old)?;
+        os::register()?;
     } else {
-        verify_known_binary(&tx)?;
-        os::stop()?;
-        if let Some(old) = &tx.old {
-            install_binary(old)?;
-            os::register()?;
-            if tx.running {
-                start_build(old)?;
-            }
-        } else {
-            os::unregister()?;
-            state::remove_file(&binary()?)?;
-        }
+        os::unregister()?;
+        state::remove_file(&binary()?)?;
+    }
+    if tx.activate_standard {
+        policy::clear_standard_pending(&os::root()?)?;
+    }
+    if tx.running
+        && let Some(old) = &tx.old
+    {
+        start_build(old)?;
     }
     finalize_update(&tx)
 }
@@ -673,14 +732,62 @@ pub fn power(action: &str) -> Result<()> {
     status()
 }
 
-pub fn refresh_runtime(disable_unsigned: bool, restart_running: bool) -> Result<()> {
+pub(super) fn require_plugin_mode() -> Result<()> {
+    let root = os::root()?;
+    ensure!(
+        !plugin_policy::standard(Target::Panel, &root)?,
+        "{}",
+        policy::OFFLINE_UPDATE_REQUIRED
+    );
+    ensure!(
+        !policy::pending_standard(&root)?,
+        "面板标准部署尚在进行；请从本机安装入口恢复原事务"
+    );
+    Ok(())
+}
+
+fn commit_standard(root: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    os::quiesce_updater(&panel_updater::directory()?)?;
+    panel_updater::deploy_locked()?;
+    plugin_policy::mark_standard(Target::Panel, root)
+}
+
+fn finish_committed(tx: &Update) -> Result<()> {
+    if tx.activate_standard {
+        let root = os::root()?;
+        verify_metadata(&binary()?, &tx.next, false, true)?;
+        commit_standard(&root)?;
+        policy::clear_standard_pending(&root)?;
+    }
+    finalize_update(tx)
+}
+
+fn activate_standard_mode(build: &Record, root: &Path) -> Result<()> {
+    verify_metadata(&binary()?, build, false, true)?;
+    let running = os::pid()?.is_some();
+    if running {
+        os::stop()?;
+    }
+    let result = panel_updater::ensure_idle().and_then(|()| commit_standard(root));
+    let resume = if running { start_build(build) } else { Ok(()) };
+    match (result, resume) {
+        (Ok(()), result) => result.context("标准部署已写入，但原面板进程未恢复；请从本机入口启动"),
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(resume)) => Err(error).context(format!("原面板进程也未恢复：{resume:#}")),
+    }
+}
+
+pub fn refresh_runtime(deployment: plugin_policy::Options, restart_running: bool) -> Result<()> {
+    let disable_unsigned = deployment.unsigned;
     let _lock = platform::installation_lock()?;
     ensure!(!pending()?, "请先恢复未完成的面板事务");
     panel_updater::ensure_idle()?;
     let build = record()?.context("尚未安装面板")?;
     let root = os::root()?;
     plugin_policy::panel_locked(&root)?;
-    verify_metadata(&binary()?, &build, true)?;
+    let standard = plugin_policy::standard(Target::Panel, &root)?;
+    verify_metadata(&binary()?, &build, true, standard || deployment.standard)?;
     let pid = os::pid()?;
     #[cfg(target_os = "linux")]
     if disable_unsigned
@@ -694,12 +801,16 @@ pub fn refresh_runtime(disable_unsigned: bool, restart_running: bool) -> Result<
     }
     os::prepare()?;
     network()?;
-    panel_updater::deploy_locked()?;
+    if !deployment.standard {
+        panel_updater::deploy_locked()?;
+    }
     os::register()?;
     if disable_unsigned {
         plugin_policy::lock(Target::Panel, &root)?;
     }
-    if pid.is_some() && restart_running {
+    if deployment.standard {
+        activate_standard_mode(&build, &root)?;
+    } else if pid.is_some() && restart_running {
         os::stop()?;
         start_build(&build)
             .context("面板程序和数据未更换，但运行环境生效后未能恢复原进程，请从本机入口启动")?;
@@ -837,6 +948,7 @@ mod tests {
             old: Some(old.clone()),
             next: next.clone(),
             running: true,
+            activate_standard: false,
         };
         assert!(!recovery_committed(Some(&old), &tx)?);
         assert!(recovery_committed(Some(&next), &tx)?);
@@ -850,24 +962,35 @@ mod tests {
         let candidate = build("1", 2);
         let key = "ab".repeat(32);
         let legacy = br#"{"version":"1","schema":2,"panelUpgradeProtocol":1}"#;
-        assert!(verify_release_info(legacy, &candidate, false, &key).is_err());
-        assert!(verify_release_info(legacy, &candidate, true, &key).is_err());
+        assert!(verify_release_info(legacy, &candidate, false, &key, false).is_err());
+        assert!(verify_release_info(legacy, &candidate, true, &key, false).is_err());
         let mut info = serde_json::json!({"version":"1","schema":2,"panelUpgradeProtocol":1,
             "pluginSigningProtocol":1,"pluginSigningKeyId":key});
-        verify_release_info(&serde_json::to_vec(&info)?, &candidate, true, &key)?;
+        verify_release_info(&serde_json::to_vec(&info)?, &candidate, true, &key, false)?;
+        assert!(
+            verify_release_info(&serde_json::to_vec(&info)?, &candidate, true, &key, true).is_err()
+        );
+        info["standardDeploymentProtocol"] = 1.into();
+        verify_release_info(&serde_json::to_vec(&info)?, &candidate, true, &key, true)?;
         assert!(
             verify_release_info(
                 &serde_json::to_vec(&info)?,
                 &candidate,
                 false,
-                &"cd".repeat(32)
+                &"cd".repeat(32),
+                true
             )
             .is_err()
         );
         info["panelUpgradeProtocol"] = 2.into();
-        assert!(verify_release_info(&serde_json::to_vec(&info)?, &candidate, true, &key).is_err());
+        assert!(
+            verify_release_info(&serde_json::to_vec(&info)?, &candidate, true, &key, true).is_err()
+        );
         info["schema"] = 3.into();
-        assert!(verify_release_info(&serde_json::to_vec(&info)?, &candidate, false, &key).is_err());
+        assert!(
+            verify_release_info(&serde_json::to_vec(&info)?, &candidate, false, &key, true)
+                .is_err()
+        );
         Ok(())
     }
 }

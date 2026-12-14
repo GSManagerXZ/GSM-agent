@@ -61,6 +61,9 @@ pub(super) fn remove_policy(service: &Service) -> Result<()> {
 }
 
 pub(super) fn refresh_policy(service: &Service) -> Result<()> {
+    if gsm_release_package::policy::require_plugin_mode(&service.state()).is_err() {
+        return remove_policy(service);
+    }
     let archives = configured()?;
     // 授权未完成属于正常状态；不宣告能力，也不影响普通发行包更新。
     let ready = (|| -> Result<FileBundlePolicy> {
@@ -145,6 +148,7 @@ fn prepare(
     request: UpdateRequest,
 ) -> Result<(BundleIntent, VerifiedPackage)> {
     let service = &installation.service;
+    gsm_release_package::policy::require_plugin_mode(&service.state())?;
     let original = request
         .file_bundle
         .as_ref()
@@ -681,9 +685,14 @@ fn report(
 ) -> Result<()> {
     let reason = match outcome {
         FileBundleOutcome::Applied | FileBundleOutcome::AlreadyCurrent => None,
-        FileBundleOutcome::NoChange => {
-            Some("文件组合预检或停机准备未通过，未切换任何组件；请从本机安装入口核对".into())
-        }
+        FileBundleOutcome::NoChange => Some(
+            match gsm_release_package::policy::agent_offline_only(&service.state()) {
+                Ok(true) => gsm_release_package::policy::OFFLINE_UPDATE_REQUIRED,
+                Err(_) => "无法核实标准部署策略；请从本机安装入口检查",
+                Ok(false) => "文件组合预检或停机准备未通过，未切换任何组件；请从本机安装入口核对",
+            }
+            .into(),
+        ),
         FileBundleOutcome::RolledBack => Some("文件组合更新未提交，已核实原两项恢复".into()),
     };
     let mut result = receipt(

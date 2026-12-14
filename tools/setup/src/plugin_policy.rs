@@ -1,7 +1,8 @@
 #[cfg(windows)]
 use anyhow::Context;
 use anyhow::{Result, ensure};
-use gsm_release_package::policy::PluginPolicy;
+pub(crate) use gsm_release_package::policy::Target;
+use gsm_release_package::policy::{self, PluginPolicy};
 use std::{
     io::IsTerminal,
     path::Path,
@@ -11,11 +12,70 @@ use std::{
 #[cfg(target_os = "linux")]
 pub(crate) const PANEL_ENV: &str = "GSM_PANEL_PLUGIN_POLICY_PATH";
 pub(crate) const DISABLE_ARG: &str = "--disable-unsigned-plugins";
+pub(crate) const STANDARD_ARG: &str = "--disable-plugin-mode";
 
-#[derive(Clone, Copy)]
-pub(crate) enum Target {
-    Agent,
-    Panel,
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Options {
+    pub unsigned: bool,
+    pub standard: bool,
+}
+
+pub(crate) fn standard(target: Target, root: &Path) -> Result<bool> {
+    policy::offline_only(target, root)
+}
+
+pub(crate) fn require_complete(
+    target: Target,
+    root: &Path,
+    enable: bool,
+    selected_core: bool,
+    signature: &gsm_release_package::SignatureStatus,
+) -> Result<bool> {
+    let required = standard(target, root)? || enable;
+    verify_cover(required, selected_core, signature)?;
+    Ok(required)
+}
+
+fn verify_cover(
+    required: bool,
+    selected_core: bool,
+    signature: &gsm_release_package::SignatureStatus,
+) -> Result<()> {
+    if required {
+        ensure!(
+            selected_core,
+            "{} 本次还必须选择对应兼容核心。",
+            policy::OFFLINE_UPDATE_REQUIRED
+        );
+        signature.require(false, false)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn mark_standard(target: Target, root: &Path) -> Result<()> {
+    let result = (|| {
+        if !standard(target, root)? {
+            #[cfg(target_os = "linux")]
+            policy::linux::lock_standard(root)?;
+            #[cfg(windows)]
+            crate::platform::write_policy_lock(target, &root.canonicalize()?, true)?;
+        }
+        ensure!(standard(target, root)?, "写入后未能核实标准部署标记");
+        Ok(())
+    })();
+    let target = match target {
+        Target::Agent => "Agent",
+        Target::Panel => "Panel",
+    };
+    println!(
+        "本机安装器 setStandardDeploymentMode：目标 {target}，管理员授权写入：{}",
+        if result.is_ok() {
+            "已核实"
+        } else {
+            "未确认"
+        }
+    );
+    result
 }
 
 pub(crate) fn panel_locked(root: &Path) -> Result<bool> {
@@ -52,7 +112,7 @@ pub(crate) fn lock(target: Target, root: &Path) -> Result<()> {
             Target::Panel => panel_locked(root)?,
         };
         if !already {
-            crate::platform::write_policy_lock(target, &root.canonicalize()?)?;
+            crate::platform::write_policy_lock(target, &root.canonicalize()?, false)?;
         }
         ensure!(
             match target {
@@ -72,6 +132,7 @@ pub(crate) fn set_agent_exception(
     confirmation: Option<EnableConfirmation>,
 ) -> Result<()> {
     if enabled {
+        policy::require_plugin_mode(&root.join("state"))?;
         ensure!(
             confirmation.is_some_and(|value| value.approved && value.ready(Instant::now())),
             "尚未在安装终端完成等待和确认"
@@ -151,16 +212,35 @@ pub(crate) fn elevated_lock(args: impl IntoIterator<Item = std::ffi::OsString>) 
         _ => anyhow::bail!("未知部署锁组件"),
     };
     let root = args.next().context("缺少部署锁安装路径")?;
+    let standard = match args.next().as_deref().and_then(|value| value.to_str()) {
+        None => false,
+        Some("standard") => true,
+        Some(_) => anyhow::bail!("未知部署锁类型"),
+    };
     ensure!(
         args.next().is_none() && crate::platform::is_admin()?,
         "配置部署锁需要受信本机管理员授权且只接受一个目标目录"
     );
-    windows::write(target, Path::new(&root), None)
+    if standard {
+        windows::write_standard(target, Path::new(&root))
+    } else {
+        windows::write(target, Path::new(&root), None)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_cover_requires_owner_signature_and_selected_core() -> Result<()> {
+        use gsm_release_package::SignatureStatus;
+        let signed = SignatureStatus::Verified("owner".into());
+        verify_cover(false, false, &SignatureStatus::Absent)?;
+        assert!(verify_cover(true, true, &SignatureStatus::Absent).is_err());
+        assert!(verify_cover(true, false, &signed).is_err());
+        verify_cover(true, true, &signed)
+    }
 
     #[test]
     fn confirmation_boundary_is_monotonic_and_requires_full_ten_seconds() {

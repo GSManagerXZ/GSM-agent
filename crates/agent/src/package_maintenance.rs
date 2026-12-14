@@ -3,7 +3,7 @@ mod uploads;
 
 use crate::{
     VERSION,
-    lifecycle::Runtime,
+    lifecycle::{Runtime, payload_write},
     node::{task_error_status, task_status},
     plugin_release::{StagedPlugins, ordinary_plugin},
     store::valid_identifier,
@@ -19,7 +19,7 @@ use gsm_release_package::{
         FILE_BUNDLE, FileBundleBaseline, FileBundleOutcome, FileBundlePolicy, canonical_task_id,
         file_bundle,
     },
-    policy::PluginPolicy,
+    policy::{PluginPolicy, agent_offline_only, require_plugin_mode},
     release_key_id,
 };
 use handoff::Handoff;
@@ -251,6 +251,7 @@ impl Packages {
         if !valid_identifier(&request_id) {
             return Err(Status::invalid_argument("包维护请求 ID 无效"));
         }
+        let _payload = payload_write(&self.handoff.state).map_err(policy_status)?;
         self.runtime
             .task_store()
             .submit(Self::target(), action.into(), request_id, input)
@@ -269,6 +270,7 @@ impl Packages {
     }
 
     async fn prepare_task(&self, input: Object) -> Result<Object> {
+        require_plugin_mode(&self.handoff.state)?;
         let upload_id = input
             .get("uploadId")
             .and_then(|v| v.as_str())
@@ -410,6 +412,7 @@ impl Packages {
             if let Some(expected) = &unsigned_policy_generation {
                 PluginPolicy::for_state(&state)?.require_generation(expected)?;
             }
+            require_plugin_mode(&state)?;
             object(Preparation {
                 upload_id,
                 archive_sha256: package.fingerprint().into(),
@@ -449,6 +452,7 @@ impl Packages {
     }
 
     async fn apply_prepared(&self, task_id: &str, apply: Apply) -> Result<Option<Object>> {
+        require_plugin_mode(&self.handoff.state)?;
         let preparation = self
             .runtime
             .task_store()
@@ -521,6 +525,7 @@ impl Packages {
                 "已装文件插件与原预览不符，请重新预览"
             );
             let handoff = self.handoff.registered()?.context("未配置独立更新器")?;
+            let _payload = payload_write(&self.handoff.state)?;
             handoff.publish(
                 task_id.into(),
                 prepared.upload_id,
@@ -560,12 +565,14 @@ impl Packages {
                 // 相同构建无需切换，仍核对实际归档载荷，坏包不能取得成功回执。
                 tokio::task::spawn_blocking(move || package.stage(&["gsm-agent"]).map(drop))
                     .await??;
+                require_plugin_mode(&self.handoff.state)?;
                 return object(serde_json::json!({"applied": [], "agentRestarted": false, "alreadyCurrent": true, "archiveSha256": apply.archive_sha256})).map(Some);
             }
             let handoff = self
                 .handoff
                 .registered()?
                 .context("未配置独立 Agent 更新执行器")?;
+            let _payload = payload_write(&self.handoff.state)?;
             handoff.publish(
                 task_id.into(),
                 prepared.upload_id,
@@ -735,7 +742,8 @@ impl PackageMaintenance for Packages {
     }
 
     #[allow(deprecated)]
-    fn policy(&self) -> proto::PackagePolicy {
+    fn policy(&self) -> Result<proto::PackagePolicy, Status> {
+        let offline_only = agent_offline_only(&self.handoff.state).map_err(policy_status)?;
         let signing = build_public_key()
             .ok()
             .zip(PluginPolicy::for_state(&self.handoff.state).ok())
@@ -744,9 +752,9 @@ impl PackageMaintenance for Packages {
                 trusted_key_id: release_key_id(&key),
                 allow_unsigned: policy.allow_unsigned(),
                 unsigned_locked: policy.locked,
-                core_update_supported: self.core_update_supported(),
+                core_update_supported: !offline_only && self.core_update_supported(),
             });
-        proto::PackagePolicy {
+        Ok(proto::PackagePolicy {
             max_archive_bytes: MAX_ARCHIVE_BYTES,
             supports_agent_update: signing
                 .as_ref()
@@ -759,17 +767,23 @@ impl PackageMaintenance for Packages {
             accepts_unsigned_archives: false,
             trusted_file_bundle_sha256: signing
                 .as_ref()
-                .and_then(|_| self.trusted_file_policy())
+                .and_then(|_| {
+                    (!offline_only)
+                        .then(|| self.trusted_file_policy())
+                        .flatten()
+                })
                 .map(|policy| policy.trusted_archive_sha256)
                 .unwrap_or_default(),
             plugin_signing: signing,
-        }
+            offline_only,
+        })
     }
 
     async fn begin_upload(
         &self,
         request: proto::BeginPackageUploadRequest,
     ) -> Result<TransferGrant, Status> {
+        let _payload = payload_write(&self.handoff.state).map_err(policy_status)?;
         self.uploads()?.begin(request)
     }
 
@@ -819,8 +833,15 @@ impl PackageMaintenance for Packages {
         length: Option<u64>,
         body: TransferBody,
     ) -> Result<(), Status> {
-        self.uploads()?.receive(id, ticket, length, body).await
+        require_plugin_mode(&self.handoff.state).map_err(policy_status)?;
+        self.uploads()?
+            .receive_with_policy(id, ticket, length, body, Some(self.handoff.state.clone()))
+            .await
     }
+}
+
+fn policy_status(error: anyhow::Error) -> Status {
+    Status::failed_precondition(format!("{error:#}"))
 }
 
 fn valid_uuid(id: &str) -> bool {

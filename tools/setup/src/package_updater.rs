@@ -24,6 +24,7 @@ use gsm_release_package::{
         UPDATER_RESULTS_DIRECTORY, UPDATER_SIGNING_REGISTRATION, UpdateReceipt, UpdateRequest,
         UpdaterSigningRegistration, canonical_task_id,
     },
+    policy::{self, require_plugin_mode},
     release_key_id,
 };
 use serde::{Deserialize, Serialize};
@@ -135,6 +136,11 @@ pub(super) fn deploy(service: &Service) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn quiesce(service: &Service) -> Result<()> {
+    os::quiesce(service)
+}
+
 pub(super) fn uninstall(service: &Service) -> Result<()> {
     os::verify_management(service)?;
     ensure!(
@@ -214,6 +220,25 @@ pub(super) fn process_request_locked(installation: &Installation) -> Result<()> 
     #[cfg(target_os = "linux")]
     if request.file_bundle.is_some() {
         return file_bundle::process(installation, request);
+    }
+    if let Err(error) = require_plugin_mode(&installation.service.state()) {
+        eprintln!("远程更新未执行：{error:#}");
+        return publish_receipt(
+            &installation.service,
+            &request,
+            receipt(
+                &request,
+                false,
+                false,
+                Some(
+                    if policy::agent_offline_only(&installation.service.state()).unwrap_or(false) {
+                        policy::OFFLINE_UPDATE_REQUIRED.into()
+                    } else {
+                        "无法核实标准部署策略；请从本机安装入口检查".into()
+                    },
+                ),
+            ),
+        );
     }
     let (intent, package) = match prepare(installation, &request) {
         Ok(prepared) => prepared,

@@ -1,5 +1,165 @@
 use anyhow::{Context, Result, ensure};
-use std::path::Path;
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+};
+
+pub const STANDARD_DEPLOYMENT_PROTOCOL: u32 = 1;
+pub const SETUP_MUTATION: &str = "setup-payload-transaction";
+pub const SETUP_SNAPSHOT: &str = "standard-plugin-snapshot.json";
+pub const SETUP_REMOVAL: &str = "whole-removal.json";
+pub const STANDARD_PENDING: &str = "standard-deployment.pending";
+const STANDARD_CONTENT: &[u8] = b"offline-only-v1\n";
+pub const OFFLINE_UPDATE_REQUIRED: &str =
+    "当前部署仅支持离线覆盖更新。请将新安装包与同批安装入口放在同一目录，通过安装入口更新。";
+
+#[derive(Clone, Copy)]
+pub enum Target {
+    Agent,
+    Panel,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "camelCase", deny_unknown_fields)]
+pub enum SetupPayload {
+    Apply { archive: PathBuf },
+    Restore,
+    Cleanup { id: String },
+    Remove { id: String },
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfflineSelection {
+    pub archive_sha256: String,
+    pub plugin_ids: Vec<String>,
+}
+
+pub fn installation_root(state: &Path) -> Result<PathBuf> {
+    std::path::absolute(state)?
+        .parent()
+        .map(Path::to_owned)
+        .context("节点状态目录没有父目录，无法核实安装策略")
+}
+
+pub fn offline_only(target: Target, root: &Path) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    let result = {
+        let _ = target;
+        linux::read_flag(root, linux::STANDARD_FILE, STANDARD_CONTENT)
+    };
+    #[cfg(windows)]
+    let result = (|| {
+        let root = match root.canonicalize() {
+            Ok(root) => root,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::path::absolute(root)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        windows::read_standard(target, &root)
+    })();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let result = {
+        let _ = (target, root);
+        Ok(false)
+    };
+    result.context("无法核实标准部署策略；请从本机安装入口检查")
+}
+
+pub fn pending_standard(root: &Path) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    return linux::read_flag(root, STANDARD_PENDING, STANDARD_CONTENT);
+    #[cfg(windows)]
+    {
+        use std::{io::Read, os::windows::fs::MetadataExt};
+        let path = root.join(STANDARD_PENDING);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            meta.is_file() && meta.file_attributes() & 0x400 == 0,
+            "标准部署待提交标记不是常规文件"
+        );
+        let mut contents = Vec::new();
+        File::open(path)?
+            .take(STANDARD_CONTENT.len() as u64 + 1)
+            .read_to_end(&mut contents)?;
+        ensure!(contents == STANDARD_CONTENT, "标准部署待提交标记内容不一致");
+        Ok(true)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = root;
+        Ok(false)
+    }
+}
+
+pub fn set_standard_pending(root: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    return linux::publish_flag(root, STANDARD_PENDING, STANDARD_CONTENT);
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        if !pending_standard(root)? {
+            let mut file = tempfile::NamedTempFile::new_in(root)?;
+            file.write_all(STANDARD_CONTENT)?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(root.join(STANDARD_PENDING))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = root;
+        anyhow::bail!("本平台不支持设置标准部署")
+    }
+}
+
+pub fn clear_standard_pending(root: &Path) -> Result<()> {
+    if pending_standard(root)? {
+        std::fs::remove_file(root.join(STANDARD_PENDING))?;
+        #[cfg(unix)]
+        File::open(root)?.sync_all()?;
+    }
+    Ok(())
+}
+
+pub fn agent_offline_only(state: &Path) -> Result<bool> {
+    let root = installation_root(state)?;
+    if offline_only(Target::Agent, &root)? {
+        return Ok(true);
+    }
+    ensure!(
+        !pending_standard(&root)?,
+        "标准部署仍在安装事务中；请从本机安装入口恢复原事务"
+    );
+    Ok(false)
+}
+
+pub fn require_plugin_mode(state: &Path) -> Result<()> {
+    ensure!(!agent_offline_only(state)?, "{OFFLINE_UPDATE_REQUIRED}");
+    Ok(())
+}
+
+// 安装器发布保护标记、Agent 在线/离线修改、落盘交接均在同一状态目录上串行。
+// 调用者不得在持有该锁时等待另一进程的 Agent 命令。
+pub fn try_payload_lock(state: &Path) -> Result<File> {
+    #[cfg(unix)]
+    let file = File::open(state)?;
+    #[cfg(not(unix))]
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join("plugin-payload.lock"))?;
+    file.try_lock()
+        .context("节点正在切换部署策略或插件载荷，未执行新写入；请先查询实际状态")?;
+    Ok(file)
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PluginPolicy {
@@ -44,12 +204,7 @@ impl PluginPolicy {
     }
 
     pub fn for_state(state: &Path) -> Result<Self> {
-        let state = std::path::absolute(state)?;
-        Self::read(
-            state
-                .parent()
-                .context("节点状态目录没有父目录，无法核实安装策略")?,
-        )
+        Self::read(&installation_root(state)?)
     }
 
     pub fn require_generation(&self, expected: &str) -> Result<()> {
@@ -59,6 +214,38 @@ impl PluginPolicy {
         );
         Ok(())
     }
+}
+
+pub fn read_setup_file(root: &Path, name: &str, limit: usize) -> Result<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    let data = linux::read_setup_file(root, name, limit)?;
+    #[cfg(windows)]
+    let data = {
+        use std::{io::Read, os::windows::fs::MetadataExt};
+        let control = root.join(".gsm-setup");
+        let path = control.join(name);
+        for (path, directory) in [(root, true), (&control, true), (&path, false)] {
+            let meta = std::fs::symlink_metadata(path)?;
+            ensure!(
+                meta.file_attributes() & 0x400 == 0
+                    && if directory {
+                        meta.is_dir()
+                    } else {
+                        meta.is_file()
+                    },
+                "受管安装事务不能经由重解析点或不匹配的文件类型读取"
+            );
+        }
+        let mut data = Vec::new();
+        File::open(path)?
+            .take(limit as u64 + 1)
+            .read_to_end(&mut data)?;
+        data
+    };
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let data: Vec<u8> = anyhow::bail!("本平台不支持受管安装事务");
+    ensure!(data.len() <= limit, "受管安装事务文件超出大小限制");
+    Ok(data)
 }
 
 fn generation() -> Result<String> {
@@ -90,6 +277,7 @@ pub mod linux {
     };
 
     pub const LOCK_FILE: &str = "unsigned-plugins.lock";
+    pub const STANDARD_FILE: &str = "standard-deployment.lock";
     const EXCEPTION_FILE: &str = "unsigned-plugins.allowed";
 
     fn check_root(root: &Path) -> Result<()> {
@@ -159,15 +347,24 @@ pub mod linux {
     }
 
     pub fn lock(root: &Path) -> Result<()> {
+        publish_flag(root, LOCK_FILE, b"locked-v1\n")
+    }
+
+    pub fn lock_standard(root: &Path) -> Result<()> {
+        publish_flag(root, STANDARD_FILE, STANDARD_CONTENT)
+    }
+
+    pub(super) fn publish_flag(root: &Path, name: &str, value: &[u8]) -> Result<()> {
         check_root(root)?;
-        if !read_flag(root, LOCK_FILE, b"locked-v1\n")? {
-            publish(root, LOCK_FILE, b"locked-v1\n")?;
+        if !read_flag(root, name, value)? {
+            publish(root, name, value)?;
         }
-        ensure!(
-            read_flag(root, LOCK_FILE, b"locked-v1\n")?,
-            "未能核实保存后的部署锁"
-        );
+        ensure!(read_flag(root, name, value)?, "未能核实保存后的部署锁");
         Ok(())
+    }
+
+    pub(super) fn read_setup_file(root: &Path, name: &str, limit: usize) -> Result<Vec<u8>> {
+        read(&root.join(".gsm-setup"), name, limit)?.context("缺少受管安装事务文件")
     }
 
     pub fn set_exception(root: &Path, enabled: bool) -> Result<()> {
@@ -197,6 +394,39 @@ pub mod windows;
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier, Mutex};
+
+    #[test]
+    fn payload_lock_serializes_policy_activation_with_a_staged_request() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("state");
+        std::fs::create_dir(&state)?;
+        let arrived = Barrier::new(2);
+        let activated = Barrier::new(2);
+        std::thread::scope(|scope| -> Result<()> {
+            let activation = try_payload_lock(&state)?;
+            let staged = scope.spawn(|| -> Result<()> {
+                let preview = require_plugin_mode(&state);
+                let contested = try_payload_lock(&state).is_err();
+                arrived.wait();
+                activated.wait();
+                preview?;
+                assert!(contested);
+                let _write = try_payload_lock(&state)?;
+                assert!(
+                    require_plugin_mode(&state).is_err(),
+                    "旧预览不能代替争锁后的真实策略检查"
+                );
+                Ok(())
+            });
+            arrived.wait();
+            // Windows 测试正常待提交，Linux 临时目录不归 root，因此也覆盖保护不可核实的拒绝分支。
+            let written = std::fs::write(root.path().join(STANDARD_PENDING), STANDARD_CONTENT);
+            drop(activation);
+            activated.wait();
+            written?;
+            staged.join().unwrap()
+        })
+    }
 
     #[test]
     fn reopened_exception_does_not_revive_inflight_authorization() -> Result<()> {

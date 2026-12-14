@@ -9,7 +9,10 @@ use crate::{
 };
 use gsm_node_api::{PluginManagement, proto as p};
 use gsm_plugin_manifest::{CompatibilityError, Manifest, Target};
-use gsm_release_package::{self as archive, Package, build_public_key, policy::PluginPolicy};
+use gsm_release_package::{
+    self as archive, Package, build_public_key,
+    policy::{PluginPolicy, agent_offline_only, require_plugin_mode},
+};
 use std::{
     collections::BTreeSet,
     env::consts::{ARCH, OS},
@@ -110,6 +113,13 @@ impl PluginAdmin {
         &self,
         req: p::InstallPluginRequest,
     ) -> Result<p::PluginMutationReply, Status> {
+        if let Err(error) = require_plugin_mode(self.runtime.state_directory()) {
+            return Ok(self.mutation_reply(
+                req.request_id,
+                &req.plugin_id,
+                Some(lifecycle_problem(error)),
+            ));
+        }
         let selected = req.clone();
         let package = self.scan(move |path| find_package(path, &selected)).await?;
         let (package, manifest) = match package {
@@ -141,8 +151,20 @@ impl PluginAdmin {
 impl PluginManagement for PluginAdmin {
     async fn list_plugins(&self) -> Result<p::PluginInventory, Status> {
         let state = self.runtime.state_directory().to_owned();
-        let (candidates, catalog_problems) =
-            self.scan(move |path| load_candidates(path, &state)).await?;
+        let mode = agent_offline_only(&state);
+        let offline_only = !matches!(mode, Ok(false));
+        let (candidates, catalog_problems) = if offline_only {
+            let reason = match mode {
+                Err(error) => format!("{error:#}"),
+                Ok(_) => gsm_release_package::policy::OFFLINE_UPDATE_REQUIRED.into(),
+            };
+            (
+                vec![],
+                vec![make_problem(p::PluginProblemCode::LifecycleFailure, reason)],
+            )
+        } else {
+            self.scan(move |path| load_candidates(path, &state)).await?
+        };
         Ok(p::PluginInventory {
             boot_id: self.boot_id.clone(),
             agent_version: VERSION.into(),
@@ -172,6 +194,7 @@ impl PluginManagement for PluginAdmin {
             catalog_problems,
             supports_reload: true,
             supports_config_edit: true,
+            offline_only,
         })
     }
 

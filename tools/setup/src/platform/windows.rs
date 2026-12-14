@@ -130,7 +130,11 @@ pub(super) fn is_admin() -> Result<bool> {
     Ok(elevation.TokenIsElevated != 0)
 }
 
-pub(crate) fn write_policy_lock(target: crate::plugin_policy::Target, root: &Path) -> Result<()> {
+pub(crate) fn write_policy_lock(
+    target: crate::plugin_policy::Target,
+    root: &Path,
+    standard: bool,
+) -> Result<()> {
     use crate::plugin_policy::{LOCK_HELPER, Target};
     use gsm_release_package::policy::windows as policy;
     use windows_sys::Win32::{
@@ -143,13 +147,18 @@ pub(crate) fn write_policy_lock(target: crate::plugin_policy::Target, root: &Pat
     };
     let normalized = policy::directory_name(registered, root)?;
     if is_admin()? {
-        return policy::write(registered, root, None);
+        return if standard {
+            policy::write_standard(registered, root)
+        } else {
+            policy::write(registered, root, None)
+        };
     }
     let exe = wide(std::env::current_exe()?.as_os_str());
     let verb = wide(OsStr::new("runas"));
     // 路径经过严格规范核对（无引号及尾反斜杠）。提升后的模式仅写选中组件的固定注册表键，绝不访问此路径。
+    let mode = if standard { " standard" } else { "" };
     let args = wide(OsStr::new(&format!(
-        "{LOCK_HELPER} {name} \"{normalized}\""
+        "{LOCK_HELPER} {name} \"{normalized}\"{mode}"
     )));
     let mut request = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,

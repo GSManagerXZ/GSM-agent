@@ -100,8 +100,8 @@ impl PackageMaintenance for Probe {
     fn endpoint(&self) -> &str {
         &self.endpoint
     }
-    fn policy(&self) -> proto::PackagePolicy {
-        proto::PackagePolicy {
+    fn policy(&self) -> Result<proto::PackagePolicy, Status> {
+        Ok(proto::PackagePolicy {
             max_archive_bytes: 1024 * 1024,
             supports_agent_update: true,
             trusted_key_ids: vec![],
@@ -114,7 +114,8 @@ impl PackageMaintenance for Probe {
                 unsigned_locked: false,
                 core_update_supported: true,
             }),
-        }
+            offline_only: false,
+        })
     }
     async fn begin_upload(
         &self,

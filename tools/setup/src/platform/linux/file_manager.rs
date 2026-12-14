@@ -233,6 +233,63 @@ fn ensures_bound(id: &str, peer: (u32, u32), runtime: &Runtime) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn plan_offline_executor(
+    id: &str,
+    peer: (u32, u32),
+    candidate: &str,
+) -> Result<Option<crate::state::ExecutorSwitch>> {
+    if installed(id)?.is_none() {
+        return Ok(None);
+    }
+    let (original, generation) = bound_build(id, peer, false)?;
+    if original == candidate {
+        return Ok(None);
+    }
+    let (socket, _) = service_names(id);
+    let listening = super::runner::properties(&socket)?
+        .get("ActiveState")
+        .is_some_and(|value| value == "active");
+    Ok(Some(crate::state::ExecutorSwitch {
+        node: id.into(),
+        generation,
+        original,
+        candidate: candidate.into(),
+        listening,
+    }))
+}
+
+pub(crate) fn switch_offline_executor(
+    switch: &crate::state::ExecutorSwitch,
+    peer: (u32, u32),
+    source: &Path,
+    restoring: bool,
+) -> Result<()> {
+    let (current, generation) = bound_build(&switch.node, peer, false)?;
+    ensure!(
+        generation == switch.generation
+            && (current == switch.original || restoring && current == switch.candidate),
+        "文件执行器或原授权代次发生变化，未改写授权或载荷"
+    );
+    let target = if restoring {
+        &switch.original
+    } else {
+        &switch.candidate
+    };
+    replace_bundle_executor(
+        &switch.node,
+        peer,
+        &switch.generation,
+        &current,
+        source,
+        target,
+        !restoring,
+    )?;
+    if !switch.listening {
+        set_running(&switch.node, peer, false)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn backup_bound_build(id: &str, backup: &Path, original: &str) -> Result<()> {
     let source = executor(id);
     ensure!(controlled_file(&source)?, "原受管文件执行器缺失");
@@ -937,6 +994,9 @@ pub(crate) fn development(source: &Path, args: &[std::ffi::OsString]) -> Result<
             (old.peer_uid, old.peer_gid) == (uid, gid),
             "此节点授权由其他运行身份维护"
         );
+    }
+    if matches!(action, "--dev-file-grant" | "--dev-file-revoke") {
+        crate::archive::policy::require_plugin_mode(&state.canonicalize()?)?;
     }
     match action {
         "--dev-file-pause" => return set_running(&id, (uid, gid), false),

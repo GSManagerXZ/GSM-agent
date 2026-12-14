@@ -332,7 +332,7 @@ impl<B: Backend> ResourceService for Rpc<B> {
 #[tonic::async_trait]
 impl<B: Backend> PackageService for Rpc<B> {
     async fn get_policy(&self, _: Request<()>) -> Result<Response<proto::PackagePolicy>, Status> {
-        Ok(Response::new(self.packages()?.policy()))
+        self.packages()?.policy().map(Response::new)
     }
 
     async fn begin_upload(

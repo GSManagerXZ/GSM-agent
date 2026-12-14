@@ -34,10 +34,10 @@ pub(super) struct Menu {
     pub(super) installation: Installation,
     pub(super) discovered: bool,
     pub(super) theme: Theme,
-    disable_unsigned: bool,
+    deployment: plugin_policy::Options,
 }
 
-pub fn run(source: &Path, disable_unsigned: bool) -> Result<()> {
+pub fn run(source: &Path, deployment: plugin_policy::Options) -> Result<()> {
     let discovered = platform::discover()?;
     let managed = discovered.is_some();
     let service = match discovered {
@@ -55,7 +55,7 @@ pub fn run(source: &Path, disable_unsigned: bool) -> Result<()> {
         installation: Installation::new(service),
         discovered: managed,
         theme,
-        disable_unsigned,
+        deployment,
     }
     .run()
 }
@@ -568,15 +568,15 @@ impl Menu {
                     SelectItem::new("面板网页升级运行环境")
                         .with_summary("同步构建内置所有者身份并部署面板更新执行器"),
                 ];
-                if self.disable_unsigned {
-                    items.push(SelectItem::new("分别锁定 Agent 和面板两项部署"));
+                if self.deployment.unsigned || self.deployment.standard {
+                    items.push(SelectItem::new("分别应用 Agent 和面板两项部署策略"));
                 }
                 items.push(SelectItem::new("返回主菜单"));
                 match select(&self.theme, "选择要更新运行环境的组件", &items, 0, true)?
                 {
                     Some(0) => self.update_runtime(),
                     Some(1) => self.update_panel_runtime(),
-                    Some(2) if self.disable_unsigned => {
+                    Some(2) if self.deployment.unsigned || self.deployment.standard => {
                         self.update_runtime()?;
                         self.update_panel_runtime()
                             .context("面板环境尚未完成；已成功写入的 Agent 锁不会回退")
@@ -590,32 +590,32 @@ impl Menu {
     }
 
     fn update_panel_runtime(&self) -> Result<()> {
-        if self.disable_unsigned {
+        if self.deployment.unsigned {
             self.theme
                 .warn("将为所选面板部署永久禁用未签名插件安装；此入口没有解锁操作。");
         }
-        if !confirm(
-            &self.theme,
-            "使用构建内置所有者公钥更新面板运行环境？",
-            false,
-        )? {
+        if self.deployment.standard {
+            self.theme.warn("将为所选面板启用持久的标准部署；运行中的面板会重启，已停止的面板保持停止。以后只允许可信完整离线覆盖。");
+        }
+        if !confirm(&self.theme, "确认应用所选面板运行环境和部署策略？", false)? {
             return Ok(());
         }
         #[cfg(target_os = "linux")]
-        let restart = confirm(
-            &self.theme,
-            "是否重启正在运行的面板，以接入新的受管服务环境？已停止的面板不会启动。",
-            false,
-        )?;
+        let restart = self.deployment.standard
+            || confirm(
+                &self.theme,
+                "是否重启正在运行的面板，以接入新的受管服务环境？已停止的面板不会启动。",
+                false,
+            )?;
         #[cfg(windows)]
         let restart = false;
-        panel::refresh_runtime(self.disable_unsigned, restart)
+        panel::refresh_runtime(self.deployment, restart)
     }
 
     fn agent_signing_runtime(&self) -> Result<()> {
         let root = self.installation.service.root();
         let current = crate::archive::policy::PluginPolicy::read(root)?;
-        if self.disable_unsigned {
+        if self.deployment.unsigned {
             self.theme
                 .warn("将为所选 Agent 部署永久禁用未签名插件安装；现有运行不受影响。");
             if confirm(&self.theme, "确认写入该 Agent 的不可逆部署锁？", false)? {
@@ -632,6 +632,9 @@ impl Menu {
             return Ok(());
         }
         let enabled = !current.allow_unsigned();
+        if enabled {
+            crate::archive::policy::require_plugin_mode(&self.installation.service.state())?;
+        }
         let confirmation = if enabled {
             self.theme.warn("普通插件以节点运行账号权限执行。开启后无法区分从未签名与被剥离签名，且不会逐包确认。必须等待至少 10 秒后主动确认。");
             let challenge = EnableConfirmation::begin()?;
@@ -964,7 +967,17 @@ impl Menu {
     }
 
     fn update_runtime(&self) -> Result<()> {
-        if self.disable_unsigned {
+        if self.deployment.standard {
+            self.theme.warn("将为所选 Agent 启用持久的标准部署；以后只允许可信完整离线覆盖，不停止当前游戏或插件。");
+            if !confirm(&self.theme, "确认应用该 Agent 的标准部署？", false)? {
+                return Ok(());
+            }
+            self.installation.apply_standard_mode()?;
+            if !self.deployment.unsigned {
+                return Ok(());
+            }
+        }
+        if self.deployment.unsigned {
             return self.agent_signing_runtime();
         }
         #[cfg(target_os = "linux")]

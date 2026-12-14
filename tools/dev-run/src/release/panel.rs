@@ -30,6 +30,7 @@ pub struct Info {
     pub schema: u32,
     pub plugin_signing_protocol: Option<u32>,
     pub plugin_signing_key_id: Option<String>,
+    pub standard_deployment_protocol: Option<u32>,
 }
 
 pub struct PanelBuild {
@@ -110,6 +111,11 @@ pub fn build_panel(root: &Path, home: &Path, public: &ReleasePublicKey) -> Resul
         info.plugin_signing_protocol == Some(1)
             && info.plugin_signing_key_id.as_deref() == Some(key_id.as_str()),
         "面板构建未报告同一所有者的强制签名策略"
+    );
+    ensure!(
+        info.standard_deployment_protocol
+            == Some(gsm_release_package::policy::STANDARD_DEPLOYMENT_PROTOCOL),
+        "面板构建未报告兼容的标准部署协议，未发布组合包"
     );
     let sha256 = digest(&source)?;
     let path = snapshot_binary(&home.join("panels").join(key_id), &source, &name, &sha256)?;

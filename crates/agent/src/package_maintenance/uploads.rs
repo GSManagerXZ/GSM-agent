@@ -286,12 +286,25 @@ impl Uploads {
         })
     }
 
-    pub(super) async fn receive(
+    #[cfg(test)]
+    async fn receive(
         &self,
         id: String,
         ticket: String,
         length: Option<u64>,
         body: TransferBody,
+    ) -> Result<(), Status> {
+        self.receive_with_policy(id, ticket, length, body, None)
+            .await
+    }
+
+    pub(super) async fn receive_with_policy(
+        &self,
+        id: String,
+        ticket: String,
+        length: Option<u64>,
+        body: TransferBody,
+        state: Option<PathBuf>,
     ) -> Result<(), Status> {
         require_id(&id)?;
         require_id(&ticket)?;
@@ -309,6 +322,14 @@ impl Uploads {
         };
         // 内容已读全、摘要核验且同步落盘后进入提交；此时断线不撤销提交，查询可核实。
         tokio::task::spawn_blocking(move || {
+            let _payload = match state
+                .as_deref()
+                .map(crate::lifecycle::payload_write)
+                .transpose()
+            {
+                Ok(guard) => guard,
+                Err(error) => return Err(claim.fail(super::policy_status(error))),
+            };
             if publish(&claim.shared.root, temp, &receipt).is_err() {
                 return Err(claim.fail(Status::unavailable("无法发布已核验的归档暂存记录")));
             }

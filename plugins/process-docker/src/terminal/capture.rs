@@ -6,8 +6,8 @@ use tokio::{
 };
 
 const RETRY: Duration = Duration::from_millis(450);
-const PROBE: Duration = Duration::from_secs(1);
-const TAIL: Duration = Duration::from_secs(3);
+pub(super) const PROBE: Duration = Duration::from_secs(1);
+pub(super) const TAIL: Duration = Duration::from_secs(3);
 
 pub(super) async fn serve(
     service: &Service,
@@ -18,6 +18,12 @@ pub(super) async fn serve(
     // 每个订阅可竞争成为唯一采集者。采集不等待任何 gRPC 输出额度；最后一个订阅退出后
     // 释放本地连接和锁，绝不 shutdown 容器 stdin。下一任用持久 gap 标记未监视区间。
     let mut writer = loop {
+        // 启动预接或其他订阅正在采集时，只读持久窗口，不反复争用全局生命周期锁。
+        let check = journal.clone();
+        if disk(move || check.writing()).await? {
+            sleep(POLL).await;
+            continue;
+        }
         let guard = match service.journal_guard(run.instance, run.id) {
             Ok(guard) => guard,
             Err(error) if error.is_unavailable() => {
@@ -145,7 +151,7 @@ async fn capture(
     }
 }
 
-async fn append(
+pub(super) async fn append(
     mut writer: journal::Writer,
     bytes: Vec<u8>,
 ) -> Result<journal::Writer, StreamError> {

@@ -125,11 +125,27 @@ impl Session {
         run: RunRef,
         overrides: &[(&str, &std::ffi::OsStr)],
     ) -> Result<Arc<Self>> {
+        Self::start(spec, run, || platform::spawn(spec, overrides))
+    }
+
+    /// 仅用于短命测试子进程：沿用私有 ConPTY 继承外层测试 Job，不模拟独立 Runner。
+    #[cfg(all(windows, feature = "test-util"))]
+    pub fn spawn_test_child(spec: &CreateSpec, run: RunRef) -> Result<Arc<Self>> {
+        Self::start(spec, run, || {
+            platform::spawn_private(spec, &Default::default())
+        })
+    }
+
+    fn start(
+        spec: &CreateSpec,
+        run: RunRef,
+        spawn: impl FnOnce() -> Result<PlatformSession>,
+    ) -> Result<Arc<Self>> {
         spec.validate()?;
         let started_at_unix_ms =
             u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())
                 .context("PTY 启动时间超出可表示范围")?;
-        let platform = platform::spawn(spec, overrides)?;
+        let platform = spawn()?;
         let (write_tx, write_rx) = mpsc::sync_channel(64);
         let info = RunInfo {
             run,
@@ -313,6 +329,11 @@ impl Session {
         if self.info().state != RunState::Running && self.output_drained() {
             bail!("run is not active");
         }
+        Ok(self.subscribe_retained(subscription_id, after_seq))
+    }
+
+    /// 仅供允许回看已结束运行的调用方使用；订阅本身不授予控制权限。
+    pub fn subscribe_retained(&self, subscription_id: Uuid, after_seq: u64) -> (u64, u64, bool) {
         let mut subscriptions = self
             .subscriptions
             .lock()
@@ -323,7 +344,7 @@ impl Session {
             .or_insert((Instant::now(), None))
             .0 = Instant::now();
         let (first, next, gap, _) = self.output_after(after_seq, 0);
-        Ok((first, next, gap))
+        (first, next, gap)
     }
 
     pub fn keep_alive(&self, subscription_id: Uuid) -> Result<()> {
@@ -358,7 +379,9 @@ impl Session {
                 .filter_map(|(_, size)| *size)
                 .reduce(|left, right| (left.0.min(right.0), left.1.min(right.1)))
         };
-        if let Some((cols, rows)) = effective_size {
+        if let Some((cols, rows)) = effective_size
+            && self.info().state.is_live()
+        {
             self.resize(cols, rows)?;
         }
         Ok(())

@@ -646,12 +646,10 @@ async fn reject_old_or_read_only(
     .await;
     match first {
         Err(error)
-            if error.downcast_ref::<tonic::Status>().is_some_and(|status| {
-                status.code() == Code::NotFound
-                    || (matches!(backend, Backend::Pty)
-                        && status.code() == Code::Unavailable
-                        && status.message().contains("run is not active"))
-            }) =>
+            if matches!(backend, Backend::Docker)
+                && error
+                    .downcast_ref::<tonic::Status>()
+                    .is_some_and(|status| status.code() == Code::NotFound) =>
         {
             Ok(())
         }
@@ -661,7 +659,14 @@ async fn reject_old_or_read_only(
                 first == Event::Attached(run.clone()),
                 "旧运行请求被路由到新 RunRef"
             );
-            terminal.exited(Some(new_nonce)).await
+            terminal.exited(Some(new_nonce)).await?;
+            if matches!(backend, Backend::Pty) {
+                ensure!(
+                    terminal.screen().contains("FLOOD:DONE"),
+                    "旧 PTY 缺失已确认的输出尾部"
+                );
+            }
+            Ok(())
         }
     }
 }
@@ -968,6 +973,114 @@ async fn native_pty_release() -> Result<()> {
         EndpointProof::default(),
     )
     .await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "仅对隔离节点及已有离线 shell 镜像运行，将创建和删除一个真实容器"]
+async fn docker_late_attach_release() -> Result<()> {
+    docker_after_exit(false).await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "仅配合隔离 Engine 的外部抢先启动代理，验证不混入外部代次的输出"]
+async fn docker_competing_start_release() -> Result<()> {
+    docker_after_exit(true).await
+}
+
+#[cfg(target_os = "linux")]
+async fn docker_after_exit(competing: bool) -> Result<()> {
+    ensure!(
+        env::var("GSM_E2E_TERMINALS_DOCKER")? == "isolated",
+        "未确认隔离 Engine"
+    );
+    let image = env::var("GSM_E2E_TERMINALS_DOCKER_SHELL_IMAGE")?;
+    ensure!(
+        image
+            .strip_prefix("sha256:")
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+        "需要已存在的离线 shell 镜像 ID"
+    );
+    let backend = Backend::Docker;
+    let site = Site::read(backend)?;
+    let conn = site.connect().await?;
+    site.generation(&conn).await?;
+    ensure!(
+        count(
+            &immediate(&conn, backend, "instance.list", json!({})).await?,
+            "instances"
+        )? == 0,
+        "独立测试节点已有实例，拒绝执行"
+    );
+    let script = r#"set -eu
+n=1
+if [ -f /tmp/gsm-run ]; then n=2; fi
+echo "$n" > /tmp/gsm-run
+echo "FIRST-$n"
+if [ "$n" = 2 ]; then sleep 4; fi
+echo "LAST-$n" >&2
+exit 17"#;
+    let created = immediate(
+        &conn,
+        backend,
+        "instance.save",
+        json!({
+            "name":format!("late-{}", Uuid::new_v4()),
+            "config":{"mode":"docker", "image":image,"args":["/bin/sh","-c",script]}
+        }),
+    )
+    .await?;
+    let id = text(&created, "instanceId")?.parse::<Uuid>()?.to_string();
+    let verdict: Result<()> = async {
+        let mut previous = None;
+        // 争用夹具在唯一一次受管 /start 发出后，先让同一容器外部启动并完整退出一代。
+        for n in (if competing { 2 } else { 1 })..=2 {
+            let started = succeeded(task(&conn, backend, "instance.start", target(&id,None)).await?)?;
+            let run = record(&started, "run")?;
+            let run_id = text(run, "runId")?.parse::<Uuid>()?.to_string();
+            let container = text(run, "containerId")?;
+            let stamp = text(run, "startedAt")?;
+            if let Some((ref old_id,ref old_container,ref old_stamp)) = previous {
+                ensure!(old_id != &run_id && old_container == container && old_stamp != stamp, "未在原容器启动新代次");
+            }
+            previous = Some((run_id.clone(),container.to_owned(),stamp.to_owned()));
+            // 在退出已由 Engine 核实前不打开终端，也不靠重发启动补偿。
+            timeout(WAIT, async {
+                loop {
+                    let observed = immediate(&conn,backend,"instance.get",target(&id,None)).await?;
+                    let current = record(&observed,"run")?;
+                    ensure!(text(current,"runId")? == run_id, "等待期间已换代");
+                    if text(current,"state")? == "exited" { return Ok::<_,anyhow::Error>(()); }
+                    sleep(Duration::from_millis(150)).await;
+                }
+            }).await??;
+            let reference = p::RunRef{instance_id:format!("process.docker:{id}"),run_id};
+            let mut terminal = Terminal::connect(&conn,&reference,0).await?;
+            loop {
+                match timeout(WAIT, terminal.next()).await?? {
+                    Event::Output(_) if !competing => (),
+                    Event::Gap(_) if competing => (),
+                    Event::Exited(exit) if exit.exit_code == Some(17) => break,
+                    other => bail!("第 {n} 代缺口、错误退出或意外事件：{other:?}"),
+                }
+            }
+            let screen = terminal.screen().replace('\r', "");
+            if competing {
+                ensure!(terminal.gap_count > 0 && screen.is_empty(), "争用后没有明确缺口或混入外部字节");
+            } else {
+                ensure!(screen == format!("FIRST-{n}\nLAST-{n}\n"), "第 {n} 代输出截断、重复或串代：{screen:?}");
+            }
+            let mut resumed = Terminal::connect(&conn,&reference,terminal.cursor).await?;
+            ensure!(matches!(timeout(WAIT,resumed.next()).await??,Event::Exited(exit) if exit.exit_code==Some(17)),"末游标接回重复输出或遗漏退出");
+            println!("无订阅退出后回放：容器 {container} 代次 {} 序号 {}，缺口 {}，退出码 17",reference.run_id,terminal.cursor,terminal.gap_count);
+        }
+        Ok(())
+    }.await;
+    cleanup(&conn, backend, &id)
+        .await
+        .with_context(|| format!("清理实例 {id} 失败，测试结果：{verdict:?}"))?;
+    verdict
 }
 
 #[cfg(target_os = "linux")]

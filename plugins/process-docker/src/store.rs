@@ -91,6 +91,11 @@ impl Store {
     }
 }
 impl Guard {
+    /// 短时阻塞文件操作即使遇到异步取消，也必须在原操作锁保护下收尾。
+    pub(crate) fn hold_lock(&self) -> io::Result<File> {
+        self._lock.try_clone()
+    }
+
     pub fn read(&self) -> Result<Data, Fault> {
         read_state(&self.root)
     }

@@ -147,6 +147,7 @@ async fn fixture(image: &str) -> Fixture {
                         };
                         ("200 OK", "", list.to_string())
                     }
+                    p if p.contains("/attach?") => ("503 Service Unavailable", "", "{}".into()),
                     p if p.ends_with("/start") => {
                         state.starts += 1;
                         state.running = true;

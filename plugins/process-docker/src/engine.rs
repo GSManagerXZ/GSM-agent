@@ -360,6 +360,27 @@ impl Engine {
         self.upgrade(&path).await
     }
 
+    /// 只读已发生事件。保留纳秒小数，不把同秒开始的前后两代合并。
+    pub(crate) async fn launch_events(
+        &self,
+        id: &str,
+        since: u64,
+        until: u64,
+    ) -> Result<Vec<crate::launch_events::Event>> {
+        require_id(id)?;
+        let stamp = |ns: u64| format!("{}.{:09}", ns / 1_000_000_000, ns % 1_000_000_000);
+        let filters = serde_json::json!({"type":["container"],"container":[id],"event":["attach","start","die","restart","destroy"]});
+        let path = self.path(&format!(
+            "/events?since={}&until={}&filters={}",
+            stamp(since),
+            stamp(until),
+            query_value(&filters.to_string())
+        ))?;
+        let response = self.get(&path).await?;
+        crate::launch_events::decode(&response.body, id, since, until)
+            .ok_or_else(|| EngineError::Protocol("容器启动事件的身份、顺序或时间不可信".into()))
+    }
+
     fn path(&self, suffix: &str) -> Result<String> {
         let (api, _) = self
             .identity

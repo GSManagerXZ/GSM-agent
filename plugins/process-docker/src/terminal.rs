@@ -1,8 +1,10 @@
 mod capture;
 mod control;
 mod journal;
+mod startup;
 
 pub(crate) use control::write_input;
+pub(crate) use startup::Startup;
 
 use crate::reconcile::{Service, TerminalTarget};
 use gsm_node_api::proto::{

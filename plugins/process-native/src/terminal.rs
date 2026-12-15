@@ -1,4 +1,6 @@
 mod stream;
+#[cfg(test)]
+mod tests;
 
 use crate::{
     PLUGIN_ID, model,
@@ -100,34 +102,38 @@ impl Terminals {
         }
         let reply = match operation.call {
             Call::Subscribe { after_seq } => {
-                let (first, next, gap) = session
-                    .subscribe(sub, after_seq)
-                    .map_err(application_error)?;
+                let (first, next, gap) = session.subscribe_retained(sub, after_seq);
                 Reply::Window { first, next, gap }
             }
             Call::Read { after_seq } => {
                 if !session.has_subscription(sub) {
                     return Err(Fault::unavailable("终端订阅已过期"));
                 }
+                // 先取得读泵的完成标志，再取输出；不能用新 EOF 结束旧快照。
+                let drained = session.output_drained();
+                let unavailable = session.output_drain_unavailable();
                 let (first, next, gap, chunks) = session.output_after(after_seq, READ_LIMIT);
-                let sent = chunks
-                    .last()
-                    .map_or(after_seq.max(first.saturating_sub(1)), |chunk| chunk.seq);
-                if session.output_drain_unavailable() && sent.saturating_add(1) >= next {
-                    return Err(Fault::unavailable("PTY 尾部输出无法确认完整"));
+                let sent = chunks.last().map_or(after_seq, |chunk| chunk.seq);
+                let mut exited = None;
+                if (drained || unavailable) && sent.saturating_add(1) == next {
+                    // 故障不能吞掉最后一页。先交付可读内容，下一次空读再报错。
+                    let info = session.info();
+                    if unavailable {
+                        if chunks.is_empty() {
+                            return Err(Fault::unavailable(
+                                "PTY 尾部输出无法确认完整，请按原代次重连核对",
+                            ));
+                        }
+                    } else if let Some(error) = session.wait_error() {
+                        if chunks.is_empty() {
+                            return Err(Fault::unknown(format!(
+                                "无法确认 PTY 退出：{error}，请核对原运行"
+                            )));
+                        }
+                    } else {
+                        exited = info.exit;
+                    }
                 }
-                let info = session.info();
-                if !info.state.is_live()
-                    && sent.saturating_add(1) >= next
-                    && let Some(error) = session.wait_error()
-                {
-                    return Err(Fault::unknown(format!("无法确认 PTY 退出：{error}")));
-                }
-                let exited = (!info.state.is_live()
-                    && session.output_drained()
-                    && sent.saturating_add(1) >= next)
-                    .then_some(info.exit)
-                    .flatten();
                 Reply::Output {
                     first,
                     next,
@@ -145,6 +151,9 @@ impl Terminals {
                 Reply::Done
             }
             Call::Input { input_id, bytes } => {
+                if !session.info().state.is_live() {
+                    return Err(Fault::unavailable("PTY 已结束，仅可回看输出，不能发送输入"));
+                }
                 if input_id.is_nil() || !(1..=READ_LIMIT).contains(&bytes.len()) {
                     return Err(Fault::invalid("终端输入标识或字节数无效"));
                 }
@@ -154,7 +163,9 @@ impl Terminals {
                 Reply::Input { input_id, count }
             }
             Call::Resize { cols, rows } => {
-                let resize = if (1..=gsm_pty_runtime::MAX_COLS).contains(&cols)
+                let resize = if !session.info().state.is_live() {
+                    Err(anyhow::anyhow!("PTY 已结束，仅可回看输出，不能调整尺寸"))
+                } else if (1..=gsm_pty_runtime::MAX_COLS).contains(&cols)
                     && (1..=gsm_pty_runtime::MAX_ROWS).contains(&rows)
                 {
                     session.resize_for_subscription(sub, cols, rows)

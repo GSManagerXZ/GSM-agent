@@ -103,6 +103,7 @@ async fn complete_start_failure_releases_intent_but_transport_absence_does_not()
                 "/_ping" => ("200 OK", "API-Version: 1.44\r\n", "OK".into()),
                 "/version" => ("200 OK", "", json!({"Version":"fixture","ApiVersion":"1.44","MinAPIVersion":"1.43","Os":"linux"}).to_string()),
                 "/v1.44/info" => ("200 OK", "", json!({"ID":"fixture-engine","OSType":"linux","ServerVersion":"fixture"}).to_string()),
+                s if s.contains("/attach?") => ("503 Service Unavailable", "", "{}".into()),
                 s if s.ends_with("/start") => if starts.fetch_add(1, Ordering::Relaxed) == 0 {
                     ("500 Internal Server Error", "", json!({"message":"port already allocated"}).to_string())
                 } else { ("204 No Content", "", String::new()) },
@@ -405,6 +406,7 @@ async fn requested_limits_require_capability_clean_create_and_matching_inspect_b
                         labels = request["Labels"].clone();
                         ("201 Created", "", json!({"Id":cid,"Warnings":warnings}).to_string())
                     }
+                    s if s.contains("/attach?") => ("503 Service Unavailable", "", "{}".into()),
                     s if s.ends_with("/start") => {
                         counts.fetch_or(2, Ordering::Relaxed);
                         running = true;

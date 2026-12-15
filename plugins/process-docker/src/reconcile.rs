@@ -37,6 +37,7 @@ pub struct Service {
     pub(crate) socket: PathBuf,
     pub(crate) resource_permits: tokio::sync::Semaphore,
     pub(crate) stop_control: StopControl,
+    pub(crate) captures: std::sync::Mutex<tokio::task::JoinSet<()>>,
     // 内部调度代数：手动启动/停止与事件保存都会递增，使旧的延迟任务失效。
     pub(crate) schedule_epochs: std::sync::Mutex<BTreeMap<Uuid, u64>>,
 }
@@ -70,6 +71,7 @@ impl Service {
             socket: settings.socket_path.clone(),
             resource_permits: tokio::sync::Semaphore::new(crate::resources::MAX_SAMPLERS),
             stop_control: StopControl::default(),
+            captures: Default::default(),
             schedule_epochs: std::sync::Mutex::new(BTreeMap::new()),
         })
     }
@@ -1219,6 +1221,7 @@ impl Service {
                 .expect("confirmed binding")
                 .resource_unverified = false;
         }
+        let mut capture = crate::terminal::Startup::prepare(engine, observed).await;
         phase(
             guard,
             data,
@@ -1227,11 +1230,18 @@ impl Service {
                 before: prior.clone(),
             }),
         )?;
-        let reply = engine.start(&container_id).await;
-        Self::verify_engine(engine, data)
-            .await
-            .map_err(as_unknown)?;
-        if let Some(observed) = self.observe(engine, data, id).await.map_err(as_unknown)? {
+        // 只有原任务派发一次启动。等待 Engine 与对账时也要读，避免大量早期输出堵住启动。
+        let (reply, current) = capture
+            .during(async {
+                let reply = engine.start(&container_id).await;
+                Self::verify_engine(engine, data)
+                    .await
+                    .map_err(as_unknown)?;
+                let current = self.observe(engine, data, id).await.map_err(as_unknown)?;
+                Ok::<_, Fault>((reply, current))
+            })
+            .await?;
+        if let Some(observed) = current {
             let new = start_time(&observed.state.started_at).map_err(as_unknown)?;
             observe_run(get_mut(data, id)?, Some(&observed)).map_err(as_unknown)?;
             if let (Ok(()), Some(new)) = (&reply, &new) {
@@ -1243,7 +1253,16 @@ impl Service {
                             error.message
                         )));
                     }
-                    return value(&get(data, id)?.instance);
+                    let instance = &get(data, id)?.instance;
+                    if let Some(run) = &instance.run
+                        && run.container_id == container_id
+                        && run.started_at == *new
+                        && matches!(run.state, State::Running | State::Exited)
+                    {
+                        // phase(None) 已持久保存新代次；在释放操作锁前占用其唯一写者。
+                        capture.handoff(self, guard, engine, id, run).await;
+                    }
+                    return value(instance);
                 }
             }
             if new.is_some() && new != prior && !observed.state.restarting {

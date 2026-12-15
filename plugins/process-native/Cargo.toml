@@ -1,6 +1,6 @@
 [package]
 name = "gsm-plugin-process-native"
-version = "0.3.9"
+version = "0.3.10"
 edition.workspace = true
 rust-version.workspace = true
 
@@ -47,3 +47,6 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+gsm-pty-runtime = { path = "../../crates/pty-runtime", features = ["test-util"] }

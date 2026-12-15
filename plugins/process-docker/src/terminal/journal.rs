@@ -7,7 +7,7 @@ use std::{
 use uuid::Uuid;
 
 pub(super) const CHUNK: usize = 8 * 1024;
-const WINDOW: u64 = 128;
+pub(super) const WINDOW: u64 = 128;
 const SLOT: u64 = CHUNK as u64 + 12;
 const BATCH: usize = 32 * 1024;
 const META_BYTES: usize = 20;
@@ -120,12 +120,20 @@ impl Journal {
     }
 
     pub(super) fn live(&self) -> io::Result<bool> {
+        self.locked("live.lock")
+    }
+
+    pub(super) fn writing(&self) -> io::Result<bool> {
+        self.locked("writer.lock")
+    }
+
+    fn locked(&self, name: &str) -> io::Result<bool> {
         match self.check_directory() {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         }
-        let lock = match self.open("live.lock", false) {
+        let lock = match self.open(name, false) {
             Ok(lock) => lock,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
@@ -283,6 +291,10 @@ impl Journal {
 }
 
 impl Writer {
+    pub(super) fn empty(&self) -> bool {
+        self.meta.last == 0
+    }
+
     pub(super) fn sealed(&self) -> bool {
         self.meta.exit.is_some()
     }

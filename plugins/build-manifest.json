@@ -40,7 +40,7 @@
       "id": "terminal.pty",
       "package": "gsm-plugin-terminal-pty",
       "binary": "gsm-plugin-terminal-pty",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "name": "原生 PTY 终端",
       "description": "独立持有原生交互终端；离开网页或重启 Agent 不等于停止会话。",
       "defaultEnabled": true,

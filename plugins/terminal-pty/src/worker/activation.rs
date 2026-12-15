@@ -2,6 +2,9 @@ mod files;
 mod platform;
 #[cfg(target_os = "linux")]
 mod recovery;
+#[cfg(windows)]
+#[path = "activation/windows.rs"]
+mod recovery;
 
 use super::link::{self, Link};
 use crate::{
@@ -29,10 +32,10 @@ pub(super) async fn start(state: &Path) -> Result<Link> {
     let existing = if pending {
         link::probe_starting(state, identity.node_id, deadline).await?
     } else {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let existing =
             recovery::probe(state, &directory, identity.node_id, deadline, &guard).await?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let existing = link::probe(state, identity.node_id).await?;
         existing
     };
@@ -330,6 +333,9 @@ async fn remove_retired(directory: &Path, deadline: Instant) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    mod windows;
+
     fn state_with_claim(phase: OwnerState) -> (tempfile::TempDir, Uuid, OwnerRecord) {
         let root = tempfile::tempdir().unwrap();
         let node_id = Uuid::new_v4();
@@ -360,7 +366,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_explicit_retire_can_recover_a_stale_running_owner() {
+    async fn removal_preflight_preserves_stale_claim_until_explicit_retire() {
         let (root, node_id, old) = state_with_claim(OwnerState::Running);
         owner("check", root.path()).await.unwrap();
         assert_eq!(

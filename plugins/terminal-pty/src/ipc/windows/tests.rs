@@ -46,10 +46,12 @@ async fn accepts_multiple_private_overlapped_connections() -> io::Result<()> {
 async fn rejects_duplicate_listener_and_preserves_busy_and_missing() -> io::Result<()> {
     let name = sample_name();
     assert_eq!(os_code(connect(&name).await), Some(ERROR_FILE_NOT_FOUND));
+    assert!(endpoint_absent(&name)?);
     let listener = Listener::bind(&name)?;
     assert_eq!(os_code(Listener::bind(&name)), Some(ERROR_ACCESS_DENIED));
     let client = connect(&name).await?;
     assert_eq!(os_code(connect(&name).await), Some(ERROR_PIPE_BUSY));
+    assert!(!endpoint_absent(&name)?);
     drop(client);
     drop(listener);
     assert_eq!(os_code(connect(&name).await), Some(ERROR_FILE_NOT_FOUND));

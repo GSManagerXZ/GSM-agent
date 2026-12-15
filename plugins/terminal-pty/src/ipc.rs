@@ -193,6 +193,12 @@ async fn connect(state: &Path, node_id: Uuid) -> io::Result<Client> {
 }
 
 pub async fn endpoint_absent(state: &Path, node_id: Uuid) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        let name = windows::pipe_name(state, &node_id.simple().to_string())?;
+        windows::endpoint_absent(&name)
+    }
+    #[cfg(unix)]
     match bounded(connect(state, node_id)).await {
         Ok(_) => Ok(false),
         Err(error)

@@ -1,8 +1,69 @@
 use super::{Created, Engine, EngineError, Result, is_full_id, query_value};
+use crate::model::{Config, Fault};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 
 pub(crate) const IMAGE: &str = "docker.io/xiaozhu674/game_container:steam-games-latest";
+
+pub(crate) fn touches_data(value: &str) -> bool {
+    let path = Path::new(value);
+    path.starts_with("/data")
+        || Path::new("/data").starts_with(path)
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+}
+
+/// 镜像的降权启动器要求 /data 是挂载点；只给该启动形状补容器内空父目录。
+pub(crate) fn needs_data_parent(config: &Config) -> bool {
+    let mut data = config.mounts.iter().filter(|m| touches_data(&m.target));
+    config.image == IMAGE
+        && config.args.len() > 1
+        && config.args[0] == "/usr/local/bin/gsm-run-game"
+        && config.working_dir.as_deref() == Some("/data/server")
+        && data
+            .next()
+            .is_some_and(|m| m.target == "/data/server" && !m.read_only)
+        && data.next().is_none()
+}
+
+impl super::ContainerInspect {
+    pub(crate) fn steam_root_source(&self, parent: bool) -> std::result::Result<&str, Fault> {
+        let mut source = None;
+        let mut need_parent = parent;
+        for m in self
+            .mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|m| touches_data(&m.destination))
+        {
+            if need_parent
+                && m.kind == "tmpfs"
+                && m.destination == "/data"
+                && m.source.as_deref().is_none_or(str::is_empty)
+            {
+                need_parent = false;
+            } else if source.is_none()
+                && m.kind == "bind"
+                && m.destination == "/data/server"
+                && m.writable == Some(true)
+                && m.source.is_some()
+            {
+                source = m.source.as_deref();
+            } else {
+                return Err(Fault::unavailable(
+                    "Steam 容器数据挂载被覆盖或不可写，请核对原实例",
+                ));
+            }
+        }
+        source.filter(|_| !need_parent).ok_or_else(|| {
+            Fault::unavailable(
+                "未确认 Steam 容器的 /data/server 绑定或降权启动器所需的临时父挂载，请核对原实例",
+            )
+        })
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]

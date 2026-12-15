@@ -13,7 +13,7 @@ use gsm_plugin_sdk::TaskState;
 use gsm_plugin_sdk::{BridgeCapability, BridgeMessage, CallCode, CallError, TaskContext};
 use gsm_steam_maintenance::{
     Lease, Scope, Store,
-    protocol::{self, CheckRequest, RunRequest, Stage},
+    protocol::{self, CheckRequest, DirectoryLayout, RunRequest, Stage},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -78,6 +78,8 @@ pub(crate) struct Game {
     pub(crate) action: Action,
     pub(crate) app_id: String,
     pub(crate) directory: PathBuf,
+    #[serde(default, skip_serializing_if = "DirectoryLayout::is_legacy")]
+    pub(crate) directory_layout: DirectoryLayout,
     pub(crate) instance_id: Option<Uuid>,
     pub(crate) revision: Option<String>,
     #[serde(default)]
@@ -89,6 +91,11 @@ pub(crate) struct Game {
 
 impl Game {
     pub(crate) fn validate(&self) -> Result<()> {
+        if !cfg!(target_os = "linux") && !self.directory_layout.is_legacy() {
+            return Err(CallError::invalid(
+                "仅 Linux Docker 部署可指定 Steam 根目录布局",
+            ));
+        }
         let create = self.action == Action::Install;
         let instance = self.instance_id.is_some_and(|id| !id.is_nil());
         let revision = self.revision.as_deref().is_some_and(|value| {
@@ -109,6 +116,22 @@ impl Game {
             ));
         }
         Ok(())
+    }
+
+    fn maintenance_ownership(
+        &self,
+        stored: Option<&DeploymentReceipt>,
+        proof: &DirectoryProof,
+    ) -> Result<bool> {
+        let expected = stored
+            .filter(|record| record.app_id == self.app_id && record.proof == *proof)
+            .ok_or_else(|| unavailable("部署目录的来源、AppID 或原对象身份无法确认，未执行维护"))?;
+        if expected.directory_layout != self.directory_layout {
+            return Err(unavailable(
+                "[STEAM_LAYOUT_MISMATCH] 请求布局与原 Steam 部署记录不符；未清理或写入，请核对面板版本和原实例",
+            ));
+        }
+        Ok(expected.owns_all)
     }
 }
 
@@ -141,7 +164,8 @@ impl Service {
             let ready = image.get("imageId").and_then(Value::as_str).is_some();
             Ok(
                 json!({"ready":ready, "platform":"linux", "image":image.get("image"), "imageId":image.get("imageId"),
-                    "inspectAppInfo":supports(&image, "inspectAppInfo"), "betaBranch":supports(&image, "betaBranch")}),
+                    "inspectAppInfo":supports(&image, "inspectAppInfo"), "betaBranch":supports(&image, "betaBranch"),
+                    "rootLayout":supports(&image, "rootLayout")}),
             )
         }
         #[cfg(windows)]
@@ -152,7 +176,7 @@ impl Service {
             let ready = self.storage.probe_matches(&key).map_err(unavailable)?;
             Ok(
                 json!({"ready":ready, "platform":"windows", "probeRequired":!ready, "steamcmdDirectory":tool.directory(),
-                    "inspectAppInfo":true, "betaBranch":true}),
+                    "inspectAppInfo":true, "betaBranch":true,"rootLayout":false}),
             )
         }
     }
@@ -587,16 +611,7 @@ impl Service {
                     .map_err(|e| directory_error("读取", e))?
                     .is_none()
             } else {
-                let expected = stored
-                    .as_ref()
-                    .filter(|record| record.app_id == game.app_id && record.proof == proof)
-                    .ok_or_else(|| {
-                        error(
-                            CallCode::Unavailable,
-                            "部署目录的来源、AppID 或原对象身份无法确认，未执行维护",
-                        )
-                    })?;
-                expected.owns_all
+                game.maintenance_ownership(stored.as_ref(), &proof)?
             };
             if game.action == Action::Reinstall {
                 if !owns_all || proof.birth.is_none() {
@@ -624,6 +639,13 @@ impl Service {
                     drive::authenticate(&mut verify, None, context).await?;
                 } else {
                     self.probe(environment.clone(), context).await?;
+                }
+                // 探测期间可能发生 helper 换代；旧 helper 即使通过探测也不能为新布局清空目录。
+                if game.directory_layout == DirectoryLayout::Root {
+                    check_providers(context, task, &game).await?;
+                }
+                if context.is_cancellation_requested() {
+                    return Err(context.complete_cancelled());
                 }
                 clear_host_directory(scope.path(), &proof).map_err(|failure| {
                     if failure.kind() == std::io::ErrorKind::ConnectionAborted {
@@ -655,7 +677,7 @@ impl Service {
             account.as_ref(),
             game.action,
             app,
-            cfg!(target_os = "linux"),
+            cfg!(target_os = "linux").then_some(game.directory_layout),
             game.branch.clone(),
             |launch, profile, verifying| {
                 let (environment, scope) = (&environment, &scope);
@@ -685,6 +707,7 @@ impl Service {
             self.storage
                 .record_deployment(&DeploymentReceipt {
                     directory: scope.path().to_owned(),
+                    directory_layout: game.directory_layout,
                     proof,
                     app_id: game.app_id.clone(),
                     login,
@@ -700,9 +723,11 @@ impl Service {
                 .map_err(unknown_error)?;
         }
         let branch = receipt?;
-        Ok(
-            json!({"completed":true,"appId":game.app_id,"directory":scope.path(),"accountId":account_id,"branch":branch}),
-        )
+        let mut result = json!({"completed":true,"appId":game.app_id,"directory":scope.path(),"accountId":account_id,"branch":branch});
+        if !game.directory_layout.is_legacy() {
+            result["directoryLayout"] = json!(game.directory_layout);
+        }
+        Ok(result)
     }
 
     #[cfg(target_os = "linux")]
@@ -734,17 +759,22 @@ impl Service {
             .await
             .map_err(unavailable)?;
         // 只有原任务的 helper 明确回报已清理，才继续处理本插件自己的遗留状态。
-        let failure = match tokio::time::timeout(Duration::from_secs(60), stream.recv()).await {
+        match tokio::time::timeout(Duration::from_secs(60), stream.recv()).await {
             Ok(Ok(Some(BridgeMessage::Event(event))))
                 if event.get("type").and_then(Value::as_str) == Some("cleaned") =>
             {
-                None
+                ()
             }
-            Ok(Err(failure)) => Some(unknown_error(failure)),
-            _ => Some(unknown_error("没有确认原 Steam helper 已清理")),
+            Ok(Err(failure)) => return Err(unknown_error(failure)),
+            _ => return Err(unknown_error("没有确认原 Steam helper 已清理")),
         };
-        if let Some(failure) = failure {
-            return Err(failure);
+        // 原号确认后只清理该任务两个下载阶段的匿名临时目录，不依赖桥回传路径或新任务。
+        if old.action == "deployment.run" {
+            for index in 0..2 {
+                self.storage
+                    .clear_transient(download_nonce(original, index))
+                    .map_err(unknown_error)?;
+            }
         }
         let book = Store::new(&self.state);
         let mut guard = book.lock().map_err(unknown_error)?;
@@ -817,9 +847,24 @@ async fn run_branch_preflight<T, E: std::fmt::Display>(
 /// 不依赖易失内存或额外目录租约，也不与 `Uuid::new_v4()` 产生的一次性 nonce 碰撞，
 /// 便于 Linux `operation.reconcile` 在收到 `cleaned` 后精确清理原临时目录。
 pub(crate) fn branch_transient_nonce(task: Uuid) -> Uuid {
+    transient_nonce(task, b"gsm.steam.deployment.branches.transient.v1:")
+}
+
+fn download_nonce(task: Uuid, index: usize) -> Uuid {
+    transient_nonce(
+        task,
+        if index == 0 {
+            b"gsm.steam.download.v1:"
+        } else {
+            b"gsm.steam.verify.v1:"
+        },
+    )
+}
+
+fn transient_nonce(task: Uuid, namespace: &[u8]) -> Uuid {
     use sha2::{Digest, Sha256};
     let digest = Sha256::new()
-        .chain_update(b"gsm.steam.deployment.branches.transient.v1:")
+        .chain_update(namespace)
         .chain_update(task.as_bytes())
         .finalize();
     let mut bytes = [0u8; 16];
@@ -854,12 +899,12 @@ async fn download_stages<T, F: Future<Output = Result<()>>>(
     account: Option<&(AccountLease, Account)>,
     action: Action,
     app: NonZeroU32,
-    linux: bool,
+    docker_layout: Option<DirectoryLayout>,
     branch: Option<String>,
     mut download: impl FnMut(RunRequest, PathBuf, bool) -> F,
     mut verify: impl FnMut() -> Result<T>,
 ) -> Result<T> {
-    let stages = if linux && action == Action::Install {
+    let stages = if docker_layout.is_some() && action == Action::Install {
         &[Action::Update, Action::Validate][..]
     } else {
         std::slice::from_ref(&action)
@@ -867,7 +912,11 @@ async fn download_stages<T, F: Future<Output = Result<()>>>(
     let mut value = None;
     for (index, stage) in stages.iter().enumerate() {
         // 目录占用和账号租约属于整个任务，helper 与匿名缓存则按每次调用隔离。
-        let nonce = Uuid::new_v4();
+        let nonce = if docker_layout == Some(DirectoryLayout::Root) && account.is_none() {
+            download_nonce(task, index)
+        } else {
+            Uuid::new_v4()
+        };
         let profile = match account {
             Some((guard, _)) => guard.runtime.clone(),
             None => storage.transient(nonce).map_err(unknown_error)?,
@@ -878,7 +927,7 @@ async fn download_stages<T, F: Future<Output = Result<()>>>(
             account_id: account.map(|(_, details)| details.account_id),
             login_name: account.map(|(_, details)| details.login_name.clone()),
             // 同一任务的各阶段使用相同分支，未指定时不向 helper 传该字段。
-            stage: stage.downloads(app, branch.clone()),
+            stage: stage.downloads(app, branch.clone(), docker_layout.unwrap_or_default()),
         };
         let downloaded = download(launch, profile, index > 0).await;
         if account.is_none() && !unknown(&downloaded) {
@@ -948,7 +997,7 @@ fn verify_install(scope: &Scope, game: &Game, proof: &DirectoryProof) -> Result<
             "SteamCMD 完成后目标目录身份已改变；请核对原任务",
         ));
     }
-    let game_dir = if cfg!(target_os = "linux") {
+    let game_dir = if cfg!(target_os = "linux") && game.directory_layout.is_legacy() {
         scope.path().join("server")
     } else {
         scope.path().to_owned()
@@ -1015,6 +1064,8 @@ async fn check_providers(context: &TaskContext, task: Uuid, game: &Game) -> Resu
         let failure = || {
             unavailable(if *provider == protocol::NATIVE {
                 "[STEAM_NATIVE_CHECK_FAILED] 原生实例停止状态或目录独占检查失败；请核对实例、工作目录及 Runner 版本后重试"
+            } else if !game.directory_layout.is_legacy() {
+                "[STEAM_DOCKER_CHECK_FAILED] 未确认 Docker 支持 Steam 根目录布局、实例已停止且目录独占；请核对 process.docker 0.2.17 或更高版本和原数据挂载后重试"
             } else {
                 "[STEAM_DOCKER_CHECK_FAILED] Docker 实例停止状态或目录独占检查失败；请核对容器及数据挂载后重试"
             })
@@ -1034,7 +1085,11 @@ async fn check_providers(context: &TaskContext, task: Uuid, game: &Game) -> Resu
                 None
             },
         };
-        let parameters = json!(request).as_object().cloned().unwrap_or_default();
+        let mut parameters = json!(request).as_object().cloned().unwrap_or_default();
+        // 只给 Docker 传新布局，原生提供方仍按原协议检查目录重叠。
+        if *provider == protocol::DOCKER && !game.directory_layout.is_legacy() {
+            parameters.insert("directoryLayout".into(), json!(game.directory_layout));
+        }
         let mut stream = context
             .bridge
             .open(
@@ -1053,6 +1108,9 @@ async fn check_providers(context: &TaskContext, task: Uuid, game: &Game) -> Resu
                 // 不能仅依赖先前的环境探测；重装清空目录前也要核对当前 helper。
                 if *provider == protocol::DOCKER {
                     require_app_info(&result)?;
+                    if !game.directory_layout.is_legacy() {
+                        require_capability(&result, "rootLayout", "Steam 根目录安装", "0.2.17")?;
+                    }
                     // 未指定分支的部署不要求新能力，旧 helper 0.2.8 仍可完成。
                     if game.branch.is_some() {
                         require_beta_branch(&result)?;
@@ -1229,6 +1287,87 @@ mod tests {
     }
 
     #[test]
+    fn steam_layout_is_bound_to_the_original_directory_before_maintenance() {
+        let (state, storage) = private_state();
+        let temp = tempfile::tempdir().unwrap();
+        let scope = Scope::capture(temp.path()).unwrap();
+        let path = scope.path();
+        let proof = host_directory_proof(path).unwrap();
+        let mut game: Game = serde_json::from_value(json!({"directory":path,"appId":"896660","action":"reinstall","instanceId":Uuid::new_v4(),"revision":"1","confirmReinstall":true})).unwrap();
+        assert!(json!(game).get("directoryLayout").is_none());
+        for layout in [DirectoryLayout::Root, DirectoryLayout::Legacy] {
+            let record = DeploymentReceipt {
+                directory: path.to_owned(),
+                directory_layout: layout,
+                app_id: game.app_id.clone(),
+                proof: proof.clone(),
+                login: BoundLogin::Anonymous,
+                owns_all: true,
+            };
+            storage.record_deployment(&record).unwrap();
+            let saved = Storage::open(state.path())
+                .unwrap()
+                .deployment(path)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                json!(saved).get("directoryLayout").is_none(),
+                layout.is_legacy()
+            );
+            for requested in [DirectoryLayout::Legacy, DirectoryLayout::Root] {
+                game.directory_layout = requested;
+                assert_eq!(
+                    game.validate().is_ok(),
+                    cfg!(target_os = "linux") || requested.is_legacy()
+                );
+                assert_eq!(
+                    game.maintenance_ownership(Some(&saved), &proof).is_ok(),
+                    requested == layout
+                );
+                assert!(game.maintenance_ownership(None, &proof).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn steam_layout_reads_only_the_selected_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let scope = Scope::capture(temp.path()).unwrap();
+        let proof = host_directory_proof(scope.path()).unwrap();
+        let mut game: Game = serde_json::from_value(json!({"directory":scope.path(),"appId":"896660","action":"install","directoryLayout":"root"})).unwrap();
+        for (dir, branch) in [("server/steamapps", "old"), ("steamapps", "new")] {
+            let dir = scope.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("appmanifest_896660.acf"),
+                format!(
+                    r#""AppState" {{ "appid" "896660" "UserConfig" {{"BetaKey" "{branch}"}} }}"#
+                ),
+            )
+            .unwrap();
+            if branch == "old" {
+                assert!(matches!(
+                    verify_install(&scope, &game, &proof).unwrap_err().code,
+                    CallCode::OutcomeUnknown
+                ));
+            }
+        }
+        assert_eq!(
+            verify_install(&scope, &game, &proof).ok().as_deref(),
+            Some("new")
+        );
+        game.directory_layout = DirectoryLayout::Legacy;
+        assert_eq!(
+            verify_install(&scope, &game, &proof).ok().as_deref(),
+            Some(if cfg!(target_os = "linux") {
+                "old"
+            } else {
+                "new"
+            })
+        );
+    }
+
+    #[test]
     fn docker_requires_explicit_app_info_support() {
         for reply in [
             json!({"safe":true}),
@@ -1293,6 +1432,7 @@ mod tests {
             action: Action::Install,
             app_id: "896660".into(),
             directory: temp.path().to_owned(),
+            directory_layout: DirectoryLayout::Legacy,
             instance_id: None,
             revision: None,
             confirm_reinstall: false,
@@ -1397,6 +1537,7 @@ mod tests {
                 action: Action::Install,
                 app_id: "896660".into(),
                 directory: temp.path().to_owned(),
+                directory_layout: DirectoryLayout::Legacy,
                 instance_id: None,
                 revision: None,
                 confirm_reinstall: false,
@@ -1644,7 +1785,11 @@ mod tests {
     async fn only_linux_install_runs_two_helpers_and_cleans_between_them() {
         let (_temp, storage) = private_state();
         let app = steamcmd::app_id("2394010").unwrap();
-        for linux in [false, true] {
+        for layout in [
+            None,
+            Some(DirectoryLayout::Legacy),
+            Some(DirectoryLayout::Root),
+        ] {
             for action in [
                 Action::Install,
                 Action::Update,
@@ -1660,7 +1805,7 @@ mod tests {
                     None,
                     action,
                     app,
-                    linux,
+                    layout,
                     None,
                     |request, profile, verifying| {
                         assert!(request.validate() && request.account_id.is_none());
@@ -1670,6 +1815,10 @@ mod tests {
                         last = Some(profile);
                         assert_eq!(verifying, !stages.is_empty());
                         assert_eq!(json!(request)["stage"]["prefetchAppInfo"], true);
+                        assert_eq!(
+                            json!(request)["stage"].get("directoryLayout"),
+                            (layout == Some(DirectoryLayout::Root)).then_some(&json!("root"))
+                        );
                         // 未指定分支时请求里没有该字段，旧 helper 0.2.8 仍能解析。
                         assert!(
                             serde_json::to_value(&request.stage)
@@ -1693,7 +1842,7 @@ mod tests {
                 assert!(result.is_ok());
                 assert!(!last.unwrap().exists());
                 match action {
-                    Action::Install if linux => assert_eq!(stages, [false, true]),
+                    Action::Install if layout.is_some() => assert_eq!(stages, [false, true]),
                     Action::Update => assert_eq!(stages, [false]),
                     _ => assert_eq!(stages, [true]),
                 }
@@ -1725,7 +1874,7 @@ mod tests {
                     None,
                     action,
                     app,
-                    linux,
+                    linux.then_some(DirectoryLayout::Legacy),
                     Some("beta-1.2_pre".into()),
                     |request, profile, verifying| {
                         assert!(request.validate() && profile.is_dir());
@@ -1780,7 +1929,7 @@ mod tests {
                     None,
                     Action::Install,
                     app,
-                    true,
+                    Some(DirectoryLayout::Root),
                     None,
                     |_, profile, _| {
                         profiles.push(profile);
@@ -1813,7 +1962,7 @@ mod tests {
                     None,
                     Action::Install,
                     app,
-                    true,
+                    Some(DirectoryLayout::Root),
                     None,
                     |_, profile, _| {
                         assert!(profile.is_dir());
@@ -1881,6 +2030,7 @@ mod tests {
             action: Action::Install,
             app_id: "896660".into(),
             directory: scope.path().to_owned(),
+            directory_layout: DirectoryLayout::Legacy,
             instance_id: None,
             revision: None,
             confirm_reinstall: false,
@@ -1909,7 +2059,7 @@ mod tests {
                 None,
                 Action::Install,
                 app,
-                true,
+                Some(game.directory_layout),
                 game.branch.clone(),
                 confirmed_download(&mut profiles),
                 || verify_install(&scope, &game, &proof),
@@ -1939,7 +2089,7 @@ mod tests {
             None,
             Action::Install,
             app,
-            true,
+            Some(game.directory_layout),
             Some("public".into()),
             confirmed_download(&mut profiles),
             || verify_install(&scope, &game, &proof),
@@ -1969,7 +2119,7 @@ mod tests {
             Some(&account),
             Action::Install,
             app,
-            true,
+            Some(game.directory_layout),
             Some("public".into()),
             confirmed_download(&mut profiles),
             || verify_install(&scope, &game, &proof),
@@ -2008,7 +2158,7 @@ mod tests {
                 Some(&account),
                 Action::Install,
                 app,
-                true,
+                Some(DirectoryLayout::Root),
                 Some("beta".into()),
                 |request, profile, second| {
                     assert_eq!(request.account_id, Some(account_id));
@@ -2060,6 +2210,7 @@ mod tests {
             action: Action::Reinstall,
             app_id: "232250".into(),
             directory,
+            directory_layout: DirectoryLayout::Legacy,
             instance_id: Some(Uuid::new_v4()),
             revision: Some("1".into()),
             confirm_reinstall: false,
@@ -2094,10 +2245,11 @@ mod tests {
             let game: Game = serde_json::from_value(wire.clone()).unwrap();
             assert!(game.branch.is_none());
             assert!(game.validate().is_ok());
-            let Stage::Download { branch, .. } = game
-                .action
-                .downloads(steamcmd::app_id(&game.app_id).unwrap(), game.branch.clone())
-            else {
+            let Stage::Download { branch, .. } = game.action.downloads(
+                steamcmd::app_id(&game.app_id).unwrap(),
+                game.branch.clone(),
+                game.directory_layout,
+            ) else {
                 panic!()
             };
             assert!(branch.is_none());

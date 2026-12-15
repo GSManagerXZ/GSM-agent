@@ -17,6 +17,47 @@ pub const HELPER_OPERATIONS: &[&str] = &[
 ];
 pub const MAINTENANCE_OPERATIONS: &[&str] = &["check"];
 
+/// 旧布局只允许由缺省字段表示；不得把未知值、null 当成旧任务执行。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", try_from = "String")]
+pub enum DirectoryLayout {
+    #[default]
+    #[serde(skip)]
+    Legacy,
+    Root,
+}
+
+impl TryFrom<String> for DirectoryLayout {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "root" => Ok(Self::Root),
+            _ => Err("Steam 目录布局无效"),
+        }
+    }
+}
+
+impl DirectoryLayout {
+    pub fn is_legacy(&self) -> bool {
+        *self == Self::Legacy
+    }
+
+    pub fn install_dir(self) -> &'static Path {
+        Path::new(match self {
+            Self::Legacy => "/data/server",
+            Self::Root => "/data",
+        })
+    }
+
+    pub fn game_mount(self) -> &'static str {
+        match self {
+            Self::Legacy => "/data",
+            Self::Root => "/data/server",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RunRequest {
@@ -48,6 +89,12 @@ pub enum Stage {
         // 旧 helper 不认识该字段；未指定分支时不序列化，保持 0.2.8 的请求格式。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
+        #[serde(
+            default,
+            rename = "directoryLayout",
+            skip_serializing_if = "DirectoryLayout::is_legacy"
+        )]
+        directory_layout: DirectoryLayout,
     },
 }
 
@@ -105,6 +152,7 @@ impl Stage {
                     validate,
                     prefetch_app_info,
                     branch,
+                    ..
                 } = self
                 {
                     // 私有缓存为空时仅更新索引仍可能缺少配置，安装前显式读取目标应用。
@@ -208,6 +256,35 @@ pub enum HelperControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steam_layout_is_explicit_and_legacy_wire_is_unchanged() {
+        use serde_json::json;
+        let mut wire =
+            json!({"stage":"download","appId":896660,"validate":true,"prefetchAppInfo":true});
+        for (layout, install, mount) in [
+            (DirectoryLayout::Legacy, "/data/server", "/data"),
+            (DirectoryLayout::Root, "/data", "/data/server"),
+        ] {
+            if !layout.is_legacy() {
+                wire["directoryLayout"] = json!("root");
+            }
+            let stage = serde_json::from_value::<Stage>(wire.clone()).unwrap();
+            assert_eq!(json!(stage), wire);
+            assert_eq!(layout.install_dir(), Path::new(install));
+            assert_eq!(layout.game_mount(), mount);
+        }
+        for invalid in [
+            json!(null),
+            json!("legacy"),
+            json!(""),
+            json!({"root":null}),
+            json!(true),
+        ] {
+            wire["directoryLayout"] = invalid;
+            assert!(serde_json::from_value::<Stage>(wire.clone()).is_err());
+        }
+    }
 
     #[test]
     fn helper_download_prefetch_is_opt_in_and_precedes_update_for_both_logins() {

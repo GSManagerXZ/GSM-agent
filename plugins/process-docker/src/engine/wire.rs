@@ -127,6 +127,18 @@ impl ContainerInspect {
                 "Docker Inspect 的 CpusetCpus 与请求的 CPU 绑定不符；未派发启动，请核对容器配置后重试",
             ));
         }
+        if super::steam::needs_data_parent(config) {
+            let source = self.steam_root_source(true)?;
+            if !config
+                .mounts
+                .iter()
+                .any(|m| m.target == "/data/server" && m.source == source)
+            {
+                return Err(Fault::unavailable(
+                    "Steam 容器绑定来源与实例目录不符；请核对原挂载后再启动",
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -243,6 +255,7 @@ pub(crate) struct CreateConfig {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CreateHostConfig {
     pub(crate) network_mode: crate::model::NetworkMode,
+    pub(crate) steam_data_parent: bool,
     pub(crate) cpuset_cpus: String,
     pub(crate) port_bindings: BTreeMap<String, Vec<PortBinding>>,
     pub(crate) mounts: Vec<BindMount>,
@@ -298,13 +311,100 @@ struct HostConfig<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(
+    tag = "Type",
+    rename_all = "lowercase",
+    rename_all_fields = "PascalCase"
+)]
+enum Mount<'a> {
+    Bind {
+        source: &'a str,
+        target: &'a str,
+        read_only: bool,
+    },
+    Tmpfs {
+        target: &'a str,
+        tmpfs_options: TmpfsOptions,
+    },
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct Mount<'a> {
-    #[serde(rename = "Type")]
-    kind: &'static str,
-    source: &'a str,
-    target: &'a str,
-    read_only: bool,
+struct TmpfsOptions {
+    size_bytes: u64,
+    mode: u32,
+}
+
+#[cfg(test)]
+#[test]
+fn steam_layout_only_wraps_the_exact_launcher_and_checks_both_mounts() {
+    use super::steam::{IMAGE, needs_data_parent};
+    use serde_json::json;
+    let game = json!({"mode":"docker","image":IMAGE,"workingDir":"/data/server","args":["/usr/local/bin/gsm-run-game","./start"],"mounts":[{"source":"/games/fixture","target":"/data/server"}]});
+    let config: crate::model::Config = serde_json::from_value(game.clone()).unwrap();
+    assert!(needs_data_parent(&config));
+    for (pointer, replacement) in [
+        ("/image", json!("other")),
+        ("/workingDir", json!("/data")),
+        ("/args/0", json!("./other")),
+        ("/mounts/0/target", json!("/data")),
+    ] {
+        let mut invalid = game.clone();
+        *invalid.pointer_mut(pointer).unwrap() = replacement;
+        assert!(!needs_data_parent(
+            &serde_json::from_value(invalid).unwrap()
+        ));
+    }
+    let mut readonly = config.clone();
+    readonly.mounts[0].read_only = true;
+    assert!(!needs_data_parent(&readonly));
+    for target in [
+        "/",
+        "/data",
+        "/data/server",
+        "/data/server/sub",
+        "/another/../data",
+    ] {
+        let mut nested = config.clone();
+        nested
+            .mounts
+            .push(serde_json::from_value(json!({"source":"/other","target":target})).unwrap());
+        assert!(!needs_data_parent(&nested));
+    }
+    let mut request = CreateConfig::default();
+    request.host_config.steam_data_parent = true;
+    request.host_config.mounts.push(BindMount {
+        source: "/games/fixture".into(),
+        target: "/data/server".into(),
+        read_only: false,
+    });
+    let wire = serde_json::to_value(CreateRequest::from(&request)).unwrap();
+    let mounts = &wire["HostConfig"]["Mounts"];
+    assert_eq!(
+        mounts[0],
+        json!({"Type":"tmpfs","Target":"/data","TmpfsOptions":{"SizeBytes":1048576,"Mode":493}})
+    );
+    assert_eq!(
+        mounts[1],
+        json!({"Type":"bind","Target":"/data/server","Source":"/games/fixture","ReadOnly":false})
+    );
+    let parent = json!({"Type":"tmpfs","Destination":"/data","Source":""});
+    let child =
+        json!({"Type":"bind","Destination":"/data/server","Source":"/games/fixture","RW":true});
+    let inspect:InspectReply=serde_json::from_value(json!({"Id":"fixture","Image":"local","Config":wire,"HostConfig":wire["HostConfig"],"Mounts":[child,parent],
+        "State":{"Status":"created","Running":false,"Restarting":false,"Paused":false,"Dead":false,"OOMKilled":false,"StartedAt":"","FinishedAt":"","Error":"","ExitCode":0}})).unwrap();
+    let mut seen = ContainerInspect::from(inspect);
+    seen.verify_placement(&config).unwrap();
+    for wrong in [
+        json!([child]),
+        json!([parent, child, child]),
+        json!([parent,{"Type":"bind","Source":"/wrong","Destination":"/data/server","RW":true}]),
+        json!([child,{"Type":"bind","Source":"/wrong","Destination":"/data"}]),
+        json!([parent,{"Type":"bind","Source":"/games/fixture","Destination":"/data/server","RW":false}]),
+    ] {
+        seen.mounts = Some(serde_json::from_value(wrong).unwrap());
+        assert!(seen.verify_placement(&config).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -360,14 +460,20 @@ impl<'a> From<&'a CreateConfig> for CreateRequest<'a> {
                 port_bindings: &config.host_config.port_bindings,
                 mounts: config
                     .host_config
-                    .mounts
-                    .iter()
-                    .map(|mount| Mount {
-                        kind: "bind",
+                    .steam_data_parent
+                    .then_some(Mount::Tmpfs {
+                        target: "/data",
+                        tmpfs_options: TmpfsOptions {
+                            size_bytes: 1024 * 1024,
+                            mode: 0o755,
+                        },
+                    })
+                    .into_iter()
+                    .chain(config.host_config.mounts.iter().map(|mount| Mount::Bind {
                         source: &mount.source,
                         target: &mount.target,
                         read_only: mount.read_only,
-                    })
+                    }))
                     .collect(),
                 limits: config.host_config.limits,
             },

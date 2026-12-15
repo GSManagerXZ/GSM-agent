@@ -352,7 +352,9 @@ async fn start() -> Host {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gsm-plugin-steam-deployment"))
+    let executable = std::env::var_os("GSM_STEAM_QA_PLUGIN")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_gsm-plugin-steam-deployment").into());
+    let mut child = Command::new(executable)
         .env("GSM_NODE_STATE_DIRECTORY", state.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -567,15 +569,62 @@ async fn branch_listing_requires_inspection_support_and_a_local_image() {
     host.event(preflight, legacy).await;
     let environment = host.settled(3).await.unwrap();
     assert_eq!(environment["ready"], json!(true));
+    assert_eq!(environment["rootLayout"], json!(false));
     assert_eq!(environment["inspectAppInfo"], json!(false));
     assert_eq!(environment["betaBranch"], json!(false));
     host.call(4, "environment.get", json!({}), None).await;
     let (preflight, _) = host.open("preflight").await;
     host.event(preflight, ready()).await;
     let environment = host.settled(4).await.unwrap();
+    assert_eq!(environment["rootLayout"], json!(false));
     assert_eq!(environment["inspectAppInfo"], json!(true));
     assert_eq!(environment["betaBranch"], json!(true));
     assert!(host.transients().is_empty());
+    host.finish().await;
+}
+
+#[tokio::test]
+async fn steam_layout_rechecks_the_helper_before_creating_or_clearing_a_directory() {
+    let mut host = start().await;
+    host.call(1, "environment.get", json!({}), None).await;
+    let (stream, _) = host.open("preflight").await;
+    let mut current = ready();
+    current["rootLayout"] = json!(true);
+    host.event(stream, current).await;
+    assert_eq!(host.settled(1).await.unwrap()["rootLayout"], true);
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("game");
+    for (sequence, capability) in [(2, None), (3, Some(json!(false))), (4, Some(json!("true")))] {
+        let task = Uuid::new_v4();
+        host.call(sequence, "deployment.run", json!({"game":{"action":"install","appId":"896660","directory":dir,"directoryLayout":"root"},"environment":{},"login":{"mode":"anonymous"}}), Some(task)).await;
+        let WorkerFrame::BridgeOpen {
+            provider_id,
+            stream_id,
+            operation,
+            params,
+            ..
+        } = host.significant().await
+        else {
+            panic!("未核对当前 helper")
+        };
+        assert_eq!(provider_id, "process.docker");
+        assert_eq!(operation, "check");
+        assert_eq!(params["directoryLayout"], "root");
+        let mut old = json!({"safe":true,"prefetchAppInfo":true,"betaBranch":true});
+        if let Some(value) = capability {
+            old["rootLayout"] = value;
+        }
+        host.event(stream_id, old).await;
+        let (code, message) = host.settled(sequence).await.unwrap_err();
+        assert!(matches!(code, CallCode::Unavailable) && message.contains("0.2.17"));
+        assert!(!dir.exists() && host.transients().is_empty());
+        assert!(
+            gsm_steam_maintenance::Store::new(host.state.path())
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
     host.finish().await;
 }
 

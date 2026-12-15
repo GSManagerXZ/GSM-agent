@@ -332,7 +332,7 @@ mod tests {
         let target = Some(Path::new(directory));
         for login in [None, Some("Account_2")] {
             for (action, validate) in [(Action::Update, false), (Action::Install, true)] {
-                let stage = action.downloads(638500.try_into().unwrap(), None);
+                let stage = action.downloads(638500.try_into().unwrap(), None, Default::default());
                 let args = stage.args(target, login).unwrap();
                 let mut expected = vec![
                     "+force_install_dir",
@@ -431,7 +431,7 @@ mod tests {
         fs::create_dir_all(&target)?;
         let id = 638500.try_into().unwrap();
         let args = Action::Install
-            .downloads(id, None)
+            .downloads(id, None, Default::default())
             .args(Some(&target), None)
             .context("构建测试参数失败")?;
         let mut run = Tool::locate(Path::new(&source))?.run(Uuid::new_v4(), &profile, args)?;

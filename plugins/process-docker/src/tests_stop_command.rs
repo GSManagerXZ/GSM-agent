@@ -31,6 +31,7 @@ struct Mock {
     exited: AtomicUsize,
     swap_on_attach: bool,
     drop_attach: bool,
+    require_live_input: bool,
     drop_kill_reply: bool,
     hold_kill: bool,
     kill_seen: Notify,
@@ -191,12 +192,23 @@ async fn serve(listener: UnixListener, mock: Arc<Mock>, labels: BTreeMap<String,
                     mock.attached.notify_one();
                     if mock.drop_attach { return; }
                     reader.get_mut().write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n").await.unwrap();
-                    let mut input = Vec::new();
-                    reader.read_to_end(&mut input).await.unwrap();
-                    if !input.is_empty() {
-                        assert_eq!(input, TEXT.as_bytes());
-                        mock.commands.fetch_add(1, SeqCst);
-                        mock.written.notify_one();
+                    if mock.swap_on_attach {
+                        assert_eq!(reader.read(&mut [0]).await.unwrap(),0);
+                        return;
+                    }
+                    let expected=if mock.require_live_input {"stop\r"} else {TEXT};
+                    let mut input=vec![0;expected.len()];
+                    reader.read_exact(&mut input).await.unwrap();
+                    assert_eq!(input,expected.as_bytes());
+                    if mock.require_live_input {
+                        // 模拟 Engine 复制输入前遇到终端输出反压。提前关流或未读输出均不能投递。
+                        reader.get_mut().write_all(&vec![b'x';4*1024*1024]).await.unwrap();
+                    }
+                    mock.commands.fetch_add(1, SeqCst);
+                    mock.written.notify_one();
+                    if mock.require_live_input {
+                        mock.exited.store(1, SeqCst);
+                        assert_eq!(reader.read(&mut [0]).await.unwrap(),0);
                     }
                     return;
                 }
@@ -330,6 +342,24 @@ async fn direct_kill_does_not_target_a_replaced_run() {
         original
     );
     f.assert_calls(0, 0, 0, 0);
+}
+
+#[tokio::test]
+async fn command_keeps_original_attach_during_output_backpressure_and_writes_stop_cr_once() {
+    let f = Fixture::new(
+        Mock {
+            require_live_input: true,
+            ..Mock::default()
+        },
+        "stop\r",
+    );
+    let reply = timeout(Duration::from_secs(5), f.execute())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply["stopMode"], "exited");
+    assert_eq!(f.recover().await.unwrap(), reply);
+    f.assert_calls(1, 1, 0, 0);
 }
 
 #[tokio::test]

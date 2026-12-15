@@ -62,59 +62,78 @@ impl Service {
             {
                 return Err(Fault::unknown("未确认停止命令完整写入原 Docker 主终端"));
             }
-            Ok(())
+            Ok(attached)
         })
         .await
         .unwrap_or_else(|_| Err(Fault::unknown("向原 Docker 主终端派发停止命令超时")));
 
-        let (result, request) = {
-            let exit = self.wait_command_exit(engine, data, id, &command, started_at, deadline);
-            tokio::pin!(exit);
+        // write_all 只确认本机 socket 接收。立刻挂断可能抢在 Engine 转交 TTY 之前。
+        // 原任务持有两半并排空输出；断流不是退出证据，仍只按原代次查证，不重发。
+        let (mut attached, input_error) = match input {
+            Ok(socket) => (Some(socket), None),
+            Err(error) => (None, Some(error)),
+        };
+        let completion = async {
+            let (result, request) = {
+                let exit = self.wait_command_exit(engine, data, id, &command, started_at, deadline);
+                tokio::pin!(exit);
+                tokio::select! {
+                    biased;
+                    result = &mut exit => (Some(result), None),
+                    request = &mut control.receiver => (None, request.ok()),
+                }
+            };
+            if let Some(result) = result {
+                control.close();
+                return finish_command(guard, data, task, id, false, result, input_error);
+            }
+            let mut deadline = deadline;
+            if let Some(request) = request {
+                match self
+                    .check_control_target(engine, data, id, &command.container_id, started_at)
+                    .await
+                {
+                    Err(error) => {
+                        let _ = request.send(Err(error));
+                    }
+                    Ok(_) => {
+                        // 只有 Engine kill 的不明回执可能伤及同容器新代次；重用原保护阶段。
+                        if let Err(error) = phase(
+                            guard,
+                            data,
+                            task,
+                            Some(Phase::StopUnconfirmed {
+                                container_id: command.container_id.clone(),
+                            }),
+                        ) {
+                            let _ = request.send(Err(error.clone()));
+                            return Err(error);
+                        }
+                        command.forced = send_force(engine, &command.container_id, request).await?;
+                        if command.forced {
+                            deadline = deadline.max(Instant::now() + FORCED_WAIT);
+                            command.deadline_ms =
+                                command.deadline_ms.max(wall_deadline(FORCED_WAIT));
+                        }
+                        phase(guard, data, task, Some(command_phase(started_at, &command)))?;
+                    }
+                }
+            }
+            let result = self
+                .wait_command_exit(engine, data, id, &command, started_at, deadline)
+                .await;
+            finish_command(guard, data, task, id, command.forced, result, input_error)
+        };
+        tokio::pin!(completion);
+        if let Some((read, _)) = &mut attached {
+            let mut sink = tokio::io::sink();
             tokio::select! {
                 biased;
-                result = &mut exit => (Some(result), None),
-                request = &mut control.receiver => (None, request.ok()),
-            }
-        };
-        if let Some(result) = result {
-            control.close();
-            return finish_command(guard, data, task, id, false, result, input.err());
-        }
-        let mut deadline = deadline;
-        if let Some(request) = request {
-            match self
-                .check_control_target(engine, data, id, &command.container_id, started_at)
-                .await
-            {
-                Err(error) => {
-                    let _ = request.send(Err(error));
-                }
-                Ok(_) => {
-                    // 只有 Engine kill 的不明回执可能伤及同容器新代次；重用原保护阶段。
-                    if let Err(error) = phase(
-                        guard,
-                        data,
-                        task,
-                        Some(Phase::StopUnconfirmed {
-                            container_id: command.container_id.clone(),
-                        }),
-                    ) {
-                        let _ = request.send(Err(error.clone()));
-                        return Err(error);
-                    }
-                    command.forced = send_force(engine, &command.container_id, request).await?;
-                    if command.forced {
-                        deadline = deadline.max(Instant::now() + FORCED_WAIT);
-                        command.deadline_ms = command.deadline_ms.max(wall_deadline(FORCED_WAIT));
-                    }
-                    phase(guard, data, task, Some(command_phase(started_at, &command)))?;
-                }
+                result = &mut completion => return result,
+                _ = tokio::io::copy(read, &mut sink) => (),
             }
         }
-        let result = self
-            .wait_command_exit(engine, data, id, &command, started_at, deadline)
-            .await;
-        finish_command(guard, data, task, id, command.forced, result, input.err())
+        completion.await
     }
 
     async fn wait_command_exit(

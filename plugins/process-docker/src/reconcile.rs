@@ -1237,10 +1237,11 @@ impl Service {
             if let (Ok(()), Some(new)) = (&reply, &new) {
                 if Some(new) != prior.as_ref() && !observed.state.restarting {
                     phase(guard, data, task, None)?;
-                    if observed.verify_placement(&config).is_err() {
-                        return Err(Fault::unknown(
-                            "已观察到容器新代次，但 CPU 绑定或网络模式与启动请求不符；请核对原容器，不要重发启动",
-                        ));
+                    if let Err(error) = observed.verify_placement(&config) {
+                        return Err(Fault::unknown(format!(
+                            "已观察到容器新代次，但配置核验失败：{}；请核对原容器，不要重发启动",
+                            error.message
+                        )));
                     }
                     return value(&get(data, id)?.instance);
                 }
@@ -1803,6 +1804,7 @@ fn create_config(
         host_config: CreateHostConfig {
             cpuset_cpus: config.cpuset(),
             network_mode: config.network_mode.unwrap_or_default(),
+            steam_data_parent: crate::engine::steam::needs_data_parent(config),
             port_bindings,
             mounts,
             limits,

@@ -1,6 +1,7 @@
 use crate::accounts::{Account, Accounts, BoundLogin};
 use anyhow::{Context, Result, ensure};
 use gsm_file_access::DirectoryProof;
+use gsm_steam_maintenance::protocol::DirectoryLayout;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,6 +22,8 @@ pub(crate) struct Storage {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct DeploymentReceipt {
     pub(crate) directory: PathBuf,
+    #[serde(default, skip_serializing_if = "DirectoryLayout::is_legacy")]
+    pub(crate) directory_layout: DirectoryLayout,
     pub(crate) proof: DirectoryProof,
     pub(crate) app_id: String,
     pub(crate) login: BoundLogin,

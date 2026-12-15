@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use gsm_plugin_sdk::{BridgeError, BridgeMessage, BridgeStream, Object};
 use gsm_steam_maintenance::{
     Scope, Store,
-    protocol::{HelperControl, HelperEvent, RunRequest, Stage},
+    protocol::{DirectoryLayout, HelperControl, HelperEvent, RunRequest, Stage},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -108,7 +108,7 @@ struct OriginalTask {
 
 async fn task_reconcile(service: &Service, task: Uuid) -> Result<()> {
     let root = service.store.node_state().join("steam-docker-helpers");
-    let entries = match fs::read_dir(root) {
+    let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -119,8 +119,17 @@ async fn task_reconcile(service: &Service, task: Uuid) -> Result<()> {
         if path.extension().is_some_and(|ext| ext == "json") {
             let journal: Journal =
                 read_json(&path, 8192)?.context("Steam helper 原记录在检查时改变")?;
-            if journal.task_id == task && journal.phase != Phase::Cleaned {
-                nonces.push(journal.nonce);
+            if journal.task_id == task {
+                ensure!(
+                    journal.node == service.node
+                        && !journal.minecraft
+                        && !journal.nonce.is_nil()
+                        && path == root.join(format!("{}.json", journal.nonce)),
+                    "原 Steam helper 台账归属不符，未释放占用"
+                );
+                if journal.phase != Phase::Cleaned {
+                    nonces.push(journal.nonce);
+                }
             }
         }
     }
@@ -199,7 +208,7 @@ async fn preflight_reply(service: &Service) -> Result<Value> {
     let (engine, _) = engine(service).await?;
     let image_id = engine.steam_image().await?;
     Ok(
-        json!({"imageId":image_id,"image":steam::IMAGE,"prefetchAppInfo":true,"betaBranch":true,"inspectAppInfo":true}),
+        json!({"imageId":image_id,"image":steam::IMAGE,"prefetchAppInfo":true,"betaBranch":true,"inspectAppInfo":true,"rootLayout":true}),
     )
 }
 
@@ -305,9 +314,12 @@ fn runtime(service: &Service, request: &RunRequest) -> Result<(PathBuf, fs::Meta
 }
 
 fn directory_for(service: &Service, request: &RunRequest) -> Result<Option<PathBuf>> {
-    if !matches!(request.stage, Stage::Download { .. }) {
+    let Stage::Download {
+        directory_layout, ..
+    } = request.stage
+    else {
         return Ok(None);
-    }
+    };
     let maintenance = Store::new(service.store.node_state());
     let guard = maintenance.lock()?;
     let lease = guard
@@ -318,6 +330,10 @@ fn directory_for(service: &Service, request: &RunRequest) -> Result<Option<PathB
         lease.scope.matches_directory(&scope),
         "Steam helper 目标目录身份已改变"
     );
+    if directory_layout == DirectoryLayout::Root {
+        // 宿主根即安装目标，游戏自己的 server 条目不参与布局判定。
+        return Ok(Some(scope.path().to_owned()));
+    }
     let server = scope.path().join("server");
     match fs::symlink_metadata(server) {
         Ok(meta) => ensure!(
@@ -334,7 +350,9 @@ fn directory_for(service: &Service, request: &RunRequest) -> Result<Option<PathB
 fn install_dir(stage: &Stage, work_dir: Option<&Path>) -> Option<&'static Path> {
     match stage {
         Stage::Login | Stage::VerifyLogin => Some(Path::new("/var/lib/gsm-steam")),
-        Stage::Download { .. } => work_dir.map(|_| Path::new("/data/server")),
+        Stage::Download {
+            directory_layout, ..
+        } => work_dir.map(|_| directory_layout.install_dir()),
         Stage::Probe | Stage::InspectAppInfo { .. } => None,
     }
 }
@@ -731,6 +749,7 @@ mod tests {
             validate: true,
             prefetch_app_info: true,
             branch: Some("beta".into()),
+            directory_layout: DirectoryLayout::Legacy,
         };
         assert_eq!(
             install_dir(&download, Some(game)),
@@ -750,6 +769,43 @@ mod tests {
         let mut orphan = inspect();
         orphan.stage = download;
         assert!(directory_for(&service, &orphan).is_err());
+    }
+
+    #[test]
+    fn steam_layout_uses_the_claimed_root_and_never_guesses_from_server() -> Result<()> {
+        let (root, service, _) = service();
+        let game = root.path().join("game");
+        fs::create_dir(&game)?;
+        let mut req = inspect();
+        let store = Store::new(root.path());
+        let scope = Scope::capture(&game)?;
+        store.lock()?.claim(gsm_steam_maintenance::Lease {
+            task: req.task_id,
+            instance: None,
+            scope: scope.clone(),
+        })?;
+        let legacy = json!({"stage":"download","appId":896660,"validate":true});
+        req.stage = serde_json::from_value(legacy.clone())?;
+        assert_eq!(directory_for(&service, &req)?.as_ref(), Some(&game));
+        assert!(!game.join("server").exists());
+        fs::write(game.join("server"), "游戏文件")?;
+        assert!(directory_for(&service, &req).is_err());
+        let mut direct = legacy;
+        direct["directoryLayout"] = json!("root");
+        req.stage = serde_json::from_value(direct)?;
+        let host = directory_for(&service, &req)?;
+        assert_eq!(host.as_ref(), Some(&game));
+        let args = req
+            .stage
+            .args(install_dir(&req.stage, host.as_deref()), None)
+            .unwrap();
+        assert_eq!(args[5], "/data");
+        fs::rename(&game, root.path().join("moved"))?;
+        fs::create_dir(&game)?;
+        assert!(directory_for(&service, &req).is_err());
+        store.lock()?.release(req.task_id, &scope)?;
+        assert!(directory_for(&service, &req).is_err());
+        Ok(())
     }
 
     async fn probe_engine(listener: &UnixListener) {
@@ -779,6 +835,73 @@ mod tests {
             .await,
             "/v1.44/info"
         );
+    }
+
+    #[tokio::test]
+    async fn steam_starting_recovery_requires_zero_generation_and_deletes_once() -> Result<()> {
+        let (_root, service, socket) = service();
+        let listener = UnixListener::bind(&socket)?;
+        let nonce = Uuid::new_v4();
+        let task = Uuid::new_v4();
+        let node = service.node;
+        let id = "a".repeat(64);
+        let image = format!("sha256:{}", "b".repeat(64));
+        Record::new(&service, nonce)?.save(&Journal {
+            node,
+            nonce,
+            task_id: task,
+            account_id: None,
+            minecraft: false,
+            engine_id: "fixture-engine".into(),
+            image: image.clone(),
+            container: Some(id.clone()),
+            started_at: None,
+            phase: Phase::Starting,
+            stop_attempted: false,
+        })?;
+        let server = tokio::spawn(async move {
+            for raw in ["", "0001-01-01T00:00:00Z"] {
+                probe_engine(&listener).await;
+                assert_eq!(
+                    answer(
+                        &listener,
+                        "200 OK",
+                        "",
+                        json!({"ID":"fixture-engine","OSType":"linux","ServerVersion":"fixture"})
+                            .to_string()
+                    )
+                    .await,
+                    "/v1.44/info"
+                );
+                let body = json!({"Id":id,"Image":image,"Config":{"Labels":{(NODE):node,(NONCE):nonce},"Tty":true,"OpenStdin":false,"StdinOnce":false},"HostConfig":{"AutoRemove":false},
+                    "State":{"Status":"created","Running":false,"Restarting":false,"Paused":false,"Dead":false,"OOMKilled":false,"StartedAt":raw,"FinishedAt":"","Error":"","ExitCode":128}});
+                assert_eq!(
+                    answer(&listener, "200 OK", "", body.to_string()).await,
+                    format!("/v1.44/containers/{id}/json")
+                );
+            }
+            assert_eq!(
+                answer(&listener, "204 No Content", "", String::new()).await,
+                format!("/v1.44/containers/{id}?force=false&v=false")
+            );
+            assert_eq!(
+                answer(
+                    &listener,
+                    "404 Not Found",
+                    "",
+                    json!({"message":"not found"}).to_string()
+                )
+                .await,
+                format!("/v1.44/containers/{id}/json")
+            );
+        });
+        assert!(task_reconcile(&service, task).await.is_err());
+        assert!(has_unfinished(service.store.node_state(), None)?);
+        task_reconcile(&service, task).await?;
+        server.await?;
+        task_reconcile(&service, task).await?;
+        assert!(!has_unfinished(service.store.node_state(), None)?);
+        Ok(())
     }
 
     #[tokio::test]
@@ -822,10 +945,15 @@ mod tests {
             json!(format!("sha256:{}", "a".repeat(64)))
         );
         assert_eq!(reply["image"], json!(IMAGE));
-        for capability in ["prefetchAppInfo", "betaBranch", "inspectAppInfo"] {
+        for capability in [
+            "prefetchAppInfo",
+            "betaBranch",
+            "inspectAppInfo",
+            "rootLayout",
+        ] {
             assert_eq!(reply[capability], Value::Bool(true), "{capability}");
         }
-        assert_eq!(reply.as_object().unwrap().len(), 5);
+        assert_eq!(reply.as_object().unwrap().len(), 6);
     }
 
     #[tokio::test]
@@ -884,7 +1012,7 @@ async fn reconcile_record(
         );
         if journal.container.is_none() {
             ensure!(
-                !minecraft || journal.phase != Phase::Starting,
+                journal.phase != Phase::Starting,
                 "原启动缺少准确容器 ID，拒绝按标签推断"
             );
             let ids = engine
@@ -906,12 +1034,27 @@ async fn reconcile_record(
         } else {
             let container = inspect(&engine, &journal).await?;
             if journal.phase == Phase::Starting {
-                if minecraft && container.state.status == "created" {
-                    minecraft::verify_never_started(
-                        service.store.node_state(),
-                        &journal,
-                        &container,
-                    )?;
+                if container.state.status == "created" {
+                    if minecraft {
+                        minecraft::verify_never_started(
+                            service.store.node_state(),
+                            &journal,
+                            &container,
+                        )?;
+                    } else {
+                        // inspect 已核对原 Engine、节点、nonce、镜像和容器属性；未启动时没有启动代次。
+                        ensure!(
+                            journal.container.as_ref() == Some(&container.id)
+                                && !journal.stop_attempted
+                                && journal.started_at.is_none()
+                                && !container.state.running
+                                && !container.state.paused
+                                && !container.state.restarting
+                                && !container.state.dead
+                                && container.state.started_at == "0001-01-01T00:00:00Z",
+                            "未证实原 Steam helper 从未启动；请核对原任务，未删除容器"
+                        );
+                    }
                     return remove(&engine, &record, &mut journal, &container).await;
                 }
                 journal.started_at = start_time(&container.state.started_at)

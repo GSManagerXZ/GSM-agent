@@ -270,11 +270,14 @@ async fn submit(
 fn actions() -> Vec<Action> {
     let id = json!({"type":"string","format":"uuid"});
     let environment = json!({"type":"object","properties":{"steamcmdDirectory":{"type":"string"}},"additionalProperties":false});
-    let game = json!({"type":"object","properties":{
+    let mut game = json!({"type":"object","properties":{
         "action":{"enum":["install","update","validate","reinstall"]},"appId":{"type":"string","pattern":"^[1-9][0-9]*$"},
         "directory":{"type":"string"},"instanceId":id,"revision":{"type":"string"},"confirmReinstall":{"type":"boolean"},
         "branch":{"type":"string","minLength":1,"maxLength":64}
     },"required":["action","appId","directory"],"additionalProperties":false});
+    if cfg!(target_os = "linux") {
+        game["properties"]["directoryLayout"] = json!({"type":"string","enum":["root"]});
+    }
     let login = json!({"type":"object","properties":{"mode":{"enum":["anonymous","account","current"]},"accountId":id},"required":["mode"],"additionalProperties":false});
     let task = schema(json!({"taskId":id}), &["taskId"]);
     let account = schema(json!({"accountId":id}), &["accountId"]);
@@ -376,6 +379,10 @@ mod tests {
     fn deployment_game_accepts_an_optional_bounded_branch() {
         for name in ["deployment.submit", DEPLOY] {
             let game = &action(name).input_schema["properties"]["game"];
+            assert_eq!(
+                game["properties"].get("directoryLayout").is_some(),
+                cfg!(target_os = "linux")
+            );
             assert_eq!(
                 game["properties"]["branch"],
                 json!({"type":"string","minLength":1,"maxLength":64})

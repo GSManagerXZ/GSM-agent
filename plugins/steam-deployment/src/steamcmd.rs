@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 
 use gsm_plugin_sdk::TaskProgress;
+use gsm_steam_maintenance::protocol::DirectoryLayout;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -28,12 +29,14 @@ impl Action {
         self,
         app_id: NonZeroU32,
         branch: Option<String>,
+        directory_layout: DirectoryLayout,
     ) -> gsm_steam_maintenance::protocol::Stage {
         gsm_steam_maintenance::protocol::Stage::Download {
             app_id,
             validate: self != Self::Update,
             prefetch_app_info: true,
             branch,
+            directory_layout,
         }
     }
 }
@@ -45,7 +48,9 @@ fn install_args(
     target: &Path,
     account: Option<&str>,
 ) -> Option<Vec<String>> {
-    action.downloads(app_id, None).args(Some(target), account)
+    action
+        .downloads(app_id, None, DirectoryLayout::Legacy)
+        .args(Some(target), account)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -670,7 +675,7 @@ mod tests {
             Action::Validate,
             Action::Reinstall,
         ] {
-            let stage = action.downloads(id, Some("beta".into()));
+            let stage = action.downloads(id, Some("beta".into()), DirectoryLayout::Legacy);
             let args = stage.args(Some(path), Some("Account_2")).unwrap();
             let update = args.iter().position(|arg| arg == "+app_update").unwrap();
             assert_eq!(&args[update + 1..update + 4], &["232250", "-beta", "beta"]);
@@ -681,13 +686,13 @@ mod tests {
             assert_eq!(args.last().map(String::as_str), Some("+quit"));
             assert!(
                 action
-                    .downloads(id, Some("-beta".into()))
+                    .downloads(id, Some("-beta".into()), DirectoryLayout::Legacy)
                     .args(Some(path), None)
                     .is_none()
             );
             assert!(
                 action
-                    .downloads(id, Some("+quit".into()))
+                    .downloads(id, Some("+quit".into()), DirectoryLayout::Legacy)
                     .args(Some(path), None)
                     .is_none()
             );

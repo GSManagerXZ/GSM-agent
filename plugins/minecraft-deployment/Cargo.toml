@@ -1,6 +1,6 @@
 [package]
 name = "gsm-plugin-minecraft-deployment"
-version = "0.1.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -12,6 +12,7 @@ flate2 = "1"
 gsm-java-home = { path = "../../crates/java-home" }
 gsm-network-sdk = { path = "../../crates/network-sdk" }
 gsm-plugin-sdk = { path = "../../crates/plugin-sdk" }
+gsm-steam-maintenance = { path = "../../crates/steam-maintenance" }
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

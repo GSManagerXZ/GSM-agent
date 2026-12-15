@@ -1289,7 +1289,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), CallError> {
 }
 
 /// 重试复用前重新计算摘要，避免把上次中断留下的半成品当成已完成产物。
-fn verify_artifact(target: &Path, artifact: &Artifact) -> bool {
+pub(crate) fn verify_artifact(target: &Path, artifact: &Artifact) -> bool {
     let Some(path) = artifact_path(target, &artifact.file) else {
         return false;
     };
@@ -1417,7 +1417,7 @@ fn deployment_output(record: &Record, reused: bool, java_source: &str) -> Result
     Ok(output)
 }
 
-async fn phase(context: &TaskContext, name: &str) {
+pub(crate) async fn phase(context: &TaskContext, name: &str) {
     if let Some(task_id) = context.task_id.as_ref() {
         let _ = context
             .tasks

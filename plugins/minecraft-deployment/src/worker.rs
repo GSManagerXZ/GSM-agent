@@ -8,7 +8,7 @@ use std::{path::PathBuf, sync::Arc};
 
 pub(crate) const ID: &str = "minecraft.deployment";
 pub(crate) const DEPLOY: &str = "deployment.run";
-pub(crate) const TASKS: &[&str] = &[DEPLOY];
+pub(crate) const TASKS: &[&str] = &[DEPLOY, "mods.list", "mods.install", "mods.reconcile"];
 
 pub async fn run() -> anyhow::Result<()> {
     let state = std::env::var_os("GSM_NODE_STATE_DIRECTORY")
@@ -29,7 +29,7 @@ pub async fn run() -> anyhow::Result<()> {
         Hooks::default()
             .with_bridge_imports(imports())
             .with_config(config, Config::validate)
-            .with_cooperative_task_cancellation([DEPLOY]),
+            .with_cooperative_task_cancellation([DEPLOY, "mods.install"]),
     )
     .await
 }
@@ -46,9 +46,12 @@ fn imports() -> Vec<BridgeCapability> {
         },
         BridgeCapability {
             provider_id: "process.native".into(),
-            // 权宜之计：不能用 instance.save 探测（会创建实例），故暂借 process.native 的
-            // steam.deployment.maintenance 作为通用健康检查契约的临时替代；未来请求通用 health.check。
-            // 只用于只读存活探测，不通过它启动、读取或停止任何实例。
+            contract: "steam.deployment.maintenance".into(),
+            version: 1,
+            operations: vec!["check".into()],
+        },
+        BridgeCapability {
+            provider_id: "process.docker".into(),
             contract: "steam.deployment.maintenance".into(),
             version: 1,
             operations: vec!["check".into()],
@@ -99,7 +102,49 @@ fn declarations() -> Vec<Action> {
         }),
         &["core", "minecraftVersion", "directory", "memory"],
     );
+    let id = json!({"type":"string","format":"uuid"});
+    let text = json!({"type":"string","minLength":1});
+    let target = schema(
+        json!({"instanceId":id,"revision":text,"deploymentTaskId":id,"mode":{"enum":["native","pty","docker"]},"directory":path,"core":{"enum":["paper","fabric","forge"]},"minecraftVersion":text,"build":text}),
+        &[
+            "instanceId",
+            "revision",
+            "deploymentTaskId",
+            "mode",
+            "directory",
+            "core",
+            "minecraftVersion",
+            "build",
+        ],
+    );
+    let dep = schema(
+        json!({"projectId":text,"versionId":maybe_string}),
+        &["projectId"],
+    );
+    let deps = json!({"type":"array","items":dep,"maxItems":128});
+    let file = schema(
+        json!({"source":{"enum":["modrinth","curseforge"]},"projectId":text,"versionId":text,"fileId":text,"name":text,"size":{"type":"integer","minimum":1,"maximum":268435456},"algorithm":{"enum":["sha512","sha256","sha1"]},"digest":text,"minecraftVersion":text,"loader":{"enum":["paper","fabric","forge"]},"serverSide":{"const":true},"required":deps,"conflicts":deps}),
+        &[
+            "source",
+            "projectId",
+            "versionId",
+            "fileId",
+            "name",
+            "size",
+            "algorithm",
+            "digest",
+            "minecraftVersion",
+            "loader",
+            "serverSide",
+            "required",
+            "conflicts",
+        ],
+    );
     [
+        ("mods.list",schema(json!({"target":target}), &["target"])),
+        ("mods.prepare",schema(json!({"target":target,"snapshot":text,"file":file,"url":{"type":"string","writeOnly":true,"maxLength":8192},"requestId":text}), &["target","snapshot","file","url","requestId"])),
+        ("mods.install",schema(json!({"ticketId":id}), &["ticketId"])),
+        ("mods.reconcile",schema(json!({"taskId":id,"requestId":text}), &["taskId","requestId"])),
         ("environment.get", schema(json!({}), &[])),
         (
             "catalog.get",

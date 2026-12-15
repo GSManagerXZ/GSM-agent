@@ -93,6 +93,8 @@ fn present_warnings<'de, D: serde::Deserializer<'de>>(
 pub(crate) struct ContainerInspect {
     pub(crate) id: String,
     pub(crate) image: String,
+    pub(crate) user: Option<String>,
+    pub(crate) isolated: bool,
     pub(crate) labels: BTreeMap<String, String>,
     pub(crate) tty: bool,
     pub(crate) open_stdin: bool,
@@ -163,11 +165,15 @@ pub(crate) struct InspectMount {
     pub(crate) kind: String,
     pub(crate) source: Option<String>,
     pub(crate) destination: String,
+    pub(crate) propagation: Option<String>,
+    #[serde(rename = "RW", default)]
+    pub(crate) writable: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct InspectConfig {
+    user: Option<String>,
     #[serde(deserialize_with = "null_to_default")]
     labels: BTreeMap<String, String>,
     tty: bool,
@@ -179,6 +185,11 @@ struct InspectConfig {
 #[serde(rename_all = "PascalCase")]
 struct InspectHostConfig {
     auto_remove: bool,
+    privileged: Option<bool>,
+    readonly_rootfs: Option<bool>,
+    cap_add: Option<Vec<String>>,
+    cap_drop: Option<Vec<String>>,
+    security_opt: Option<Vec<String>>,
     #[serde(default)]
     cpuset_cpus: String,
     #[serde(default)]
@@ -192,6 +203,19 @@ impl From<InspectReply> for ContainerInspect {
         Self {
             id: wire.id,
             image: wire.image,
+            user: wire.config.user,
+            isolated: wire.host_config.privileged == Some(false)
+                && wire.host_config.readonly_rootfs == Some(true)
+                && wire.host_config.cap_add.is_none_or(|v| v.is_empty())
+                && wire
+                    .host_config
+                    .cap_drop
+                    .is_some_and(|v| v.iter().any(|c| c == "ALL"))
+                && wire.host_config.security_opt.is_some_and(|v| {
+                    v.iter().any(|s| {
+                        matches!(s.as_str(), "no-new-privileges" | "no-new-privileges=true")
+                    })
+                }),
             labels: wire.config.labels,
             tty: wire.config.tty,
             open_stdin: wire.config.open_stdin,

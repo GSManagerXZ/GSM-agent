@@ -9,10 +9,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -23,6 +25,29 @@ import (
 const headerBudget = 256 << 10
 
 var errALPN = errors.New("requested protocol not negotiated")
+
+var errLocal = errors.New("公网下载不能连接本机、内网或特殊用途地址")
+
+// 每次拨号（含重定向、双栈回退）核对系统最终选择的数字地址，不预查后再解析。
+func publicSocket(_, address string, _ syscall.RawConn) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return errLocal
+	}
+	ip := ap.Addr().Unmap()
+	if ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return errLocal
+	}
+	if ip.Is6() && !netip.MustParsePrefix("2000::/3").Contains(ip) {
+		return errLocal
+	}
+	for _, reserved := range []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"} {
+		if netip.MustParsePrefix(reserved).Contains(ip) {
+			return errLocal
+		}
+	}
+	return nil
+}
 
 type headersEvent struct {
 	Type          string  `json:"type"`
@@ -55,6 +80,9 @@ func runOperation(s *stream, operation string, raw json.RawMessage) *failure {
 }
 
 func transportFailure(ctx context.Context, err error, uncertain bool) *failure {
+	if errors.Is(err, errLocal) {
+		return fault("remoteRejected", errLocal.Error())
+	}
 	if uncertain {
 		return fault("outcomeUnknown", "请求已交给网络传输，但未取得完整回执；请核实远端状态，不要自动重试")
 	}
@@ -111,11 +139,15 @@ func tlsOptions(base *tls.Config) *tls.Config {
 }
 
 func tcpTransport(protocol string, cfg *tls.Config) *http.Transport {
+	dialer := &net.Dialer{Timeout: 30 * time.Second}
+	if protocol == "publicHttps" {
+		dialer.Control = publicSocket
+		protocol = "auto"
+	}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(protocol == "auto" || protocol == "http1")
 	protocols.SetHTTP2(protocol == "auto" || protocol == "http2")
 	protocols.SetUnencryptedHTTP2(protocol == "h2c")
-	dialer := &net.Dialer{Timeout: 30 * time.Second}
 	t := &http.Transport{Protocols: protocols, DisableCompression: true, MaxResponseHeaderBytes: headerBudget,
 		TLSClientConfig: tlsOptions(cfg), TLSHandshakeTimeout: 10 * time.Second, DialContext: dialer.DialContext}
 	if protocol == "http2" {

@@ -883,6 +883,10 @@ async fn reconcile_record(
             "当前 Docker Engine 不是原 Steam helper 所在 Engine"
         );
         if journal.container.is_none() {
+            ensure!(
+                !minecraft || journal.phase != Phase::Starting,
+                "原启动缺少准确容器 ID，拒绝按标签推断"
+            );
             let ids = engine
                 .find_by_label(journal.keys().1, &nonce.to_string())
                 .await?;
@@ -902,6 +906,14 @@ async fn reconcile_record(
         } else {
             let container = inspect(&engine, &journal).await?;
             if journal.phase == Phase::Starting {
+                if minecraft && container.state.status == "created" {
+                    minecraft::verify_never_started(
+                        service.store.node_state(),
+                        &journal,
+                        &container,
+                    )?;
+                    return remove(&engine, &record, &mut journal, &container).await;
+                }
                 journal.started_at = start_time(&container.state.started_at)
                     .map_err(|failure| anyhow::anyhow!(failure.message))?;
                 ensure!(

@@ -174,6 +174,19 @@ pub struct CheckRequest {
     pub instance_id: Option<Uuid>,
     /// Panel 在取得停止实例快照时看到的配置版本。
     pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minecraft: Option<MinecraftCheck>,
+}
+
+/// 仅在 Minecraft 维护时发送；来自节点部署记录，不接受来自浏览器的启动命令。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MinecraftCheck {
+    pub mode: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub environment_id: Option<Uuid>,
+    pub engine_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

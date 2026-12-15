@@ -43,7 +43,7 @@ impl Scope {
         };
         let ancestry = existing
             .ancestors()
-            .map(directory_id)
+            .map(object_id)
             .collect::<Result<Vec<_>>>()?;
         let leaf = tail.is_empty().then(|| ancestry[0].clone());
         let mut resolved = existing;
@@ -95,7 +95,7 @@ fn prefix(parent: &Path, path: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn directory_id(path: &Path) -> Result<String> {
+pub fn object_id(path: &Path) -> Result<String> {
     use std::os::unix::fs::MetadataExt;
     let metadata = fs::metadata(path)?;
     let birth = metadata
@@ -106,7 +106,7 @@ fn directory_id(path: &Path) -> Result<String> {
 }
 
 #[cfg(windows)]
-fn directory_id(path: &Path) -> Result<String> {
+pub fn object_id(path: &Path) -> Result<String> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
@@ -264,7 +264,7 @@ impl Guard {
                 || scopes.iter().any(|scope| lease.scope.overlaps(scope))
         }) {
             anyhow::bail!(
-                "实例或目录与 Steam 维护任务 {} 重叠；请先核对原任务",
+                "实例或目录与维护任务 {} 重叠；请先核对原任务",
                 lease.task
             );
         }

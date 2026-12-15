@@ -50,6 +50,19 @@ impl Service {
             .ok_or_else(|| Fault::unavailable("缺少原 Steam 目录占用"))?;
         if let Some(id) = request.instance_id {
             let instance = find(&inner.data, id)?;
+            if let Some(mc) = &request.minecraft {
+                let config = &instance.config;
+                if json!(config.mode) != mc.mode
+                    || config.program != mc.program
+                    || config.args != mc.args
+                    || config.environment_id.flatten() != mc.environment_id
+                    || mc.engine_id.is_some()
+                {
+                    return Err(Fault::unavailable(
+                        "原生启动定义或 JDK 与 Minecraft 部署回执不符；请核对原实例",
+                    ));
+                }
+            }
             if lease.instance != Some(id)
                 || request.revision.as_deref() != Some(&instance.revision.to_string())
                 || inner.busy.contains(&id)
@@ -72,7 +85,7 @@ impl Service {
             }
         }
         reject_shared(&inner, request.instance_id, &lease.scope)?;
-        Ok(json!({"safe":true}))
+        Ok(json!({"safe":true,"minecraftChecked":request.minecraft.is_some()}))
     }
 }
 
@@ -121,6 +134,105 @@ fn reject_shared(inner: &Inner, target: Option<Uuid>, scope: &Scope) -> Result<(
 mod tests {
     use super::*;
     use crate::model::{Instance, Mode, State};
+
+    #[test]
+    fn minecraft_lease_blocks_direct_and_scheduled_start_edit_and_delete() {
+        use crate::model::{Lifecycle, LifecycleInput, Save};
+        use gsm_steam_maintenance::{Lease, protocol::MinecraftCheck};
+        use std::sync::{Arc, Barrier};
+        for mode in [Mode::Native, Mode::Pty] {
+            let root = tempfile::tempdir().unwrap();
+            let cwd = root.path().join("game folder");
+            std::fs::create_dir(&cwd).unwrap();
+            let service = Arc::new(Service::open(root.path(), Uuid::new_v4(), false).unwrap());
+            let id = Uuid::new_v4();
+            let task = Uuid::new_v4();
+            let config: Config = serde_json::from_value(
+                json!({"mode":mode,"program":"fixture","args":["-jar","server.jar"],"cwd":cwd}),
+            )
+            .unwrap();
+            service.inner.lock().unwrap().data.instances.insert(
+                id,
+                Instance {
+                    instance_id: id,
+                    name: "fixture".into(),
+                    config: config.clone(),
+                    revision: 1,
+                    state: State::Stopped,
+                    run: None,
+                    events: Default::default(),
+                    event_state: Default::default(),
+                    manual_stop_run_id: None,
+                },
+            );
+            let scope = Scope::capture(&cwd).unwrap();
+            let barrier = Barrier::new(2);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    Store::new(root.path())
+                        .lock()
+                        .unwrap()
+                        .claim(Lease {
+                            task,
+                            instance: Some(id),
+                            scope: scope.clone(),
+                        })
+                        .unwrap();
+                    let mut request = CheckRequest {
+                        task_id: task,
+                        instance_id: Some(id),
+                        revision: Some("1".into()),
+                        minecraft: Some(MinecraftCheck {
+                            mode: json!(mode).as_str().unwrap().into(),
+                            program: "fixture".into(),
+                            args: config.args.clone(),
+                            environment_id: None,
+                            engine_id: None,
+                        }),
+                    };
+                    assert_eq!(
+                        service.steam_check(request.clone()).unwrap()["minecraftChecked"],
+                        true
+                    );
+                    request.minecraft.as_mut().unwrap().args.clear();
+                    assert!(service.steam_check(request).is_err());
+                    barrier.wait();
+                    barrier.wait();
+                    Store::new(root.path())
+                        .lock()
+                        .unwrap()
+                        .release(task, &scope)
+                        .unwrap();
+                });
+                barrier.wait();
+                let start = service.lifecycle(
+                    Uuid::new_v4().to_string(),
+                    Lifecycle::Start,
+                    LifecycleInput {
+                        instance_id: id,
+                        run_id: None,
+                        stop_input: None,
+                    },
+                );
+                let scheduled = service.start(id, config.clone());
+                let edit = service.save(
+                    Save {
+                        instance_id: Some(id),
+                        create_id: None,
+                        name: "edit".into(),
+                        config: config.clone(),
+                    },
+                    true,
+                );
+                let delete = service.delete(id);
+                barrier.wait();
+                for result in [start, scheduled.map(|_| json!({})), edit, delete] {
+                    assert!(result.unwrap_err().message.contains(&task.to_string()));
+                }
+            });
+            assert!(service.steam_allowed(Some(id), [&config]).is_ok());
+        }
+    }
 
     #[test]
     fn editing_a_live_definition_cannot_hide_its_original_working_directory() {

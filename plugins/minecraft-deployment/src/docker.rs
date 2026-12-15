@@ -110,43 +110,9 @@ impl Image<'_> {
             .map_err(|_| error(CallCode::Unavailable, FAILED))?;
         let bytes = serde_json::to_vec(&input).map_err(|_| error(CallCode::Internal, FAILED))?;
         std::fs::write(claim.path(), bytes).map_err(|_| error(CallCode::Unavailable, FAILED))?;
-        let mut wire = input.as_object().unwrap().clone();
-        wire.insert(
-            "claim".into(),
-            json!(claim.path().file_name().and_then(|name| name.to_str())),
-        );
-        let mut stream = context
-            .bridge
-            .open(PROVIDER, CONTRACT, 1, RUN, wire)
+        let result = invoke(context, &input, claim.path(), timeout)
             .await
             .map_err(bridge_error)?;
-        let result = tokio::time::timeout(timeout + Duration::from_secs(90), async {
-            let first = tokio::select! {
-                result = stream.recv() => result?,
-                _ = context.cancelled() => {
-                    stream.send_event(Object::from_iter([("cancel".into(), json!(true))])).await?;
-                    tokio::time::timeout(Duration::from_secs(75), stream.recv()).await
-                        .map_err(|_| BridgeError::new("helperUnknown", UNKNOWN))??
-                }
-            };
-            finish(first, &mut stream).await
-        })
-        .await
-        .map_err(|_| error(CallCode::OutcomeUnknown, UNKNOWN))?
-        .map_err(bridge_error)?;
-        if [
-            "taskId",
-            "nonce",
-            "engineId",
-            "expectedImageId",
-            "javaMajor",
-        ]
-        .iter()
-        .any(|key| result.get(*key) != input.get(*key))
-            || result.get("cleaned") != Some(&json!(true))
-        {
-            return Err(error(CallCode::OutcomeUnknown, UNKNOWN));
-        }
         let cancelled = result
             .get("cancelled")
             .and_then(Value::as_bool)
@@ -178,6 +144,78 @@ impl Image<'_> {
             _ => Err(error(CallCode::Unavailable, FAILED)),
         }
     }
+}
+
+pub(crate) async fn invoke(
+    context: &TaskContext,
+    input: &Value,
+    claim: &Path,
+    timeout: Duration,
+) -> Result<Object, BridgeError> {
+    let mut wire = input.as_object().unwrap().clone();
+    wire.insert(
+        "claim".into(),
+        json!(claim.file_name().and_then(|name| name.to_str())),
+    );
+    let mut stream = context
+        .bridge
+        .open(PROVIDER, CONTRACT, 1, RUN, wire)
+        .await?;
+    let result = tokio::time::timeout(timeout + Duration::from_secs(90), async {
+        let first = tokio::select! {
+            result = stream.recv() => result?,
+            _ = context.cancelled() => {
+                stream.send_event(Object::from_iter([("cancel".into(), json!(true))])).await?;
+                tokio::time::timeout(Duration::from_secs(75), stream.recv()).await
+                    .map_err(|_| BridgeError::new("helperUnknown", UNKNOWN))??
+            }
+        };
+        finish(first, &mut stream).await
+    })
+    .await
+    .map_err(|_| BridgeError::new("helperUnknown", UNKNOWN))??;
+    if [
+        "taskId",
+        "nonce",
+        "engineId",
+        "expectedImageId",
+        "javaMajor",
+    ]
+    .iter()
+    .any(|key| result.get(*key) != input.get(*key))
+        || result.get("cleaned") != Some(&json!(true))
+    {
+        return Err(BridgeError::new("helperUnknown", UNKNOWN));
+    }
+    Ok(result)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn recover_publication(
+    ctx: &TaskContext,
+    task: Uuid,
+    nonce: Uuid,
+) -> Result<(), BridgeError> {
+    let input = json!({"recoverPublication":{"taskId":task,"nonce":nonce}});
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let mut stream = ctx
+            .bridge
+            .open(
+                PROVIDER,
+                CONTRACT,
+                1,
+                RUN,
+                input.as_object().unwrap().clone(),
+            )
+            .await?;
+        let reply = complete(&mut stream).await?;
+        if Value::Object(reply) != json!({"taskId":task,"nonce":nonce,"cleaned":true}) {
+            return Err(BridgeError::new("helperUnknown", UNKNOWN));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| BridgeError::new("helperUnknown", UNKNOWN))?
 }
 
 async fn complete(stream: &mut BridgeStream) -> Result<Object, BridgeError> {

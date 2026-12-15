@@ -9,6 +9,7 @@ mod installer;
 mod java;
 mod mirror;
 mod model;
+mod mods;
 mod net;
 mod paths;
 mod service;

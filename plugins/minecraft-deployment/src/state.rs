@@ -93,6 +93,7 @@ impl Store {
             root.clone(),
             root.join("cache"),
             root.join("deployments"),
+            root.join("mods"),
             root.join("locks"),
             root.join("logs"),
             root.join("runtimes"),
@@ -305,7 +306,7 @@ fn ensure_regular(meta: &std::fs::Metadata, what: &str) -> Result<(), CallError>
     Ok(())
 }
 
-fn read_small(path: &Path) -> Result<Option<Vec<u8>>, CallError> {
+pub(crate) fn read_small(path: &Path) -> Result<Option<Vec<u8>>, CallError> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -332,7 +333,7 @@ fn read_small(path: &Path) -> Result<Option<Vec<u8>>, CallError> {
     Ok(Some(bytes))
 }
 
-fn persist(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn persist(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "状态路径缺少父目录")
     })?;
@@ -367,7 +368,7 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn sync_directory(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     return File::open(path)?.sync_all();
     #[cfg(not(unix))]

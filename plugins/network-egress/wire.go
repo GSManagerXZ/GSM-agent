@@ -58,7 +58,7 @@ var ready = struct {
 	Version        string     `json:"version"`
 	Actions        []any      `json:"actions"`
 	Exports        []provider `json:"exports"`
-}{"ready", 1, 1, "network.egress", "0.1.0", []any{}, []provider{{"network.egress", "gsm.network", 1, []string{"request", "download", "upload", "websocket"}}}}
+}{"ready", 1, 1, "network.egress", "0.1.1", []any{}, []provider{{"network.egress", "gsm.network", 1, []string{"request", "download", "upload", "websocket"}}}}
 
 func readFrame(r io.Reader) (frame, error) {
 	var f frame

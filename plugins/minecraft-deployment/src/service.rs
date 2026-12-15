@@ -19,6 +19,7 @@ use std::{
 pub(crate) struct Service {
     store: Arc<Store>,
     config: PluginConfig<Config>,
+    tickets: crate::mods::Tickets,
 }
 
 #[derive(serde::Deserialize)]
@@ -29,6 +30,7 @@ impl Service {
     pub(crate) fn open(state: PathBuf, config: PluginConfig<Config>) -> anyhow::Result<Self> {
         Ok(Self {
             store: Arc::new(Store::open(&state)?),
+            tickets: Default::default(),
             config,
         })
     }
@@ -43,6 +45,20 @@ impl Service {
         }
         let input = call.input;
         match call.action.as_str() {
+            "mods.prepare" | "mods.list" | "mods.install" | "mods.reconcile" => {
+                let input = normalize_struct_numbers(Value::Object(input));
+                object(
+                    crate::mods::handle(
+                        &self.store,
+                        &self.tickets,
+                        &call.action,
+                        call.request_id,
+                        input,
+                        &context,
+                    )
+                    .await?,
+                )
+            }
             "environment.get" => {
                 let _: Empty = decode(input)?;
                 self.environment(&context).await

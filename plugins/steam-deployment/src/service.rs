@@ -1022,6 +1022,7 @@ async fn check_providers(context: &TaskContext, task: Uuid, game: &Game) -> Resu
         let owning_provider = *provider == owner;
         let request = CheckRequest {
             task_id: task,
+            minecraft: None,
             instance_id: if owning_provider {
                 game.instance_id
             } else {

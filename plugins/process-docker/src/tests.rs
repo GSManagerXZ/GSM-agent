@@ -175,6 +175,8 @@ fn reconnect_keeps_run_id_but_external_restart_replaces_it() {
     let mut observed = crate::engine::ContainerInspect {
         id: "a".repeat(64),
         image: "probe".into(),
+        user: None,
+        isolated: false,
         labels: Default::default(),
         tty: true,
         open_stdin: true,

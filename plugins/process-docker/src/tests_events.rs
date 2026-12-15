@@ -12,6 +12,7 @@ use tokio::{
 
 #[derive(Default)]
 struct EngineState {
+    mounts: Option<serde_json::Value>,
     running: bool,
     exit_code: i32,
     oom: bool,
@@ -51,8 +52,15 @@ async fn fixture(image: &str) -> Fixture {
         )
         .unwrap(),
     );
-    let config: crate::model::Config =
-        serde_json::from_value(serde_json::json!({"mode":"docker","image":image})).unwrap();
+    let mut cfg = serde_json::json!({"mode":"docker","image":image});
+    if image == crate::steam_helper::minecraft::IMAGE {
+        let game = root.path().join("game");
+        fs::create_dir(&game).unwrap();
+        cfg["mounts"] = serde_json::json!([{"target":"/data","source":game,"readOnly":false}]);
+        cfg["args"] = serde_json::json!(["java21","-jar","server.jar"]);
+        cfg["workingDir"] = serde_json::json!("/data");
+    }
+    let config: crate::model::Config = serde_json::from_value(cfg).unwrap();
     let id = Uuid::new_v4();
     let cid = "d".repeat(64);
     let binding = crate::model::Binding {
@@ -148,6 +156,7 @@ async fn fixture(image: &str) -> Fixture {
                     p if p == format!("/v1.44/containers/{cid}/json") => {
                         let body = serde_json::json!({
                             "Id":cid,"Image":"fixture-image",
+                            "Mounts":state.mounts,
                             "Config":{"Labels":labels,"Tty":true,"OpenStdin":true,"StdinOnce":false},
                             "HostConfig":{"AutoRemove":false,"NetworkMode":"default"},
                             "State":{
@@ -225,6 +234,40 @@ impl Fixture {
         }
         panic!("等待超时：{what}");
     }
+}
+
+#[tokio::test]
+async fn minecraft_checks_engine_and_actual_data_mount_before_maintenance() {
+    use gsm_steam_maintenance::{Lease,Scope,Store,protocol::{CheckRequest,MinecraftCheck}};
+    use serde_json::json;
+    let f=fixture(crate::steam_helper::minecraft::IMAGE).await;
+    f.set_exited(0,false);
+    let game=f.root.path().join("game");
+    let task=Uuid::new_v4();
+    let scope=Scope::capture(&game).unwrap();
+    let leases=Store::new(f.root.path());
+    leases.lock().unwrap().claim(Lease{task,instance:Some(f.id),scope:scope.clone()}).unwrap();
+    let mut req=CheckRequest{task_id:task,instance_id:Some(f.id),revision:Some("1".into()),minecraft:Some(MinecraftCheck{mode:"docker".into(),program:"java21".into(),args:vec!["-jar".into(),"server.jar".into()],environment_id:None,engine_id:Some("events-engine".into())})};
+    let valid=json!({"Type":"bind","Source":game,"Destination":"/data","RW":true});
+    for mounts in [json!([]),json!([{"Type":"bind","Source":game,"Destination":"/data","RW":false}]),json!([{"Type":"bind","Source":f.root.path(),"Destination":"/data","RW":true}]),json!([valid,{"Type":"volume","Destination":"/data/mods"}])] {
+        f.state.lock().unwrap().mounts=Some(mounts);
+        assert!(f.service.steam_check(req.clone()).await.is_err());
+    }
+    f.state.lock().unwrap().mounts=Some(json!([valid]));
+    f.service.steam_check(req.clone()).await.unwrap();
+    f.service.check_mounts(req.clone(),Some("fixture-image")).await.unwrap();
+    assert!(f.service.check_mounts(req.clone(),Some("wrong-image")).await.is_err());
+    let mut wrong_revision=req.clone();
+    wrong_revision.revision=Some("2".into());
+    assert!(f.service.check_mounts(wrong_revision,Some("fixture-image")).await.is_err());
+    assert!(f.service.start_internal(f.id,true).await.is_err());
+    assert_eq!(f.starts(),0);
+    req.minecraft.as_mut().unwrap().engine_id=Some("other".into());
+    assert!(f.service.steam_check(req.clone()).await.is_err());
+    leases.lock().unwrap().release(task,&scope).unwrap();
+    req.minecraft.as_mut().unwrap().engine_id=Some("events-engine".into());
+    assert!(f.service.check_mounts(req,Some("fixture-image")).await.is_err());
+    f.server.abort();
 }
 
 fn crash_policy() -> crate::events::EventPolicy {

@@ -20,7 +20,15 @@ impl Service {
         Ok(guard)
     }
 
-    async fn steam_check(&self, request: CheckRequest) -> Result<(), Fault> {
+    pub(crate) async fn steam_check(&self, request: CheckRequest) -> Result<(), Fault> {
+        self.check_mounts(request, None).await
+    }
+
+    pub(crate) async fn check_mounts(
+        &self,
+        request: CheckRequest,
+        writer_image: Option<&str>,
+    ) -> Result<(), Fault> {
         let guard = self.store.lock()?;
         let mut data = guard.read()?;
         writable(&data)?;
@@ -34,6 +42,30 @@ impl Service {
         let scope = &lease.scope;
         if let Some(id) = request.instance_id {
             let entry = get(&data, id)?;
+            if writer_image.is_some() && (entry.binding.is_none() || request.minecraft.is_none()) {
+                return Err(Fault::unavailable("未确认原容器，不能以目录所属身份发布"));
+            }
+            if let Some(mc) = &request.minecraft {
+                let cfg = &entry.instance.config;
+                if mc.mode != "docker"
+                    || mc.engine_id.is_none()
+                    || mc.environment_id.is_some()
+                    || cfg.image != crate::steam_helper::minecraft::IMAGE
+                    || cfg.working_dir.as_deref() != Some("/data")
+                    || cfg.args.first() != Some(&mc.program)
+                    || cfg.args[1..] != mc.args
+                    || cfg
+                        .mounts
+                        .iter()
+                        .filter(|m| touches_data(&m.target))
+                        .count()
+                        != 1
+                {
+                    return Err(Fault::unavailable(
+                        "Docker 启动定义与部署不符或存在覆盖 /data 的挂载；请核对原实例",
+                    ));
+                }
+            }
             if lease.instance != Some(id)
                 || request.revision.as_deref() != Some(&entry.instance.revision.to_string())
                 || data.pending_for(id).is_some()
@@ -53,11 +85,22 @@ impl Service {
                 ));
             }
         }
-        let engine = if data.instances.values().any(|entry| entry.binding.is_some()) {
-            Some(self.engine(&data).await?.0)
-        } else {
-            None
-        };
+        let expected = request
+            .minecraft
+            .as_ref()
+            .and_then(|mc| mc.engine_id.as_ref());
+        let engine =
+            if expected.is_some() || data.instances.values().any(|entry| entry.binding.is_some()) {
+                let (engine, id) = self.engine(&data).await?;
+                if expected.is_some_and(|value| value != &id) {
+                    return Err(Fault::unavailable(
+                        "Docker Engine 与部署记录不符；请核对原节点",
+                    ));
+                }
+                Some(engine)
+            } else {
+                None
+            };
         let ids: Vec<_> = data.instances.keys().copied().collect();
         for id in ids {
             let target = request.instance_id == Some(id);
@@ -72,7 +115,45 @@ impl Service {
                 let engine = engine
                     .as_ref()
                     .ok_or_else(|| Fault::unavailable("无法核对 Docker 容器当前挂载"))?;
-                if let Some(actual) = self.refresh(engine, &guard, &mut data, id).await? {
+                let observed = self.refresh(engine, &guard, &mut data, id).await?;
+                if target && request.minecraft.is_some() && observed.is_none() {
+                    return Err(Fault::unavailable(
+                        "原容器已无法核实，未确认 /data 实际挂载",
+                    ));
+                }
+                if let Some(actual) = observed {
+                    if target && request.minecraft.is_some() {
+                        let mounts = actual.mounts.as_deref().unwrap_or_default();
+                        let mut data_mounts =
+                            mounts.iter().filter(|m| touches_data(&m.destination));
+                        let source = data_mounts
+                            .next()
+                            .filter(|m| {
+                                m.kind == "bind"
+                                    && m.destination == "/data"
+                                    && m.writable == Some(true)
+                            })
+                            .and_then(|m| m.source.as_deref())
+                            .ok_or_else(|| {
+                                Fault::unavailable("无法确认容器实际可写 /data 宿主绑定")
+                            })?;
+                        if data_mounts.next().is_some()
+                            || writer_image.is_some_and(|image| {
+                                image != actual.image || Path::new(source) != scope.path()
+                            })
+                            || !scope.matches_directory(
+                                &Scope::capture(Path::new(source)).map_err(fault)?,
+                            )
+                            || actual.state.paused
+                            || actual.state.restarting
+                            || actual.state.dead
+                            || !matches!(actual.state.status.as_str(), "created" | "exited")
+                        {
+                            return Err(Fault::unavailable(
+                                "容器实际挂载或停止状态不符；请核对原容器",
+                            ));
+                        }
+                    }
                     if target && actual.state.running {
                         return Err(Fault::unavailable(
                             "原 Docker 实例仍在运行；未运行 SteamCMD",
@@ -114,12 +195,18 @@ impl Service {
         if operation != "check" {
             return Err(BridgeError::new("invalidArgument", "未知 Docker 维护检查"));
         }
-        let request = serde_json::from_value(Value::Object(input))
+        let request: CheckRequest = serde_json::from_value(Value::Object(input))
             .map_err(|_| BridgeError::new("invalidArgument", "Docker 维护检查参数格式无效"))?;
+        let mut reply = check_reply();
+        if request.minecraft.is_some() {
+            reply.insert("minecraftChecked".into(), json!(true));
+            reply.insert("modWriter".into(), json!(true));
+            reply.insert("modWriterBind".into(), json!(true));
+        }
         self.steam_check(request)
             .await
             .map_err(|error| BridgeError::new("unavailable", error.message))?;
-        stream.send_event(check_reply()).await
+        stream.send_event(reply).await
     }
 }
 
@@ -143,6 +230,15 @@ mod tests {
             assert_eq!(reply[capability], Value::Bool(true), "{capability}");
         }
     }
+}
+
+fn touches_data(value: &str) -> bool {
+    let path = Path::new(value);
+    path.starts_with("/data")
+        || Path::new("/data").starts_with(path)
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
 }
 
 fn overlap(root: &Scope, path: &str) -> Result<bool, Fault> {

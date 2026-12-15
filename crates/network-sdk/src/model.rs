@@ -103,6 +103,9 @@ pub enum Protocol {
     Http2,
     H2c,
     Http3,
+    /// 显式选择此下载模式；旧出站插件会拒绝未知协议而非忽略限制。
+    #[serde(rename = "publicHttps")]
+    PublicHttps,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

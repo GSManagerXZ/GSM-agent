@@ -1,6 +1,8 @@
-//! 仅运行项目镜像内的 Java 探测和两种固定安装器；容器归属与清理复用 Steam 台账。
+//! 项目镜像内的 Java 探测、固定安装器和隔离模组发布；容器归属与清理复用 Steam 台账。
 use super::*;
 use crate::{image, model::Fault};
+#[path = "mod_writer.rs"]
+mod writer;
 
 pub(crate) const CONTRACT: &str = "minecraft.deployment.helper";
 pub(crate) const OPS: &[&str] = &["minecraftPreflight", "minecraftRun"];
@@ -70,6 +72,7 @@ struct Run {
 )]
 enum Stage {
     Probe,
+    PublishMod,
     Fabric {
         minecraft_version: String,
         loader: String,
@@ -108,6 +111,7 @@ impl Run {
                     minecraft_version,
                     loader,
                 } => version(minecraft_version) && version(loader),
+                Stage::PublishMod => self.timeout_seconds == 120,
                 _ => true,
             }
     }
@@ -168,7 +172,7 @@ impl Run {
                     "-downloadMinecraft".into(),
                 ]),
                 Stage::Forge => cmd.extend(["--installServer".into(), "/data".into()]),
-                Stage::Probe => unreachable!(),
+                Stage::Probe | Stage::PublishMod => unreachable!(),
             }
             vec![
                 json!({"Type":"bind","Source":data.path(),"Target":"/data","ReadOnly":false,"BindOptions":{"NonRecursive":true}}),
@@ -199,6 +203,22 @@ pub(crate) async fn bridge(
         let image = verified_image(&engine, None).await.map_err(image_error)?;
         return send(&mut stream, &json!({"ready":true,"engineId":id,"expectedImageId":image,"reference":IMAGE,"javaMajors":MAJORS}))
             .await.map_err(|_| BridgeError::new("imageUnavailable", UNAVAILABLE));
+    }
+    if action == OPS[1]
+        && input.len() == 1
+        && let Some(value) = input.get("recoverPublication")
+    {
+        let original: Publication = serde_json::from_value(value.clone())
+            .map_err(|_| BridgeError::new("invalidArgument", "原模组任务标识无效"))?;
+        recover_publication(service, &original)
+            .await
+            .map_err(|_| unknown())?;
+        return send(
+            &mut stream,
+            &json!({"taskId":original.task_id,"nonce":original.nonce,"cleaned":true}),
+        )
+        .await
+        .map_err(|_| unknown());
     }
     let mut body = input;
     let claim = body.remove("claim");
@@ -232,7 +252,10 @@ pub(crate) async fn bridge(
             .flatten()
         })
         .is_some_and(|original| original == body);
-    if !valid_claim {
+    if !valid_claim
+        || (matches!(request.stage, Stage::PublishMod)
+            && claim.as_ref().and_then(Value::as_str) != Some("mc-helper-publish"))
+    {
         return Err(BridgeError::new(
             "helperFailed",
             "Minecraft helper 目录及镜像不对应原部署任务",
@@ -248,6 +271,93 @@ fn image_error(error: Fault) -> BridgeError {
     } else {
         BridgeError::new("imageUnavailable", UNAVAILABLE)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Publication {
+    task_id: Uuid,
+    nonce: Uuid,
+}
+
+async fn recover_publication(service: &Service, original: &Publication) -> Result<()> {
+    let _image = image_lock(service).map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    let record = Record::new_in(service, original.nonce, ROOT)?;
+    let mut j = record.load()?.context("缺少原发布台账")?;
+    ensure!(
+        j.node == service.node
+            && j.minecraft
+            && j.task_id == original.task_id
+            && j.nonce == original.nonce,
+        "原发布台账与请求不一致"
+    );
+    if j.phase == Phase::Cleaned {
+        return Ok(());
+    }
+    let (engine, id) = engine(service).await?;
+    ensure!(j.engine_id == id, "不是原 Engine");
+    let actual = inspect(&engine, &j).await?;
+    verify_never_started(service.store.node_state(), &j, &actual)?;
+    remove(&engine, &record, &mut j, &actual).await
+}
+
+// 0.2.15 在 runc 挂载失败时已记录 Starting，却没有真正执行容器程序。
+pub(super) fn verify_never_started(
+    node: &Path,
+    j: &Journal,
+    actual: &ContainerInspect,
+) -> Result<()> {
+    let state = &actual.state;
+    ensure!(
+        j.minecraft
+            && j.phase == Phase::Starting
+            && !j.stop_attempted
+            && j.started_at.is_none()
+            && j.container.as_ref() == Some(&actual.id)
+            && state.status == "created"
+            && !state.running
+            && !state.paused
+            && !state.restarting
+            && !state.dead
+            && state.started_at == "0001-01-01T00:00:00Z",
+        "未证实原容器从未启动"
+    );
+    let data = node.join("minecraft-deployment-data");
+    let staging = data.join("staging").join(j.task_id.to_string());
+    let claim =
+        read_json::<Run>(&staging.join("mc-helper-publish"), 8192)?.context("原认领缺失")?;
+    let receipt =
+        read_json::<Value>(&staging.join("publication.json"), 8192)?.context("原提交凭据缺失")?;
+    let task = read_json::<Value>(
+        &data.join("mods").join(format!("task-{}.json", j.task_id)),
+        262144,
+    )?
+    .context("原安装记录缺失")?;
+    let leases = Store::new(node).lock()?;
+    let lease = leases.get(j.task_id).context("原租约缺失")?;
+    ensure!(
+        claim.valid()
+            && matches!(claim.stage, Stage::PublishMod)
+            && claim.nonce == j.nonce
+            && claim.task_id == j.task_id
+            && claim.engine_id == j.engine_id
+            && claim.expected_image_id == j.image
+            && claim.directory == lease.scope.path()
+            && lease.instance.is_some()
+            && task["target"]["mode"] == "docker"
+            && task["target"]["instanceId"] == json!(lease.instance)
+            && task["target"]["directory"] == json!(claim.directory)
+            && task["root"] == json!(lease.scope)
+            && task["taskId"] == json!(j.task_id)
+            && task["writer"]["nonce"] == json!(j.nonce)
+            && task["writer"]["review"] == false
+            && task["writer"]["candidate"]["taskId"] == json!(j.task_id)
+            && task["proof"].is_null()
+            && receipt
+                == json!({"taskId":j.task_id,"nonce":j.nonce,"status":"prepared","identity":null}),
+        "原任务、占用或未提交凭据无法核实"
+    );
+    Ok(())
 }
 fn unknown() -> BridgeError {
     BridgeError::new(
@@ -303,9 +413,18 @@ async fn run(
         (TASK.into(), journal.task_id.to_string()),
     ]);
     let meta = fs::symlink_metadata(node).map_err(|e| before_create(e.into()))?;
-    let wire = request
-        .wire(node, &service.socket, labels, meta.uid(), meta.gid())
-        .map_err(before_create)?;
+    let writer = if matches!(request.stage, Stage::PublishMod) {
+        Some(writer::Writer::open(service, request).await.map_err(|e| {
+            BridgeError::new("writerUnavailable", format!("受管发布前核对失败：{e:#}"))
+        })?)
+    } else {
+        None
+    };
+    let wire = match &writer {
+        Some(writer) => writer.wire(request, labels),
+        None => request.wire(node, &service.socket, labels, meta.uid(), meta.gid()),
+    }
+    .map_err(before_create)?;
     {
         let guard = service
             .store
@@ -348,7 +467,16 @@ async fn run(
         }
     };
     journal.container = Some(created.id);
-    let result = execute(&engine, request, &record, &mut journal, stream).await;
+    let result = execute(
+        service,
+        &engine,
+        request,
+        &record,
+        &mut journal,
+        stream,
+        writer.as_ref(),
+    )
+    .await;
     let (exit, cancelled, timed_out) = match result {
         Ok(result) => result,
         Err(_) => {
@@ -373,15 +501,21 @@ async fn run(
 }
 
 async fn execute(
+    service: &Service,
     engine: &Engine,
     request: &Run,
     record: &Record,
     journal: &mut Journal,
     stream: &mut BridgeStream,
+    writer: Option<&writer::Writer>,
 ) -> Result<(i64, bool, bool)> {
     record.phase(journal, Phase::Created)?;
     let container = inspect(engine, journal).await?;
-    let mut attach = engine.attach(&container.id, false).await?;
+    if let Some(w) = writer {
+        w.inspect(&container)?;
+        w.verify(service, request).await?;
+    }
+    let mut attach = engine.attach(&container.id, writer.is_some()).await?;
     record.phase(journal, Phase::Starting)?;
     engine.start(&container.id).await?;
     let container = inspect(engine, journal).await?;
@@ -392,9 +526,23 @@ async fn execute(
         "未确认 Minecraft helper 启动代次"
     );
     record.phase(journal, Phase::Started)?;
+    let mut inode = None;
     let result = tokio::time::timeout(
         Duration::from_secs(request.timeout_seconds),
-        wait_helper(&mut attach, stream),
+        async {
+            if let Some(w) = writer {
+                w.inspect(&container)?;
+                tokio::select! {
+                    biased;
+                    control = stream.incoming() => match control? {
+                        Some(BridgeMessage::Event(event)) if event.len()==1 && event.get("cancel")==Some(&Value::Bool(true)) => return Ok(true),
+                        _ => anyhow::bail!("发布前原调用已断开"),
+                    },
+                    ready = w.authorize(service, request, &mut attach) => inode = ready?,
+                }
+            }
+            wait_helper(&mut attach, stream).await
+        },
     )
     .await;
     drop(attach);
@@ -404,6 +552,11 @@ async fn execute(
         stop_if_live(engine, record, journal).await?;
     }
     let terminal = confirmed_exit(engine, journal).await?;
+    if let Some(w) = writer
+        && let Some(ino) = inode
+    {
+        w.finish(request, ino, terminal.state.exit_code)?;
+    }
     remove(engine, record, journal, &terminal).await?;
     Ok((terminal.state.exit_code, cancelled, timed_out))
 }
@@ -458,6 +611,103 @@ pub(crate) async fn recover(service: &Service) {
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn recovery_requires_original_created_and_unapproved_claim() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let state = fixture.path();
+        let task_id = Uuid::new_v4();
+        let nonce = Uuid::new_v4();
+        let instance = Uuid::new_v4();
+        let game = state.join("game");
+        fs::create_dir(&game)?;
+        let scope = Scope::capture(&game)?;
+        let leases = Store::new(state);
+        leases.lock()?.claim(gsm_steam_maintenance::Lease {
+            task: task_id,
+            instance: Some(instance),
+            scope: scope.clone(),
+        })?;
+        let data = state.join("minecraft-deployment-data");
+        let staging = data.join("staging").join(task_id.to_string());
+        let mods = data.join("mods");
+        fs::create_dir_all(&staging)?;
+        fs::create_dir_all(&mods)?;
+        let id = "d".repeat(64);
+        let image = format!("sha256:{}", "a".repeat(64));
+        let j = Journal {
+            node: Uuid::new_v4(),
+            task_id,
+            nonce,
+            minecraft: true,
+            engine_id: "fixture".into(),
+            image: image.clone(),
+            account_id: None,
+            container: Some(id.clone()),
+            started_at: None,
+            stop_attempted: false,
+            phase: Phase::Starting,
+        };
+        atomic(
+            &mods,
+            &mods.join(format!("task-{task_id}.json")),
+            &serde_json::to_vec(
+                &json!({"root":scope,"taskId":task_id,"target":{"mode":"docker","instanceId":instance,"directory":game},"writer":{"nonce":nonce,"review":false,"candidate":{"taskId":task_id}},"proof":null}),
+            )?,
+        )?;
+        atomic(
+            &staging,
+            &staging.join("mc-helper-publish"),
+            &serde_json::to_vec(
+                &json!({"taskId":task_id,"nonce":nonce,"engineId":"fixture","expectedImageId":image,"directory":game,"javaMajor":21,"timeoutSeconds":120,"stage":{"kind":"publishMod"}}),
+            )?,
+        )?;
+        let receipt = |status: &str| -> Result<()> {
+            atomic(
+                &staging,
+                &staging.join("publication.json"),
+                &serde_json::to_vec(
+                    &json!({"taskId":task_id,"nonce":nonce,"status":status,"identity":null}),
+                )?,
+            )
+        };
+        let original = ContainerInspect {
+            id,
+            image,
+            labels: Default::default(),
+            tty: true,
+            open_stdin: true,
+            stdin_once: true,
+            auto_remove: false,
+            user: Some("0:0".into()),
+            isolated: true,
+            cpuset_cpus: String::new(),
+            network_mode: "none".into(),
+            limits: Default::default(),
+            mounts: None,
+            state: serde_json::from_value(
+                json!({"Status":"created","Running":false,"Paused":false,"Restarting":false,"Dead":false,"OOMKilled":false,"StartedAt":"0001-01-01T00:00:00Z","FinishedAt":"0001-01-01T00:00:00Z","ExitCode":128,"Error":"挂载失败"}),
+            )?,
+        };
+        assert!(verify_never_started(state, &j, &original).is_err());
+        receipt("committing")?;
+        assert!(verify_never_started(state, &j, &original).is_err());
+        receipt("prepared")?;
+        verify_never_started(state, &j, &original)?;
+        for change in [
+            |c: &mut ContainerInspect| c.id = "b".repeat(64),
+            |c: &mut ContainerInspect| c.state.running = true,
+            |c: &mut ContainerInspect| c.state.started_at.clear(),
+            |c: &mut ContainerInspect| c.state.status = "exited".into(),
+        ] {
+            let mut other = original.clone();
+            change(&mut other);
+            assert!(verify_never_started(state, &j, &other).is_err());
+        }
+        leases.lock()?.release(task_id, &scope)?;
+        assert!(verify_never_started(state, &j, &original).is_err());
+        Ok(())
+    }
 
     #[test]
     fn fixed_helper_mounts_stage_and_probe_are_disjoint() -> Result<()> {

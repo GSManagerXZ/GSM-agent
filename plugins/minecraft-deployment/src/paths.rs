@@ -35,7 +35,7 @@ pub(crate) fn prepare(requested: &Path, private: &Path) -> Result<PathBuf, CallE
     Ok(target)
 }
 
-fn reject_redirected(target: &Path) -> Result<(), CallError> {
+pub(crate) fn reject_redirected(target: &Path) -> Result<(), CallError> {
     for ancestor in target.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(meta) => {

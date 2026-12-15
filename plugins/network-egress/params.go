@@ -92,6 +92,10 @@ func parseParameters(operation string, raw json.RawMessage) (parameters, *failur
 		p.Protocol = "auto"
 	}
 	switch p.Protocol {
+	case "publicHttps":
+		if operation != "download" || u.Scheme != "https" || len(p.Headers) != 0 {
+			return p, invalid("公网下载仅接受不带自定义请求头的 HTTPS 下载")
+		}
 	case "auto", "http1":
 	case "http2", "http3":
 		if u.Scheme != "https" {

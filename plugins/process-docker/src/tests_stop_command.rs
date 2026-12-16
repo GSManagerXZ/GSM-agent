@@ -325,7 +325,7 @@ async fn direct_kill_does_not_target_a_replaced_run() {
             .await
             .unwrap_err()
             .message
-            .contains("不是当前代次")
+            .contains("不再是当前代次")
     );
     let snapshot = f.service.store.snapshot().unwrap();
     assert!(snapshot.operations[TASK].phase.is_none());

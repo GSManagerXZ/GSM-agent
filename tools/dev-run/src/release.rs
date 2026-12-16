@@ -1170,17 +1170,19 @@ mod tests {
             }
             let egress = package.plugin_manifest("network.egress")?;
             assert_eq!(package.manifest().format_version, 2);
-            assert!(
-                package
-                    .manifest()
-                    .components
-                    .iter()
-                    .find(|c| c.id == "network.egress")
-                    .unwrap()
-                    .default_selected()
-            );
+            let packaged_egress = package
+                .manifest()
+                .components
+                .iter()
+                .find(|c| c.id == "network.egress")
+                .unwrap();
+            assert!(packaged_egress.default_selected());
             assert_eq!(egress.entry, executable("gsm-network-egress"));
-            assert_eq!(egress.version, "0.1.0");
+            let source = components
+                .iter()
+                .find(|c| c.id == "network.egress")
+                .unwrap();
+            assert_eq!(egress.version, source.version);
             assert_eq!(egress.default_enabled, Some(true));
             assert!(egress.compatibility(OS, ARCH, "0.5.0", 1).is_err());
             egress.compatibility(OS, ARCH, "0.6.0", 1)?;

@@ -1,5 +1,11 @@
 # GSM-agent 使用文档
 
+## PR 检查
+
+向 `main` 提交或更新 PR 时，[Agent 拉取请求检查](../.github/workflows/pr-checks.yml)在 Linux 和 Windows x86_64 上运行 Rust 锁定依赖测试，以及 Go 出站插件测试和 `go vet`。Rust 不审查独立调试客户端，不运行已标记 `ignore` 的正式包、现场或辅助夹具测试。检查不签名打包、不发布，也不连接在役节点。现有 Rust 代码尚有格式差异，本工作流暂不设置全仓格式门禁。
+
+审查时在 PR 的 **Checks** 查看 `Agent / ubuntu-22.04` 和 `Agent / windows-2022`；首次确认运行成功后，可将两项加入 `main` 的必需状态检查。
+
 ## Windows SteamCMD 空缓存安装修复：PR #2 历史验证（2026-12-12）
 
 以下为原 PR 的历史记录，当前交付见[Steam 游戏部署插件](#steam-deployment)。原 PR 构建以 `82b4f22` 为基线，`steam.deployment` 为 0.1.2，以包摘要区分新旧构建。Windows 私有 SteamCMD 首次运行缺少目标应用元数据时，Soldat 638500 可复现 `Missing configuration` 并以 8 退出。下载参数在登录后增加 `+app_info_update 1 +app_info_print <AppID>`，先取得目标配置，再执行 `+app_update`。不修改 Linux helper、登录挑战或成功判断，不自动重放失败任务。

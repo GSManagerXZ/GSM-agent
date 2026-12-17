@@ -45,17 +45,32 @@ pub(super) async fn publish(
     ctx: &TaskContext,
 ) -> Result<()> {
     let directory = &j.target.directory;
-    let record = store
-        .record(directory)
-        .map_err(failure)?
-        .context("原部署记录缺失")?;
-    j.target.check(&record)?;
-    let Some(RuntimeSelection::Image {
-        engine_id,
-        expected_image_id,
-    }) = record.runtime
-    else {
-        bail!("原容器运行方式已改变")
+    let (engine_id, expected_image_id, java_major) = match j.target.deployment_task_id {
+        // 原部署绑定：镜像与 Java 主版本来自已核对的部署记录。
+        Some(task) => {
+            let record = store
+                .record(directory)
+                .map_err(failure)?
+                .context("原部署记录缺失")?;
+            j.target.check(task, &record)?;
+            let Some(RuntimeSelection::Image {
+                engine_id,
+                expected_image_id,
+            }) = record.runtime
+            else {
+                bail!("原容器运行方式已改变")
+            };
+            (engine_id, expected_image_id, Some(record.java_major))
+        }
+        // 没有本节点部署记录：先向 Docker 插件查询实例当前容器的镜像与 Engine，
+        // 发布助手再核对它与原容器一致；不固定 Java 主版本。
+        None => {
+            let image =
+                crate::docker::instance_image(ctx, j.target.instance_id, &j.target.revision)
+                    .await
+                    .map_err(failure)?;
+            (image.engine_id, image.image_id, None)
+        }
     };
     let staging = store.staging(j.task_id).map_err(failure)?;
     let id = files::opened_id(&file, &staging.join("mod.jar"))?;
@@ -66,7 +81,7 @@ pub(super) async fn publish(
     let writer = j.writer.as_mut().context("缺少本次暂存记录")?;
     let timeout = Duration::from_secs(120);
     let input = json!({"taskId":j.task_id,"nonce":writer.nonce,"engineId":engine_id,
-        "expectedImageId":expected_image_id,"directory":directory,"javaMajor":record.java_major,
+        "expectedImageId":expected_image_id,"directory":directory,"javaMajor":java_major,
         "stage":{"kind":"publishMod"},"timeoutSeconds":timeout.as_secs()});
     let claim = staging.join("mc-helper-publish");
     state::persist(&claim, &serde_json::to_vec(&input)?)?;
@@ -221,7 +236,7 @@ mod tests {
             ("prepared", "notPublished"),
             ("missing", "needsReview"),
         ] {
-            let (_node, store, mut t, r, bytes) = fixture(Core::Fabric);
+            let (_node, store, mut t, r, bytes) = fixture(ModLoader::Fabric);
             t.mode = "docker".into();
             let root = Directory::open(&t.directory)?;
             let dir = root.child(t.folder(), true)?.unwrap();

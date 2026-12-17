@@ -14,6 +14,8 @@ const PROVIDER: &str = "process.docker";
 const CONTRACT: &str = "minecraft.deployment.helper";
 const PREFLIGHT: &str = "minecraftPreflight";
 const RUN: &str = "minecraftRun";
+/// 没有部署记录的实例：查询其当前容器的镜像与 Engine，供受管发布固定预期镜像。
+const INSTANCE_IMAGE: &str = "minecraftImage";
 pub(crate) const IMAGE: &str = "docker.io/xiaozhu674/game_container:minecraft-java-latest";
 const MAJORS: [u32; 6] = [8, 11, 16, 17, 21, 25];
 const CHANGED: &str =
@@ -29,7 +31,7 @@ pub(crate) fn import() -> BridgeCapability {
         provider_id: PROVIDER.into(),
         contract: CONTRACT.into(),
         version: 1,
-        operations: vec![PREFLIGHT.into(), RUN.into()],
+        operations: vec![PREFLIGHT.into(), RUN.into(), INSTANCE_IMAGE.into()],
     }
 }
 
@@ -70,6 +72,157 @@ pub(crate) fn task_id(context: &TaskContext) -> Result<Uuid, CallError> {
         .and_then(|id| Uuid::parse_str(id).ok())
         .filter(|id| !id.is_nil())
         .ok_or_else(|| error(CallCode::Internal, "未获得可核对的 Minecraft 部署任务 UUID"))
+}
+
+// 受管发布只在 Linux 存在；Windows 上这些代码仅由单元测试使用。
+/// 实例当前容器实际使用的镜像（完整 ID）与 Engine。
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct InstanceImage {
+    pub(crate) engine_id: String,
+    pub(crate) image_id: String,
+}
+
+/// 没有部署记录的 Docker 实例没有可查的镜像记录；由 Docker 插件按实例、修订号和原容器回报。
+#[cfg(target_os = "linux")]
+pub(crate) async fn instance_image(
+    context: &TaskContext,
+    instance: Uuid,
+    revision: &str,
+) -> Result<InstanceImage, CallError> {
+    let unavailable = |detail: String| {
+        error(
+            CallCode::Unavailable,
+            format!(
+                "[MC_IMAGE_UNAVAILABLE] 无法核实实例当前镜像（{detail}）；请核对 process.docker 版本、原容器及其停止状态"
+            ),
+        )
+    };
+    let input = json!({"instanceId": instance, "revision": revision});
+    let reply = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut stream = context
+            .bridge
+            .open(
+                PROVIDER,
+                CONTRACT,
+                1,
+                INSTANCE_IMAGE,
+                input.as_object().unwrap().clone(),
+            )
+            .await?;
+        complete(&mut stream).await
+    })
+    .await
+    .map_err(|_| unavailable("查询超时".into()))?
+    .map_err(|e| unavailable(format!("{}：{}", e.code, e.message)))?;
+    image_reply(reply, instance, unavailable)
+}
+
+/// 解析 `minecraftImage` 回执：实例当前容器的完整镜像 ID 与 Engine。运行用户必须一并给出且是
+/// 确定的 `uid:gid`：受管发布靠它核对原容器运行用户就是目标目录属主，不核对用户的旧版
+/// Docker 插件不能代写。
+#[cfg(any(target_os = "linux", test))]
+fn image_reply(
+    reply: Object,
+    instance: Uuid,
+    unavailable: impl Fn(String) -> CallError,
+) -> Result<InstanceImage, CallError> {
+    let field = |name: &str, valid: fn(&str) -> bool| {
+        reply
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|value| valid(value))
+            .map(str::to_owned)
+    };
+    let engine_id =
+        field("engineId", engine_id).ok_or_else(|| unavailable("回执缺少 Engine".into()))?;
+    let image_id =
+        field("imageId", full_image_id).ok_or_else(|| unavailable("回执缺少完整镜像 ID".into()))?;
+    if field("user", numeric_user).is_none() {
+        return Err(unavailable(
+            "回执缺少可核实为 uid:gid 的原容器运行用户".into(),
+        ));
+    }
+    if reply.get("instanceId") != Some(&json!(instance)) {
+        return Err(unavailable("回执不属于目标实例".into()));
+    }
+    Ok(InstanceImage {
+        engine_id,
+        image_id,
+    })
+}
+
+/// Docker 运行用户写成确定的 `uid:gid`；只给 uid、用户名或附加组都无法核实属主。
+#[cfg(any(target_os = "linux", test))]
+fn numeric_user(value: &str) -> bool {
+    value.split_once(':').is_some_and(|(uid, gid)| {
+        !uid.is_empty()
+            && !gid.is_empty()
+            && uid
+                .bytes()
+                .chain(gid.bytes())
+                .all(|byte| byte.is_ascii_digit())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(user: Option<Value>) -> Object {
+        let mut reply = json!({"instanceId": Uuid::nil(), "engineId": "engine", "imageId": format!("sha256:{}", "a".repeat(64))})
+            .as_object()
+            .unwrap()
+            .clone();
+        if let Some(user) = user {
+            reply.insert("user".into(), user);
+        }
+        reply
+    }
+
+    #[test]
+    fn instance_image_reply_must_confirm_the_numeric_running_user() {
+        let unavailable = |detail: String| error(CallCode::Unavailable, detail);
+        for user in ["0:0", "1000:1000"] {
+            let Ok(image) = image_reply(reply(Some(json!(user))), Uuid::nil(), unavailable) else {
+                panic!("{user} 应当通过");
+            };
+            assert_eq!(image.image_id, format!("sha256:{}", "a".repeat(64)));
+            assert_eq!(image.engine_id, "engine");
+        }
+        for missing in [
+            None,
+            Some(json!(null)),
+            Some(json!("")),
+            Some(json!("1000")),
+            Some(json!("minecraft")),
+            Some(json!("minecraft:minecraft")),
+            Some(json!("1000:1000:1001")),
+            Some(json!("+1000:1000")),
+        ] {
+            match image_reply(reply(missing.clone()), Uuid::nil(), unavailable) {
+                Err(failure)
+                    if matches!(failure.code, CallCode::Unavailable)
+                        && failure.message.contains("运行用户") =>
+                {
+                    ()
+                }
+                other => panic!(
+                    "{missing:?} 应当以运行用户不可核实拒绝：{}",
+                    other
+                        .map(|_| ())
+                        .err()
+                        .map(|e| e.message)
+                        .unwrap_or_default()
+                ),
+            }
+        }
+        let mut other = reply(Some(json!("0:0")));
+        other.insert("instanceId".into(), json!(Uuid::new_v4()));
+        assert!(image_reply(other, Uuid::nil(), unavailable).is_err());
+        let mut other = reply(Some(json!("0:0")));
+        other.remove("imageId");
+        assert!(image_reply(other, Uuid::nil(), unavailable).is_err());
+    }
 }
 
 pub(crate) struct Image<'a> {

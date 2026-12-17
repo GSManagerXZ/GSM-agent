@@ -6,7 +6,7 @@ mod tests;
 
 use crate::{
     deploy,
-    model::{Core, RuntimeSelection, error, invalid},
+    model::{Core, ModLoader, RuntimeSelection, error, invalid},
     paths,
     state::{Eula, Record, Status, Store},
 };
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -57,52 +57,69 @@ fn decode<T: DeserializeOwned>(v: Value) -> Result<T, CallError> {
 struct Target {
     instance_id: Uuid,
     revision: String,
-    deployment_task_id: Uuid,
+    /// 本节点的原部署任务。省略表示实例没有本节点部署记录（手工安装，或按预设类型匹配的实例），
+    /// 此时只核对实例的运行方式、停止状态和目录绑定，不核对部署产物与启动定义。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deployment_task_id: Option<Uuid>,
     mode: String,
     directory: PathBuf,
-    core: Core,
-    minecraft_version: String,
-    build: String,
+    core: ModLoader,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    minecraft_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build: Option<String>,
 }
 impl Target {
     fn folder(&self) -> &'static str {
-        if self.core == Core::Paper {
-            "plugins"
-        } else {
-            "mods"
-        }
+        self.core.folder()
     }
-    fn validate(&self) -> Result<()> {
+    /// `private` 是本插件私有状态目录，与 `deployment.run` 使用同一条重叠规则。
+    fn validate(&self, private: &Path) -> Result<()> {
         ensure!(
-            !self.instance_id.is_nil()
-                && !self.deployment_task_id.is_nil()
-                && self.revision.parse::<u64>().is_ok_and(|v| v > 0),
-            "缺少实例、部署任务或有效修订号"
+            !self.instance_id.is_nil() && self.revision.parse::<u64>().is_ok_and(|v| v > 0),
+            "缺少实例或有效修订号"
         );
         ensure!(
             matches!(self.mode.as_str(), "native" | "pty")
                 || (cfg!(target_os = "linux") && self.mode == "docker"),
             "平台或运行方式不支持"
         );
+        // 只接受规范的绝对路径写法：`/./`、`//` 等写法在 Path 比较下等价，却会绕过字符串层面的重叠检查。
+        paths::normalize(&self.directory).map_err(failure)?;
         ensure!(
-            self.core != Core::Vanilla
-                && !self.build.is_empty()
-                && !self.minecraft_version.is_empty(),
-            "原版或未核实加载器构建不能安装模组"
+            !paths::overlaps_private(&self.directory, private),
+            "部署目录不能与节点插件私有状态目录重叠"
         );
+        // 空字符串不是“省略”：版本和构建号要么给出有效值，要么不提供。
         ensure!(
-            paths::normalize(&self.directory).map_err(failure)? == self.directory,
-            "部署目录不一致"
+            self.minecraft_version
+                .as_deref()
+                .is_none_or(|v| !v.is_empty())
+                && self.build.as_deref().is_none_or(|b| !b.is_empty()),
+            "Minecraft 版本或构建号不能是空字符串"
         );
+        if let Some(task) = self.deployment_task_id {
+            ensure!(!task.is_nil(), "缺少有效原部署任务");
+            ensure!(
+                self.core.deployable().is_some(),
+                "该加载器没有本节点部署核心；没有部署记录的实例请省略 deploymentTaskId"
+            );
+            ensure!(
+                self.minecraft_version.is_some() && self.build.is_some(),
+                "原版或未核实加载器构建不能安装模组"
+            );
+        }
         Ok(())
     }
-    fn check(&self, record: &Record) -> Result<MinecraftCheck> {
+    /// 仅在绑定原部署任务时调用：记录、回执与产物都要对应原任务和版本。
+    fn check(&self, task: Uuid, record: &Record) -> Result<MinecraftCheck> {
+        let task = task.to_string();
         ensure!(
             record.directory == self.directory
-                && record.core == self.core
-                && record.minecraft_version == self.minecraft_version
-                && record.build.as_ref() == Some(&self.build)
-                && record.task_id.as_ref() == Some(&self.deployment_task_id.to_string())
+                && self.core.deployable() == Some(record.core)
+                && self.minecraft_version.as_deref() == Some(record.minecraft_version.as_str())
+                && record.build == self.build
+                && record.task_id.as_deref() == Some(task.as_str())
                 && record.status == Status::Deployed
                 && record.eula == Eula::Accepted,
             "节点部署记录与原任务、版本或加载器不符"
@@ -138,16 +155,18 @@ impl Target {
         ensure!(
             args.windows(2)
                 .any(|w| w[0] == "-jar" && w[1] == record.artifact.file)
-                || (self.core == Core::Forge
+                || (record.core == Core::Forge
                     && args.contains(&format!("@{}", record.artifact.file))),
             "部署启动定义没有引用已核实的服务端产物"
         );
         Ok(MinecraftCheck {
             mode: self.mode.clone(),
-            program,
-            args,
+            program: Some(program),
+            args: Some(args),
             environment_id,
             engine_id,
+            // 带部署记录的实例只有一个 /data 挂载，不需要再核对加载器目录。
+            folder: None,
         })
     }
 }
@@ -170,7 +189,7 @@ struct Release {
     algorithm: String,
     digest: String,
     minecraft_version: String,
-    loader: Core,
+    loader: ModLoader,
     server_side: bool,
     required: Vec<Dependency>,
     conflicts: Vec<Dependency>,
@@ -191,10 +210,13 @@ impl Release {
             "上游未提供合法发行文件标识"
         );
         ensure!(
-            self.loader == t.core
-                && self.minecraft_version == t.minecraft_version
-                && self.server_side,
-            "发行文件版本、加载器或服务端兼容性不符"
+            self.loader == t.core && self.server_side,
+            "发行文件加载器或服务端兼容性不符"
+        );
+        // 无论有没有部署记录，准备或安装发行文件都必须按目标给出的 Minecraft 版本精确匹配。
+        ensure!(
+            t.minecraft_version.as_deref() == Some(self.minecraft_version.as_str()),
+            "发行文件与目标的 Minecraft 版本不一致；准备或安装时必须提供目标的 Minecraft 版本"
         );
         ensure!(
             self.required.len() <= 128
@@ -305,8 +327,8 @@ struct List {
 #[derive(Default)]
 pub(crate) struct Tickets(Mutex<HashMap<Uuid, (Instant, Prepare)>>);
 impl Tickets {
-    fn issue(&self, p: Prepare) -> Result<Value> {
-        p.target.validate()?;
+    fn issue(&self, private: &Path, p: Prepare) -> Result<Value> {
+        p.target.validate(private)?;
         p.file.validate(&p.target)?;
         ensure!(
             p.url.len() <= 8192
@@ -346,6 +368,30 @@ impl Tickets {
     }
 }
 
+/// 清单快照只绑定实例、修订号、运行方式、目录、加载器和目录内容；
+/// 有没有部署记录、是否附带版本号不改变目录内容，所以面板列举时可以省略版本。
+/// 目录打开后按真实路径复核：词法校验放行的目录不能位于本插件私有状态目录内，也不能把它包含进来。
+fn private_state(root: &Directory, private: &Path) -> Result<()> {
+    ensure!(
+        !paths::overlaps_real(&root.scope, private),
+        "部署目录不能与节点插件私有状态目录重叠"
+    );
+    Ok(())
+}
+
+fn loader_dir(
+    root: &Directory,
+    t: &Target,
+    create: bool,
+    private: &Path,
+) -> Result<Option<Directory>> {
+    let dir = root.child(t.folder(), create)?;
+    if let Some(opened) = &dir {
+        private_state(opened, private)?;
+    }
+    Ok(dir)
+}
+
 fn snapshot(
     t: &Target,
     root: &Directory,
@@ -353,49 +399,69 @@ fn snapshot(
     list: &[Entry],
 ) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
-        t,
+        t.instance_id,
+        &t.revision,
+        &t.mode,
+        &t.directory,
+        t.core,
         &root.scope,
         dir.map(|d| &d.scope),
         list,
     ))?)))
 }
-async fn deployment(store: &Store, t: &Target, ctx: &TaskContext) -> Result<MinecraftCheck> {
+
+/// 绑定原部署任务时核对部署记录、`deployment.run` 成功回执和产物，并给出实例启动定义；
+/// 没有部署任务的实例返回 `None`，此时不读取 `deployments/*.json`。
+async fn deployment(
+    store: &Store,
+    t: &Target,
+    ctx: &TaskContext,
+) -> Result<Option<MinecraftCheck>> {
+    let Some(task) = t.deployment_task_id else {
+        return Ok(None);
+    };
     let record = store
         .record(&t.directory)
         .map_err(failure)?
         .context("此目录没有本节点的 Minecraft 部署记录")?;
-    let task = ctx
+    let original = ctx
         .tasks
-        .get(t.deployment_task_id.to_string())
+        .get(task.to_string())
         .await
         .context("无法取得原部署任务")?;
     ensure!(
-        task.plugin_id == crate::worker::ID
-            && task.action == crate::worker::DEPLOY
-            && task.state == TaskState::Succeeded,
+        original.plugin_id == crate::worker::ID
+            && original.action == crate::worker::DEPLOY
+            && original.state == TaskState::Succeeded,
         "未确认原 Minecraft 部署成功"
     );
-    let out = Value::Object(task.output.context("缺少原部署结果")?);
+    let out = Value::Object(original.output.context("缺少原部署结果")?);
     ensure!(
         out["status"] == "deployed"
             && out["directory"] == json!(t.directory)
-            && out["core"] == json!(t.core)
-            && out["minecraftVersion"] == t.minecraft_version
-            && out["build"] == t.build
+            && out["core"] == json!(record.core)
+            && out["minecraftVersion"] == json!(t.minecraft_version)
+            && out["build"] == json!(t.build)
             && out["artifact"]["sha256"] == json!(record.artifact.sha256)
             && out["artifact"]["file"] == record.artifact.file
             && out["runtime"] == json!(record.runtime)
             && out["instanceTemplate"] == json!(record.template),
         "原部署成功回执与节点记录不一致"
     );
-    t.check(&record)
+    t.check(task, &record).map(Some)
 }
+
+/// 实例提供方确认实例已停止、修订号一致且目录独占。`check` 为 `None` 表示没有部署记录：
+/// 只带运行方式和加载器目录核对，不核对启动定义、JDK 或镜像。
 async fn stopped(
     ctx: &TaskContext,
     task: Uuid,
     t: &Target,
-    check: &MinecraftCheck,
+    check: Option<&MinecraftCheck>,
 ) -> Result<bool> {
+    let check = check
+        .cloned()
+        .unwrap_or_else(|| MinecraftCheck::mode_only(t.mode.clone(), t.folder()));
     let mut docker_writer = false;
     let owner = if t.mode == "docker" {
         protocol::DOCKER
@@ -442,9 +508,10 @@ async fn stopped(
                 "disabled" => "未启用",
                 "notReady" => "未就绪",
                 "invalidArgument" | "incompatible" => "维护检查版本不兼容",
-                _ => "无法确认实例已停止、启动定义、修订号和目录独占状态",
+                _ => "无法确认实例已停止、运行方式、修订号和目录独占状态",
             };
-            anyhow::anyhow!("{provider}：{reason}")
+            // 保留提供方的原因：旧版实例插件不认识没有部署记录的检查时能据此判断需要更新。
+            anyhow::anyhow!("{provider}：{reason}（{}）", e.message)
         })?;
         ensure!(
             reply,
@@ -464,18 +531,20 @@ pub(crate) async fn handle(
 ) -> Result<Value, CallError> {
     if action == "mods.prepare" {
         return tickets
-            .issue(decode(input)?)
+            .issue(store.data_root(), decode(input)?)
             .map_err(|e| invalid(format!("[MC_MOD_INPUT] {e}")));
     }
     let task = crate::docker::task_id(ctx)?;
     match action {
         "mods.list" => {
             let List { target: t } = decode(input)?;
-            t.validate().map_err(unavailable)?;
+            t.validate(store.data_root()).map_err(unavailable)?;
             let _lock = store.lock(&t.directory)?;
             let root = Directory::open(&t.directory).map_err(unavailable)?;
+            private_state(&root, store.data_root()).map_err(unavailable)?;
+            // 没有部署任务时无需核对部署回执；仍要求目录可安全打开并独占加锁。
             deployment(store, &t, ctx).await.map_err(unavailable)?;
-            let dir = root.child(t.folder(), false).map_err(unavailable)?;
+            let dir = loader_dir(&root, &t, false, store.data_root()).map_err(unavailable)?;
             let list = files::inventory(store, &t, dir.as_ref()).map_err(unavailable)?;
             let snap = snapshot(&t, &root, dir.as_ref(), &list).map_err(unavailable)?;
             root.verify().map_err(unavailable)?;

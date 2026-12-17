@@ -27,12 +27,14 @@ impl Directory {
     pub fn open(path: &Path) -> Result<Self> {
         paths::reject_redirected(path).map_err(super::failure)?;
         let scope = Scope::capture(path)?;
+        // 记录写法可能带尾斜杠；逐级固定与打开目录都用去尾斜杠的实际路径，避免系统解析末级链接。
+        let physical = paths::unsuffixed(path);
         let mut pins = vec![];
         #[cfg(windows)]
         let anchored = {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::*;
-            for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            for part in physical.ancestors().collect::<Vec<_>>().into_iter().rev() {
                 let handle = OpenOptions::new()
                     .access_mode(FILE_TRAVERSE)
                     .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -53,7 +55,7 @@ impl Directory {
             let dir = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(path)?;
+                .open(physical)?;
             let anchored = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
             pins.push(dir);
             anchored
@@ -239,13 +241,22 @@ pub fn jar(file: &mut File, target: &Target) -> Result<()> {
         );
         total = total.saturating_add(entry.size());
         ensure!(total <= 1024 * 1024 * 1024, "JAR 解压总量超过校验上限");
+        // 每种加载器只认自己的描述文件；插件类共用 plugin.yml，NeoForge 不接受 Forge 的 mods.toml。
         let descriptor = match target.core {
-            crate::model::Core::Paper => matches!(name.as_ref(), "plugin.yml" | "paper-plugin.yml"),
-            crate::model::Core::Fabric => name == "fabric.mod.json",
-            crate::model::Core::Forge => {
+            crate::model::ModLoader::Paper
+            | crate::model::ModLoader::Spigot
+            | crate::model::ModLoader::Bukkit
+            | crate::model::ModLoader::Purpur
+            | crate::model::ModLoader::Folia
+            | crate::model::ModLoader::Leaves
+            | crate::model::ModLoader::Pufferfish => {
+                matches!(name.as_ref(), "plugin.yml" | "paper-plugin.yml")
+            }
+            crate::model::ModLoader::Fabric => name == "fabric.mod.json",
+            crate::model::ModLoader::Forge => {
                 matches!(name.as_ref(), "META-INF/mods.toml" | "mcmod.info")
             }
-            _ => false,
+            crate::model::ModLoader::Neoforge => name == "META-INF/neoforge.mods.toml",
         };
         if descriptor {
             ensure!(
@@ -256,7 +267,7 @@ pub fn jar(file: &mut File, target: &Target) -> Result<()> {
             let mut bytes = Vec::new();
             entry.take(size + 1).read_to_end(&mut bytes)?;
             ensure!(bytes.len() as u64 == size, "JAR 描述文件不完整");
-            if target.core == crate::model::Core::Fabric {
+            if target.core == crate::model::ModLoader::Fabric {
                 let info: serde_json::Value =
                     serde_json::from_slice(&bytes).context("Fabric 模组描述无效")?;
                 ensure!(
@@ -298,9 +309,11 @@ impl Proof {
         }
     }
     fn path(store: &Store, t: &Target, id: &str, name: &str) -> PathBuf {
-        let hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&(t.deployment_task_id, id, name)).unwrap(),
-        ));
+        let directory = state::path_key(&paths::unsuffixed(&t.directory));
+        Self::keyed_path(store, &(t.instance_id, directory, id, name))
+    }
+    fn keyed_path(store: &Store, key: &impl Serialize) -> PathBuf {
+        let hash = hex::encode(Sha256::digest(serde_json::to_vec(key).unwrap()));
         store
             .data_root()
             .join("mods")
@@ -331,9 +344,28 @@ pub struct Entry {
     pub installed: Option<Proof>,
 }
 
+fn legacy_deployment_tasks(store: &Store, t: &Target) -> [Option<Uuid>; 2] {
+    if let Some(task) = t.deployment_task_id {
+        return [Some(task), None];
+    }
+    // 旧部署键保留尾分隔符。先查原写法，再查同一目录的另一种写法。
+    let alternate = if t
+        .directory
+        .to_string_lossy()
+        .ends_with(std::path::is_separator)
+    {
+        paths::unsuffixed(&t.directory)
+    } else {
+        t.directory.join("")
+    };
+    [&t.directory, &alternate].map(|dir| store.record(dir).ok()??.task_id?.parse().ok())
+}
+
 pub fn inventory(store: &Store, t: &Target, dir: Option<&Directory>) -> Result<Vec<Entry>> {
     let mut list = vec![];
     let Some(dir) = dir else { return Ok(list) };
+    // 仅在新键缺失时借用旧部署编号定位凭据，手工实例不要求部署记录存在或有效。
+    let legacy_tasks = std::cell::OnceCell::new();
     for entry in fs::read_dir(&dir.path)? {
         let entry = entry?;
         if !entry
@@ -363,9 +395,19 @@ pub fn inventory(store: &Store, t: &Target, dir: Option<&Directory>) -> Result<V
             let id = opened_id(&f, &path)?;
             let sha = digest(&mut f, None)?;
             ensure!(object_id(&path)? == id, "读取清单时文件已替换，请刷新");
-            if let Some(bytes) = state::read_small(&Proof::path(store, t, &id, &item.name))
-                .map_err(super::failure)?
-            {
+            let mut bytes = state::read_small(&Proof::path(store, t, &id, &item.name))
+                .map_err(super::failure)?;
+            if bytes.is_none() {
+                let tasks = legacy_tasks.get_or_init(|| legacy_deployment_tasks(store, t));
+                for binding in tasks.iter().flatten().map(Some).chain([None]) {
+                    let path = Proof::keyed_path(store, &(binding, &id, &item.name));
+                    bytes = state::read_small(&path).map_err(super::failure)?;
+                    if bytes.is_some() {
+                        break;
+                    }
+                }
+            }
+            if let Some(bytes) = bytes {
                 let proof: Proof = serde_json::from_slice(&bytes)?;
                 if proof.identity == id && proof.name == item.name && proof.sha256 == sha {
                     item.installed = Some(proof)

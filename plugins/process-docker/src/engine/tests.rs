@@ -84,6 +84,165 @@ async fn image_removal_mock(listener: &UnixListener, script: Vec<(String, Option
     assert_eq!(timeout(Duration::from_secs(2), socket.read(&mut byte)).await.unwrap().unwrap(), 0);
 }
 
+/// 同一连接上依次核对 Engine、镜像，最后才创建；脚本结束后必须看到对端关闭。
+async fn minecraft_create_mock(
+    listener: &UnixListener,
+    script: Vec<(String, Option<(&str, Value)>)>,
+) {
+    let (mut socket, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    for (expected, response) in script {
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).await.unwrap() > 0);
+        assert_eq!(line, format!("{expected} HTTP/1.1\r\n"));
+        let mut length = 0;
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).await.unwrap();
+        let Some((status, body)) = response else {
+            return;
+        };
+        let body = body.to_string();
+        socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    }
+    let mut byte = [0];
+    assert_eq!(
+        timeout(Duration::from_secs(2), socket.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn minecraft_containers_are_created_only_from_the_image_verified_on_the_same_connection() {
+    let image = format!("sha256:{ID}");
+    let other = format!("sha256:{ALT_ID}");
+    let reference = "docker.io/xiaozhu674/game_container:minecraft-java-latest";
+    let info = (
+        "GET /v1.44/info".into(),
+        Some((
+            "200 OK",
+            json!({"ID":"local-engine","OSType":"linux","Architecture":"x86_64"}),
+        )),
+    );
+    let create = "POST /v1.44/containers/create?name=gsm-minecraft-fixture".to_owned();
+    let by_id = format!("GET /v1.44/images/sha256%3A{ID}/json");
+    let by_tag =
+        "GET /v1.44/images/docker.io%2Fxiaozhu674%2Fgame_container%3Aminecraft-java-latest/json"
+            .to_owned();
+    let created = json!({"Id":ID,"Warnings":null});
+    let wire = json!({"Image":image,"Entrypoint":["/usr/bin/env"],"Cmd":["-i","/usr/bin/perl"]});
+    // (选择方式, 请求路径, Engine 回执, HTTP 状态, 预期错误码；空字符串表示应当创建成功)
+    for (selector, path, reply, status, expected) in [
+        // 手工实例的镜像只有完整 ID、没有标签，amd64 才能执行助手程序。
+        (
+            MinecraftImage::Id(&image),
+            by_id.clone(),
+            json!({"Id":image,"Os":"linux","Architecture":"amd64"}),
+            "200 OK",
+            "",
+        ),
+        // 助手程序写死 amd64 系统调用号：arm64 即使身份正确也在创建前拒绝。
+        (
+            MinecraftImage::Id(&image),
+            by_id.clone(),
+            json!({"Id":image,"Os":"linux","Architecture":"arm64"}),
+            "200 OK",
+            "[MC_IMAGE_UNAVAILABLE]",
+        ),
+        (
+            MinecraftImage::Id(&image),
+            by_id.clone(),
+            json!({"Id":other,"Os":"linux"}),
+            "200 OK",
+            "[MC_IMAGE_UNAVAILABLE]",
+        ),
+        (
+            MinecraftImage::Id(&image),
+            by_id.clone(),
+            json!({"Id":image,"Os":"windows"}),
+            "200 OK",
+            "[MC_IMAGE_UNAVAILABLE]",
+        ),
+        (
+            MinecraftImage::Id(&image),
+            by_id.clone(),
+            json!({"message":"No such image"}),
+            "404 Not Found",
+            "[MC_IMAGE_CHANGED]",
+        ),
+        // 带部署记录仍按项目镜像的准确标签核实。
+        (
+            MinecraftImage::Reference(reference),
+            by_tag.clone(),
+            json!({"Id":image,"Os":"linux","Architecture":"amd64","RepoTags":["xiaozhu674/game_container:minecraft-java-latest"]}),
+            "200 OK",
+            "",
+        ),
+        (
+            MinecraftImage::Reference(reference),
+            by_tag.clone(),
+            json!({"Id":other,"Os":"linux","Architecture":"amd64","RepoTags":["xiaozhu674/game_container:minecraft-java-latest"]}),
+            "200 OK",
+            "[MC_IMAGE_CHANGED]",
+        ),
+        (
+            MinecraftImage::Reference(reference),
+            by_tag.clone(),
+            json!({"message":"No such image"}),
+            "404 Not Found",
+            "[MC_IMAGE_CHANGED]",
+        ),
+    ] {
+        let (_dir, engine, listener) = socket();
+        pin(&engine);
+        let mut script = vec![info.clone(), (path, Some((status, reply)))];
+        if expected.is_empty() {
+            script.push((create.clone(), Some(("201 Created", created.clone()))));
+        }
+        let (_, result) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                minecraft_create_mock(&listener, script),
+                engine.create_minecraft("gsm-minecraft-fixture", selector, &wire)
+            )
+        })
+        .await
+        .unwrap();
+        if expected.is_empty() {
+            assert_eq!(result.unwrap().id, ID);
+        } else {
+            assert!(
+                matches!(result, Err(EngineError::Connect(ref reason)) if reason.contains(expected)),
+                "{result:?}"
+            );
+        }
+    }
+    // 请求体不是完整镜像 ID 时根本不联系 Engine。
+    let (_dir, engine, _listener) = socket();
+    pin(&engine);
+    let result = engine
+        .create_minecraft(
+            "gsm-minecraft-fixture",
+            MinecraftImage::Id(&image),
+            &json!({"Image":"latest"}),
+        )
+        .await;
+    assert!(matches!(result, Err(EngineError::Invalid(_))));
+}
+
 #[tokio::test]
 async fn image_remove_verifies_one_engine_and_exact_tag_without_destroying_sibling_tag() {
     let expected_id = format!("sha256:{ID}");
@@ -330,6 +489,7 @@ async fn full_ids_only_and_typed_requests_keep_parameters_literal() {
             ("POST", "/stop?t=19", "204 No Content"),
             ("POST", "/kill?signal=SIGKILL", "204 No Content"),
             ("DELETE", "?force=false&v=false", "204 No Content"),
+            ("DELETE", "?force=false&v=true", "204 No Content"),
             ("POST", "/resize?h=31&w=92", "200 OK"),
         ] {
             let (socket, _, body) = accept(
@@ -418,6 +578,8 @@ async fn full_ids_only_and_typed_requests_keep_parameters_literal() {
         engine.stop(ID, 19).await.unwrap();
         engine.kill(ID).await.unwrap();
         engine.delete(ID).await.unwrap();
+        // 助手容器用 v=true 回收匿名卷；实例容器仍用 delete（v=false），绝不回收用户卷。
+        engine.delete_helper(ID).await.unwrap();
         engine.resize(ID, 31, 92).await.unwrap();
     };
     tokio::join!(server, client);

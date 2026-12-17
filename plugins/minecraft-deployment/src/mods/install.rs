@@ -114,8 +114,7 @@ pub(super) fn recover(store: &Store, old: &Original) -> Result<Value> {
         let root = Directory::open(&j.target.directory)?;
         ensure!(root.scope == j.root, "部署目录身份变化");
         if let Some(folder) = &j.folder {
-            let dir = root
-                .child(j.target.folder(), false)?
+            let dir = loader_dir(&root, &j.target, false, store.data_root())?
                 .context("原安装目录缺失")?;
             ensure!(&dir.scope == folder, "安装目录已替换");
             let installed = j.proof.is_some() && j.verify(&dir).is_ok();
@@ -154,6 +153,8 @@ pub(super) async fn run(
     deploy::phase(ctx, "checking").await;
     let _lock = store.lock(&t.directory)?;
     let root = Directory::open(&t.directory).map_err(unavailable)?;
+    // 打开后按真实路径复核：词法校验放行的目录不能落在私有状态目录里。
+    private_state(&root, store.data_root()).map_err(unavailable)?;
     let mut journal = Journal {
         task_id: task,
         request_id: p.request_id.clone(),
@@ -234,8 +235,8 @@ async fn execute(
     let t = &p.target;
     let r = &p.file;
     let check = deployment(store, t, ctx).await?;
-    let _writer_available = stopped(ctx, j.task_id, t, &check).await?;
-    let existing = root.child(t.folder(), false)?;
+    let _writer_available = stopped(ctx, j.task_id, t, check.as_ref()).await?;
+    let existing = loader_dir(root, t, false, store.data_root())?;
     let list = files::inventory(store, t, existing.as_ref())?;
     ensure!(
         snapshot(t, root, existing.as_ref(), &list)? == p.snapshot,
@@ -246,7 +247,7 @@ async fn execute(
     let _preexisting = existing.is_some();
     *folder = match existing {
         Some(dir) => Some(dir),
-        None => root.child(t.folder(), true)?,
+        None => loader_dir(root, t, true, store.data_root())?,
     };
     let dir = folder.as_ref().context("未找到安装目录")?;
     j.folder = Some(dir.scope.clone());
@@ -319,7 +320,7 @@ async fn execute(
     let sha = digest(&mut file, Some(r))?;
     files::jar(&mut file, t)?;
     let current = deployment(store, t, ctx).await?;
-    stopped(ctx, j.task_id, t, &current).await?;
+    stopped(ctx, j.task_id, t, current.as_ref()).await?;
     let list = files::inventory(store, t, Some(dir))?;
     ensure!(
         snapshot(t, root, Some(dir), &list)? == before,
@@ -429,7 +430,12 @@ mod tests {
     use std::io;
     #[test]
     fn publish_reconcile_cancel_and_no_overwrite() -> Result<()> {
-        for core in [Core::Paper, Core::Forge, Core::Fabric] {
+        for core in [
+            ModLoader::Paper,
+            ModLoader::Forge,
+            ModLoader::Fabric,
+            ModLoader::Neoforge,
+        ] {
             let (_base, store, t, mut r, bytes) = fixture(core);
             let root = Directory::open(&t.directory)?;
             let dir = root.child(t.folder(), true)?.unwrap();

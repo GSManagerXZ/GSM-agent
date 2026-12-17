@@ -27,7 +27,7 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let usage = "用法：gsm-dev-run --workspace <Agent 源码目录> [--with-panel] [--package-only <输出目录> [agent|panel|both] [--require-signature]]\n离线签名：gsm-dev-run --sign-package <原归档> <新归档> <原归档SHA-256>";
+    let usage = "用法：gsm-dev-run --workspace <Agent 源码目录> [--with-panel] [--package-only <输出目录> [agent|panel|both] [--require-signature]]\n仅构建 Linux x86_64 安装入口：gsm-dev-run --workspace <Agent 源码目录> --linux-setup-only <新输出目录>\n离线签名：gsm-dev-run --sign-package <原归档> <新归档> <原归档SHA-256>";
     if args.first().is_some_and(|arg| arg == "--sign-package") {
         ensure!(args.len() == 4, "{usage}");
         let expected = args[3].to_str().unwrap_or_default();
@@ -38,6 +38,13 @@ fn run() -> Result<()> {
     ensure!(args.len() >= 2 && args[0] == "--workspace", "{usage}");
     let root = Path::new(&args[1]);
     let mut rest = &args[2..];
+    if let [flag, output] = rest
+        && flag == "--linux-setup-only"
+    {
+        let entry = release::build_trusted_linux_setup(root, Path::new(output))?;
+        println!("Linux x86_64 安装入口：{}", entry.display());
+        return Ok(());
+    }
     let with_panel = rest.first().is_some_and(|arg| arg == "--with-panel");
     if with_panel {
         rest = &rest[1..];

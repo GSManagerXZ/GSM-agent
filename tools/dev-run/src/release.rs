@@ -344,6 +344,32 @@ fn cargo_build(
 
 const HOST_TARGET: &str = env!("GSM_DEV_TARGET");
 
+fn require_single_bundle_digest(digest: &str) -> Result<()> {
+    ensure!(
+        gsm_release_package::maintenance::configured_file_digests(digest)
+            .is_ok_and(|values| values.len() == 1),
+        "请将 GSM_TRUSTED_FILE_BUNDLE_SHA256 设为本次已签名文件组合包的单个 64 位小写十六进制摘要后重试"
+    );
+    Ok(())
+}
+
+pub fn build_trusted_linux_setup(root: &Path, output: &Path) -> Result<PathBuf> {
+    let public = configured_public_key()?;
+    require_single_bundle_digest(
+        &std::env::var("GSM_TRUSTED_FILE_BUNDLE_SHA256").unwrap_or_default(),
+    )?;
+    let workspace = crate::session::Workspace::open(root)?;
+    fs::create_dir_all(output).context("无法创建 Linux 安装入口输出目录")?;
+    build_linux_setup(
+        &workspace.root,
+        &workspace.home,
+        output,
+        Some(&public),
+        "x86_64-unknown-linux-gnu",
+    )
+    .context("构建 Linux x86_64 安装入口失败，请核对构建环境并使用新输出目录重试")
+}
+
 #[cfg(target_os = "linux")]
 pub fn build_file_executor_manager(
     root: &Path,
@@ -351,10 +377,20 @@ pub fn build_file_executor_manager(
     output: &Path,
     public: Option<&ReleasePublicKey>,
 ) -> Result<PathBuf> {
+    build_linux_setup(root, home, output, public, HOST_TARGET)
+}
+
+fn build_linux_setup(
+    root: &Path,
+    home: &Path,
+    output: &Path,
+    public: Option<&ReleasePublicKey>,
+    target: &str,
+) -> Result<PathBuf> {
     let _lock = crate::session::exclusive(&home.join("build.lock"))?;
     let metadata = cargo_metadata(root)?;
-    cargo_build(root, HOST_TARGET, &["gsm-setup"], public)?;
-    crate::setup_entry::publish(&metadata.release_dir(HOST_TARGET).join("gsm-setup"), output)
+    cargo_build(root, target, &["gsm-setup"], public)?;
+    crate::setup_entry::write_linux(&metadata.release_dir(target).join("gsm-setup"), output)
 }
 
 #[derive(Deserialize)]
@@ -931,6 +967,16 @@ fn collect_plugin(stage: &Path, host: &Path, plugin: &Plugin) -> Result<Componen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_only_requires_one_canonical_signed_bundle_digest() -> Result<()> {
+        let digest = "ab".repeat(32);
+        require_single_bundle_digest(&digest)?;
+        assert!(require_single_bundle_digest("").is_err());
+        assert!(require_single_bundle_digest(&digest.to_uppercase()).is_err());
+        assert!(require_single_bundle_digest(&format!("{digest},{}", "cd".repeat(32))).is_err());
+        Ok(())
+    }
 
     #[test]
     fn nested_cargo_drops_package_metadata_but_preserves_build_configuration() {

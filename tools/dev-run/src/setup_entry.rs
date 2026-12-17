@@ -16,7 +16,7 @@ pub fn publish(binary: &Path, dir: &Path) -> Result<PathBuf> {
     write_linux(binary, dir)
 }
 
-fn write_linux(binary: &Path, dir: &Path) -> Result<PathBuf> {
+pub(crate) fn write_linux(binary: &Path, dir: &Path) -> Result<PathBuf> {
     let path = dir.join("gsm-setup.sh");
     let mut out = File::create_new(&path)?;
     let header = include_str!("linux-setup.stub").replace("\r\n", "\n");

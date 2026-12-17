@@ -162,6 +162,25 @@ impl TaskContext {
     pub fn is_running_task(&self) -> bool {
         self.running
     }
+
+    /// 插件单元测试专用：返回一个已领取任务上下文与协作取消开关，模拟宿主
+    /// 为声明协作取消的动作派发任务后的取消信号通路。真实信号只来自宿主
+    /// IPC，业务代码不得使用本方法。
+    #[doc(hidden)]
+    pub fn cancellation_signal_for_test() -> (Self, watch::Sender<bool>) {
+        let (sender, receiver) = watch::channel(false);
+        let (tasks, _) = TaskClient::channel();
+        (
+            Self {
+                tasks,
+                task_id: Some("test".into()),
+                bridge: crate::BridgeClient::new(false),
+                running: true,
+                cancellation: Some(receiver),
+            },
+            sender,
+        )
+    }
 }
 
 /// 任务信号仅允许当前连接上正在执行且身份完全匹配的调用接收。

@@ -1,7 +1,7 @@
 mod offline;
 mod transfer;
 
-use gsm_plugin_file_manager::{instance, management, run_decoder};
+use gsm_plugin_file_manager::{instance, management, run_decoder, saves};
 
 use anyhow::Context;
 use gsm_file_access::Access;
@@ -127,7 +127,9 @@ async fn serve() -> anyhow::Result<()> {
                     }
                 },
             )
-            .with_cooperative_task_cancellation(["file.offline.download"]),
+            // 存档任务与离线下载一样协商协作取消：运行中的备份、导入或
+            // 切换才能被 Panel 的 CancelTask 停止，而不是直接被拒绝。
+            .with_cooperative_task_cancellation(["file.offline.download", saves::TASK]),
     )
     .await
 }

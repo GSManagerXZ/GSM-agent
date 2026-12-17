@@ -63,8 +63,11 @@ impl Journal {
     }
     fn record(&mut self, fs: &Fs, phase: &str) -> Result<()> {
         #[cfg(test)]
-        if phase == "complete" {
-            super::tests::fail("complete")?;
+        {
+            if phase == "complete" {
+                super::tests::fail("complete")?;
+            }
+            super::tests::cancel_on_phase(phase)?;
         }
         let mut disk = self.clone();
         disk.phase = phase.into();
@@ -72,10 +75,18 @@ impl Journal {
         self.phase = disk.phase;
         Ok(())
     }
-    fn own(&mut self, fs: &Fs, path: &str) -> Result<DirectoryProof> {
-        let proof = fs.proof(path)?;
-        self.scratch.push((path.into(), proof.clone()));
-        self.record(fs, "preparing")?;
+    /// Create an empty scratch directory and record its proof before the
+    /// directory becomes visible, so a crash can never leave an unclaimed or
+    /// misclaimed object inside the transaction.
+    fn create(&mut self, fs: &Fs, path: &str) -> Result<DirectoryProof> {
+        let stage = fs.access.begin_directory(path, fs.generation())?;
+        let proof = stage.proof()?;
+        self.claim(fs, path, &proof)?;
+        stage
+            .commit()
+            .context("暂存目录发布失败，请检查目标属主与文件执行器版本")?;
+        #[cfg(test)]
+        super::tests::interrupt_after_scratch();
         Ok(proof)
     }
     fn claim(&mut self, fs: &Fs, path: &str, proof: &DirectoryProof) -> Result<()> {
@@ -256,7 +267,8 @@ impl Journal {
                 .and_then(Value::as_str)
                 .context("私有日志缺少保护包摘要记录")?;
             let path = format!("{}/world.zip", item(id));
-            fs.zip(&path, Some(sha))
+            // 已提交后的复核不响应取消：存档已发布，取消不能把它变成待恢复。
+            fs.zip_settled(&path, Some(sha))
                 .with_context(|| format!("已发布保护包复核失败，保留旧世界与旧保护包：{path}"))?;
         }
         if let Some(m) = &self.retire {
@@ -469,6 +481,17 @@ impl Fs<'_> {
                 "原库标识变化，禁止自动恢复"
             );
         }
+        if r.operation == "cleanup"
+            && j.kind == "normalize"
+            && j.phase == "rolledBack"
+            && j.txn.is_none()
+        {
+            // normalize failed before any transaction proof was recorded, so
+            // cleanup_dirs would skip the uploaded archive entirely. Sweep it
+            // with the same restricted rules as a missing journal: only in.zip
+            // is removable and unknown content keeps the operation failing.
+            return self.cleanup_staged(target);
+        }
         let mut paths = vec![txn(j.op_id), trash(j.op_id), export(j.op_id)];
         for m in j.publish.iter().chain(&j.retire) {
             paths.extend([m.from.clone(), m.to.clone()]);
@@ -518,7 +541,6 @@ impl Fs<'_> {
         Ok(j.result())
     }
     pub fn execute(&self) -> Result<Value> {
-        self.check()?;
         let r = self.req;
         fs::create_dir_all(self.state)?;
         let lock = File::options()
@@ -529,6 +551,8 @@ impl Fs<'_> {
             .open(self.state.join("lock"))?;
         lock.try_lock().context("已有存档任务执行中")?;
         if matches!(r.operation.as_str(), "recover" | "cleanup") {
+            // recover / cleanup 不新建写事务，保留原有入口取消判定。
+            self.check()?;
             return self.recover();
         }
         let op = r.op_id.unwrap();
@@ -542,6 +566,10 @@ impl Fs<'_> {
             return Ok(j.result());
         }
         ensure!(self.pending()?.is_empty(), "存在未完成的存档操作，请先恢复");
+        // 已持锁核验既有日志（completed / active）与未决冲突、且尚未创建新
+        // 事务：此处才是写操作的首次取消检查。同 opId 重放已提交操作返回
+        // 真实回执、待恢复操作返回冲突错误，两者绝不误报 Cancelled。
+        self.check()?;
         let mut paths = vec![txn(op), trash(op), export(op)];
         if let Some(id) = r.export_op_id {
             paths.push(export(id));
@@ -685,8 +713,7 @@ impl Fs<'_> {
         } else {
             export(op)
         };
-        self.access.mkdir(&out, self.generation())?;
-        let proof = j.own(self, &out)?;
+        let proof = j.create(self, &out)?;
         j.receipt = world.save(self, &out, r.save_id, &r.source)?;
         if r.operation == "pack" {
             ensure!(self.current()? == world.level, "打包期间 level-name 已变化");
@@ -729,8 +756,7 @@ impl Fs<'_> {
                 .context("当前世界无法安全保护，停止切换")?;
             if let Some(id) = r.guard_save_id {
                 ensure!(self.entry(&item(id))?.is_none(), "保护包编号已存在");
-                self.access.mkdir(&guard, self.generation())?;
-                guard_proof = Some(j.own(self, &guard)?);
+                guard_proof = Some(j.create(self, &guard)?);
                 meta = current.save(self, &guard, Some(id), "switchGuard")?;
                 if let Some(prev) = r.replace_guard_save_id
                     && self.directory(&item(prev))?
@@ -754,10 +780,8 @@ impl Fs<'_> {
         }
         let new = format!("{base}/new");
         let parked = format!("{base}/old");
-        self.access.mkdir(&new, self.generation())?;
-        j.own(self, &new)?;
-        self.access.mkdir(&parked, self.generation())?;
-        j.own(self, &parked)?;
+        j.create(self, &new)?;
+        j.create(self, &parked)?;
         let mut staged = vec![];
         for role in world.roles.clone() {
             let path = format!("{new}/{}", role.rsplit('/').next().unwrap());

@@ -96,62 +96,66 @@ impl Fs<'_> {
         }
         Ok(out)
     }
-    fn items(&self, library: Option<Uuid>) -> Result<Vec<Value>> {
+    /// Verify at most one page of `items/`. Returns the page plus the cursor
+    /// to continue from; an empty cursor means the listing ended. Entries past
+    /// any library size are reached by advancing the cursor, never by failing.
+    fn items(
+        &self,
+        library: Option<Uuid>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<Value>, String)> {
         let mut result = vec![];
         let base = format!("{ROOT}/items");
         if !self.directory(&base)? {
-            return Ok(result);
+            return Ok((result, String::new()));
         }
-        let mut after = None;
-        let mut seen = 0;
-        loop {
-            let list = self
-                .access
-                .list(&base, self.generation(), after.as_deref(), 256)?;
-            let more = list.len() == 256;
-            seen += list.len();
-            ensure!(seen <= tree::MAX_ITEMS, "存档条目过多");
-            for e in list {
-                after = Some(e.name.clone());
-                let Ok(id) = Uuid::parse_str(&e.name) else {
-                    continue;
-                };
-                if e.kind != EntryKind::Directory || id.to_string() != e.name {
-                    continue;
-                }
-                let p = format!("{base}/{id}");
-                let zip = self
-                    .entry(&format!("{p}/world.zip"))?
-                    .filter(|e| e.kind == EntryKind::File);
-                let size = zip.as_ref().map_or(0, |z| z.size);
-                let valid = self
-                    .small(&format!("{p}/meta.json"))
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .is_some_and(|v| {
-                        v["schemaVersion"] == 1
-                            && v["saveId"] == id.to_string()
-                            && library.is_some_and(|l| v["libraryId"] == l.to_string())
-                            && v["edition"] == self.req.edition
-                            && v["sizeBytes"] == size
-                            && size > 0
-                            && size <= tree::MAX_BYTES
-                            && v["sha256"].as_str().is_some_and(valid_sha)
-                            && v["unpackedBytes"]
-                                .as_u64()
-                                .is_some_and(|n| n <= tree::MAX_BYTES)
-                            && v["originalLevel"]
-                                .as_str()
-                                .is_some_and(|x| properties::safe(x).is_ok())
-                            && matches!(v["layout"].as_str(), Some("single" | "split" | "bedrock"))
-                    });
-                result.push(json!({"saveId":id,"zipExists":zip.is_some(),"sizeBytes":size,"metaValid":valid}));
+        let list = self.access.list(&base, self.generation(), after, limit)?;
+        let mut last = String::new();
+        for e in &list {
+            last.clone_from(&e.name);
+            let Ok(id) = Uuid::parse_str(&e.name) else {
+                continue;
+            };
+            if e.kind != EntryKind::Directory || id.to_string() != e.name {
+                continue;
             }
-            if !more {
-                break;
-            }
+            let p = format!("{base}/{id}");
+            let zip = self
+                .entry(&format!("{p}/world.zip"))?
+                .filter(|e| e.kind == EntryKind::File);
+            let size = zip.as_ref().map_or(0, |z| z.size);
+            let valid = self
+                .small(&format!("{p}/meta.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .is_some_and(|v| {
+                    v["schemaVersion"] == 1
+                        && v["saveId"] == id.to_string()
+                        && library.is_some_and(|l| v["libraryId"] == l.to_string())
+                        && v["edition"] == self.req.edition
+                        && v["sizeBytes"] == size
+                        && size > 0
+                        && size <= tree::MAX_BYTES
+                        && v["sha256"].as_str().is_some_and(valid_sha)
+                        && v["unpackedBytes"]
+                            .as_u64()
+                            .is_some_and(|n| n <= tree::MAX_BYTES)
+                        && v["originalLevel"]
+                            .as_str()
+                            .is_some_and(|x| properties::safe(x).is_ok())
+                        && matches!(v["layout"].as_str(), Some("single" | "split" | "bedrock"))
+                });
+            result.push(
+                json!({"saveId":id,"zipExists":zip.is_some(),"sizeBytes":size,"metaValid":valid}),
+            );
         }
-        Ok(result)
+        let next = if list.len() == limit {
+            last
+        } else {
+            String::new()
+        };
+        Ok((result, next))
     }
     pub fn inspect(&self) -> Result<Value> {
         let (mut level, mut source, mut rev) = (String::new(), "invalid", String::new());
@@ -184,11 +188,23 @@ impl Fs<'_> {
             });
         let lib = library.ok().flatten();
         let id = lib.as_ref().map(|l| l.library_id);
-        let items = self.items(id)?;
+        let (items, scanned, cursor) = if self.req.include_items.unwrap_or(false) {
+            let limit = self.req.items_limit.unwrap_or(ITEMS_PAGE) as usize;
+            let (items, next) = self.items(
+                id,
+                self.req.items_cursor.as_deref().filter(|x| !x.is_empty()),
+                limit,
+            )?;
+            (items, true, next)
+        } else {
+            // Default inspect never scans the library so any library size
+            // returns in bounded time and pendingOps stay reachable.
+            (Vec::new(), false, String::new())
+        };
         let pending = self.pending()?;
         Ok(
             json!({"levelName":level,"levelSource":source,"levelProblem":problem,"propertiesRevision":rev,"targetExists":exists,"targetRoles":roles,"targetBytes":0,
-        "library":{"exists":lib.is_some()||conflict,"libraryId":id,"edition":lib.map(|l|l.edition),"conflict":conflict||id.is_none()&&self.has_items()?},"items":items,"pendingOps":pending}),
+        "library":{"exists":lib.is_some()||conflict,"libraryId":id,"edition":lib.map(|l|l.edition),"conflict":conflict||id.is_none()&&self.has_items()?},"items":items,"itemsScanned":scanned,"nextItemsCursor":cursor,"pendingOps":pending}),
         )
     }
 }

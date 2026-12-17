@@ -1,5 +1,7 @@
 use super::archive::World;
 use super::*;
+#[cfg(target_os = "linux")]
+use gsm_plugin_sdk::CallCode;
 use zip::write::SimpleFileOptions;
 
 thread_local! {static FAIL:std::cell::Cell<&'static str>=const{std::cell::Cell::new("")};}
@@ -7,6 +9,30 @@ pub(super) fn fail(s: &str) -> Result<()> {
     if FAIL.get() == s {
         FAIL.set("");
         bail!("test fault {s}")
+    }
+    Ok(())
+}
+thread_local! {
+    static CANCEL_AFTER: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    static CANCEL_SIGNAL: std::cell::RefCell<Option<tokio::sync::watch::Sender<bool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// 在指定事务日志阶段写入后再置取消标志，模拟 Panel 在提交前或提交后
+/// 才送达的 CancelTask。
+#[cfg(target_os = "linux")]
+pub(super) fn arm_cancel_after(phase: &'static str, sender: tokio::sync::watch::Sender<bool>) {
+    CANCEL_SIGNAL.replace(Some(sender));
+    CANCEL_AFTER.set(phase);
+}
+/// 供 `Journal::record` 在落盘指定阶段时触发已预备的取消请求。
+pub(super) fn cancel_on_phase(phase: &str) -> Result<()> {
+    if CANCEL_AFTER.get() == phase {
+        CANCEL_AFTER.set("");
+        CANCEL_SIGNAL.with_borrow_mut(|sender| {
+            if let Some(sender) = sender.take() {
+                sender.send_replace(true);
+            }
+        });
     }
     Ok(())
 }
@@ -20,6 +46,12 @@ pub(super) fn interrupt_after_stage() {
     if FAIL.get() == "interruptStage" {
         FAIL.set("");
         panic!("simulated crash after staging tree publication")
+    }
+}
+pub(super) fn interrupt_after_scratch() {
+    if FAIL.get() == "interruptScratch" {
+        FAIL.set("");
+        panic!("simulated crash after scratch directory publication")
     }
 }
 pub(super) fn before_target_guard_check(fs: &Fs) -> Result<()> {
@@ -103,6 +135,26 @@ fn properties_and_portable_names() -> Result<()> {
     }
     assert!(properties::safe("中文 世界").is_ok());
     Ok(())
+}
+#[test]
+fn items_limit_accepts_integral_struct_numbers_only() {
+    assert_eq!(items_limit_of(Some(&json!(200.0))).ok(), Some(Some(200)));
+    assert_eq!(items_limit_of(Some(&json!(200))).ok(), Some(Some(200)));
+    assert_eq!(items_limit_of(Some(&json!(1.0))).ok(), Some(Some(1)));
+    assert_eq!(items_limit_of(None).ok(), Some(None));
+    assert_eq!(items_limit_of(Some(&Value::Null)).ok(), Some(None));
+    for invalid in [
+        json!(0),
+        json!(0.0),
+        json!(1.5),
+        json!(201.0),
+        json!(200.5),
+        json!(-1.0),
+        json!("200"),
+        json!(true),
+    ] {
+        assert!(items_limit_of(Some(&invalid)).is_err(), "{invalid}");
+    }
 }
 fn input(entries: &[(&str, &[u8])]) -> Result<File> {
     let mut zip = zip::ZipWriter::new(tempfile::tempfile()?);
@@ -190,6 +242,45 @@ fn archive_implicit_parent_dirs_stay_consistent_after_ignored_entries() -> Resul
     )?;
     let readback = World::decode(w.encode()?, false, true)?;
     assert!(readback.same_content(&w));
+    Ok(())
+}
+
+#[test]
+fn archive_filters_only_junk_files_and_top_level_import_metadata() -> Result<()> {
+    let j = java();
+    let mut w = World::decode(
+        input(&[
+            ("level.dat", &j),
+            (".DS_Store", b"junk"),
+            ("region/Thumbs.db", b"junk"),
+            ("datapacks/Thumbs.db/pack.mcmeta", b"pack"),
+            ("datapacks/.DS_Store/keep", b"dir"),
+            ("__MACOSX/drop", b"x"),
+            ("nested/__MACOSX/keep", b"y"),
+        ])?,
+        false,
+        false,
+    )?;
+    assert!(!w.has_part("world/.DS_Store"));
+    assert!(!w.has_part("world/region/Thumbs.db"));
+    assert!(w.has_part("world/datapacks/Thumbs.db"));
+    assert!(w.has_part("world/datapacks/Thumbs.db/pack.mcmeta"));
+    assert!(w.has_part("world/datapacks/.DS_Store/keep"));
+    assert!(!w.has_part("world/__MACOSX/drop"));
+    assert!(w.has_part("world/nested/__MACOSX/keep"));
+    let readback = World::decode(w.encode()?, false, true)?;
+    assert!(readback.same_content(&w));
+    assert!(readback.has_part("world/datapacks/Thumbs.db/pack.mcmeta"));
+    assert!(readback.has_part("world/nested/__MACOSX/keep"));
+
+    // Only a top-level __MACOSX directory is metadata; a regular file with
+    // that name inside the world is data and stays preserved.
+    let w = World::decode(
+        input(&[("level.dat", &j), ("__MACOSX", b"file")])?,
+        false,
+        false,
+    )?;
+    assert!(w.has_part("world/__MACOSX"));
     Ok(())
 }
 
@@ -359,11 +450,22 @@ mod linux {
             fs::write(d.join("session.lock"), "lock")?;
             Ok(())
         }
-        fn run(&self, operation: &str, mut values: Value) -> Result<Value> {
+        fn run(&self, operation: &str, values: Value) -> Result<Value> {
+            self.run_ctx(operation, values, None)
+        }
+        fn run_ctx(
+            &self,
+            operation: &str,
+            mut values: Value,
+            context: Option<&TaskContext>,
+        ) -> Result<Value> {
             let op = Uuid::new_v4();
             let v = values.as_object_mut().unwrap();
             v.entry("opId").or_insert(json!(op));
-            v.extend(json!({"scope":self.scope,"edition":self.edition,"layoutHint":self.hint,"libraryId":self.library,"operation":operation,"requestId":op}).as_object().unwrap().clone());
+            // 显式传入的 requestId 保持不变：模拟同 opId 同输入、仅换外层
+            // 任务 request_id 的重放，事务摘要保持一致。
+            v.extend(json!({"scope":self.scope,"edition":self.edition,"layoutHint":self.hint,"libraryId":self.library,"operation":operation}).as_object().unwrap().clone());
+            v.entry("requestId").or_insert(json!(op));
             let req: Request = serde_json::from_value(values)?;
             req.validate()?;
             let state = self.dir.path().join("state");
@@ -371,7 +473,7 @@ mod linux {
                 access: &self.access,
                 req: &req,
                 state: &state,
-                context: None,
+                context,
             };
             if operation == "inspect" {
                 view.inspect()
@@ -392,7 +494,10 @@ mod linux {
         assert_eq!(f.run("inspect", json!({}))?["levelName"], "world");
         f.world("world", "original")?;
         let save = f.pack()?;
-        assert_eq!(f.run("inspect", json!({}))?["items"][0]["metaValid"], true);
+        assert_eq!(
+            f.run("inspect", json!({"includeItems":true}))?["items"][0]["metaValid"],
+            true
+        );
         for name in ["world", "world_nether", "world_the_end"] {
             f.world(name, "current")?;
         }
@@ -639,6 +744,229 @@ mod linux {
         Ok(())
     }
     #[test]
+    fn interrupted_scratch_publication_recovers_by_recorded_proof() -> Result<()> {
+        let f = Test::new("single")?;
+        f.world("world", "snapshot")?;
+        let save = Uuid::new_v4();
+        let op = Uuid::new_v4();
+        FAIL.set("interruptScratch");
+        let result = std::panic::catch_unwind(|| {
+            f.run(
+                "pack",
+                json!({"mode":"backup","saveId":save,"source":"manual","opId":op}),
+            )
+        });
+        assert!(result.is_err());
+        let out = f.path(&format!("{ROOT}/txn/{op}/out"));
+        assert!(out.exists());
+        let recover = |action: &str| f.run("recover", json!({"targetOpId":op,"action":action}));
+        assert_eq!(recover("recheck")?["phase"], "preparing");
+        assert_eq!(recover("rollback")?["phase"], "rolledBack");
+        assert!(!f.path(&format!("{ROOT}/txn/{op}")).exists());
+        assert!(!f.path(&format!("{ROOT}/items/{save}")).exists());
+        assert_eq!(fs::read_to_string(f.path("world/data"))?, "snapshot");
+        assert_eq!(f.run("inspect", json!({}))?["pendingOps"], json!([]));
+        Ok(())
+    }
+    #[test]
+    fn scratch_swap_in_is_refused_and_preserved_on_rollback() -> Result<()> {
+        let f = Test::new("single")?;
+        f.world("world", "snapshot")?;
+        let save = f.pack()?;
+        f.world("world", "previous")?;
+        let guard = Uuid::new_v4();
+        let op = Uuid::new_v4();
+        FAIL.set("interruptScratch");
+        let result = std::panic::catch_unwind(|| {
+            f.run(
+                "activate",
+                json!({"opId":op,"saveId":save["saveId"],"expectedSha256":save["sha256"],"expectedLevelName":"world","guardSaveId":guard}),
+            )
+        });
+        assert!(result.is_err());
+        let scratch = f.path(&format!("{ROOT}/txn/{op}/guard"));
+        assert!(scratch.exists());
+        let unrelated = f.path("unrelated");
+        fs::rename(&scratch, &unrelated)?;
+        fs::create_dir_all(&scratch)?;
+        fs::write(scratch.join("world.zip"), b"unrelated")?;
+        assert!(
+            f.run("recover", json!({"targetOpId":op,"action":"rollback"}))
+                .is_err()
+        );
+        assert_eq!(fs::read(scratch.join("world.zip"))?, b"unrelated");
+        assert!(unrelated.is_dir());
+        assert_eq!(fs::read_to_string(f.path("world/data"))?, "previous");
+        fs::remove_dir_all(&scratch)?;
+        fs::rename(&unrelated, &scratch)?;
+        let rolled = f.run("recover", json!({"targetOpId":op,"action":"rollback"}))?;
+        assert_eq!(rolled["phase"], "rolledBack");
+        assert!(!scratch.exists());
+        assert!(!unrelated.exists());
+        assert!(!f.path(&format!("{ROOT}/txn/{op}")).exists());
+        assert_eq!(fs::read_to_string(f.path("world/data"))?, "previous");
+        Ok(())
+    }
+    #[test]
+    fn pack_keeps_junk_named_directories_and_drops_only_junk_files() -> Result<()> {
+        let f = Test::new("single")?;
+        f.world("world", "snapshot")?;
+        fs::create_dir_all(f.path("world/datapacks/Thumbs.db"))?;
+        fs::write(f.path("world/datapacks/Thumbs.db/pack.mcmeta"), b"pack")?;
+        fs::create_dir_all(f.path("world/__MACOSX"))?;
+        fs::write(f.path("world/__MACOSX/keep"), b"keep")?;
+        fs::create_dir_all(f.path("world/.DS_Store"))?;
+        fs::write(f.path("world/.DS_Store/inner"), b"dir")?;
+        fs::create_dir_all(f.path("world/region"))?;
+        fs::write(f.path("world/region/.DS_Store"), b"junk")?;
+        fs::write(f.path("world/region/Thumbs.db"), b"junk")?;
+        let save = f.pack()?;
+        let zip = File::open(f.path(&format!(
+            "{ROOT}/items/{}/world.zip",
+            save["saveId"].as_str().unwrap()
+        )))?;
+        let mut w = World::decode(zip, false, true)?;
+        assert!(w.has_part("world/datapacks/Thumbs.db/pack.mcmeta"));
+        assert!(w.has_part("world/__MACOSX/keep"));
+        assert!(w.has_part("world/.DS_Store/inner"));
+        assert!(!w.has_part("world/region/.DS_Store"));
+        assert!(!w.has_part("world/region/Thumbs.db"));
+        let readback = World::decode(w.encode()?, false, true)?;
+        assert!(readback.same_content(&w));
+        assert!(readback.has_part("world/datapacks/Thumbs.db/pack.mcmeta"));
+        Ok(())
+    }
+    #[test]
+    fn cleanup_after_prejournal_normalize_failure_removes_upload() -> Result<()> {
+        let f = Test::new("single")?;
+        let op = Uuid::new_v4();
+        let dir = f.path(&format!("{ROOT}/txn/{op}"));
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("in.zip"), b"upload")?;
+        fs::write(dir.join("extra.txt"), b"keep")?;
+        let error = f
+            .run(
+                "normalize",
+                json!({"saveId":Uuid::new_v4(),"opId":op,"inputRelPath":format!("{ROOT}/txn/{op}/in.zip"),"source":"import"}),
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("导入事务"), "{error:#}");
+        assert!(f.run("cleanup", json!({"targetOpId":op})).is_err());
+        assert!(dir.join("in.zip").exists());
+        assert!(dir.join("extra.txt").exists());
+        fs::remove_file(dir.join("extra.txt"))?;
+        let live = std::sync::Arc::new(());
+        let weak = std::sync::Arc::downgrade(&live);
+        references::track_save_transfer(&f.scope, &format!("{ROOT}/txn/{op}/in.zip"), move || {
+            weak.strong_count() != 0
+        })?;
+        assert!(f.run("cleanup", json!({"targetOpId":op})).is_err());
+        assert!(dir.join("in.zip").exists());
+        drop(live);
+        let out = f.run("cleanup", json!({"targetOpId":op}))?;
+        assert_eq!(out["phase"], "cleaned");
+        assert_eq!(out["removedDirs"], 1);
+        assert!(!dir.exists());
+        Ok(())
+    }
+    #[test]
+    fn inspect_items_are_cursor_paginated() -> Result<()> {
+        let f = Test::new("single")?;
+        f.world("world", "snapshot")?;
+        let save = f.pack()?;
+        let mut ids = vec![save["saveId"].as_str().unwrap().to_string()];
+        let base = f.path(&format!("{ROOT}/items"));
+        for _ in 0..249 {
+            let id = Uuid::new_v4().to_string();
+            fs::create_dir_all(base.join(&id))?;
+            ids.push(id);
+        }
+        ids.sort();
+        let mut cursor = String::new();
+        let mut seen = vec![];
+        loop {
+            let mut params = json!({"includeItems":true,"itemsLimit":100});
+            if !cursor.is_empty() {
+                params["itemsCursor"] = json!(cursor);
+            }
+            let out = f.run("inspect", params)?;
+            assert_eq!(out["itemsScanned"], true);
+            for item in out["items"].as_array().unwrap() {
+                seen.push(item["saveId"].as_str().unwrap().to_string());
+            }
+            cursor = out["nextItemsCursor"].as_str().unwrap().to_string();
+            if cursor.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(seen, ids);
+        let out = f.run("inspect", json!({"includeItems":true}))?;
+        assert_eq!(out["items"].as_array().unwrap().len(), 200);
+        let cursor = out["nextItemsCursor"].as_str().unwrap();
+        assert!(!cursor.is_empty());
+        let out = f.run("inspect", json!({"includeItems":true,"itemsCursor":cursor}))?;
+        assert_eq!(out["items"].as_array().unwrap().len(), 50);
+        assert_eq!(out["nextItemsCursor"], "");
+        // Real gRPC turns Protobuf Struct numbers into doubles: 200.0 parses.
+        let out = f.run("inspect", json!({"includeItems":true,"itemsLimit":200.0}))?;
+        assert_eq!(out["items"].as_array().unwrap().len(), 200);
+        for limit in [json!(0), json!(0.0), json!(1.5), json!(201.0), json!("200")] {
+            assert!(
+                f.run("inspect", json!({"includeItems":true,"itemsLimit":limit}))
+                    .is_err(),
+                "{limit}"
+            );
+        }
+        let out = f.run("inspect", json!({}))?;
+        assert_eq!(out["items"], json!([]));
+        assert_eq!(out["itemsScanned"], false);
+        assert_eq!(out["nextItemsCursor"], "");
+        Ok(())
+    }
+    #[test]
+    fn default_inspect_skips_oversized_item_libraries_and_pagination_advances() -> Result<()> {
+        let f = Test::new("single")?;
+        f.world("world", "snapshot")?;
+        let save = f.pack()?;
+        f.world("world", "previous")?;
+        let op = Uuid::new_v4();
+        FAIL.set("cleanup");
+        let out = f.run(
+            "activate",
+            json!({"opId":op,"saveId":save["saveId"],"expectedSha256":save["sha256"],"expectedLevelName":"world","guardSaveId":Uuid::new_v4()}),
+        )?;
+        assert_eq!(out["cleanupPending"], true);
+        let base = f.path(&format!("{ROOT}/items"));
+        for i in 0..(tree::MAX_ITEMS + 1) {
+            fs::write(base.join(format!("bulk-{i:05}")), b"")?;
+        }
+        let out = f.run("inspect", json!({}))?;
+        assert_eq!(out["items"], json!([]));
+        assert_eq!(out["itemsScanned"], false);
+        assert_eq!(out["nextItemsCursor"], "");
+        assert_eq!(out["pendingOps"][0]["opId"], json!(op));
+        assert_eq!(out["pendingOps"][0]["canFinishCleanup"], true);
+        let mut pages = 0;
+        let mut items = 0;
+        let mut cursor = String::new();
+        loop {
+            let mut params = json!({"includeItems":true,"itemsLimit":200});
+            if !cursor.is_empty() {
+                params["itemsCursor"] = json!(cursor);
+            }
+            let out = f.run("inspect", params)?;
+            items += out["items"].as_array().unwrap().len();
+            pages += 1;
+            cursor = out["nextItemsCursor"].as_str().unwrap().to_string();
+            if cursor.is_empty() {
+                break;
+            }
+            assert!(pages <= 200, "pagination did not terminate");
+        }
+        assert_eq!(items, 2);
+        Ok(())
+    }
+    #[test]
     fn finish_cleanup_write_failure_stays_pending() -> Result<()> {
         let f = Test::new("single")?;
         f.world("world", "snapshot")?;
@@ -874,6 +1202,180 @@ mod linux {
         assert!(f.path("world/level.dat").exists());
         fs::write(f.path("server.properties"), "level-name=../bad")?;
         assert_eq!(f.run("inspect", json!({}))?["levelSource"], "invalid");
+        Ok(())
+    }
+    #[test]
+    fn cancel_mid_run_reports_cancelled_with_clean_rollback() -> Result<()> {
+        let f = Test::new("single")?;
+        f.world("world", "snapshot")?;
+        let save = Uuid::new_v4();
+        let op = Uuid::new_v4();
+        let (context, cancel) = TaskContext::cancellation_signal_for_test();
+        assert!(context.is_running_task());
+        // 没有真实的取消请求时不能伪报取消。
+        assert!(matches!(
+            context.complete_cancelled().code,
+            CallCode::OutcomeUnknown
+        ));
+        // 打包运行中（提交前）收到 Panel 的 CancelTask：快照读取在中途被打断。
+        arm_cancel_after("preparing", cancel);
+        let error = f
+            .run_ctx(
+                "pack",
+                json!({"mode":"backup","saveId":save,"source":"manual","opId":op}),
+                Some(&context),
+            )
+            .unwrap_err();
+        assert!(error.downcast_ref::<Cancelled>().is_some(), "{error:#}");
+        // 任务回执是协作取消，而不是普通失败。
+        assert!(context.is_cancellation_requested());
+        assert!(matches!(
+            context.complete_cancelled().code,
+            CallCode::Cancelled
+        ));
+        // 目标未发布，事务已回滚清理干净，无残留活跃未决日志。
+        assert!(!f.path(&format!("{ROOT}/items/{save}")).exists());
+        assert!(!f.path(&format!("{ROOT}/txn/{op}")).exists());
+        assert!(
+            !f.dir
+                .path()
+                .join(format!("state/active/op-{op}.json"))
+                .exists()
+        );
+        let log = f.dir.path().join(format!("state/completed/op-{op}.json"));
+        let journal: Value = serde_json::from_reader(File::open(&log)?)?;
+        assert_eq!(journal["phase"], "rolledBack");
+        assert_eq!(journal["committed"], false);
+        assert_eq!(fs::read_to_string(f.path("world/data"))?, "snapshot");
+        assert_eq!(f.run("inspect", json!({}))?["pendingOps"], json!([]));
+        Ok(())
+    }
+    #[test]
+    fn cancel_after_commit_keeps_genuine_success_receipt() -> Result<()> {
+        let f = Test::new("single")?;
+        f.world("world", "snapshot")?;
+        let save = Uuid::new_v4();
+        let op = Uuid::new_v4();
+        let (context, cancel) = TaskContext::cancellation_signal_for_test();
+        // 提交落盘之后再置取消标志：发布之后的取消不能伪报取消或失败。
+        arm_cancel_after("committed", cancel);
+        let out = f.run_ctx(
+            "pack",
+            json!({"mode":"backup","saveId":save,"source":"manual","opId":op}),
+            Some(&context),
+        )?;
+        // 取消请求真实存在，但任务保留真实成功回执。
+        assert!(context.is_cancellation_requested());
+        assert_eq!(out["committed"], true);
+        assert_eq!(out["phase"], "committed");
+        assert_eq!(out["cleanupPending"], false);
+        // 已发布存档完好存在，可完整读回规范包。
+        let zip = f.path(&format!("{ROOT}/items/{save}/world.zip"));
+        let readback = World::decode(File::open(&zip)?, false, true)?;
+        assert!(readback.has_part("world/level.dat"));
+        assert!(readback.has_part("world/data"));
+        assert!(f.path(&format!("{ROOT}/items/{save}/meta.json")).exists());
+        assert!(!f.path(&format!("{ROOT}/txn/{op}")).exists());
+        assert!(
+            !f.dir
+                .path()
+                .join(format!("state/active/op-{op}.json"))
+                .exists()
+        );
+        assert!(
+            f.dir
+                .path()
+                .join(format!("state/completed/op-{op}.json"))
+                .exists()
+        );
+        Ok(())
+    }
+    #[test]
+    fn cancel_during_bulk_wait_replays_committed_receipt() -> Result<()> {
+        let f = Test::new("single")?;
+        f.world("world", "snapshot")?;
+        let save = Uuid::new_v4();
+        let op = Uuid::new_v4();
+        // 固定完整输入（含 requestId）：重放仅换外层任务 request_id，事务摘要不变。
+        let request =
+            json!({"mode":"backup","saveId":save,"source":"manual","opId":op,"requestId":op});
+        let first = f.run("pack", request.clone())?;
+        assert_eq!(first["committed"], true);
+        // 模拟重放任务在排队等待 bridge_bulk 期间已收到 Panel 的 CancelTask。
+        let (context, cancel) = TaskContext::cancellation_signal_for_test();
+        cancel.send_replace(true);
+        assert!(context.is_cancellation_requested());
+        // 同 opId 已有已完成日志：返回真实已提交回执，绝不误报 Cancelled。
+        let replay = f.run_ctx("pack", request, Some(&context))?;
+        assert!(context.is_cancellation_requested());
+        assert_eq!(replay["committed"], true);
+        assert_eq!(replay["phase"], "committed");
+        assert_eq!(replay["cleanupPending"], false);
+        assert_eq!(replay["saveId"], first["saveId"]);
+        assert_eq!(replay["sha256"], first["sha256"]);
+        assert!(
+            f.dir
+                .path()
+                .join(format!("state/completed/op-{op}.json"))
+                .exists()
+        );
+        Ok(())
+    }
+    #[test]
+    fn cancel_during_bulk_wait_keeps_active_journal_conflict() -> Result<()> {
+        let f = Test::new("single")?;
+        let op = Uuid::new_v4();
+        let save = Uuid::new_v4();
+        let rel = format!("{ROOT}/txn/{op}/in.zip");
+        fs::create_dir_all(f.path(&rel).parent().unwrap())?;
+        fs::write(f.path(&rel), b"not a zip")?;
+        let request =
+            json!({"saveId":save,"opId":op,"inputRelPath":rel,"source":"import","requestId":op});
+        // 回滚清理失败，留下活跃的 needsReview 未决日志。
+        FAIL.set("rollbackCleanup");
+        let error = f.run("normalize", request.clone()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("recover(recheck)"),
+            "{error:#}"
+        );
+        assert!(
+            f.dir
+                .path()
+                .join(format!("state/active/op-{op}.json"))
+                .exists()
+        );
+        // 模拟重放任务在排队等待 bridge_bulk 期间已收到 Panel 的 CancelTask。
+        let (context, cancel) = TaskContext::cancellation_signal_for_test();
+        cancel.send_replace(true);
+        // 活跃未决日志优先于取消：按既有冲突语义报错，绝不误报 Cancelled。
+        let replay = f.run_ctx("normalize", request, Some(&context)).unwrap_err();
+        assert!(replay.downcast_ref::<Cancelled>().is_none(), "{replay:#}");
+        assert!(format!("{replay:#}").contains("操作号已使用"), "{replay:#}");
+        assert!(
+            f.dir
+                .path()
+                .join(format!("state/active/op-{op}.json"))
+                .exists()
+        );
+        Ok(())
+    }
+    #[test]
+    fn cancel_before_new_op_returns_cancelled_without_journal() -> Result<()> {
+        let f = Test::new("single")?;
+        f.world("world", "snapshot")?;
+        // 模拟排队等待 bridge_bulk 期间已被取消的全新操作。
+        let (context, cancel) = TaskContext::cancellation_signal_for_test();
+        cancel.send_replace(true);
+        let error = f
+            .run_ctx(
+                "pack",
+                json!({"mode":"backup","saveId":Uuid::new_v4(),"source":"manual"}),
+                Some(&context),
+            )
+            .unwrap_err();
+        // 既无旧日志、也无冲突且尚未创建新事务：此时才允许协作取消。
+        assert!(error.downcast_ref::<Cancelled>().is_some(), "{error:#}");
+        assert_eq!(f.run("inspect", json!({}))?["pendingOps"], json!([]));
         Ok(())
     }
 }

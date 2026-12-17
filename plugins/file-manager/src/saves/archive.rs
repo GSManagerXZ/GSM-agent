@@ -26,17 +26,25 @@ struct Index {
     parts: BTreeMap<String, Part>,
 }
 impl Index {
-    fn add(&mut self, path: &str, part: Part) -> Result<()> {
+    /// `external` marks an uploaded import ZIP: its top-level `__MACOSX`
+    /// metadata directory is dropped. Packing an existing world keeps every
+    /// such directory; `.DS_Store` and `Thumbs.db` are ignored only as
+    /// regular file names, never as directories or path components.
+    fn add(&mut self, path: &str, part: Part, external: bool) -> Result<()> {
         let path = ce(paths::normalize(path, part.dir))?;
         ensure!(
             !path.split('/').any(paths::windows_alias),
             "ZIP 包含设备名或非法文件名"
         );
-
-        if path
-            .split('/')
-            .any(|v| matches!(v, "__MACOSX" | ".DS_Store" | "Thumbs.db"))
+        if !part.dir
+            && path
+                .rsplit('/')
+                .next()
+                .is_some_and(|v| matches!(v, ".DS_Store" | "Thumbs.db"))
         {
+            return Ok(());
+        }
+        if external && ((path == "__MACOSX" && part.dir) || path.starts_with("__MACOSX/")) {
             return Ok(());
         }
         ce(self.names.add_portable(&path, part.dir))?;
@@ -162,7 +170,7 @@ impl World {
                 len: record.len.context("缺少 ZIP 条目长度")?,
                 dir: record.directory,
             };
-            index.add(&record.path, part)?;
+            index.add(&record.path, part, !canonical)?;
             if !part.dir {
                 ce(decoder.body(&mut data, &mut total, record.len))?;
             }
@@ -194,6 +202,7 @@ impl World {
                         len,
                         dir,
                     },
+                    false,
                 )?;
                 if !dir && index.parts.contains_key(&key) {
                     ce(tree::copy_exact(

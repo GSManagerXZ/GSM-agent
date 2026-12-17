@@ -5,7 +5,8 @@ mod directory;
 #[doc(hidden)]
 pub mod instance;
 pub mod management;
-mod saves;
+#[doc(hidden)]
+pub mod saves;
 mod tree;
 
 #[doc(hidden)]

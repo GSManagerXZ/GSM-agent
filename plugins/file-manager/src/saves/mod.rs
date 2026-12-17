@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    fmt,
     fs::File,
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
@@ -26,9 +27,11 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) const ACTION: &str = "file.instanceSave";
-pub(crate) const TASK: &str = "file.instanceSave.task";
+pub const TASK: &str = "file.instanceSave.task";
 pub(crate) const CAPABILITIES: &str = "file.instanceSaveCapabilities";
 const ROOT: &str = ".gsm-mc-saves";
+/// Maximum number of item entries one paginated `inspect` call verifies.
+const ITEMS_PAGE: u32 = 200;
 const OPS: [&str; 7] = [
     "inspect",
     "normalize",
@@ -61,16 +64,19 @@ pub(crate) fn actions() -> Vec<Action> {
         "exportOpId",
         "targetOpId",
         "action",
+        "itemsCursor",
     ] {
         fields.push((name, "string"));
     }
+    fields.push(("includeItems", "boolean"));
+    fields.push(("itemsLimit", "integer"));
     let required = ["scope", "operation", "edition", "layoutHint"];
     vec![
         action(
             ACTION,
             &fields,
             &required,
-            json!({"taskId":{"type":"string"},"levelName":{"type":"string"},"levelSource":{"type":"string"},"levelProblem":{"type":"string"},"propertiesRevision":{"type":"string"},"targetExists":{"type":"boolean"},"targetBytes":{"type":"integer"},"targetRoles":{"type":"array"},"library":{"type":"object"},"items":{"type":"array"},"pendingOps":{"type":"array"}}),
+            json!({"taskId":{"type":"string"},"levelName":{"type":"string"},"levelSource":{"type":"string"},"levelProblem":{"type":"string"},"propertiesRevision":{"type":"string"},"targetExists":{"type":"boolean"},"targetBytes":{"type":"integer"},"targetRoles":{"type":"array"},"library":{"type":"object"},"items":{"type":"array"},"itemsScanned":{"type":"boolean"},"nextItemsCursor":{"type":"string"},"pendingOps":{"type":"array"}}),
         ),
         action(TASK, &fields, &required, json!({})),
         action(
@@ -102,6 +108,10 @@ struct Request {
     export_op_id: Option<Uuid>,
     target_op_id: Option<Uuid>,
     action: Option<String>,
+    include_items: Option<bool>,
+    items_cursor: Option<String>,
+    #[serde(default, deserialize_with = "de_items_limit")]
+    items_limit: Option<u32>,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -188,12 +198,47 @@ impl Request {
 fn valid_sha(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
+/// Protobuf Struct numbers all arrive as doubles, so `itemsLimit` accepts any
+/// precisely representable integral double in range and rejects the rest.
+fn items_limit_of(value: Option<&Value>) -> Result<Option<u32>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_f64()
+        .filter(|n| *n >= 1.0 && *n <= ITEMS_PAGE as f64 && n.fract() == 0.0)
+        .map(|n| Ok(Some(n as u32)))
+        .unwrap_or_else(|| Err("itemsLimit 必须为 1 至 200 的整数".into()))
+}
+fn de_items_limit<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    items_limit_of(Option::<Value>::deserialize(deserializer)?.as_ref())
+        .map_err(serde::de::Error::custom)
+}
 fn ce<T>(r: Result<T, CallError>) -> Result<T> {
     r.map_err(|e| anyhow::anyhow!(e.message))
 }
 fn error(e: anyhow::Error) -> CallError {
     CallError::invalid(format!("存档操作失败：{e:#}"))
 }
+
+/// 协作取消哨兵。只由 `Fs::check` 在收到宿主取消请求时产生；只有在确认
+/// 尚未发布、尚未提交，或已成功回滚并清理干净（无未决事务日志遗留）时，
+/// 任务入口才把它映射为 `complete_cancelled()`。已提交或待恢复的真实
+/// 状态绝不伪装成取消。
+#[derive(Debug)]
+pub(crate) struct Cancelled;
+impl fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("存档任务已取消")
+    }
+}
+impl std::error::Error for Cancelled {}
 
 pub(crate) async fn handle(
     manager: &Manager,
@@ -241,7 +286,15 @@ pub(crate) async fn handle(
                 state: &state,
                 context: Some(&context),
             };
-            fs.execute().map(response).map_err(error)
+            fs.execute().map(response).map_err(|e| {
+                // 取消哨兵只产生于尚未发布且回滚清理干净（或尚未创建任何
+                // 事务）的路径；此处才允许回执协作取消。提交成功一律返回
+                // 真实结果，回滚失败按普通失败上报等待恢复。
+                match e.downcast_ref::<Cancelled>() {
+                    Some(_) => context.complete_cancelled(),
+                    None => error(e),
+                }
+            })
         }))
         .await;
     }
@@ -287,12 +340,12 @@ impl Fs<'_> {
         &self.req.scope.generation
     }
     fn check(&self) -> Result<()> {
-        ensure!(
-            !self
-                .context
-                .is_some_and(TaskContext::is_cancellation_requested),
-            "存档任务已取消"
-        );
+        if self
+            .context
+            .is_some_and(TaskContext::is_cancellation_requested)
+        {
+            bail!(Cancelled);
+        }
         Ok(())
     }
     fn stat(&self, p: &str) -> io::Result<Entry> {
@@ -340,6 +393,19 @@ impl Fs<'_> {
         Ok(())
     }
     fn zip(&self, path: &str, expected: Option<&str>) -> Result<(File, String)> {
+        self.zip_inner(path, expected, true)
+    }
+    /// 已提交后的读回复核不再检查取消信号：取消不能打断对已发布内容的
+    /// 核实，也不能把已提交操作变成待恢复。
+    fn zip_settled(&self, path: &str, expected: Option<&str>) -> Result<(File, String)> {
+        self.zip_inner(path, expected, false)
+    }
+    fn zip_inner(
+        &self,
+        path: &str,
+        expected: Option<&str>,
+        cancellable: bool,
+    ) -> Result<(File, String)> {
         let mut reader = self.access.open_read(path, self.generation())?;
         ensure!(reader.metadata().size <= tree::MAX_BYTES, "ZIP 超过 8 GiB");
         let mut hash = Sha256::new();
@@ -347,7 +413,9 @@ impl Fs<'_> {
         let mut buf = [0; 65536];
         let mut total = 0;
         loop {
-            self.check()?;
+            if cancellable {
+                self.check()?;
+            }
             let n = reader.read(&mut buf)?;
             if n == 0 {
                 break;

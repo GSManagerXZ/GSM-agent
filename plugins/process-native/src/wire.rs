@@ -31,6 +31,8 @@ pub struct Hello {
     pub java_home: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub jdk_guard: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub resolve_save: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -56,6 +58,10 @@ pub enum Command {
         action: String,
         input: Value,
         task_id: Option<String>,
+    },
+    Edit {
+        request_id: String,
+        input: Value,
     },
     WriteStdin {
         task_id: String,
@@ -148,6 +154,7 @@ mod tests {
         assert!(!hello.cpu_cores);
         assert!(!hello.native_interrupt);
         assert!(!hello.java_home);
+        assert!(!hello.resolve_save);
         assert_eq!(serde_json::to_value(&hello).unwrap(), legacy);
         hello.native_interrupt = true;
         assert_eq!(

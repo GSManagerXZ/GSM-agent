@@ -406,6 +406,23 @@ fn old_runner_rejects_binding_but_keeps_legacy_save() {
     assert!(check_java_support(false, "instance.save", &json!({"config":{}})).is_ok());
 }
 
+fn runner_command(
+    action: &str,
+    input: Value,
+    task_id: Option<String>,
+    request_id: String,
+) -> Command {
+    if action == "instance.save" && input.get("instanceId").is_some_and(Value::is_string) {
+        Command::Edit { request_id, input }
+    } else {
+        Command::Invoke {
+            action: action.into(),
+            input,
+            task_id,
+        }
+    }
+}
+
 async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, CallError> {
     let action = call.action;
     let mut input = Value::Object(call.input);
@@ -512,13 +529,12 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
         // 旧 Runner 的 Config 拒绝未知字段；显式空限额与原配置完全等价。
         input = serde_json::to_value(save).map_err(Fault::internal)?;
     }
+    let resolution = (action == "instance.resolveSave")
+        .then(|| service::ResolveSave::parse(input.clone()))
+        .transpose()?;
     let result = match link
         .request(
-            Command::Invoke {
-                action: action.clone(),
-                input: input.clone(),
-                task_id: task.task_id.clone(),
-            },
+            runner_command(&action, input.clone(), task.task_id.clone(), call.request_id),
             if action == "instance.purgeLocalData" {
                 Duration::from_secs(65)
             } else if is_task {
@@ -573,11 +589,18 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
             "请求已派发但操作结果未确认：{}",
             error.source
         ))),
+        Err(error) if resolution.is_some() => Err(Fault::unavailable(format!(
+            "未向原生 Runner 派发保存核对：{}",
+            error.source
+        ))),
         Err(error) => Err(Fault::unavailable(format!(
             "无法连接原生 Runner：{}",
             error.source
         ))),
     }?;
+    if resolution.is_some_and(|request| request.receipt() != result) {
+        return Err(Fault::unknown("原生 Runner 保存核对回执不匹配，请按原号重新核对").into());
+    }
     as_object(result)
 }
 
@@ -651,6 +674,30 @@ fn events_save_input(mut input: Value) -> Result<Value, Fault> {
         }
     }
     Ok(input)
+}
+
+#[cfg(test)]
+#[test]
+fn save_resolution_is_sync_and_only_edits_forward_call_identity() {
+    let action = declarations()
+        .into_iter()
+        .find(|a| a.name == "instance.resolveSave")
+        .unwrap();
+    assert!(!ASYNC.contains(&action.name.as_str()));
+    assert_eq!(
+        action.input_schema["required"],
+        json!(["instanceId", "saveRequestId", "revision"])
+    );
+    assert_eq!(action.output_schema["properties"]["unchanged"]["const"], true);
+    assert_eq!(action.output_schema["additionalProperties"], false);
+    let id = uuid::Uuid::new_v4();
+    let key = uuid::Uuid::new_v4().to_string();
+    let command = |input| runner_command("instance.save", input, None, key.clone());
+    assert!(matches!(
+        command(json!({"instanceId":id})), Command::Edit { request_id, .. } if request_id == key
+    ));
+    assert!(matches!(command(json!({"createId":id})), Command::Invoke { .. }));
+    assert!(matches!(command(json!({})), Command::Invoke { .. }));
 }
 
 #[cfg(test)]
@@ -816,6 +863,7 @@ fn declarations() -> Vec<Action> {
         json!({"instanceId":id,"createId":{"type":"string","format":"uuid","not":{"const":"00000000-0000-0000-0000-000000000000"},"description":"仅创建：指定未使用的非全零实例 ID，不可与 instanceId 同传。"},"name":{"type":"string","minLength":1},"config":config}),
     );
     save_input["not"] = json!({"required":["instanceId","createId"]});
+    let revision = json!({"type":"integer","minimum":1,"maximum":9_007_199_254_740_991_u64});
     let specs = [
         (
             "instance.list",
@@ -842,6 +890,17 @@ fn declarations() -> Vec<Action> {
         ),
         (RESOURCE_GET_ACTION, targeted.clone(), sample),
         ("instance.save", save_input, instance.clone()),
+        (
+            "instance.resolveSave",
+            schema(
+                &["instanceId", "saveRequestId", "revision"],
+                json!({"instanceId":id,"saveRequestId":id,"revision":revision}),
+            ),
+            schema(
+                &["instanceId", "saveRequestId", "revision", "unchanged"],
+                json!({"instanceId":id,"saveRequestId":id,"revision":revision,"unchanged":{"type":"boolean","const":true}}),
+            ),
+        ),
         (
             "instance.delete",
             picked.clone(),

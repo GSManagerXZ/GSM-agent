@@ -15,12 +15,20 @@ pub struct Data {
     pub instances: BTreeMap<Uuid, Instance>,
     pub runs: BTreeMap<Uuid, Vec<Run>>,
     pub operations: BTreeMap<String, Operation>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub save_requests: BTreeMap<Uuid, SaveRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_autostart_boot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_host_boot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) jdk_usage: Option<crate::service::jdk::Usage>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub enum SaveRecord {
+    Applied,
+    Sealed { instance_id: Uuid, revision: u64 },
 }
 
 #[derive(Clone, Deserialize, Serialize)]

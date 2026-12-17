@@ -1,5 +1,8 @@
+mod save_resolution;
 mod stdin;
 mod steam;
+
+pub(crate) use save_resolution::ResolveSave;
 
 use crate::{
     events::{
@@ -9,7 +12,7 @@ use crate::{
     model::{self, Instance, Lifecycle, LifecycleInput, Run, Save, State},
     platform,
     run_logs::{LogConfig, RunLogs},
-    store::{self, Data, Operation},
+    store::{self, Data, Operation, SaveRecord},
     terminal::{self, Terminals},
     wire::{Answer, Command, Fault},
 };
@@ -156,6 +159,17 @@ impl Service {
             Command::ResourceSample { .. } => Err(Fault::unavailable("请求方未协商当前资源协议")),
             Command::AgentBoot { boot_id } => self.handle_agent_boot(&boot_id),
             Command::JdkGuard { environment_id } => self.jdk_guard(environment_id),
+            Command::Edit { request_id, input } => {
+                if request_id.is_empty()
+                    || !input.get("instanceId").is_some_and(Value::is_string)
+                    || input.get("createId").is_some()
+                {
+                    return Err(Fault::invalid(
+                        "带编号编辑须指定原实例和请求号，不能创建实例",
+                    ));
+                }
+                self.save_with_request(parse(input)?, peer_resources, Some(&request_id))
+            }
             Command::Invoke {
                 action,
                 input,
@@ -237,6 +251,9 @@ impl Service {
                 }))
             }
             "instance.events.save" => self.save_events(parse(input)?),
+            "instance.resolveSave" if task_id.is_none() => {
+                self.resolve_save(ResolveSave::parse(input)?)
+            }
             "instance.save" => {
                 if input
                     .get("createId")
@@ -327,7 +344,16 @@ impl Service {
         Ok(())
     }
 
-    fn save(&self, mut input: Save, peer_resources: bool) -> Answer {
+    fn save(&self, input: Save, peer_resources: bool) -> Answer {
+        self.save_with_request(input, peer_resources, None)
+    }
+
+    fn save_with_request(
+        &self,
+        mut input: Save,
+        peer_resources: bool,
+        request_id: Option<&str>,
+    ) -> Answer {
         input.config.validate_dimensions().map_err(Fault::invalid)?;
         if input.config.managed_stdin == Some(true) && input.config.mode != model::Mode::Native {
             return Err(Fault::invalid(
@@ -355,6 +381,25 @@ impl Service {
         }
         let mut inner = self.inner.lock().unwrap();
         writable(&inner)?;
+        let edit_id = request_id.and_then(|key| Uuid::parse_str(key).ok());
+        if let Some(id) = input.instance_id {
+            if let Some(record) = edit_id.and_then(|key| inner.data.save_requests.get(&key)) {
+                return Err(Fault::invalid(match record {
+                    SaveRecord::Sealed { .. } => "原保存请求已封存，未修改实例；请使用新请求号编辑",
+                    SaveRecord::Applied => "原保存请求已执行，未重复保存；请核对现有配置",
+                }));
+            }
+            // 旧 Worker 不带原请求号，无法排除是已经封存的迟到保存。
+            if request_id.is_none()
+                && inner.data.save_requests.values().any(|record| {
+                    matches!(record, SaveRecord::Sealed { instance_id, .. } if *instance_id == id)
+                })
+            {
+                return Err(Fault::unavailable(
+                    "此实例已有封存记录，不能接受无编号编辑；请更新原生插件后使用新请求号",
+                ));
+            }
+        }
         if let Some(id) = input.create_id {
             if id.is_nil() {
                 return Err(Fault::invalid("createId 不能是全零 UUID"));
@@ -366,7 +411,11 @@ impl Service {
             }
         }
         let mut instance = if let Some(id) = input.instance_id {
-            find(&inner.data, id)?.clone()
+            let current = find(&inner.data, id)?;
+            if current.instance_id != id {
+                return Err(Fault::invalid("实例定义与索引身份不符，未保存；请核对存储"));
+            }
+            current.clone()
         } else {
             Instance {
                 instance_id: input.create_id.unwrap_or_else(Uuid::new_v4),
@@ -427,6 +476,9 @@ impl Service {
             .checked_add(1)
             .ok_or_else(|| Fault::internal("配置版本溢出"))?;
         self.commit(&mut inner, |data| {
+            if let Some(key) = edit_id {
+                data.save_requests.insert(key, SaveRecord::Applied);
+            }
             data.instances
                 .insert(instance.instance_id, instance.clone());
         })?;

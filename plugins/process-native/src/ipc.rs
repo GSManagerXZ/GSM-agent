@@ -106,6 +106,7 @@ async fn handle(
                     native_interrupt: true,
                     java_home: true,
                     jdk_guard: true,
+                    resolve_save: true,
                     ..hello
                 },
             )
@@ -229,6 +230,7 @@ async fn open(state: &Path, node: Uuid, owner: Uuid) -> io::Result<(Client, Hell
                     native_interrupt: false,
                     java_home: false,
                     jdk_guard: false,
+                    resolve_save: false,
                 },
             )
             .await?;
@@ -255,6 +257,47 @@ pub struct TransportError {
     pub source: io::Error,
 }
 
+// 每次按同一条已核验连接的握手决定，旧 Runner 只能接收原来的保存动作。
+fn negotiate_save(command: Command, supported: bool) -> io::Result<Command> {
+    match command {
+        Command::Edit { input, .. } if !supported => Ok(Command::Invoke {
+            action: "instance.save".into(),
+            input,
+            task_id: None,
+        }),
+        Command::Invoke { ref action, .. } if action == "instance.resolveSave" && !supported => {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "原生 Runner 不支持核对保存，未封存请求；请等原运行结束后重载插件再核对",
+            ))
+        }
+        command => Ok(command),
+    }
+}
+
+#[test]
+fn save_negotiation_never_sends_resolution_to_legacy_runner() {
+    let resolve = || Command::Invoke {
+        action: "instance.resolveSave".into(),
+        input: serde_json::json!({}),
+        task_id: None,
+    };
+    assert!(negotiate_save(resolve(), false).is_err());
+    assert!(negotiate_save(resolve(), true).is_ok());
+    let key = Uuid::new_v4().to_string();
+    let edit = || Command::Edit {
+        request_id: key.clone(),
+        input: serde_json::json!({"instanceId":Uuid::new_v4()}),
+    };
+    assert!(
+        matches!(negotiate_save(edit(), false).unwrap(), Command::Invoke { action, task_id: None, .. } if action == "instance.save")
+    );
+    let bytes = encode(&negotiate_save(edit(), true).unwrap()).unwrap();
+    assert!(
+        matches!(serde_json::from_slice(&bytes).unwrap(), Command::Edit { request_id, .. } if request_id == key)
+    );
+}
+
 pub async fn request(
     state: &Path,
     node: Uuid,
@@ -279,6 +322,10 @@ pub async fn request_with_cancel(
             after_dispatch: false,
             source,
         })?;
+    let command = negotiate_save(command, hello.resolve_save).map_err(|source| TransportError {
+        after_dispatch: false,
+        source,
+    })?;
     if matches!(command, Command::ResourceSample { .. })
         && hello.resource_protocol != RESOURCE_PROTOCOL
     {

@@ -319,6 +319,7 @@ pub async fn start(state: &Path) -> Result<Link> {
             || !hello.native_interrupt
             || !hello.java_home
             || !hello.jdk_guard
+            || !hello.resolve_save
         {
             // 只在 Worker 激活时尝试一次。旧版 Retire 原子核对活运行与在途操作；不得强制退出。
             match ipc::request(

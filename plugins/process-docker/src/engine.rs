@@ -21,9 +21,11 @@ use tokio::sync::Semaphore;
 pub(crate) use stats::Stats;
 pub(crate) use transport::{AttachStream, MinecraftImage};
 pub(crate) use wire::{
-    BindMount, ContainerInspect, CreateConfig, CreateHostConfig, Created, HostLimits, ImageConfig,
-    ImageMetadata, ImageSummary, PortBinding, ResourceCapabilities,
+    BindMount, ContainerInspect, CreateConfig, CreateHostConfig, Created, HostLimits, ImageSummary,
+    PortBinding, ResourceCapabilities,
 };
+// 镜像回执的纯数据结构定义在 image 模块，使该模块的纯校验单测在非 Linux 平台也能编译。
+pub(crate) use crate::image::ImageMetadata;
 use wire::{ContainerListEntry, InfoReply, VersionReply};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);

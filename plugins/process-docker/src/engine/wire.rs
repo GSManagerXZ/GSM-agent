@@ -67,29 +67,6 @@ pub(crate) struct ImageSummary {
     pub(crate) repo_tags: Vec<String>,
 }
 
-/// `GET /images/{id}/json` 里受管发布需要的字段：完整身份、平台和镜像默认配置。
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub(crate) struct ImageMetadata {
-    #[serde(rename = "Id")]
-    pub(crate) id: String,
-    pub(crate) architecture: String,
-    pub(crate) os: String,
-    #[serde(default, deserialize_with = "null_to_default")]
-    pub(crate) config: ImageConfig,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub(crate) struct ImageConfig {
-    /// 镜像 `USER` 指定的默认运行用户；容器未指定 `User` 时按它运行，仍为空即 root。
-    #[serde(default, deserialize_with = "null_to_default")]
-    pub(crate) user: String,
-    /// 镜像 `VOLUME` 声明的容器内路径。创建容器时没有显式绑定的声明会生成匿名卷。
-    #[serde(default, deserialize_with = "null_to_default")]
-    pub(crate) volumes: BTreeMap<String, serde_json::Value>,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct ContainerListEntry {

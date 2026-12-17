@@ -1,9 +1,8 @@
 //! 镜像引用和 Engine 回执的纯校验；不使用 Panel 目录作为允许列表。
-use crate::engine::{ImageConfig, ImageMetadata};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fs::File, io, path::Path};
+use std::{collections::BTreeMap, fs::File, io, path::Path};
 
 pub const ENGINE_CHANGED: &str = "[IMAGE_ENGINE] 目标 Engine 身份或平台已变化，请重新探测后再试";
 pub const MISSING: &str = "[IMAGE_MISSING] 未找到准确镜像标签，请刷新列表";
@@ -307,6 +306,40 @@ pub fn inspect_id(id: &str, reply: &Value) -> Result<Value, &'static str> {
 }
 
 const UNSUPPORTED_ABI: &str = "受管发布助手只支持 linux/amd64 镜像";
+
+// 这两个 Engine 回执结构定义在本模块而不是 engine/wire：本模块标注
+// `#[cfg(any(target_os = "linux", test))]`，其纯校验单测需要在非 Linux 平台编译，
+// 而 engine 模块仅限 Linux；Engine 侧经 `crate::engine` 重导出同一类型。
+/// `GET /images/{id}/json` 里受管发布需要的字段：完整身份、平台和镜像默认配置。
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct ImageMetadata {
+    #[serde(rename = "Id")]
+    pub(crate) id: String,
+    pub(crate) architecture: String,
+    pub(crate) os: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub(crate) config: ImageConfig,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct ImageConfig {
+    /// 镜像 `USER` 指定的默认运行用户；容器未指定 `User` 时按它运行，仍为空即 root。
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub(crate) user: String,
+    /// 镜像 `VOLUME` 声明的容器内路径。创建容器时没有显式绑定的声明会生成匿名卷。
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub(crate) volumes: BTreeMap<String, serde_json::Value>,
+}
+
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// 没有部署记录的受管发布对助手镜像的要求，在创建助手容器之前按镜像元数据核对：
 /// - `publish_mod.pl` 写死了 amd64 的 `fsync`、`linkat` 系统调用号，其他 ABI 即使身份正确也不能执行；

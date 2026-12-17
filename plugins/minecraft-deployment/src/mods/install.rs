@@ -114,8 +114,7 @@ pub(super) fn recover(store: &Store, old: &Original) -> Result<Value> {
         let root = Directory::open(&j.target.directory)?;
         ensure!(root.scope == j.root, "部署目录身份变化");
         if let Some(folder) = &j.folder {
-            let dir = root
-                .child(j.target.folder(), false)?
+            let dir = loader_dir(&root, &j.target, false, store.data_root())?
                 .context("原安装目录缺失")?;
             ensure!(&dir.scope == folder, "安装目录已替换");
             let installed = j.proof.is_some() && j.verify(&dir).is_ok();
@@ -237,7 +236,7 @@ async fn execute(
     let r = &p.file;
     let check = deployment(store, t, ctx).await?;
     let _writer_available = stopped(ctx, j.task_id, t, check.as_ref()).await?;
-    let existing = root.child(t.folder(), false)?;
+    let existing = loader_dir(root, t, false, store.data_root())?;
     let list = files::inventory(store, t, existing.as_ref())?;
     ensure!(
         snapshot(t, root, existing.as_ref(), &list)? == p.snapshot,
@@ -248,7 +247,7 @@ async fn execute(
     let _preexisting = existing.is_some();
     *folder = match existing {
         Some(dir) => Some(dir),
-        None => root.child(t.folder(), true)?,
+        None => loader_dir(root, t, true, store.data_root())?,
     };
     let dir = folder.as_ref().context("未找到安装目录")?;
     j.folder = Some(dir.scope.clone());

@@ -274,6 +274,7 @@ fn every_loader_only_accepts_jars_with_its_own_descriptor() -> Result<()> {
         let mut file = files::open_file(&path, true)?;
         file.write_all(&bytes)?;
         files::jar(&mut file, &t)?;
+        drop(file);
         fs::remove_file(&path)?;
         for other in ModLoader::ALL
             .into_iter()
@@ -287,6 +288,7 @@ fn every_loader_only_accepts_jars_with_its_own_descriptor() -> Result<()> {
                 "{core:?} 接受了 {:?} 的描述文件",
                 descriptor(other).0
             );
+            drop(file);
             fs::remove_file(&path)?;
         }
         // 只有 Fabric 检查仅客户端标记；插件类与 NeoForge 的描述文件原样接受。
@@ -507,4 +509,139 @@ fn replaced_directory_or_link_does_not_receive_files() {
     std::os::unix::fs::symlink(&other, &original).unwrap();
     assert!(root.child(t.folder(), true).is_err());
     assert_eq!(fs::read_dir(other).unwrap().count(), 0);
+}
+
+#[test]
+fn loader_directory_must_not_overlap_private_state() -> Result<()> {
+    for core in [ModLoader::Fabric, ModLoader::Paper] {
+        let (_base, _store, t, _, _) = standalone(core);
+        let root = Directory::open(&t.directory)?;
+        let private = t.directory.join(t.folder());
+        for create in [true, false] {
+            assert!(
+                loader_dir(&root, &t, create, &private)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("私有状态")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn installed_project_survives_switch_to_standalone() -> Result<()> {
+    let (_base, store, mut t, mut r, bytes) = fixture(ModLoader::Fabric);
+    let root = Directory::open(&t.directory)?;
+    let dir = root.child(t.folder(), true)?.unwrap();
+    let path = dir.path.join(&r.name);
+    fs::write(&path, &bytes)?;
+    let proof = files::Proof::new(
+        Uuid::new_v4(),
+        &r,
+        hex::encode(Sha256::digest(&bytes)),
+        gsm_steam_maintenance::object_id(&path)?,
+    );
+    proof.save(&store, &t)?;
+    t.deployment_task_id = None;
+    t.build = None;
+    t.minecraft_version = Some("1.21.2".into());
+    let list = files::inventory(&store, &t, Some(&dir))?;
+    assert_eq!(list[0].installed.as_ref(), Some(&proof));
+    r.name = "other.jar".into();
+    assert!(r.dependencies(&list).is_err());
+    r.required.push(Dependency {
+        project_id: r.project_id.clone(),
+        version_id: None,
+    });
+    r.project_id = "other".into();
+    r.dependencies(&list)?;
+    r.conflicts = std::mem::take(&mut r.required);
+    assert!(r.dependencies(&list).is_err());
+    fs::write(&path, b"changed")?;
+    assert!(
+        files::inventory(&store, &t, Some(&dir))?[0]
+            .installed
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_deployment_proof_is_visible_without_binding() -> Result<()> {
+    for trailing in [false, true] {
+        check_legacy_deployment_proof(trailing)?;
+    }
+    Ok(())
+}
+
+fn check_legacy_deployment_proof(trailing: bool) -> Result<()> {
+    let (_base, store, mut t, r, bytes) = fixture(ModLoader::Fabric);
+    let task = t.deployment_task_id.take().unwrap();
+    let record = Record {
+        directory: if trailing {
+            t.directory.join("")
+        } else {
+            t.directory.clone()
+        },
+        core: Core::Fabric,
+        minecraft_version: "1.21.4".into(),
+        build: None,
+        runtime: None,
+        launch: None,
+        java_major: 21,
+        java_program: PathBuf::from("/jre/bin/java"),
+        artifact: crate::state::Artifact {
+            file: "server.jar".into(),
+            url: None,
+            sha1: None,
+            sha256: None,
+            size: 3,
+            source: "msl".into(),
+        },
+        status: Status::Deployed,
+        eula: Eula::Accepted,
+        server_properties: crate::state::Properties::Written,
+        template: None,
+        notes: vec![],
+        updated_at_ms: 1,
+        task_id: Some(task.to_string()),
+    };
+    store.save(&record).map_err(failure)?;
+    let root = Directory::open(&t.directory)?;
+    let dir = root.child(t.folder(), true)?.unwrap();
+    let path = dir.path.join(&r.name);
+    fs::write(&path, &bytes)?;
+    let proof = files::Proof::new(
+        Uuid::new_v4(),
+        &r,
+        hex::encode(Sha256::digest(&bytes)),
+        gsm_steam_maintenance::object_id(&path)?,
+    );
+    let hash = hex::encode(Sha256::digest(serde_json::to_vec(&(
+        Some(task),
+        &proof.identity,
+        &r.name,
+    ))?));
+    fs::write(
+        store
+            .data_root()
+            .join("mods")
+            .join(format!("file-{hash}.json")),
+        serde_json::to_vec(&proof)?,
+    )?;
+    let plain = t.directory.clone();
+    for directory in [plain.clone(), plain.join("")] {
+        t.directory = directory;
+        let list = files::inventory(&store, &t, Some(&dir))?;
+        assert_eq!(
+            list[0].installed.as_ref(),
+            Some(&proof),
+            "record={:?}, target={:?}",
+            record.directory,
+            t.directory
+        );
+    }
+    Ok(())
 }

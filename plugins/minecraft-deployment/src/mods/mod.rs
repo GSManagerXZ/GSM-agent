@@ -379,6 +379,19 @@ fn private_state(root: &Directory, private: &Path) -> Result<()> {
     Ok(())
 }
 
+fn loader_dir(
+    root: &Directory,
+    t: &Target,
+    create: bool,
+    private: &Path,
+) -> Result<Option<Directory>> {
+    let dir = root.child(t.folder(), create)?;
+    if let Some(opened) = &dir {
+        private_state(opened, private)?;
+    }
+    Ok(dir)
+}
+
 fn snapshot(
     t: &Target,
     root: &Directory,
@@ -529,9 +542,9 @@ pub(crate) async fn handle(
             let _lock = store.lock(&t.directory)?;
             let root = Directory::open(&t.directory).map_err(unavailable)?;
             private_state(&root, store.data_root()).map_err(unavailable)?;
-            // 没有部署任务时不查部署记录；仍要求目录可安全打开并独占加锁。
+            // 没有部署任务时无需核对部署回执；仍要求目录可安全打开并独占加锁。
             deployment(store, &t, ctx).await.map_err(unavailable)?;
-            let dir = root.child(t.folder(), false).map_err(unavailable)?;
+            let dir = loader_dir(&root, &t, false, store.data_root()).map_err(unavailable)?;
             let list = files::inventory(store, &t, dir.as_ref()).map_err(unavailable)?;
             let snap = snapshot(&t, &root, dir.as_ref(), &list).map_err(unavailable)?;
             root.verify().map_err(unavailable)?;

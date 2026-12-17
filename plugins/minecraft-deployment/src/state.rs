@@ -270,7 +270,7 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn path_key(target: &Path) -> String {
+pub(crate) fn path_key(target: &Path) -> String {
     let text = target.to_string_lossy();
     let text = if cfg!(windows) {
         text.replace('\\', "/").to_lowercase()

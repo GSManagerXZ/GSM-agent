@@ -137,6 +137,40 @@ fn recursive_handles_and_version_guard() -> io::Result<()> {
 }
 
 #[test]
+fn instance_directory_move_checks_identity_and_delete_sharing() -> io::Result<()> {
+    use std::fs;
+    use std::os::windows::fs::OpenOptionsExt;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("game");
+    fs::create_dir(&root)?;
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let binding = access.bind_directory(root.to_str().unwrap(), &g, false, false)?;
+    let scoped = access.instance(&binding)?;
+    scoped.mkdir("world", &g)?;
+    let mut writer = scoped.begin_write("world/level.dat", &g, WriteMode::CreateNew)?;
+    writer.write_all(b"level")?;
+    writer.commit()?;
+    let proof = scoped.instance_proof("world", &g)?;
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0x02000000)
+        .share_mode(1)
+        .open(root.join("world"))?;
+    assert!(scoped.move_directory("world", "moved", &g, &proof).is_err());
+    assert!(root.join("world").join("level.dat").exists());
+    drop(held);
+    scoped.move_directory("world", "moved", &g, &proof)?;
+    assert!(root.join("moved").join("level.dat").exists());
+    let mut wrong = scoped.instance_proof("moved", &g)?;
+    wrong.birth = Some("0".into());
+    assert!(scoped.move_directory("moved", "world", &g, &wrong).is_err());
+    scoped.move_directory("moved", "world", &g, &proof)?;
+    assert_eq!(fs::read(root.join("world").join("level.dat"))?, b"level");
+    Ok(())
+}
+
+#[test]
 fn instance_rejects_aliases_links_and_root_replacement() -> io::Result<()> {
     use std::fs;
     let temp = tempfile::tempdir()?;

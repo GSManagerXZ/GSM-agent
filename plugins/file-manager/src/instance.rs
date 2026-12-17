@@ -40,7 +40,7 @@ pub fn relative_path(path: &str, allow_root: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn check_binding(scope: &DirectoryBinding) -> Result<(), CallError> {
+pub(crate) fn check_binding(scope: &DirectoryBinding) -> Result<(), CallError> {
     valid_path(&scope.file_path)?;
     valid_path(&scope.host_path)?;
     if scope.generation.len() > 128

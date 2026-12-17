@@ -17,6 +17,7 @@ pub const TASKS: &[&str] = &[
     "file.archive.extract",
     crate::directory::REMOVE,
     crate::instance::TASK,
+    crate::saves::TASK,
 ];
 const MAX_PAGE: usize = 128;
 const MAX_TEXT: usize = 256 * 1024;
@@ -78,6 +79,12 @@ impl Manager {
 
     pub async fn handle(&self, call: Call, context: TaskContext) -> Reply {
         use crate::{directory, instance};
+        if matches!(
+            call.action.as_str(),
+            crate::saves::ACTION | crate::saves::TASK | crate::saves::CAPABILITIES
+        ) {
+            return crate::saves::handle(self, call, context).await;
+        }
         if matches!(
             call.action.as_str(),
             instance::ACTION | instance::CAPABILITIES | instance::TASK
@@ -711,5 +718,6 @@ pub fn actions() -> Vec<Action> {
     }
     actions.extend(crate::directory::actions());
     actions.extend(crate::instance::actions());
+    actions.extend(crate::saves::actions());
     actions
 }

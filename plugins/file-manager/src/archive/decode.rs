@@ -41,7 +41,7 @@ fn block(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 
 pub struct Decoder {
     child: Child,
-    body: BufReader<ChildStdout>,
+    records: RecordReader<ChildStdout>,
     #[cfg(windows)]
     _job: limits::Job,
 }
@@ -75,11 +75,35 @@ impl Decoder {
         let body = BufReader::new(child.stdout.take().expect("piped stdout"));
         Ok(Self {
             child,
-            body,
+            records: RecordReader { body },
             #[cfg(windows)]
             _job: job,
         })
     }
+    pub fn record(&mut self) -> Result<Option<Record>, CallError> {
+        self.records.record()
+    }
+    pub fn body(
+        &mut self,
+        writer: &mut impl Write,
+        total: &mut u64,
+        declared: Option<u64>,
+    ) -> Result<(), CallError> {
+        self.records.body(writer, total, declared)
+    }
+    pub fn finish(&mut self) -> Result<(), CallError> {
+        if self.records.body.read(&mut [0]).map_err(archive_error)? != 0
+            || !self.child.wait().map_err(fs_error)?.success()
+        {
+            return Err(archive_error("解码子进程异常结束"));
+        }
+        Ok(())
+    }
+}
+pub(crate) struct RecordReader<R> {
+    body: BufReader<R>,
+}
+impl<R: Read> RecordReader<R> {
     pub fn record(&mut self) -> Result<Option<Record>, CallError> {
         let len = len_read(&mut self.body)
             .map_err(|_| archive_error("解码子进程未完整结束（归档损坏或超出内存/CPU 预算）"))?;
@@ -128,14 +152,16 @@ impl Decoder {
         }
         Ok(())
     }
-    pub fn finish(&mut self) -> Result<(), CallError> {
-        if self.body.read(&mut [0]).map_err(archive_error)? != 0
-            || !self.child.wait().map_err(fs_error)?.success()
-        {
-            return Err(archive_error("解码子进程异常结束"));
-        }
-        Ok(())
-    }
+}
+#[cfg(test)]
+pub(crate) fn zip_fixture(input: File) -> anyhow::Result<RecordReader<File>> {
+    let mut stream = tempfile::tempfile()?;
+    decode(input, Format::Zip, &mut stream)?;
+    block(&mut stream, &[])?;
+    stream.rewind()?;
+    Ok(RecordReader {
+        body: BufReader::new(stream),
+    })
 }
 impl Drop for Decoder {
     fn drop(&mut self) {

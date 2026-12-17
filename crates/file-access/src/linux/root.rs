@@ -502,6 +502,30 @@ impl Root {
         mkdir(&t.parent, &t.name, 0o777)?;
         sync(&t.parent)
     }
+    pub(super) fn move_directory(
+        &self,
+        from: &str,
+        to: &str,
+        expected: &crate::DirectoryProof,
+    ) -> io::Result<()> {
+        let a = self.target(from)?;
+        let b = self.target(to)?;
+        let check = |t: &Target| -> io::Result<()> {
+            if expected.birth.is_none()
+                || crate::linux::binding::proof(&open(&t.parent, &t.name, DIR)?)? != *expected
+            {
+                return Err(changed());
+            }
+            Ok(())
+        };
+        a.check()?;
+        b.check()?;
+        check(&a)?;
+        move_at(&a.parent, &a.name, &b.parent, &b.name, false)?;
+        sync(&a.parent)?;
+        sync(&b.parent)?;
+        check(&b)
+    }
     pub(super) fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let a = self.target(from)?;
         let b = self.target(to)?;
@@ -852,7 +876,84 @@ pub(super) struct StagedDirectory {
     merge: Option<File>,
     live: bool,
 }
+// Only operate on executor-private staged objects, never chmod a supplied live path.
+fn align_tree(file: &File, owner: &Metadata, depth: usize, left: &mut usize) -> io::Result<()> {
+    if depth > 64 || *left == 0 {
+        return Err(invalid("发布树超出深度或条目上限"));
+    }
+    *left -= 1;
+    let meta = file.metadata()?;
+    let directory = allowed(&meta)? == EntryKind::Directory;
+    if directory {
+        list_names(file, |name| {
+            let child = open(file, name, READ | libc::O_NOFOLLOW)?;
+            align_tree(&child, owner, depth + 1, left)
+        })?;
+    }
+    let mode = if directory { 0o755 } else { 0o644 };
+    if (meta.uid(), meta.gid()) != (owner.uid(), owner.gid()) {
+        os(unsafe { libc::fchown(file.as_raw_fd(), owner.uid(), owner.gid()) }).map_err(|e| {
+            io::Error::new(e.kind(), format!("无法继承目录属主，检查 CAP_CHOWN：{e}"))
+        })?;
+    }
+    os(unsafe { libc::fchmod(file.as_raw_fd(), mode) })?;
+    let current = file.metadata()?;
+    if (current.uid(), current.gid(), current.mode() & 0o7777) != (owner.uid(), owner.gid(), mode) {
+        return Err(denied("发布树属主或写权限校验失败"));
+    }
+    file.sync_all()
+}
 impl StagedDirectory {
+    pub(super) fn proof(&self) -> io::Result<crate::DirectoryProof> {
+        crate::linux::binding::proof(&self.dir)
+    }
+
+    pub(super) fn commit_inheriting(mut self, root: &Root, reference: &str) -> io::Result<()> {
+        if self.target.instance.is_none() || self.merge.is_some() {
+            return Err(denied("权限继承仅适用于新实例目录"));
+        }
+        let path = root.path(reference)?;
+        let owner = match open(&root.dir, path, DIR) {
+            Ok(source) => source.metadata()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => root.dir.metadata()?,
+            Err(e) => return Err(e),
+        };
+        if path != "." {
+            let mut parent = root.dir.try_clone()?;
+            let mut components = relative_components(path)?;
+            components.pop();
+            for next in std::iter::once(".").chain(components) {
+                parent = open(&parent, next, DIR)?;
+                let m = parent.metadata()?;
+                let execute = if owner.uid() == m.uid() {
+                    0o100
+                } else if owner.gid() == m.gid() {
+                    0o010
+                } else {
+                    0o001
+                };
+                if m.mode() & execute == 0 {
+                    return Err(denied("目标世界属主无法进入父目录"));
+                }
+            }
+        }
+        if owner.mode() & 0o700 != 0o700 {
+            return Err(denied("目标目录属主缺少读写或进入权限"));
+        }
+        align_tree(&self.dir, &owner, 0, &mut 16384)?;
+        self.target.check()?;
+        move_at(
+            &self.staging,
+            &self.name,
+            &self.target.parent,
+            &self.target.name,
+            false,
+        )?;
+        self.live = false;
+        sync(&self.target.parent)?;
+        sync(&self.staging)
+    }
+
     fn new(staging: &File, target: Target) -> io::Result<Self> {
         let merge = match open(&target.parent, &target.name, DIR) {
             Ok(dir) => Some(dir),
@@ -961,4 +1062,39 @@ fn clean_tree(dir: &File, depth: usize) -> io::Result<()> {
         }
         remove(dir, name, kind == EntryKind::Directory)
     })
+}
+
+#[cfg(test)]
+#[test]
+fn publish_aligns_private_tree_and_refuses_links() -> io::Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let d = tempfile::tempdir()?;
+    let owner = File::open(d.path())?;
+    let path = d.path().join("new");
+    std::fs::create_dir(&path)?;
+    let file = path.join("data");
+    std::fs::write(&file, b"world")?;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o6755))?;
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 {
+        // A single-ID user namespace has no mapping for nobody. Still test
+        // all mode bits and link rejection in that namespace.
+        if let Err(e) = os(unsafe { libc::fchown(owner.as_raw_fd(), 65534, 65534) })
+            && !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EPERM))
+        {
+            return Err(e);
+        }
+    }
+    let m = owner.metadata()?;
+    align_tree(&File::open(&path)?, &m, 0, &mut 10)?;
+    for (p, mode) in [(&path, 0o755), (&file, 0o644)] {
+        let meta = p.metadata()?;
+        assert_eq!(
+            (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+            (m.uid(), m.gid(), mode)
+        );
+    }
+    symlink(&file, path.join("link"))?;
+    assert!(align_tree(&File::open(&path)?, &m, 0, &mut 10).is_err());
+    Ok(())
 }

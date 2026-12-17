@@ -39,7 +39,7 @@ pub fn normalize(path: &str, directory: bool) -> Result<String, CallError> {
     Ok(path.into())
 }
 
-fn windows_alias(part: &str) -> bool {
+pub(crate) fn windows_alias(part: &str) -> bool {
     if part.ends_with([' ', '.'])
         || part.contains([':', '<', '>', '|', '"', '?', '*'])
         || part.chars().any(|c| c < ' ')
@@ -67,6 +67,21 @@ fn windows_alias(part: &str) -> bool {
 
 impl Paths {
     pub fn add(&mut self, path: &str, directory: bool) -> Result<Vec<String>, CallError> {
+        self.add_checked(path, directory, cfg!(windows))
+    }
+    pub(crate) fn add_portable(
+        &mut self,
+        path: &str,
+        directory: bool,
+    ) -> Result<Vec<String>, CallError> {
+        self.add_checked(path, directory, true)
+    }
+    fn add_checked(
+        &mut self,
+        path: &str,
+        directory: bool,
+        fold: bool,
+    ) -> Result<Vec<String>, CallError> {
         let checked = normalize(path, directory)?;
         let parts = checked.split('/').collect::<Vec<_>>();
         let mut parents = Vec::new();
@@ -78,7 +93,7 @@ impl Paths {
             prefix.push_str(part);
             let explicit = idx + 1 == parts.len();
             let is_directory = !explicit || directory;
-            let key = if cfg!(windows) {
+            let key = if fold {
                 prefix.to_uppercase()
             } else {
                 prefix.clone()

@@ -210,6 +210,37 @@ impl Client {
             .ok_or_else(|| invalid("缺少实例绑定"))?
             .rename(from, to, Some(source), target)
     }
+    pub(super) fn identity_publish_available(&self, generation: &str) -> io::Result<bool> {
+        self.check(generation)?;
+        Ok(false)
+    }
+    pub(super) fn instance_proof(
+        &self,
+        path: &str,
+        generation: &str,
+    ) -> io::Result<crate::DirectoryProof> {
+        self.check(generation)?;
+        self.instance
+            .as_ref()
+            .ok_or_else(|| invalid("需要实例目录"))?
+            .directory_proof(path)
+    }
+    pub(super) fn move_directory(
+        &self,
+        from: &str,
+        to: &str,
+        generation: &str,
+        expected: &crate::DirectoryProof,
+    ) -> io::Result<()> {
+        self.check(generation)?;
+        let _lock = PUBLISH
+            .lock()
+            .map_err(|_| io::Error::other("file publication lock poisoned"))?;
+        self.instance
+            .as_ref()
+            .ok_or_else(|| invalid("需要实例目录"))?
+            .rename_checked(from, to, Some(expected))
+    }
     pub(super) fn rename(&self, from: &str, to: &str, generation: &str) -> io::Result<()> {
         self.check(generation)?;
         let _lock = PUBLISH
@@ -564,6 +595,9 @@ impl Directory {
     }
     pub(super) fn publish_child(&mut self, path: &str) -> io::Result<()> {
         self.0.publish_child(path)
+    }
+    pub(super) fn proof(&self) -> io::Result<crate::DirectoryProof> {
+        self.0.proof()
     }
     pub(super) fn commit(self) -> io::Result<()> {
         self.0.commit()

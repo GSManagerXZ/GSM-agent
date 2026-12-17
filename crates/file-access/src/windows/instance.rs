@@ -278,6 +278,31 @@ impl Instance {
         child(pins.last().unwrap(), name, 0, true, 2, false).map(drop)
     }
 
+    pub(in crate::windows) fn directory_proof(
+        &self,
+        path: &str,
+    ) -> io::Result<crate::DirectoryProof> {
+        proof(self.pin(&parts(path)?)?.last().unwrap())
+    }
+    pub(in crate::windows) fn rename_checked(
+        &self,
+        from: &str,
+        to: &str,
+        expected: Option<&crate::DirectoryProof>,
+    ) -> io::Result<()> {
+        let (old, source) = self.target(from)?;
+        let (new, dest) = self.target(to)?;
+        let file = child_shared(old.last().unwrap(), source, DELETE, false, 1, false, 1)?;
+        canonical(&file, source)?;
+        regular(&file, source)?;
+        if let Some(expected) = expected
+            && proof(&file)? != *expected
+        {
+            return Err(changed());
+        }
+        rename_handle(&file, new.last().unwrap(), dest)
+    }
+
     pub(in crate::windows) fn rename(
         &self,
         from: &str,

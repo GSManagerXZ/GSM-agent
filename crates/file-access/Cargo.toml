@@ -1,6 +1,6 @@
 [package]
 name = "gsm-file-access"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 
@@ -17,3 +17,6 @@ tempfile.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+test-executor = []

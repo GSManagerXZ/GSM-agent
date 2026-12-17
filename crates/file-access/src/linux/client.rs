@@ -82,6 +82,8 @@ impl Connection {
 
 #[derive(Clone)]
 pub(crate) struct Client {
+    #[cfg(feature = "test-executor")]
+    fixture: Option<Arc<Fixture>>,
     id: String,
     instance: Option<std::sync::Arc<DirectoryBinding>>,
 }
@@ -106,12 +108,32 @@ impl Client {
             .map_err(|_| invalid("invalid node UUID"))?
             .simple()
             .to_string();
-        Ok(Self { id, instance: None })
+        Ok(Self {
+            id,
+            instance: None,
+            #[cfg(feature = "test-executor")]
+            fixture: None,
+        })
     }
     pub(crate) fn recursive(&self) -> Self {
         self.clone()
     }
     fn connect(&self, expected: Option<&str>) -> io::Result<Connection> {
+        #[cfg(feature = "test-executor")]
+        if let Some(f) = &self.fixture {
+            let (client, server) = UnixStream::pair()?;
+            let task = f.clone();
+            std::thread::spawn(move || {
+                let _ = super::server::session(server, &task.root, "test", &task.lock, unsafe {
+                    libc::geteuid()
+                });
+            });
+            return Ok(Connection {
+                stream: Arc::new(Mutex::new(Some(client))),
+                generation: "test".into(),
+                root: Some(f.path.clone()),
+            });
+        }
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -153,6 +175,38 @@ impl Client {
             return Err(changed());
         }
         Ok(result)
+    }
+    pub(crate) fn identity_publish_available(&self, generation: &str) -> io::Result<bool> {
+        self.connect(Some(generation))?
+            .version(Request::IdentityPublishVersion {})
+    }
+    pub(crate) fn instance_proof(
+        &self,
+        path: &str,
+        generation: &str,
+    ) -> io::Result<DirectoryProof> {
+        self.perform(
+            generation,
+            Request::InstanceProof { path: path.into() },
+            false,
+        )
+    }
+    pub(crate) fn move_directory(
+        &self,
+        from: &str,
+        to: &str,
+        generation: &str,
+        expected: &DirectoryProof,
+    ) -> io::Result<()> {
+        self.perform(
+            generation,
+            Request::MoveDirectory {
+                from: from.into(),
+                to: to.into(),
+                expected: expected.clone(),
+            },
+            true,
+        )
     }
     pub(crate) fn instance_available(&self, generation: &str) -> io::Result<bool> {
         self.connect(Some(generation))?
@@ -562,6 +616,26 @@ pub(crate) struct Directory {
     conn: Connection,
 }
 impl Directory {
+    pub(crate) fn commit_inheriting(self, reference: &str) -> io::Result<()> {
+        if Arc::strong_count(&self.conn.stream) != 1 {
+            return Err(invalid("active staged writer"));
+        }
+        if let Some(s) = self
+            .conn
+            .stream
+            .lock()
+            .map_err(|_| io::Error::other("IPC 锁不可用"))?
+            .as_ref()
+        {
+            s.set_read_timeout(Some(std::time::Duration::from_secs(300)))?;
+        }
+        self.conn.call(
+            Request::CommitInheriting {
+                reference: reference.into(),
+            },
+            true,
+        )
+    }
     pub(crate) fn mkdir(&self, relative: &str) -> io::Result<()> {
         self.conn.call(
             Request::StageMkdir {
@@ -590,6 +664,9 @@ impl Directory {
             true,
         )
     }
+    pub(crate) fn proof(&self) -> io::Result<DirectoryProof> {
+        self.conn.call(Request::StageProof {}, false)
+    }
     pub(crate) fn commit(self) -> io::Result<()> {
         if Arc::strong_count(&self.conn.stream) != 1 {
             return Err(invalid("active staged writer"));
@@ -601,5 +678,36 @@ impl Directory {
             return Err(invalid("active staged writer"));
         }
         self.conn.call(Request::Abort, false)
+    }
+}
+
+#[cfg(feature = "test-executor")]
+struct Fixture {
+    root: super::root::Root,
+    path: String,
+    lock: Mutex<()>,
+}
+#[cfg(feature = "test-executor")]
+impl crate::Access {
+    /// Run the normal IPC protocol against an isolated temporary directory in tests.
+    #[doc(hidden)]
+    pub fn test_executor(dir: &std::path::Path) -> io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir.join(".stage"))?;
+        let root = super::root::Root::new(std::fs::File::open(dir)?, ".stage".into(), unsafe {
+            libc::geteuid()
+        })?;
+        let fixture = Fixture {
+            root,
+            path: dir.to_string_lossy().into(),
+            lock: Mutex::new(()),
+        };
+        Ok(Self(Client {
+            id: String::new(),
+            instance: None,
+            fixture: Some(Arc::new(fixture)),
+        }))
     }
 }

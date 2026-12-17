@@ -54,7 +54,7 @@
       "id": "process.native",
       "package": "gsm-plugin-process-native",
       "binary": "gsm-plugin-process-native",
-      "version": "0.3.11",
+      "version": "0.3.12",
       "name": "原生进程实例",
       "description": "独立 Runner 持有运行，支持同代次终止、普通进程 CPU 绑定及可选受管 stdin。",
       "defaultEnabled": true,

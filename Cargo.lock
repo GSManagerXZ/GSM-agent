@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-process-native"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

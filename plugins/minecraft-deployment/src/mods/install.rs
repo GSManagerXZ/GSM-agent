@@ -154,6 +154,8 @@ pub(super) async fn run(
     deploy::phase(ctx, "checking").await;
     let _lock = store.lock(&t.directory)?;
     let root = Directory::open(&t.directory).map_err(unavailable)?;
+    // 打开后按真实路径复核：词法校验放行的目录不能落在私有状态目录里。
+    private_state(&root, store.data_root()).map_err(unavailable)?;
     let mut journal = Journal {
         task_id: task,
         request_id: p.request_id.clone(),
@@ -234,7 +236,7 @@ async fn execute(
     let t = &p.target;
     let r = &p.file;
     let check = deployment(store, t, ctx).await?;
-    let _writer_available = stopped(ctx, j.task_id, t, &check).await?;
+    let _writer_available = stopped(ctx, j.task_id, t, check.as_ref()).await?;
     let existing = root.child(t.folder(), false)?;
     let list = files::inventory(store, t, existing.as_ref())?;
     ensure!(
@@ -319,7 +321,7 @@ async fn execute(
     let sha = digest(&mut file, Some(r))?;
     files::jar(&mut file, t)?;
     let current = deployment(store, t, ctx).await?;
-    stopped(ctx, j.task_id, t, &current).await?;
+    stopped(ctx, j.task_id, t, current.as_ref()).await?;
     let list = files::inventory(store, t, Some(dir))?;
     ensure!(
         snapshot(t, root, Some(dir), &list)? == before,
@@ -429,7 +431,12 @@ mod tests {
     use std::io;
     #[test]
     fn publish_reconcile_cancel_and_no_overwrite() -> Result<()> {
-        for core in [Core::Paper, Core::Forge, Core::Fabric] {
+        for core in [
+            ModLoader::Paper,
+            ModLoader::Forge,
+            ModLoader::Fabric,
+            ModLoader::Neoforge,
+        ] {
             let (_base, store, t, mut r, bytes) = fixture(core);
             let root = Directory::open(&t.directory)?;
             let dir = root.child(t.folder(), true)?.unwrap();

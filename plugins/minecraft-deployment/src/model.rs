@@ -33,6 +33,77 @@ impl Core {
     }
 }
 
+/// 模组与插件的加载器类型：只决定 JAR 描述文件和安装子目录，与 `deployment.run`
+/// 能部署的服务端核心（`Core`）无关。面板按预设类型匹配实例时使用。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ModLoader {
+    Paper,
+    Spigot,
+    Bukkit,
+    Purpur,
+    Folia,
+    Leaves,
+    Pufferfish,
+    Fabric,
+    Forge,
+    Neoforge,
+}
+
+impl ModLoader {
+    pub(crate) const ALL: [ModLoader; 10] = [
+        ModLoader::Paper,
+        ModLoader::Spigot,
+        ModLoader::Bukkit,
+        ModLoader::Purpur,
+        ModLoader::Folia,
+        ModLoader::Leaves,
+        ModLoader::Pufferfish,
+        ModLoader::Fabric,
+        ModLoader::Forge,
+        ModLoader::Neoforge,
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            ModLoader::Paper => "paper",
+            ModLoader::Spigot => "spigot",
+            ModLoader::Bukkit => "bukkit",
+            ModLoader::Purpur => "purpur",
+            ModLoader::Folia => "folia",
+            ModLoader::Leaves => "leaves",
+            ModLoader::Pufferfish => "pufferfish",
+            ModLoader::Fabric => "fabric",
+            ModLoader::Forge => "forge",
+            ModLoader::Neoforge => "neoforge",
+        }
+    }
+
+    /// 唯一的子目录映射：插件类进 `plugins/`，模组类进 `mods/`。
+    pub(crate) fn folder(self) -> &'static str {
+        match self {
+            ModLoader::Paper
+            | ModLoader::Spigot
+            | ModLoader::Bukkit
+            | ModLoader::Purpur
+            | ModLoader::Folia
+            | ModLoader::Leaves
+            | ModLoader::Pufferfish => "plugins",
+            ModLoader::Fabric | ModLoader::Forge | ModLoader::Neoforge => "mods",
+        }
+    }
+
+    /// 本节点 `deployment.run` 能部署的服务端核心；其余加载器只能用于没有部署记录的实例。
+    pub(crate) fn deployable(self) -> Option<Core> {
+        match self {
+            ModLoader::Paper => Some(Core::Paper),
+            ModLoader::Fabric => Some(Core::Fabric),
+            ModLoader::Forge => Some(Core::Forge),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Memory {
@@ -300,6 +371,43 @@ mod tests {
             runtime: None,
             instance_name: None,
         }
+    }
+
+    #[test]
+    fn mod_loaders_are_independent_from_deployment_cores_and_share_one_folder_table() {
+        let shared: Vec<(&str, &str)> = gsm_steam_maintenance::protocol::MOD_FOLDERS
+            .iter()
+            .map(|(name, folder)| (*name, *folder))
+            .collect();
+        let own: Vec<(&str, &str)> = ModLoader::ALL
+            .iter()
+            .map(|loader| (loader.name(), loader.folder()))
+            .collect();
+        // 与 Docker 受管发布共用的表保持一致，避免两处映射漂移。
+        assert_eq!(own, shared);
+        assert_eq!(ModLoader::ALL.len(), 10);
+        for loader in ModLoader::ALL {
+            assert_eq!(serde_json::to_value(loader).unwrap(), json!(loader.name()));
+            assert_eq!(
+                serde_json::from_value::<ModLoader>(json!(loader.name())).unwrap(),
+                loader
+            );
+            assert_eq!(
+                loader
+                    .deployable()
+                    .map(|core| serde_json::to_value(core).unwrap()),
+                match loader {
+                    ModLoader::Paper => Some(json!("paper")),
+                    ModLoader::Fabric => Some(json!("fabric")),
+                    ModLoader::Forge => Some(json!("forge")),
+                    _ => None,
+                }
+            );
+        }
+        assert_eq!(ModLoader::Purpur.folder(), "plugins");
+        assert_eq!(ModLoader::Neoforge.folder(), "mods");
+        assert!(serde_json::from_value::<ModLoader>(json!("vanilla")).is_err());
+        assert!(serde_json::from_value::<ModLoader>(json!("NeoForge")).is_err());
     }
 
     #[test]

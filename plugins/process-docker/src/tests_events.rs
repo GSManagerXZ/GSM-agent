@@ -13,6 +13,13 @@ use tokio::{
 #[derive(Default)]
 struct EngineState {
     mounts: Option<serde_json::Value>,
+    // 空字符串表示沿用默认的完整镜像 ID；用例可改成其他 ID 或无效值。
+    image: String,
+    // 原容器声明的运行用户与它所用镜像的元数据；空值即 root、amd64、无 VOLUME。
+    container_user: String,
+    image_user: String,
+    architecture: String,
+    volumes: serde_json::Value,
     running: bool,
     exit_code: i32,
     oom: bool,
@@ -35,8 +42,44 @@ fn stamp(time: chrono::DateTime<chrono::Utc>) -> String {
     time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
 }
 
+/// 夹具默认的完整镜像 ID；空字符串表示沿用它。
+fn fixture_image(image: &str) -> String {
+    if image.is_empty() {
+        format!("sha256:{}", "a".repeat(64))
+    } else {
+        image.to_owned()
+    }
+}
+
 async fn fixture(image: &str) -> Fixture {
     let root = tempfile::tempdir().unwrap();
+    let mut cfg = serde_json::json!({"mode":"docker","image":image});
+    if image == crate::steam_helper::minecraft::IMAGE {
+        let game = root.path().join("game");
+        fs::create_dir(&game).unwrap();
+        cfg["mounts"] = serde_json::json!([{"target":"/data","source":game,"readOnly":false}]);
+        cfg["args"] = serde_json::json!(["java21","-jar","server.jar"]);
+        cfg["workingDir"] = serde_json::json!("/data");
+    }
+    configured(root, cfg).await
+}
+
+/// 没有本节点部署记录的手工实例：任意镜像和启动参数，/data 绑定到夹具内的 game 目录。
+async fn standalone_fixture(extra_mounts: serde_json::Value) -> Fixture {
+    let root = tempfile::tempdir().unwrap();
+    let game = root.path().join("game");
+    fs::create_dir(&game).unwrap();
+    let mut cfg = serde_json::json!({"mode":"docker","image":"ghcr.io/example/purpur:latest",
+        "args":["java","-jar","purpur.jar"],"workingDir":"/data",
+        "mounts":[{"target":"/data","source":game,"readOnly":false}]});
+    cfg["mounts"]
+        .as_array_mut()
+        .unwrap()
+        .extend(extra_mounts.as_array().cloned().unwrap_or_default());
+    configured(root, cfg).await
+}
+
+async fn configured(root: tempfile::TempDir, cfg: serde_json::Value) -> Fixture {
     let node = Uuid::new_v4();
     let node_file = root.path().join("node-identity.json");
     fs::write(&node_file, serde_json::json!({"nodeId": node}).to_string()).unwrap();
@@ -52,14 +95,6 @@ async fn fixture(image: &str) -> Fixture {
         )
         .unwrap(),
     );
-    let mut cfg = serde_json::json!({"mode":"docker","image":image});
-    if image == crate::steam_helper::minecraft::IMAGE {
-        let game = root.path().join("game");
-        fs::create_dir(&game).unwrap();
-        cfg["mounts"] = serde_json::json!([{"target":"/data","source":game,"readOnly":false}]);
-        cfg["args"] = serde_json::json!(["java21","-jar","server.jar"]);
-        cfg["workingDir"] = serde_json::json!("/data");
-    }
     let config: crate::model::Config = serde_json::from_value(cfg).unwrap();
     let id = Uuid::new_v4();
     let cid = "d".repeat(64);
@@ -147,6 +182,12 @@ async fn fixture(image: &str) -> Fixture {
                         };
                         ("200 OK", "", list.to_string())
                     }
+                    p if p.starts_with("/v1.44/images/") && p.ends_with("/json") => {
+                        let body = serde_json::json!({"Id":fixture_image(&state.image),"Os":"linux",
+                            "Architecture":if state.architecture.is_empty() { "amd64".to_owned() } else { state.architecture.clone() },
+                            "Config":{"User":state.image_user,"Volumes":if state.volumes.is_null() { serde_json::json!({}) } else { state.volumes.clone() }}});
+                        ("200 OK", "", body.to_string())
+                    }
                     p if p.contains("/attach?") => ("503 Service Unavailable", "", "{}".into()),
                     p if p.ends_with("/start") => {
                         state.starts += 1;
@@ -156,9 +197,9 @@ async fn fixture(image: &str) -> Fixture {
                     }
                     p if p == format!("/v1.44/containers/{cid}/json") => {
                         let body = serde_json::json!({
-                            "Id":cid,"Image":"fixture-image",
+                            "Id":cid,"Image":fixture_image(&state.image),
                             "Mounts":state.mounts,
-                            "Config":{"Labels":labels,"Tty":true,"OpenStdin":true,"StdinOnce":false},
+                            "Config":{"Labels":labels,"Tty":true,"OpenStdin":true,"StdinOnce":false,"User":state.container_user},
                             "HostConfig":{"AutoRemove":false,"NetworkMode":"default"},
                             "State":{
                                 "Status":if state.running {"running"} else {"exited"},
@@ -239,6 +280,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn minecraft_checks_engine_and_actual_data_mount_before_maintenance() {
+    use crate::reconcile::WriterIdentity;
     use gsm_steam_maintenance::{Lease,Scope,Store,protocol::{CheckRequest,MinecraftCheck}};
     use serde_json::json;
     let f=fixture(crate::steam_helper::minecraft::IMAGE).await;
@@ -248,28 +290,153 @@ async fn minecraft_checks_engine_and_actual_data_mount_before_maintenance() {
     let scope=Scope::capture(&game).unwrap();
     let leases=Store::new(f.root.path());
     leases.lock().unwrap().claim(Lease{task,instance:Some(f.id),scope:scope.clone()}).unwrap();
-    let mut req=CheckRequest{task_id:task,instance_id:Some(f.id),revision:Some("1".into()),minecraft:Some(MinecraftCheck{mode:"docker".into(),program:"java21".into(),args:vec!["-jar".into(),"server.jar".into()],environment_id:None,engine_id:Some("events-engine".into())})};
+    let mut req=CheckRequest{task_id:task,instance_id:Some(f.id),revision:Some("1".into()),minecraft:Some(MinecraftCheck{mode:"docker".into(),program:Some("java21".into()),args:Some(vec!["-jar".into(),"server.jar".into()]),environment_id:None,engine_id:Some("events-engine".into()),folder:None})};
     let valid=json!({"Type":"bind","Source":game,"Destination":"/data","RW":true});
     for mounts in [json!([]),json!([{"Type":"bind","Source":game,"Destination":"/data","RW":false}]),json!([{"Type":"bind","Source":f.root.path(),"Destination":"/data","RW":true}]),json!([valid,{"Type":"volume","Destination":"/data/mods"}])] {
         f.state.lock().unwrap().mounts=Some(mounts);
         assert!(f.service.steam_check(req.clone()).await.is_err());
     }
-    f.state.lock().unwrap().mounts=Some(json!([valid]));
+    f.state.lock().unwrap().mounts=Some(json!([valid.clone()]));
     f.service.steam_check(req.clone()).await.unwrap();
-    f.service.check_mounts(req.clone(),Some("fixture-image")).await.unwrap();
-    assert!(f.service.check_mounts(req.clone(),Some("wrong-image")).await.is_err());
+    let image=fixture_image("");
+    let writer=WriterIdentity{image:&image,user:"0:0"};
+    f.service.check_mounts(req.clone(),Some(writer)).await.unwrap();
+    let other=format!("sha256:{}","b".repeat(64));
+    assert!(f.service.check_mounts(req.clone(),Some(WriterIdentity{image:&other,user:"0:0"})).await.is_err());
     let mut wrong_revision=req.clone();
     wrong_revision.revision=Some("2".into());
-    assert!(f.service.check_mounts(wrong_revision,Some("fixture-image")).await.is_err());
+    assert!(f.service.check_mounts(wrong_revision,Some(writer)).await.is_err());
+    // 带部署记录的发布身份来自部署流程，不按原容器运行用户拦截；助手镜像的 ABI 与 VOLUME 声明仍然核对。
+    f.state.lock().unwrap().container_user="1000:1000".into();
+    f.service.check_mounts(req.clone(),Some(writer)).await.unwrap();
+    f.state.lock().unwrap().container_user=String::new();
+    f.state.lock().unwrap().architecture="arm64".into();
+    let abi=f.service.check_mounts(req.clone(),Some(writer)).await.unwrap_err();
+    assert!(abi.message.contains("amd64"),"{abi}");
+    f.state.lock().unwrap().architecture=String::new();
+    f.state.lock().unwrap().volumes=json!({"/data/mods":{}});
+    assert!(f.service.check_mounts(req.clone(),Some(writer)).await.is_err());
+    f.state.lock().unwrap().volumes=json!({"/data":{}});
+    f.service.check_mounts(req.clone(),Some(writer)).await.unwrap();
+    f.state.lock().unwrap().volumes=serde_json::Value::Null;
     assert!(f.service.start_internal(f.id,true).await.is_err());
     assert_eq!(f.starts(),0);
     req.minecraft.as_mut().unwrap().engine_id=Some("other".into());
     assert!(f.service.steam_check(req.clone()).await.is_err());
     leases.lock().unwrap().release(task,&scope).unwrap();
     req.minecraft.as_mut().unwrap().engine_id=Some("events-engine".into());
-    assert!(f.service.check_mounts(req,Some("fixture-image")).await.is_err());
+    assert!(f.service.check_mounts(req,Some(writer)).await.is_err());
     f.server.abort();
 }
+
+#[tokio::test]
+async fn standalone_minecraft_writer_check_follows_the_instance_container_without_a_record() {
+    use crate::reconcile::WriterIdentity;
+    use gsm_steam_maintenance::{Lease,Scope,Store,protocol::{CheckRequest,MinecraftCheck}};
+    use serde_json::json;
+    let f=standalone_fixture(json!([])).await;
+    f.set_exited(0,false);
+    let game=f.root.path().join("game");
+    let task=Uuid::new_v4();
+    let scope=Scope::capture(&game).unwrap();
+    let leases=Store::new(f.root.path());
+    leases.lock().unwrap().claim(Lease{task,instance:Some(f.id),scope:scope.clone()}).unwrap();
+    let req=CheckRequest{task_id:task,instance_id:Some(f.id),revision:Some("1".into()),minecraft:Some(MinecraftCheck::mode_only("docker","mods"))};
+    let valid=json!({"Type":"bind","Source":game,"Destination":"/data","RW":true});
+    // 原容器缺失、/data 不可写、指向别处或仍在运行时，不能以目录所属身份发布。
+    for mounts in [json!([]),json!([{"Type":"bind","Source":game,"Destination":"/data","RW":false}]),json!([{"Type":"bind","Source":f.root.path(),"Destination":"/data","RW":true}]),json!([valid.clone(),{"Type":"bind","Source":game,"Destination":"/data","RW":false}])] {
+        f.state.lock().unwrap().mounts=Some(mounts);
+        assert!(f.service.steam_check(req.clone()).await.is_err());
+    }
+    let image=fixture_image("");
+    let writer=WriterIdentity{image:&image,user:"0:0"};
+    f.state.lock().unwrap().mounts=Some(json!([valid.clone()]));
+    f.service.steam_check(req.clone()).await.unwrap();
+    f.service.check_mounts(req.clone(),Some(writer)).await.unwrap();
+    let other=format!("sha256:{}","b".repeat(64));
+    assert!(f.service.check_mounts(req.clone(),Some(WriterIdentity{image:&other,user:"0:0"})).await.is_err());
+    // 实际容器的无关子目录挂载不拦；定义里占用本次加载器目录的挂载直接拒绝。
+    f.state.lock().unwrap().mounts=Some(json!([valid.clone(),{"Type":"bind","Source":game,"Destination":"/data/world","RW":true}]));
+    f.service.check_mounts(req.clone(),Some(writer)).await.unwrap();
+    // 镜像 VOLUME 生成的匿名卷实际挂在 /data/mods 上：宿主写入成功而游戏看不到 JAR，受管与直接写入都拒绝。
+    f.state.lock().unwrap().mounts=Some(json!([valid.clone(),{"Type":"volume","Name":"anonymous","Source":"/var/lib/docker/volumes/anonymous/_data","Destination":"/data/mods","RW":true}]));
+    for denied in [f.service.steam_check(req.clone()).await.unwrap_err(), f.service.check_mounts(req.clone(),Some(writer)).await.unwrap_err()] {
+        assert!(denied.message.contains("/data/mods"),"{denied}");
+    }
+    let mut plugins=req.clone();
+    plugins.minecraft.as_mut().unwrap().folder=Some("plugins".into());
+    f.service.steam_check(plugins.clone()).await.unwrap();
+    f.state.lock().unwrap().mounts=Some(json!([valid.clone()]));
+    let configure=|mounts: serde_json::Value| {
+        let guard=f.service.store.lock().unwrap();
+        let mut data=guard.read().unwrap();
+        data.instances.get_mut(&f.id).unwrap().instance.config=serde_json::from_value(json!({"mode":"docker","image":"ghcr.io/example/purpur:latest",
+            "args":["java","-jar","purpur.jar"],"workingDir":"/data","mounts":mounts})).unwrap();
+        guard.write(&data).unwrap();
+    };
+    configure(json!([{"target":"/data","source":game,"readOnly":false},{"target":"/data/mods","source":game}]));
+    f.service.check_mounts(plugins.clone(),Some(writer)).await.unwrap();
+    assert!(f.service.check_mounts(req.clone(),Some(writer)).await.is_err());
+    configure(json!([{"target":"/data","source":game,"readOnly":false}]));
+    // 原容器以 USER 1000 运行而目录属于 0:0：助手不会以 root 代写；无法核实 uid:gid 的写法同样拒绝。
+    for (container_user,image_user,allowed) in [("1000:1000","",false),("1000","",false),("minecraft","",false),("","1000:1000",false),("0:0","1000:1000",true),("","",true)] {
+        let mut state=f.state.lock().unwrap();
+        state.container_user=container_user.into();
+        state.image_user=image_user.into();
+        drop(state);
+        let result=f.service.check_mounts(req.clone(),Some(writer)).await;
+        assert_eq!(result.is_ok(),allowed,"{container_user}/{image_user}");
+        if let Err(denied)=result {
+            assert!(denied.message.contains("运行用户"),"{denied}");
+        }
+    }
+    // 助手镜像：非 amd64 ABI 与 /data 之外的 VOLUME 声明在创建助手之前拒绝。
+    for (architecture,volumes,allowed) in [("arm64",json!({}),false),("amd64",json!({"/cache":{}}),false),("amd64",json!({"/data/mods":{}}),false),("amd64",json!({"/data":{}}),true)] {
+        let mut state=f.state.lock().unwrap();
+        state.architecture=architecture.into();
+        state.volumes=volumes.clone();
+        drop(state);
+        assert_eq!(f.service.check_mounts(req.clone(),Some(writer)).await.is_ok(),allowed,"{architecture} {volumes}");
+    }
+    {
+        let mut state=f.state.lock().unwrap();
+        state.architecture=String::new();
+        state.volumes=serde_json::Value::Null;
+        state.container_user=String::new();
+        state.image_user=String::new();
+    }
+    f.state.lock().unwrap().running=true;
+    assert!(f.service.check_mounts(req.clone(),Some(writer)).await.is_err());
+    f.set_exited(0,false);
+    f.service.steam_check(req.clone()).await.unwrap();
+    let mut wrong_revision=req.clone();
+    wrong_revision.revision=Some("2".into());
+    assert!(f.service.check_mounts(wrong_revision,Some(writer)).await.is_err());
+    assert!(f.service.start_internal(f.id,true).await.is_err());
+    assert_eq!(f.starts(),0);
+    // 实例镜像查询只回报原容器实际的完整镜像 ID、Engine 与可核实的运行用户。
+    let query=||crate::steam_helper::minecraft::InstanceImage{instance_id:f.id,revision:"1".into()};
+    assert_eq!(crate::steam_helper::minecraft::instance_image(&f.service,&query()).await.unwrap(),json!({"instanceId":f.id,"engineId":"events-engine","imageId":image,"user":"0:0"}));
+    f.state.lock().unwrap().image="not-a-digest".into();
+    assert!(crate::steam_helper::minecraft::instance_image(&f.service,&query()).await.is_err());
+    f.state.lock().unwrap().image=String::new();
+    f.state.lock().unwrap().container_user="1000".into();
+    assert!(crate::steam_helper::minecraft::instance_image(&f.service,&query()).await.is_err());
+    f.state.lock().unwrap().container_user="1000:1000".into();
+    assert_eq!(crate::steam_helper::minecraft::instance_image(&f.service,&query()).await.unwrap()["user"],"1000:1000");
+    f.state.lock().unwrap().container_user=String::new();
+    f.state.lock().unwrap().architecture="arm64".into();
+    assert!(crate::steam_helper::minecraft::instance_image(&f.service,&query()).await.is_err());
+    f.state.lock().unwrap().architecture=String::new();
+    assert!(crate::steam_helper::minecraft::instance_image(&f.service,&crate::steam_helper::minecraft::InstanceImage{instance_id:f.id,revision:"2".into()}).await.is_err());
+    f.state.lock().unwrap().mounts=Some(json!([]));
+    assert!(crate::steam_helper::minecraft::instance_image(&f.service,&query()).await.is_ok());
+    f.state.lock().unwrap().mounts=Some(json!([valid]));
+    leases.lock().unwrap().release(task,&scope).unwrap();
+    assert!(f.service.check_mounts(req,Some(writer)).await.is_err());
+    f.server.abort();
+}
+
 
 fn crash_policy() -> crate::events::EventPolicy {
     let mut policy = crate::events::EventPolicy::default();

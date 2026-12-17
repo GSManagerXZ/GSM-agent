@@ -19,10 +19,10 @@ use hyper::{Method, StatusCode};
 use tokio::sync::Semaphore;
 
 pub(crate) use stats::Stats;
-pub(crate) use transport::AttachStream;
+pub(crate) use transport::{AttachStream, MinecraftImage};
 pub(crate) use wire::{
-    BindMount, ContainerInspect, CreateConfig, CreateHostConfig, Created, HostLimits, ImageSummary,
-    PortBinding, ResourceCapabilities,
+    BindMount, ContainerInspect, CreateConfig, CreateHostConfig, Created, HostLimits, ImageConfig,
+    ImageMetadata, ImageSummary, PortBinding, ResourceCapabilities,
 };
 use wire::{ContainerListEntry, InfoReply, VersionReply};
 
@@ -335,6 +335,19 @@ impl Engine {
             Method::DELETE,
             id,
             "?force=false&v=false",
+            StatusCode::NO_CONTENT,
+            self.request_timeout,
+        )
+        .await
+    }
+
+    /// 删除一次性助手容器并回收它的匿名卷。助手只带显式绑定挂载，`v=true` 碰不到实例数据；
+    /// 实例容器仍用 [`Self::delete`]，绝不回收用户卷。
+    pub(crate) async fn delete_helper(&self, id: &str) -> Result<()> {
+        self.empty(
+            Method::DELETE,
+            id,
+            "?force=false&v=true",
             StatusCode::NO_CONTENT,
             self.request_timeout,
         )

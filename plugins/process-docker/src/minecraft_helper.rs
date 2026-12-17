@@ -1,11 +1,17 @@
 //! 项目镜像内的 Java 探测、固定安装器和隔离模组发布；容器归属与清理复用 Steam 台账。
 use super::*;
-use crate::{image, model::Fault};
+use crate::{
+    engine::MinecraftImage,
+    image,
+    model::{Fault, State},
+    reconcile::{get, stopped},
+};
 #[path = "mod_writer.rs"]
 mod writer;
 
 pub(crate) const CONTRACT: &str = "minecraft.deployment.helper";
-pub(crate) const OPS: &[&str] = &["minecraftPreflight", "minecraftRun"];
+pub(crate) const OPS: &[&str] = &["minecraftPreflight", "minecraftRun", "minecraftImage"];
+const INSTANCE_IMAGE: &str = "minecraftImage";
 pub(crate) const IMAGE: &str = "docker.io/xiaozhu674/game_container:minecraft-java-latest";
 pub(crate) const CHANGED: &str =
     "[MC_IMAGE_CHANGED] 目标 Docker Engine 或准确标签的镜像 ID 已变化；请刷新后重新选择";
@@ -58,9 +64,19 @@ struct Run {
     engine_id: String,
     expected_image_id: String,
     directory: PathBuf,
-    java_major: u32,
+    /// 部署记录给出的 Java 主版本。没有部署记录的受管发布使用实例自身的镜像，不固定 Java，省略。
+    #[serde(default)]
+    java_major: Option<u32>,
     stage: Stage,
     timeout_seconds: u64,
+}
+
+/// 没有部署记录的模组发布先查询实例当前容器的镜像；修订号与发布请求一致。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct InstanceImage {
+    pub(crate) instance_id: Uuid,
+    pub(crate) revision: String,
 }
 
 #[derive(Deserialize)]
@@ -103,7 +119,11 @@ impl Run {
             && self.nonce != self.task_id
             && image::valid_engine_id(&self.engine_id)
             && image::digest(&self.expected_image_id)
-            && MAJORS.contains(&self.java_major)
+            // 只有受管发布允许省略 Java 主版本：没有部署记录的实例不固定 Java 与项目镜像。
+            && match self.java_major {
+                Some(major) => MAJORS.contains(&major),
+                None => matches!(self.stage, Stage::PublishMod),
+            }
             && (1..=14_400).contains(&self.timeout_seconds)
             && self.directory.is_absolute()
             && match &self.stage {
@@ -125,12 +145,14 @@ impl Run {
         gid: u32,
     ) -> Result<Value> {
         let probe = matches!(self.stage, Stage::Probe);
+        // valid() 已要求安装与探测阶段提供 Java 主版本；受管发布不经过这里。
+        let major = self.java_major.expect("安装与探测阶段必须提供 Java 主版本");
         let mut cmd = vec![
             "-c".into(),
             ENTRY.into(),
             "gsm-minecraft".into(),
-            format!("/usr/local/bin/java{}", self.java_major),
-            self.java_major.to_string(),
+            format!("/usr/local/bin/java{major}"),
+            major.to_string(),
         ];
         let mounts = if probe {
             Vec::new()
@@ -220,6 +242,17 @@ pub(crate) async fn bridge(
         .await
         .map_err(|_| unknown());
     }
+    if action == INSTANCE_IMAGE {
+        let unavailable = |message: String| BridgeError::new("imageUnavailable", message);
+        let query: InstanceImage = serde_json::from_value(Value::Object(input))
+            .map_err(|_| BridgeError::new("invalidArgument", "实例镜像查询参数无效"))?;
+        let reply = instance_image(service, &query)
+            .await
+            .map_err(|e| unavailable(format!("{e:#}")))?;
+        return send(&mut stream, &reply)
+            .await
+            .map_err(|_| unavailable(UNAVAILABLE.into()));
+    }
     let mut body = input;
     let claim = body.remove("claim");
     let request = serde_json::from_value::<Run>(Value::Object(body.clone()))
@@ -271,6 +304,51 @@ fn image_error(error: Fault) -> BridgeError {
     } else {
         BridgeError::new("imageUnavailable", UNAVAILABLE)
     }
+}
+
+/// 没有部署记录的模组发布：回报实例当前容器实际使用的完整镜像 ID、Engine 与运行用户，
+/// 供随后的受管发布固定预期镜像。容器不存在或未停止时不能确定要使用的镜像；
+/// 镜像不适合助手执行（非 amd64、声明额外 VOLUME）或运行用户无法核实成 `uid:gid` 时同样拒绝。
+pub(crate) async fn instance_image(service: &Service, query: &InstanceImage) -> Result<Value> {
+    ensure!(!query.instance_id.is_nil(), "实例标识无效");
+    let id = query.instance_id;
+    let guard = service.store.lock()?;
+    let mut data = guard.read()?;
+    ensure!(
+        get(&data, id)?.instance.revision.to_string() == query.revision
+            && data.pending_for(id).is_none(),
+        "实例修订号已改变或仍有在途操作；请刷新实例后重试"
+    );
+    let (engine, engine_id) = service.engine(&data).await?;
+    let observed = service
+        .refresh(&engine, &guard, &mut data, id)
+        .await?
+        .context("实例还没有已创建的容器，无法核实其镜像；请先启动一次实例")?;
+    // 以 Engine 实际观察和刷新后的持久状态共同确认已停止。
+    ensure!(
+        stopped(&observed)
+            && matches!(
+                get(&data, id)?.instance.state,
+                State::Stopped | State::Exited
+            ),
+        "实例容器未确认已停止；不能核实镜像或发布模组"
+    );
+    ensure!(
+        image::digest(&observed.image),
+        "Engine 未返回实例容器的完整镜像 ID"
+    );
+    let metadata = engine
+        .image_metadata(&observed.image)
+        .await?
+        .context("找不到实例当前镜像，无法核对其元数据")?;
+    image::helper_policy(&metadata, &observed.image).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // 助手只能以原容器自己的运行用户执行镜像内程序；发布助手再核对它就是目标目录属主。
+    let original = image::original_user(observed.user.as_deref(), &metadata.config);
+    let (uid, gid) = image::numeric_user(original)
+        .with_context(|| format!("无法核实原容器运行用户 {original:?} 的 uid:gid；不能代写"))?;
+    Ok(
+        json!({"instanceId":id,"engineId":engine_id,"imageId":observed.image,"user":format!("{uid}:{gid}")}),
+    )
 }
 
 #[derive(Deserialize)]
@@ -378,9 +456,19 @@ async fn run(
     if id != request.engine_id {
         return Err(BridgeError::new("imageChanged", CHANGED));
     }
-    let image = verified_image(&engine, Some(&request.expected_image_id))
-        .await
-        .map_err(image_error)?;
+    // 带部署记录按准确标签核实项目镜像；没有部署记录时请求给出的是实例自身容器的镜像 ID，
+    // 发布助手会核对它与原容器一致，创建前再按 ID 核实。
+    let selector = if request.java_major.is_some() {
+        MinecraftImage::Reference(IMAGE)
+    } else {
+        MinecraftImage::Id(&request.expected_image_id)
+    };
+    let image = match selector {
+        MinecraftImage::Reference(_) => verified_image(&engine, Some(&request.expected_image_id))
+            .await
+            .map_err(image_error)?,
+        MinecraftImage::Id(id) => id.to_owned(),
+    };
     let before_create = |_| {
         BridgeError::new(
             "helperFailed",
@@ -447,7 +535,7 @@ async fn run(
         record.save(&journal).map_err(before_create)?;
     }
     let created = match engine
-        .create_minecraft(&format!("gsm-minecraft-{}", journal.nonce), IMAGE, &wire)
+        .create_minecraft(&format!("gsm-minecraft-{}", journal.nonce), selector, &wire)
         .await
     {
         Ok(created) => created,
@@ -730,7 +818,7 @@ mod tests {
             engine_id: "fixture".into(),
             expected_image_id: format!("sha256:{}", "a".repeat(64)),
             directory,
-            java_major: 21,
+            java_major: Some(21),
             stage: Stage::Fabric {
                 minecraft_version: "1.21.4".into(),
                 loader: "0.16.9".into(),
@@ -778,8 +866,62 @@ mod tests {
         assert_eq!(probe["HostConfig"]["Mounts"], json!([]));
         assert_eq!(probe["HostConfig"]["NetworkMode"], "none");
         assert_eq!(probe["Cmd"].as_array().unwrap().len(), 5);
-        run.java_major = 24;
+        run.java_major = Some(24);
         assert!(!run.valid());
+        Ok(())
+    }
+
+    #[test]
+    fn only_standalone_publication_may_omit_the_java_major() -> Result<()> {
+        let run = |java_major: Option<u32>, stage: Stage| Run {
+            task_id: Uuid::new_v4(),
+            nonce: Uuid::new_v4(),
+            engine_id: "fixture".into(),
+            expected_image_id: format!("sha256:{}", "a".repeat(64)),
+            directory: PathBuf::from("/srv/game"),
+            java_major,
+            stage,
+            timeout_seconds: 120,
+        };
+        assert!(run(Some(21), Stage::PublishMod).valid());
+        // 没有部署记录的受管发布：镜像由实例决定，不固定 Java 主版本。
+        assert!(run(None, Stage::PublishMod).valid());
+        assert!(!run(Some(24), Stage::PublishMod).valid());
+        let installer = || Stage::Fabric {
+            minecraft_version: "1.21.4".into(),
+            loader: "0.16.9".into(),
+        };
+        assert!(run(Some(21), installer()).valid());
+        assert!(!run(None, installer()).valid());
+        assert!(!run(None, Stage::Probe).valid());
+        assert!(!run(None, Stage::Forge).valid());
+        // 没有部署记录也必须给出 Engine、完整镜像 ID 与固定超时。
+        let mut missing = run(None, Stage::PublishMod);
+        missing.expected_image_id = "minecraft:latest".into();
+        assert!(!missing.valid());
+        missing.expected_image_id = format!("sha256:{}", "a".repeat(64));
+        missing.timeout_seconds = 60;
+        assert!(!missing.valid());
+        missing.timeout_seconds = 120;
+        missing.directory = PathBuf::from("relative");
+        assert!(!missing.valid());
+        // 线上格式：省略或 null 都是没有部署记录，带记录时仍为数字。
+        let wire = |java: Option<Value>| {
+            let mut body = json!({"taskId":Uuid::new_v4(),"nonce":Uuid::new_v4(),
+                "engineId":"fixture","expectedImageId":format!("sha256:{}", "a".repeat(64)),
+                "directory":"/srv/game","stage":{"kind":"publishMod"},"timeoutSeconds":120});
+            if let Some(java) = java {
+                body["javaMajor"] = java;
+            }
+            serde_json::from_value::<Run>(body).unwrap().java_major
+        };
+        assert_eq!(wire(None), None);
+        assert_eq!(wire(Some(json!(null))), None);
+        assert_eq!(wire(Some(json!(21))), Some(21));
+        assert!(serde_json::from_value::<Run>(json!({"taskId":Uuid::new_v4(),"nonce":Uuid::new_v4(),
+            "engineId":"fixture","expectedImageId":format!("sha256:{}", "a".repeat(64)),
+            "directory":"/srv/game","javaMajor":"21","stage":{"kind":"publishMod"},"timeoutSeconds":120}))
+        .is_err());
         Ok(())
     }
 

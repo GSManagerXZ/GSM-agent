@@ -1,8 +1,9 @@
 //! 仅为已认领的 Minecraft 安装任务发布一个已校验文件；不接受外部挂载或命令。
 use super::*;
+use crate::reconcile::WriterIdentity;
 use gsm_steam_maintenance::{
     object_id,
-    protocol::{CheckRequest, MinecraftCheck},
+    protocol::{self, CheckRequest, MinecraftCheck},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -80,6 +81,105 @@ pub(super) struct Writer {
     user: String,
 }
 
+/// 原任务、实例与（如有）部署记录的核对结论；`check` 在发布前后都要复查。
+struct Authorized {
+    root: Scope,
+    folder: Scope,
+    child: &'static str,
+    check: CheckRequest,
+}
+
+/// 十种加载器的安装子目录（容器内 `/data/<child>`），与 `deployment.run` 的部署核心无关。
+fn loader_folder(core: &str) -> Option<&'static str> {
+    protocol::mod_folder(core)
+}
+
+/// 只读取任务记录和（如有）部署记录；实例定义、停止状态与镜像由返回的检查请求核对。
+/// 不触碰发布目录，所以无论 Worker 能否直接写入都先得出同一结论。
+fn authorize(service: &Service, req: &Run, task: &Value) -> Result<Authorized> {
+    let data = service.store.node_state().join("minecraft-deployment-data");
+    let target = &task["target"];
+    let pending = &task["writer"];
+    let candidate = &pending["candidate"];
+    ensure!(
+        task["taskId"] == json!(req.task_id)
+            && task["proof"].is_null()
+            && task["alreadyInstalled"] == false
+            && task["tempId"].is_null()
+            && pending["nonce"] == json!(req.nonce)
+            && pending["review"] == false
+            && candidate["taskId"] == json!(req.task_id)
+            && target["mode"] == "docker"
+            && target["directory"] == json!(req.directory),
+        "发布请求不对应原任务"
+    );
+    let root: Scope = serde_json::from_value(task["root"].clone())?;
+    let folder: Scope = serde_json::from_value(task["folder"].clone())?;
+    let child = loader_folder(target["core"].as_str().context("原任务缺少加载器")?)
+        .context("无法确定原加载器的安装目录")?;
+    let instance = serde_json::from_value::<Uuid>(target["instanceId"].clone())?;
+    let revision = Some(serde_json::from_value::<String>(
+        target["revision"].clone(),
+    )?);
+    let minecraft = match target.get("deploymentTaskId") {
+        // 原部署绑定：记录、回执、镜像和 Java 主版本都要对应原任务。
+        Some(binding) => {
+            let deployment: Uuid =
+                serde_json::from_value(binding.clone()).context("原任务的部署任务标识无效")?;
+            let key = hex::encode(Sha256::digest(req.directory.as_os_str().as_bytes()));
+            let record = read_json::<Value>(
+                &data.join("deployments").join(format!("{key}.json")),
+                262144,
+            )?
+            .context("缺少原部署记录")?;
+            ensure!(
+                record["taskId"].is_string()
+                    && record["taskId"] == json!(deployment)
+                    && record["status"] == "deployed"
+                    && record["eula"] == "accepted"
+                    && ["directory", "minecraftVersion", "core", "build"]
+                        .iter()
+                        .all(|k| record[*k].is_string() && record[*k] == target[*k])
+                    && record["javaMajor"].as_u64() == req.java_major.map(u64::from)
+                    && record["runtime"]
+                        == json!({"kind":"image","engineId":req.engine_id,"expectedImageId":req.expected_image_id}),
+                "部署任务、版本或镜像不符"
+            );
+            let mut argv: Vec<String> =
+                serde_json::from_value(record["template"]["input"]["config"]["args"].clone())?;
+            ensure!(!argv.is_empty(), "缺少容器启动定义");
+            Some(MinecraftCheck {
+                mode: "docker".into(),
+                program: Some(argv.remove(0)),
+                args: Some(argv),
+                environment_id: None,
+                engine_id: Some(req.engine_id.clone()),
+                folder: None,
+            })
+        }
+        // 没有本节点部署记录：请求不能指定 Java 主版本，也不核对启动参数；
+        // 实例定义、停止状态和“镜像就是该实例容器的镜像”由维护检查按实例核对。
+        None => {
+            ensure!(
+                req.java_major.is_none(),
+                "没有部署记录的发布不能指定 Java 主版本"
+            );
+            Some(MinecraftCheck::mode_only("docker", child))
+        }
+    };
+    Ok(Authorized {
+        root,
+        folder,
+        child,
+        check: CheckRequest {
+            task_id: req.task_id,
+            instance_id: Some(instance),
+            revision,
+            minecraft,
+        },
+    })
+}
+
 impl Writer {
     pub(super) async fn open(service: &Service, req: &Run) -> Result<Self> {
         let node = service.store.node_state();
@@ -99,63 +199,14 @@ impl Writer {
             262144,
         )?
         .context("原安装任务缺失")?;
-        let target = &task["target"];
-        let pending = &task["writer"];
-        let candidate = &pending["candidate"];
-        ensure!(
-            task["taskId"] == json!(req.task_id)
-                && task["proof"].is_null()
-                && task["alreadyInstalled"] == false
-                && task["tempId"].is_null()
-                && pending["nonce"] == json!(req.nonce)
-                && pending["review"] == false
-                && candidate["taskId"] == json!(req.task_id)
-                && target["mode"] == "docker"
-                && target["directory"] == json!(req.directory),
-            "发布请求不对应原任务"
-        );
-        let root: Scope = serde_json::from_value(task["root"].clone())?;
-        let folder: Scope = serde_json::from_value(task["folder"].clone())?;
-        let child = match target["core"].as_str() {
-            Some("paper") => "plugins",
-            Some("forge" | "fabric") => "mods",
-            _ => anyhow::bail!("无法确定原加载器的安装目录"),
-        };
-        let instance = serde_json::from_value::<Uuid>(target["instanceId"].clone())?;
-        let key = hex::encode(Sha256::digest(req.directory.as_os_str().as_bytes()));
-        let record = read_json::<Value>(
-            &data.join("deployments").join(format!("{key}.json")),
-            262144,
-        )?
-        .context("缺少原部署记录")?;
-        ensure!(
-            record["taskId"].is_string()
-                && record["taskId"] == target["deploymentTaskId"]
-                && record["status"] == "deployed"
-                && record["eula"] == "accepted"
-                && ["directory", "minecraftVersion", "core", "build"]
-                    .iter()
-                    .all(|k| record[*k].is_string() && record[*k] == target[*k])
-                && record["javaMajor"] == req.java_major
-                && record["runtime"]
-                    == json!({"kind":"image","engineId":req.engine_id,"expectedImageId":req.expected_image_id}),
-            "部署任务、版本或镜像不符"
-        );
-        let mut argv: Vec<String> =
-            serde_json::from_value(record["template"]["input"]["config"]["args"].clone())?;
-        ensure!(!argv.is_empty(), "缺少容器启动定义");
-        let check = CheckRequest {
-            task_id: req.task_id,
-            instance_id: Some(instance),
-            revision: Some(serde_json::from_value(target["revision"].clone())?),
-            minecraft: Some(MinecraftCheck {
-                mode: "docker".into(),
-                program: argv.remove(0),
-                args: argv,
-                environment_id: None,
-                engine_id: Some(req.engine_id.clone()),
-            }),
-        };
+        let candidate = &task["writer"]["candidate"];
+        let Authorized {
+            root,
+            folder,
+            child,
+            check,
+        } = authorize(service, req, &task)?;
+
         let socket = fs::canonicalize(&service.socket)?;
         ensure!(
             root.path() == req.directory
@@ -191,7 +242,7 @@ impl Writer {
                 && input.uid() == unsafe { libc::geteuid() }
                 && input.mode() & 0o7777 == 0o444
                 && (1..=256 * 1024 * 1024).contains(&input.len())
-                && pending["size"] == input.len()
+                && task["writer"]["size"].as_u64() == Some(input.len())
                 && candidate["identity"] == object_id(Path::new(&fd(&src)))?,
             "本任务只读 JAR 身份或权限不符"
         );
@@ -215,7 +266,13 @@ impl Writer {
 
     pub(super) async fn verify(&self, service: &Service, req: &Run) -> Result<()> {
         service
-            .check_mounts(self.check.clone(), Some(&req.expected_image_id))
+            .check_mounts(
+                self.check.clone(),
+                Some(WriterIdentity {
+                    image: &req.expected_image_id,
+                    user: &self.user,
+                }),
+            )
             .await
             .map_err(|e| anyhow::anyhow!("{}", e.message))?;
         let leases = Store::new(service.store.node_state()).lock()?;
@@ -348,6 +405,10 @@ mod tests {
         io::{BufRead, BufReader, Write},
         os::unix::fs::{PermissionsExt, symlink},
         process::{Command, Stdio},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     #[test]
@@ -366,7 +427,7 @@ mod tests {
             engine_id: "test".into(),
             expected_image_id: format!("sha256:{}", "1".repeat(64)),
             directory: base.into(),
-            java_major: 21,
+            java_major: Some(21),
             stage: Stage::PublishMod,
             timeout_seconds: 120,
         };
@@ -472,6 +533,511 @@ mod tests {
         let other = base.join("other");
         symlink(&target, &other)?;
         assert!(pin(None, &other, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn every_supported_loader_has_one_folder_and_unknown_loaders_are_refused() {
+        for (loader, folder) in protocol::MOD_FOLDERS {
+            assert_eq!(loader_folder(loader), Some(folder), "{loader}");
+        }
+        for unknown in ["vanilla", "quilt", "Paper", "", "plugins"] {
+            assert_eq!(loader_folder(unknown), None, "{unknown}");
+        }
+    }
+
+    /// 最小 Engine 夹具：只应答维护检查需要的探测、标签筛选、容器检查和镜像元数据。
+    struct EngineFixture {
+        service: Service,
+        instance: Uuid,
+        _state: tempfile::TempDir,
+        server: tokio::task::JoinHandle<()>,
+        mode: Arc<AtomicUsize>,
+        policy: Arc<Mutex<ImagePolicy>>,
+        /// 实例目录属主，即受管发布的身份 `uid:gid`；随运行测试的用户变化，不假定 root。
+        owner: String,
+    }
+
+    /// 原容器的运行用户与它所用镜像的元数据，逐个用例按需修改。
+    #[derive(Clone)]
+    struct ImagePolicy {
+        container_user: String,
+        image_user: String,
+        architecture: String,
+        volumes: Value,
+    }
+
+    const HEALTHY: usize = 0;
+    const RUNNING: usize = 1;
+    const OTHER_IMAGE: usize = 2;
+    const OTHER_SOURCE: usize = 3;
+    const REMOVED: usize = 4;
+    /// 原容器多出一个镜像 VOLUME 生成的匿名卷，挂在加载器目录上。
+    const ANONYMOUS_VOLUME: usize = 5;
+
+    async fn engine_fixture(game: &Path, config: Value) -> anyhow::Result<EngineFixture> {
+        use crate::model::{Binding, EngineBinding, Entry, Instance, State};
+        use crate::reconcile::{digest, labels};
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+        let state = tempfile::tempdir()?;
+        let node = Uuid::new_v4();
+        let identity = state.path().join("node-identity.json");
+        fs::write(&identity, json!({"nodeId":node}).to_string())?;
+        fs::set_permissions(&identity, fs::Permissions::from_mode(0o600))?;
+        let socket = state.path().join("engine.sock");
+        let listener = UnixListener::bind(&socket)?;
+        let service = Service::new(
+            state.path(),
+            &crate::model::Settings {
+                socket_path: socket.clone(),
+            },
+        )?;
+        let id = Uuid::new_v4();
+        let config: crate::model::Config = serde_json::from_value(config)?;
+        let cid = "b".repeat(64);
+        let binding = Binding {
+            nonce: Uuid::new_v4(),
+            digest: digest(&config)?,
+            container_id: Some(cid.clone()),
+            resource_unverified: false,
+        };
+        {
+            let guard = service.store.lock()?;
+            let mut data = guard.read()?;
+            data.engine = Some(EngineBinding {
+                socket_path: socket.clone(),
+                id: "fixture-engine".into(),
+            });
+            data.instances.insert(
+                id,
+                Entry {
+                    instance: Instance {
+                        instance_id: id,
+                        name: "manual".into(),
+                        revision: 3,
+                        state: State::Stopped,
+                        config: config.clone(),
+                        run: None,
+                        error: None,
+                    },
+                    binding: Some(binding.clone()),
+                    history: Default::default(),
+                    events: Default::default(),
+                    event_state: Default::default(),
+                    manual_stop_run_id: None,
+                    last_handled_crash_run_id: None,
+                },
+            );
+            guard.write(&data)?;
+        }
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(&game)?;
+        let owner = format!("{}:{}", meta.uid(), meta.gid());
+        let mode = Arc::new(AtomicUsize::new(HEALTHY));
+        let seen = mode.clone();
+        // 原容器默认就以实例目录属主运行：发布身份与之一致是各用例的基线。
+        let policy = Arc::new(Mutex::new(ImagePolicy {
+            container_user: owner.clone(),
+            image_user: owner.clone(),
+            architecture: "amd64".into(),
+            volumes: json!({}),
+        }));
+        let observed_policy = policy.clone();
+        let expected = labels(node, id, &binding);
+        let image = format!("sha256:{}", "c".repeat(64));
+        let other = state.path().join("elsewhere");
+        fs::create_dir(&other)?;
+        let game = game.to_owned();
+        let server = tokio::spawn(async move {
+            loop {
+                let (io, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(io);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((key, len)) = line.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        length = len.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).await.unwrap();
+                let mode = seen.load(Ordering::Relaxed);
+                let policy = observed_policy.lock().unwrap().clone();
+                let (status, api, body) = match path.as_str() {
+                    "/_ping" => ("200 OK", "API-Version: 1.44\r\n", "OK".into()),
+                    "/version" => ("200 OK", "", json!({"Version":"fixture","ApiVersion":"1.44","MinAPIVersion":"1.43","Os":"linux"}).to_string()),
+                    "/v1.44/info" => ("200 OK", "", json!({"ID":"fixture-engine","OSType":"linux","ServerVersion":"fixture"}).to_string()),
+                    s if s.contains("/containers/json?") => {
+                        let list = if mode == REMOVED { json!([]) } else { json!([{"Id":cid,"Labels":expected}]) };
+                        ("200 OK", "", list.to_string())
+                    }
+                    s if s.starts_with("/v1.44/images/") && s.ends_with("/json") => {
+                        let metadata = json!({"Id":image,"Os":"linux","Architecture":policy.architecture,
+                            "Config":{"User":policy.image_user,"Volumes":policy.volumes}});
+                        ("200 OK", "", metadata.to_string())
+                    }
+                    s if s.ends_with("/json") => {
+                        if mode == REMOVED {
+                            ("404 Not Found", "", json!({"message":"no such container"}).to_string())
+                        } else {
+                            let running = mode == RUNNING;
+                            let mut mounts = vec![json!({"Type":"bind","Source":if mode == OTHER_SOURCE { &other } else { &game },
+                                "Destination":"/data","RW":true,"Propagation":"rprivate"})];
+                            if mode == ANONYMOUS_VOLUME {
+                                mounts.push(json!({"Type":"volume","Name":"anonymous","Source":"/var/lib/docker/volumes/anonymous/_data",
+                                    "Destination":"/data/plugins","RW":true}));
+                            }
+                            let info = json!({"Id":cid,
+                                "Image":if mode == OTHER_IMAGE { format!("sha256:{}", "d".repeat(64)) } else { image.clone() },
+                                "Config":{"Labels":expected,"Tty":true,"OpenStdin":true,"StdinOnce":false,"User":policy.container_user},
+                                "HostConfig":{"AutoRemove":false},
+                                "Mounts":mounts,
+                                "State":{"Status":if running {"running"} else {"exited"},"Running":running,"Restarting":false,
+                                    "Paused":false,"Dead":false,"OOMKilled":false,"ExitCode":0,"Error":"",
+                                    "StartedAt":"2026-12-06T00:00:00Z","FinishedAt":"2026-12-06T01:00:00Z"}});
+                            ("200 OK", "", info.to_string())
+                        }
+                    }
+                    _ => panic!("unexpected mock HTTP path {path}"),
+                };
+                reader
+                    .get_mut()
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\n{api}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        Ok(EngineFixture {
+            service,
+            instance: id,
+            _state: state,
+            server,
+            mode,
+            policy,
+            owner,
+        })
+    }
+
+    #[tokio::test]
+    async fn standalone_publication_follows_the_instance_definition_without_a_record()
+    -> anyhow::Result<()> {
+        let work = tempfile::tempdir()?;
+        let game = work.path().join("game with spaces");
+        let plugins = game.join("plugins");
+        fs::create_dir_all(&plugins)?;
+        let definition = json!({"mode":"docker","image":"ghcr.io/example/purpur:latest",
+            "args":["java","-jar","purpur.jar"],"workingDir":"/data",
+            "mounts":[{"source":game,"target":"/data"}]});
+        let fixture = engine_fixture(&game, definition).await?;
+        let service = &fixture.service;
+        let state = service.store.node_state();
+        let id = fixture.instance;
+        let (task, nonce) = (Uuid::new_v4(), Uuid::new_v4());
+        let data = state.join("minecraft-deployment-data");
+        let (mods, deployments) = (data.join("mods"), data.join("deployments"));
+        fs::create_dir_all(&mods)?;
+        fs::create_dir_all(&deployments)?;
+        let scope = Scope::capture(&game)?;
+        gsm_steam_maintenance::Store::new(state)
+            .lock()?
+            .claim(gsm_steam_maintenance::Lease {
+                task,
+                instance: Some(id),
+                scope: scope.clone(),
+            })?;
+        let image = format!("sha256:{}", "c".repeat(64));
+        let run = |java_major: Option<u32>, image: &str| Run {
+            task_id: task,
+            nonce,
+            engine_id: "fixture-engine".into(),
+            expected_image_id: image.to_owned(),
+            directory: game.clone(),
+            java_major,
+            stage: Stage::PublishMod,
+            timeout_seconds: 120,
+        };
+        let mut journal = json!({"taskId":task,"requestId":"r",
+            "target":{"instanceId":id,"revision":"3","mode":"docker","directory":game,"core":"purpur",
+                "minecraftVersion":"1.21.1","build":"42"},
+            "root":scope,"folder":Scope::capture(&plugins)?,"tempId":null,"proof":null,"alreadyInstalled":false,
+            "writer":{"nonce":nonce,"candidate":{"taskId":task,"name":"a-plugin.jar","sha256":"0".repeat(64)},
+                "size":7,"review":false}});
+        let req = run(None, &image);
+        assert!(req.valid());
+        // 没有部署记录：十种加载器都按各自的子目录发布，不读取 deployments/*.json。
+        let authorized = authorize(service, &req, &journal)?;
+        assert_eq!(authorized.child, "plugins");
+        assert_eq!(authorized.check.instance_id, Some(id));
+        assert_eq!(authorized.check.revision.as_deref(), Some("3"));
+        assert_eq!(
+            serde_json::to_value(authorized.check.minecraft.as_ref().unwrap())?,
+            json!({"mode":"docker","folder":"plugins","environmentId":null,"engineId":null})
+        );
+        for (loader, folder) in protocol::MOD_FOLDERS {
+            journal["target"]["core"] = json!(loader);
+            let authorized = authorize(service, &req, &journal)?;
+            assert_eq!(authorized.child, folder, "{loader}");
+            assert_eq!(
+                authorized
+                    .check
+                    .minecraft
+                    .as_ref()
+                    .unwrap()
+                    .folder
+                    .as_deref(),
+                Some(folder)
+            );
+        }
+        for unknown in ["vanilla", "quilt", "Paper", ""] {
+            journal["target"]["core"] = json!(unknown);
+            assert!(authorize(service, &req, &journal).is_err(), "{unknown}");
+        }
+        journal["target"]["core"] = json!("purpur");
+        // 伪造目录、模式或加载器之外的请求字段，在触碰发布目录之前就被拒绝。
+        for (pointer, value) in [
+            ("/target/directory", json!(work.path())),
+            ("/target/mode", json!("native")),
+            ("/target/instanceId", json!("not-a-uuid")),
+            ("/writer/nonce", json!(Uuid::new_v4())),
+            ("/alreadyInstalled", json!(true)),
+        ] {
+            let mut forged = journal.clone();
+            *forged.pointer_mut(pointer).unwrap() = value.clone();
+            assert!(authorize(service, &req, &forged).is_err(), "{pointer}");
+        }
+        let mut forged = journal.clone();
+        forged["proof"] = json!({"name":"a-plugin.jar"});
+        assert!(authorize(service, &req, &forged).is_err());
+        // 带部署任务的请求必须同时给出原记录和 Java 主版本；不能借省略 Java 降级为无记录发布。
+        let deployment = Uuid::new_v4();
+        journal["target"]["deploymentTaskId"] = json!(deployment);
+        assert!(authorize(service, &req, &journal).is_err());
+        assert!(authorize(service, &run(Some(21), &image), &journal).is_err());
+        let key = hex::encode(Sha256::digest(game.as_os_str().as_bytes()));
+        let record = json!({"taskId":deployment,"directory":game,"core":"purpur","minecraftVersion":"1.21.1",
+            "build":"42","javaMajor":21,"status":"deployed","eula":"accepted",
+            "runtime":{"kind":"image","engineId":"fixture-engine","expectedImageId":image},
+            "template":{"input":{"config":{"args":["java21","-jar","purpur.jar"]}}}});
+        atomic(
+            &deployments,
+            &deployments.join(format!("{key}.json")),
+            &serde_json::to_vec(&record)?,
+        )?;
+        // 原部署绑定仍逐项核对记录、Java 主版本、镜像与启动参数。
+        let bound = authorize(service, &run(Some(21), &image), &journal)?;
+        assert_eq!(
+            serde_json::to_value(bound.check.minecraft.as_ref().unwrap())?,
+            json!({"mode":"docker","program":"java21","args":["-jar","purpur.jar"],"environmentId":null,"engineId":"fixture-engine"})
+        );
+        assert!(authorize(service, &run(None, &image), &journal).is_err());
+        assert!(authorize(service, &run(Some(17), &image), &journal).is_err());
+        assert!(
+            authorize(
+                service,
+                &run(Some(21), &format!("sha256:{}", "e".repeat(64))),
+                &journal
+            )
+            .is_err()
+        );
+        journal
+            .get_mut("target")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("deploymentTaskId");
+        assert!(authorize(service, &run(Some(21), &image), &journal).is_err());
+        // 实例核对：必须是该实例自己的容器、镜像与可写 /data，且已停止、修订号一致、占用仍在。
+        // 发布身份是目标目录属主，随运行测试的用户变化（CI 的 runner 不是 root）。
+        let owner = fixture.owner.clone();
+        let identity = WriterIdentity {
+            image: &image,
+            user: &owner,
+        };
+        let check = authorize(service, &req, &journal)?.check;
+        service.check_mounts(check.clone(), Some(identity)).await?;
+        for mode in [RUNNING, OTHER_IMAGE, OTHER_SOURCE, REMOVED] {
+            fixture.mode.store(mode, Ordering::Relaxed);
+            assert!(
+                service
+                    .check_mounts(check.clone(), Some(identity))
+                    .await
+                    .is_err(),
+                "mode {mode}"
+            );
+        }
+        fixture.mode.store(HEALTHY, Ordering::Relaxed);
+        let mut stale = check.clone();
+        stale.revision = Some("2".into());
+        assert!(service.check_mounts(stale, Some(identity)).await.is_err());
+        assert!(
+            service
+                .check_mounts(
+                    check.clone(),
+                    Some(WriterIdentity {
+                        image: &format!("sha256:{}", "e".repeat(64)),
+                        user: &owner,
+                    }),
+                )
+                .await
+                .is_err()
+        );
+        // 实际挂载里多出一个匿名卷遮住 /data/plugins 时拒绝：宿主写入成功但容器内看不到 JAR。
+        fixture.mode.store(ANONYMOUS_VOLUME, Ordering::Relaxed);
+        let shadowed = service
+            .check_mounts(check.clone(), Some(identity))
+            .await
+            .unwrap_err();
+        assert!(shadowed.message.contains("/data/plugins"), "{shadowed}");
+        assert!(service.steam_check(check.clone()).await.is_err());
+        // 占用其他目录的匿名卷不影响本次加载器目录。
+        {
+            let mut request = check.clone();
+            request.minecraft.as_mut().unwrap().folder = Some("mods".into());
+            service.steam_check(request).await?;
+        }
+        fixture.mode.store(HEALTHY, Ordering::Relaxed);
+        // 原容器的运行用户（容器未声明时沿用镜像默认用户，都为空即 root）必须是发布身份，
+        // 即目录属主；给不出确定 uid:gid 的写法无法核实，同样拒绝代写。
+        let root = "0:0";
+        let other = if owner == "1000:1000" {
+            "0:0"
+        } else {
+            "1000:1000"
+        };
+        for (container_user, image_user, allowed) in [
+            (owner.clone(), owner.clone(), true),
+            (owner.clone(), other.to_owned(), true),
+            (String::new(), owner.clone(), true),
+            (other.to_owned(), String::new(), false),
+            (String::new(), other.to_owned(), false),
+            (root.to_owned(), String::new(), owner == root),
+            (String::new(), root.to_owned(), owner == root),
+            ("1000".to_owned(), String::new(), false),
+            ("minecraft".to_owned(), String::new(), false),
+            (String::new(), "minecraft".to_owned(), false),
+            ("0:0:1000".to_owned(), String::new(), false),
+        ] {
+            {
+                let mut policy = fixture.policy.lock().unwrap();
+                policy.container_user = container_user.clone();
+                policy.image_user = image_user.clone();
+            }
+            let result = service.check_mounts(check.clone(), Some(identity)).await;
+            assert_eq!(result.is_ok(), allowed, "{container_user}/{image_user}");
+            if let Err(error) = result {
+                assert!(error.message.contains("运行用户"), "{error}");
+            }
+        }
+        // 助手镜像：publish_mod.pl 只支持 amd64；/data 之外的 VOLUME 声明会在助手上生成匿名卷。
+        for (architecture, volumes, allowed) in [
+            ("amd64", json!({}), true),
+            ("amd64", json!({"/data":{}}), true),
+            ("arm64", json!({}), false),
+            ("amd64", json!({"/cache":{}}), false),
+            ("amd64", json!({"/data/plugins":{}}), false),
+            ("amd64", json!({"/data":{},"/tmp":{}}), false),
+        ] {
+            {
+                let mut policy = fixture.policy.lock().unwrap();
+                policy.container_user = owner.clone();
+                policy.image_user = owner.clone();
+                policy.architecture = architecture.into();
+                policy.volumes = volumes.clone();
+            }
+            let result = service.check_mounts(check.clone(), Some(identity)).await;
+            assert_eq!(result.is_ok(), allowed, "{architecture} {volumes}");
+        }
+        {
+            let mut policy = fixture.policy.lock().unwrap();
+            policy.architecture = "amd64".into();
+            policy.volumes = json!({});
+        }
+        gsm_steam_maintenance::Store::new(state)
+            .lock()?
+            .release(task, &scope)?;
+        assert!(service.check_mounts(check, Some(identity)).await.is_err());
+        fixture.server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn never_started_instance_is_checked_against_declared_volumes() -> anyhow::Result<()> {
+        let work = tempfile::tempdir()?;
+        let game = work.path().join("game");
+        let mods = game.join("mods");
+        fs::create_dir_all(&mods)?;
+        let definition = json!({"mode":"docker","image":"ghcr.io/example/neoforge:latest",
+            "args":["java","-jar","server.jar"],"workingDir":"/data",
+            "mounts":[{"source":game,"target":"/data"}]});
+        let fixture = engine_fixture(&game, definition).await?;
+        let service = &fixture.service;
+        let state = service.store.node_state();
+        let (task, id) = (Uuid::new_v4(), fixture.instance);
+        let scope = Scope::capture(&game)?;
+        gsm_steam_maintenance::Store::new(state)
+            .lock()?
+            .claim(gsm_steam_maintenance::Lease {
+                task,
+                instance: Some(id),
+                scope: scope.clone(),
+            })?;
+        // 实例从未启动：没有容器可以查看实际挂载。
+        {
+            let guard = service.store.lock()?;
+            let mut data = guard.read()?;
+            data.instances.get_mut(&id).unwrap().binding = None;
+            guard.write(&data)?;
+        }
+        let request = CheckRequest {
+            task_id: task,
+            instance_id: Some(id),
+            revision: Some("3".into()),
+            minecraft: Some(MinecraftCheck::mode_only("docker", "mods")),
+        };
+        // 镜像 VOLUME 声明落在加载器目录之下：首次启动会生成匿名卷遮住 /data/mods。
+        fixture.policy.lock().unwrap().volumes = json!({"/data/mods":{}});
+        let shadowed = service.steam_check(request.clone()).await.unwrap_err();
+        assert!(shadowed.message.contains("/data/mods"), "{shadowed}");
+        fixture.policy.lock().unwrap().volumes = json!({"/data/mods/extra":{}});
+        assert!(service.steam_check(request.clone()).await.is_err());
+        // 与本次加载器目录无关的声明（/data 本身、其他子目录）不拦。
+        for volumes in [
+            json!({}),
+            json!({"/data":{}}),
+            json!({"/data/plugins":{}}),
+            json!({"/cache":{}}),
+        ] {
+            fixture.policy.lock().unwrap().volumes = volumes.clone();
+            service.steam_check(request.clone()).await?;
+        }
+        fixture.policy.lock().unwrap().volumes = json!({"/data/plugins":{}});
+        let mut plugins = request.clone();
+        plugins.minecraft.as_mut().unwrap().folder = Some("plugins".into());
+        assert!(service.steam_check(plugins).await.is_err());
+        fixture.policy.lock().unwrap().volumes = json!({"/cache":{}});
+        service.steam_check(request).await?;
+        gsm_steam_maintenance::Store::new(state)
+            .lock()?
+            .release(task, &scope)?;
+        fixture.server.abort();
         Ok(())
     }
 }

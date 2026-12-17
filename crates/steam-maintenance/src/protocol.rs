@@ -226,15 +226,70 @@ pub struct CheckRequest {
     pub minecraft: Option<MinecraftCheck>,
 }
 
-/// 仅在 Minecraft 维护时发送；来自节点部署记录，不接受来自浏览器的启动命令。
+/// 仅在 Minecraft 维护时发送；启动定义来自节点部署记录，不接受来自浏览器的启动命令。
+/// 没有本节点部署记录的实例只带运行方式：`program` 与 `args` 同时省略，提供方只核对
+/// 实例采用该运行方式、已停止并绑定维护目录，不核对启动参数、JDK 或镜像。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MinecraftCheck {
     pub mode: String,
-    pub program: String,
-    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
     pub environment_id: Option<Uuid>,
     pub engine_id: Option<String>,
+    /// 即将写入的加载器目录（容器内 `/data/plugins` 或 `/data/mods`）。没有部署记录的实例
+    /// 可能有其他子目录挂载，提供方据此只拒绝占用了这个目录的挂载。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+impl MinecraftCheck {
+    /// 没有部署记录：只要求实例采用该运行方式，并核对即将写入的加载器目录未被占用。
+    pub fn mode_only(mode: impl Into<String>, folder: impl Into<String>) -> Self {
+        Self {
+            mode: mode.into(),
+            program: None,
+            args: None,
+            environment_id: None,
+            engine_id: None,
+            folder: Some(folder.into()),
+        }
+    }
+
+    /// 部署记录给出的完整启动定义；`program` 与 `args` 缺一不可。
+    pub fn launch(&self) -> Option<(&str, &[String])> {
+        Some((self.program.as_deref()?, self.args.as_deref()?))
+    }
+
+    /// 只给出 `program`、`args` 其中之一的请求不完整，提供方应拒绝。
+    pub fn partial(&self) -> bool {
+        self.program.is_some() != self.args.is_some()
+    }
+}
+
+/// 模组与插件的加载器及其安装子目录（容器内 `/data` 或实例目录下）。
+/// 它只决定 JAR 描述文件和子目录，与 `deployment.run` 能部署的服务端核心无关。
+pub const MOD_FOLDERS: [(&str, &str); 10] = [
+    ("paper", "plugins"),
+    ("spigot", "plugins"),
+    ("bukkit", "plugins"),
+    ("purpur", "plugins"),
+    ("folia", "plugins"),
+    ("leaves", "plugins"),
+    ("pufferfish", "plugins"),
+    ("fabric", "mods"),
+    ("forge", "mods"),
+    ("neoforge", "mods"),
+];
+
+/// 按小写加载器名查安装子目录；未知加载器返回 `None`。
+pub fn mod_folder(loader: &str) -> Option<&'static str> {
+    MOD_FOLDERS
+        .iter()
+        .find(|(name, _)| *name == loader)
+        .map(|(_, folder)| *folder)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -256,6 +311,68 @@ pub enum HelperControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minecraft_check_keeps_recorded_launch_wire_and_allows_mode_only() {
+        let recorded = MinecraftCheck {
+            mode: "docker".into(),
+            program: Some("java21".into()),
+            args: Some(vec!["-jar".into(), "server.jar".into()]),
+            environment_id: None,
+            engine_id: Some("sha256:abc".into()),
+            folder: None,
+        };
+        // 带部署记录的请求与旧版线上格式完全一致。
+        assert_eq!(
+            serde_json::to_value(&recorded).unwrap(),
+            serde_json::json!({"mode":"docker","program":"java21","args":["-jar","server.jar"],"environmentId":null,"engineId":"sha256:abc"})
+        );
+        assert_eq!(
+            recorded.launch(),
+            Some((
+                "java21",
+                ["-jar".to_owned(), "server.jar".to_owned()].as_slice()
+            ))
+        );
+        assert!(!recorded.partial());
+        let standalone = MinecraftCheck::mode_only("pty", "plugins");
+        assert_eq!(
+            serde_json::to_value(&standalone).unwrap(),
+            serde_json::json!({"mode":"pty","folder":"plugins","environmentId":null,"engineId":null})
+        );
+        assert!(standalone.launch().is_none() && !standalone.partial());
+        for partial in [
+            serde_json::json!({"mode":"native","program":"java","environmentId":null,"engineId":null}),
+            serde_json::json!({"mode":"native","args":[],"environmentId":null,"engineId":null}),
+        ] {
+            let check: MinecraftCheck = serde_json::from_value(partial).unwrap();
+            assert!(check.partial() && check.launch().is_none(), "{check:?}");
+        }
+    }
+
+    #[test]
+    fn loader_folders_cover_plugins_and_mods_without_deployment_cores() {
+        let names: Vec<&str> = MOD_FOLDERS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names.len(), 10);
+        assert!(names.iter().all(|name| *name == name.to_lowercase()));
+        for loader in [
+            "paper",
+            "spigot",
+            "bukkit",
+            "purpur",
+            "folia",
+            "leaves",
+            "pufferfish",
+        ] {
+            assert_eq!(mod_folder(loader), Some("plugins"), "{loader}");
+        }
+        for loader in ["fabric", "forge", "neoforge"] {
+            assert_eq!(mod_folder(loader), Some("mods"), "{loader}");
+        }
+        for unknown in ["vanilla", "Paper", "", "quilt"] {
+            assert_eq!(mod_folder(unknown), None, "{unknown}");
+        }
+    }
 
     #[test]
     fn steam_layout_is_explicit_and_legacy_wire_is_unchanged() {

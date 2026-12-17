@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-minecraft-deployment"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-process-docker"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "anyhow",
  "bytes",

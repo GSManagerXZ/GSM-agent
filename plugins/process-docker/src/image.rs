@@ -1,4 +1,5 @@
 //! 镜像引用和 Engine 回执的纯校验；不使用 Panel 目录作为允许列表。
+use crate::engine::{ImageConfig, ImageMetadata};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -293,6 +294,68 @@ pub fn inspect(reference: &str, reply: &Value) -> Result<Value, &'static str> {
         .collect();
     Ok(json!({"reference":reference,"id":id,"platform":"linux/amd64","digests":digests}))
 }
+/// 创建助手容器前按完整 ID 核对本地镜像。没有部署记录的实例可能使用任意仓库的镜像，
+/// 不按标签限制；但助手执行固定的 amd64 程序，所以仍要求 linux/amd64。
+pub fn inspect_id(id: &str, reply: &Value) -> Result<Value, &'static str> {
+    if !digest(id) || reply["Id"] != id || reply["Os"] != "linux" {
+        return Err("Engine 未返回所请求的完整本地镜像");
+    }
+    if reply["Architecture"] != "amd64" {
+        return Err(UNSUPPORTED_ABI);
+    }
+    Ok(json!({"id":id}))
+}
+
+const UNSUPPORTED_ABI: &str = "受管发布助手只支持 linux/amd64 镜像";
+
+/// 没有部署记录的受管发布对助手镜像的要求，在创建助手容器之前按镜像元数据核对：
+/// - `publish_mod.pl` 写死了 amd64 的 `fsync`、`linkat` 系统调用号，其他 ABI 即使身份正确也不能执行；
+/// - 助手只显式绑定 `/data` 和一个只读文件，镜像声明的其他 `VOLUME` 会在创建时生成匿名卷，
+///   位于 `/data` 之下的卷还会遮蔽要写入的加载器目录。
+pub fn helper_policy(image: &ImageMetadata, id: &str) -> Result<(), &'static str> {
+    if !digest(id) || image.id != id || image.os != "linux" {
+        return Err("Engine 未返回所请求的完整本地镜像");
+    }
+    if image.architecture != "amd64" {
+        return Err(UNSUPPORTED_ABI);
+    }
+    if image.config.volumes.keys().any(|path| path != "/data") {
+        return Err("镜像声明的 VOLUME 会在助手容器上生成匿名卷");
+    }
+    Ok(())
+}
+
+/// 把 Docker 的运行用户写成确定的 `uid:gid`。空值按 Docker 语义是 root（`0:0`）；
+/// 只给 uid、使用用户名或附带附加组时，不进入镜像就无法核实属组，返回 `None`。
+pub fn numeric_user(spec: &str) -> Option<(u32, u32)> {
+    if spec.is_empty() {
+        return Some((0, 0));
+    }
+    let number = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse::<u32>().ok())
+            .flatten()
+    };
+    let (uid, gid) = spec.split_once(':')?;
+    Some((number(uid)?, number(gid)?))
+}
+
+/// 原容器实际的运行用户：容器自己声明的 `User` 优先，未声明时沿用镜像的默认用户，都为空即 root。
+pub fn original_user<'a>(container: Option<&'a str>, image: &'a ImageConfig) -> &'a str {
+    container
+        .filter(|user| !user.is_empty())
+        .unwrap_or(image.user.as_str())
+}
+
+impl ImageConfig {
+    /// 镜像 `VOLUME` 声明中会被给定判定函数选中的容器内路径。
+    pub fn volumes_matching(&self, covers: impl Fn(&str) -> bool) -> Option<&str> {
+        self.volumes
+            .keys()
+            .map(String::as_str)
+            .find(|path| covers(path))
+    }
+}
 pub fn failure(text: &str) -> &'static str {
     let text = text.to_ascii_lowercase();
     if text.contains("denied") || text.contains("unauthorized") {
@@ -460,6 +523,119 @@ mod tests {
         assert!(split("repo:a&tag=b").is_none());
         assert!(split("registry.example:5000/group/repo:v2").is_some());
     }
+    #[test]
+    fn image_ids_are_verified_by_exact_identity_without_tags_but_only_for_amd64() {
+        let id = format!("sha256:{}", "c".repeat(64));
+        let mut v = json!({"Id":id,"Os":"linux","Architecture":"amd64","RepoTags":[]});
+        assert_eq!(inspect_id(&id, &v).unwrap()["id"], id);
+        // publish_mod.pl 写死 amd64 系统调用号：arm64 原镜像即使身份正确也不能创建助手。
+        v["Architecture"] = json!("arm64");
+        assert!(inspect_id(&id, &v).is_err());
+        v["Architecture"] = json!("amd64");
+        v["Id"] = json!(format!("sha256:{}", "d".repeat(64)));
+        assert!(inspect_id(&id, &v).is_err());
+        v["Id"] = json!(id);
+        v["Os"] = json!("windows");
+        assert!(inspect_id(&id, &v).is_err());
+        v["Os"] = json!("linux");
+        assert!(inspect_id("sha256:abc", &v).is_err());
+        assert!(inspect_id(&id.strip_prefix("sha256:").unwrap().to_owned(), &v).is_err());
+    }
+
+    fn metadata(id: &str, architecture: &str, user: &str, volumes: Value) -> ImageMetadata {
+        serde_json::from_value(json!({"Id":id,"Os":"linux","Architecture":architecture,
+            "Config":{"User":user,"Volumes":volumes}}))
+        .unwrap()
+    }
+
+    #[test]
+    fn helper_images_need_the_fixed_abi_and_no_volumes_besides_data() {
+        let id = format!("sha256:{}", "a".repeat(64));
+        for volumes in [json!(null), json!({}), json!({"/data":{}})] {
+            assert_eq!(
+                helper_policy(&metadata(&id, "amd64", "1000:1000", volumes.clone()), &id),
+                Ok(()),
+                "{volumes}"
+            );
+        }
+        assert!(helper_policy(&metadata(&id, "arm64", "", json!({})), &id).is_err());
+        assert!(
+            helper_policy(
+                &metadata(
+                    &format!("sha256:{}", "b".repeat(64)),
+                    "amd64",
+                    "",
+                    json!({})
+                ),
+                &id
+            )
+            .is_err()
+        );
+        let mut other_os = metadata(&id, "amd64", "", json!({}));
+        other_os.os = "windows".into();
+        assert!(helper_policy(&other_os, &id).is_err());
+        // 任何 /data 之外的 VOLUME 都会生成匿名卷；/data 之下的还会遮蔽加载器目录。
+        for volumes in [
+            json!({"/cache":{}}),
+            json!({"/data/mods":{}}),
+            json!({"/data":{},"/tmp":{}}),
+            json!({"/data/":{}}),
+        ] {
+            let image = metadata(&id, "amd64", "", volumes.clone());
+            assert!(helper_policy(&image, &id).is_err(), "{volumes}");
+        }
+        let image = metadata(&id, "amd64", "", json!({"/data/mods":{},"/logs":{}}));
+        assert_eq!(
+            image
+                .config
+                .volumes_matching(|path| path.starts_with("/data/")),
+            Some("/data/mods")
+        );
+        assert_eq!(
+            image.config.volumes_matching(|path| path == "/logs"),
+            Some("/logs")
+        );
+        assert_eq!(image.config.volumes_matching(|path| path == "/none"), None);
+        // Engine 回执缺省或为 null 的配置按空处理。
+        let absent: ImageMetadata =
+            serde_json::from_value(json!({"Id":id,"Os":"linux","Architecture":"amd64"})).unwrap();
+        assert_eq!(helper_policy(&absent, &id), Ok(()));
+        let explicit: ImageMetadata = serde_json::from_value(
+            json!({"Id":id,"Os":"linux","Architecture":"amd64","Config":null}),
+        )
+        .unwrap();
+        assert_eq!(helper_policy(&explicit, &id), Ok(()));
+    }
+
+    #[test]
+    fn docker_users_resolve_to_numeric_ids_or_stay_unverifiable() {
+        assert_eq!(numeric_user(""), Some((0, 0)));
+        assert_eq!(numeric_user("0:0"), Some((0, 0)));
+        assert_eq!(numeric_user("1000:1000"), Some((1000, 1000)));
+        for unverifiable in [
+            "1000",
+            "minecraft",
+            "minecraft:minecraft",
+            "1000:1000:1001",
+            "+1000:1000",
+            "-1:0",
+            " 1000:1000",
+            "4294967296:0",
+            "1000:",
+            ":1000",
+            "0x3e8:1000",
+        ] {
+            assert_eq!(numeric_user(unverifiable), None, "{unverifiable:?}");
+        }
+        let image = |user: &str| {
+            serde_json::from_value::<ImageConfig>(json!({"User":user,"Volumes":null})).unwrap()
+        };
+        assert_eq!(original_user(None, &image("1000:1000")), "1000:1000");
+        assert_eq!(original_user(Some(""), &image("1000:1000")), "1000:1000");
+        assert_eq!(original_user(Some("0:0"), &image("1000:1000")), "0:0");
+        assert_eq!(original_user(None, &image("")), "");
+    }
+
     #[test]
     fn update_needs_authoritative_error_frame_to_mark_failure() {
         let mut p = Progress::default();

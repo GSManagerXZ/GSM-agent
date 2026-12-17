@@ -390,6 +390,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn records_written_by_older_versions_with_a_trailing_separator_stay_reachable() {
+        // 旧版 Linux 的 std::path::absolute 保留结尾分隔符，部署记录按该写法散列落盘；
+        // 现在的目录校验仍接受并保留这种写法，deployment.get 与带记录的 mods.list 才能按原键查到。
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let plain = temp.path().join("legacy server");
+        let text = format!("{}/", plain.display());
+        let suffixed = PathBuf::from(&text);
+        let target = crate::paths::normalize(&suffixed).unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(target.as_os_str(), suffixed.as_os_str());
+        // 旧版落盘时的散列规则：Windows 统一分隔符并转小写，其他平台原样；这里独立重算一遍，
+        // 再与记录键比较，避免测试直接调用被测函数而失去对照意义。
+        let legacy_key = |text: &str| {
+            let folded = if cfg!(windows) {
+                text.replace('\\', "/").to_lowercase()
+            } else {
+                text.to_owned()
+            };
+            hex::encode(Sha256::digest(folded.as_bytes()))
+        };
+        let key = legacy_key(&text);
+        assert_eq!(path_key(&target), key);
+        assert_ne!(key, legacy_key(&plain.to_string_lossy()));
+        let record = Record {
+            directory: suffixed.clone(),
+            core: Core::Vanilla,
+            minecraft_version: "1.21.4".into(),
+            build: None,
+            runtime: None,
+            launch: None,
+            java_major: 21,
+            java_program: PathBuf::from("/jre/bin/java"),
+            artifact: Artifact {
+                file: "server.jar".into(),
+                url: None,
+                sha1: None,
+                sha256: None,
+                size: 3,
+                source: "msl".into(),
+            },
+            status: Status::Deployed,
+            eula: Eula::Accepted,
+            server_properties: Properties::Written,
+            template: None,
+            notes: vec![],
+            updated_at_ms: 1,
+            task_id: Some("legacy".into()),
+        };
+        // 按旧版的做法直接落到带尾斜杠写法的键下。
+        std::fs::write(
+            store
+                .data_root()
+                .join("deployments")
+                .join(format!("{key}.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let loaded = store
+            .record(&target)
+            .unwrap_or_else(|failure| panic!("{}", failure.message))
+            .expect("旧记录必须按原键查到");
+        assert_eq!(loaded.directory, suffixed);
+        assert_eq!(loaded.task_id.as_deref(), Some("legacy"));
+        // 去掉尾斜杠是另一个键，与旧版一致：不会把别的目录误认成这条记录。
+        // 注意不能用 parent()：它去掉的是最后一级目录名，而不是结尾分隔符。
+        assert_eq!(
+            plain,
+            Path::new(&text).parent().unwrap().join("legacy server")
+        );
+        // Path 的比较忽略结尾分隔符，拼写差别要按原始字节比较。
+        assert_eq!(plain, suffixed);
+        assert_ne!(plain.as_os_str(), suffixed.as_os_str());
+        assert!(
+            store
+                .record(&plain)
+                .unwrap_or_else(|failure| panic!("{}", failure.message))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn records_and_caches_roundtrip_within_the_private_root() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open(temp.path()).unwrap();

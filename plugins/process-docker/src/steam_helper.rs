@@ -663,8 +663,9 @@ async fn remove(
         "原 Steam helper 尚未确认停止或其删除结果未知"
     );
     record.phase(journal, Phase::Removing)?;
+    // 助手是一次性容器，只带显式绑定挂载；连同匿名卷一起回收，镜像声明的 VOLUME 不会残留。
     engine
-        .delete(&container.id)
+        .delete_helper(&container.id)
         .await
         .context("删除原 Steam helper 的结果未知")?;
     ensure!(
@@ -880,9 +881,10 @@ mod tests {
                     format!("/v1.44/containers/{id}/json")
                 );
             }
+            // 助手容器连同匿名卷一起回收（v=true）；镜像声明的 VOLUME 不会在宿主残留。
             assert_eq!(
                 answer(&listener, "204 No Content", "", String::new()).await,
-                format!("/v1.44/containers/{id}?force=false&v=false")
+                format!("/v1.44/containers/{id}?force=false&v=true")
             );
             assert_eq!(
                 answer(

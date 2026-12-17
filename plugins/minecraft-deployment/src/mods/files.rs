@@ -27,12 +27,14 @@ impl Directory {
     pub fn open(path: &Path) -> Result<Self> {
         paths::reject_redirected(path).map_err(super::failure)?;
         let scope = Scope::capture(path)?;
+        // 记录写法可能带尾斜杠；逐级固定与打开目录都用去尾斜杠的实际路径，避免系统解析末级链接。
+        let physical = paths::unsuffixed(path);
         let mut pins = vec![];
         #[cfg(windows)]
         let anchored = {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::*;
-            for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            for part in physical.ancestors().collect::<Vec<_>>().into_iter().rev() {
                 let handle = OpenOptions::new()
                     .access_mode(FILE_TRAVERSE)
                     .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -53,7 +55,7 @@ impl Directory {
             let dir = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(path)?;
+                .open(physical)?;
             let anchored = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
             pins.push(dir);
             anchored
@@ -239,13 +241,22 @@ pub fn jar(file: &mut File, target: &Target) -> Result<()> {
         );
         total = total.saturating_add(entry.size());
         ensure!(total <= 1024 * 1024 * 1024, "JAR 解压总量超过校验上限");
+        // 每种加载器只认自己的描述文件；插件类共用 plugin.yml，NeoForge 不接受 Forge 的 mods.toml。
         let descriptor = match target.core {
-            crate::model::Core::Paper => matches!(name.as_ref(), "plugin.yml" | "paper-plugin.yml"),
-            crate::model::Core::Fabric => name == "fabric.mod.json",
-            crate::model::Core::Forge => {
+            crate::model::ModLoader::Paper
+            | crate::model::ModLoader::Spigot
+            | crate::model::ModLoader::Bukkit
+            | crate::model::ModLoader::Purpur
+            | crate::model::ModLoader::Folia
+            | crate::model::ModLoader::Leaves
+            | crate::model::ModLoader::Pufferfish => {
+                matches!(name.as_ref(), "plugin.yml" | "paper-plugin.yml")
+            }
+            crate::model::ModLoader::Fabric => name == "fabric.mod.json",
+            crate::model::ModLoader::Forge => {
                 matches!(name.as_ref(), "META-INF/mods.toml" | "mcmod.info")
             }
-            _ => false,
+            crate::model::ModLoader::Neoforge => name == "META-INF/neoforge.mods.toml",
         };
         if descriptor {
             ensure!(
@@ -256,7 +267,7 @@ pub fn jar(file: &mut File, target: &Target) -> Result<()> {
             let mut bytes = Vec::new();
             entry.take(size + 1).read_to_end(&mut bytes)?;
             ensure!(bytes.len() as u64 == size, "JAR 描述文件不完整");
-            if target.core == crate::model::Core::Fabric {
+            if target.core == crate::model::ModLoader::Fabric {
                 let info: serde_json::Value =
                     serde_json::from_slice(&bytes).context("Fabric 模组描述无效")?;
                 ensure!(

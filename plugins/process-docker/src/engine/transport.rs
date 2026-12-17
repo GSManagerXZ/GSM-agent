@@ -16,6 +16,23 @@ use super::{Engine, EngineError, Result};
 
 pub(crate) type AttachStream = TokioIo<hyper::upgrade::Upgraded>;
 
+/// Minecraft helper 要使用的镜像：项目镜像按准确标签核实；没有部署记录的实例按其
+/// 容器实际使用的完整镜像 ID 核实，不要求属于项目仓库或 linux/amd64。
+#[derive(Clone, Copy)]
+pub(crate) enum MinecraftImage<'a> {
+    Reference(&'a str),
+    Id(&'a str),
+}
+
+impl MinecraftImage<'_> {
+    fn path(&self) -> &str {
+        match self {
+            Self::Reference(reference) => reference,
+            Self::Id(id) => id,
+        }
+    }
+}
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_BODY_LIMIT: usize = 1024 * 1024;
 const RESPONSE_BODY_LIMIT: usize = 8 * 1024 * 1024;
@@ -253,17 +270,30 @@ impl Engine {
         }
     }
 
+    /// 只读查询本地镜像的元数据；镜像不存在时返回 `None`。
+    pub(crate) async fn image_metadata(
+        &self,
+        reference: &str,
+    ) -> Result<Option<super::ImageMetadata>> {
+        let path = self.path(&format!("/images/{}/json", super::query_value(reference)))?;
+        self.exchange(self.request_timeout, |mut sender, _deadline| async move {
+            keepalive_json(&mut sender, &path).await
+        })
+        .await
+    }
+
     pub(crate) async fn minecraft_image(
         &self,
         reference: &str,
     ) -> Result<Option<serde_json::Value>> {
-        self.minecraft_check(reference, None).await
+        self.minecraft_check(MinecraftImage::Reference(reference), None)
+            .await
     }
 
     pub(crate) async fn create_minecraft(
         &self,
         name: &str,
-        reference: &str,
+        image: MinecraftImage<'_>,
         wire: &serde_json::Value,
     ) -> Result<super::Created> {
         let expected = wire["Image"]
@@ -276,7 +306,7 @@ impl Engine {
         ))?;
         let request = build(Method::POST, &path, Some(encode_json(wire)?), false)?;
         let response = self
-            .minecraft_check(reference, Some((expected, request)))
+            .minecraft_check(image, Some((expected, request)))
             .await?
             .ok_or_else(|| EngineError::Connect(crate::steam_helper::minecraft::CHANGED.into()))?;
         let created: super::Created = serde_json::from_value(response)
@@ -291,12 +321,15 @@ impl Engine {
 
     async fn minecraft_check(
         &self,
-        reference: &str,
+        selector: MinecraftImage<'_>,
         create: Option<(&str, WireRequest)>,
     ) -> Result<Option<serde_json::Value>> {
         use crate::{image, steam_helper::minecraft};
         let info = self.path("/info")?;
-        let inspect = self.path(&format!("/images/{}/json", super::query_value(reference)))?;
+        let inspect = self.path(&format!(
+            "/images/{}/json",
+            super::query_value(selector.path())
+        ))?;
         let expected_engine = self
             .pinned_identity()
             .ok_or_else(|| EngineError::Connect(minecraft::UNAVAILABLE.into()))?;
@@ -313,11 +346,14 @@ impl Engine {
             let Some(reply) = reply else {
                 return Ok(None);
             };
-            let image = image::inspect(reference, &reply)
-                .map_err(|_| EngineError::Connect(minecraft::UNAVAILABLE.into()))?;
+            let verified = match selector {
+                MinecraftImage::Reference(reference) => image::inspect(reference, &reply),
+                MinecraftImage::Id(id) => image::inspect_id(id, &reply),
+            }
+            .map_err(|_| EngineError::Connect(minecraft::UNAVAILABLE.into()))?;
             if let Some((expected, request)) = create {
-                // 在同一连接核验准确标签及完整 ID 后创建，套接字换代不会把挂载提交到另一 Engine。
-                if image["id"] != expected {
+                // 在同一连接核验准确标签或完整 ID 后创建，套接字换代不会把挂载提交到另一 Engine。
+                if verified["id"] != expected {
                     return Ok(None);
                 }
                 sender
@@ -337,7 +373,7 @@ impl Engine {
                     .map(Some)
                     .map_err(|_| EngineError::Uncertain("Minecraft helper 创建回执无效".into()));
             }
-            Ok(Some(image))
+            Ok(Some(verified))
         })
         .await
     }

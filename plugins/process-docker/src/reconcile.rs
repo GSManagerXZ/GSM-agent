@@ -1,6 +1,8 @@
 mod command_stop;
 mod steam;
 
+pub(crate) use steam::WriterIdentity;
+
 use crate::{
     PLUGIN_ID,
     engine::{
@@ -1700,7 +1702,7 @@ fn stopped_reply(entry: &Entry, forced: bool) -> Result<Value, Fault> {
     reply["stopMode"] = json!(if forced { "forced" } else { "exited" });
     Ok(reply)
 }
-fn stopped(c: &ContainerInspect) -> bool {
+pub(crate) fn stopped(c: &ContainerInspect) -> bool {
     !active(c) && !c.state.dead && matches!(c.state.status.as_str(), "created" | "exited")
 }
 fn rejection<T>(guard: &Guard, data: &mut Data, task: &str, e: EngineError) -> Result<T, Fault> {

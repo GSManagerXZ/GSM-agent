@@ -65,6 +65,9 @@ pub struct RunRequest {
     pub nonce: Uuid,
     pub account_id: Option<Uuid>,
     pub login_name: Option<String>,
+    // 旧 Steam 未要求禁更；关闭时省略，旧 Docker 对未知字段会明确拒绝。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_steamcmd_self_update: bool,
     pub stage: Stage,
 }
 
@@ -489,6 +492,7 @@ mod tests {
             nonce: Uuid::new_v4(),
             account_id: None,
             login_name: None,
+            disable_steamcmd_self_update: false,
             stage,
         }
     }
@@ -496,6 +500,29 @@ mod tests {
     fn inspect(app_id: u32) -> Stage {
         Stage::InspectAppInfo {
             app_id: NonZeroU32::new(app_id).unwrap(),
+        }
+    }
+
+    #[test]
+    fn helper_policy_is_strict_and_omitted_for_legacy() {
+        let mut launch = request(Stage::Probe);
+        let mut wire = serde_json::json!(launch);
+        assert!(wire.get("disableSteamcmdSelfUpdate").is_none());
+        assert!(
+            !serde_json::from_value::<RunRequest>(wire.clone())
+                .unwrap()
+                .disable_steamcmd_self_update
+        );
+        launch.disable_steamcmd_self_update = true;
+        wire["disableSteamcmdSelfUpdate"] = serde_json::json!(true);
+        assert_eq!(serde_json::json!(launch), wire);
+        for malformed in [
+            serde_json::json!(null),
+            serde_json::json!("false"),
+            serde_json::json!(1),
+        ] {
+            wire["disableSteamcmdSelfUpdate"] = malformed;
+            assert!(serde_json::from_value::<RunRequest>(wire.clone()).is_err());
         }
     }
 

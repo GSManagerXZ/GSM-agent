@@ -207,6 +207,16 @@ async fn stop(run: &mut Run, prior: CallError) -> CallError {
     stop_with(run.stop(), prior).await
 }
 
+fn policy_exit(exit: i32) -> Result<(), CallError> {
+    if cfg!(target_os = "linux") && exit == 118 {
+        return Err(error(
+            CallCode::Unavailable,
+            "[STEAM_CONFIG_CONFLICT] Steam helper 以 118 退出，未确认私有 SteamCMD 配置；请核对 steam.cfg 归属、权限与镜像后重试",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn preflight(run: &mut Run, context: &TaskContext) -> Result<(), CallError> {
     let mut output = Output::probe();
     let probe = async {
@@ -218,7 +228,7 @@ pub(crate) async fn preflight(run: &mut Run, context: &TaskContext) -> Result<()
     };
     match until_cancelled(probe, context.cancelled()).await {
         None => Err(stop(run, context.complete_cancelled()).await),
-        Some(Ok(exit)) => match output.finish(exit == 0) {
+        Some(Ok(exit)) => policy_exit(exit).and_then(|_| match output.finish(exit == 0) {
             Ok(true) => Ok(()),
             Err(Rejection::Connection) => Err(rejected(Rejection::Connection, false)),
             _ => Err(error(
@@ -227,7 +237,7 @@ pub(crate) async fn preflight(run: &mut Run, context: &TaskContext) -> Result<()
                     "[STEAM_PROBE_FAILED] SteamCMD 检测未确认 Steam API 正常加载、卸载和退出（退出码 {exit}）；请检查工具和节点联网后重试"
                 ),
             )),
-        },
+        }),
         Some(Err(_)) => Err(stop(
             run,
             error(
@@ -288,6 +298,7 @@ pub(crate) async fn settle_inspect<F: Future<Output = anyhow::Result<()>>>(
 }
 
 fn inspect_result(output: Output, exit: i32) -> Result<(), CallError> {
+    policy_exit(exit)?;
     match output.finish(exit == 0) {
         Ok(_) => Ok(()),
         Err(Rejection::Connection) => Err(rejected(Rejection::Connection, false)),
@@ -370,6 +381,7 @@ pub(crate) async fn authenticate(
                 "未收到原 SteamCMD 认证进程退出回执",
             )
         })?;
+        policy_exit(exit)?;
         authentication_result(&mut output, exit, pending.is_some(), session.is_none())
     };
     let result = until_cancelled(authentication, context.cancelled()).await;
@@ -454,6 +466,7 @@ pub(crate) async fn download(
 }
 
 fn download_result(output: Output, exit: i32) -> Result<(), CallError> {
+    policy_exit(exit)?;
     match output.finish(exit == 0) {
         Ok(true) => Ok(()),
         Ok(false) => Err(error(

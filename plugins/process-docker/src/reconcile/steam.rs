@@ -401,7 +401,7 @@ impl Service {
 
 /// 安全结论与 helper 能力位一起返回；旧部署插件忽略未知字段。
 fn check_reply() -> Object {
-    json!({"safe":true,"prefetchAppInfo":true,"betaBranch":true,"inspectAppInfo":true,"rootLayout":true})
+    json!({"safe":true,"prefetchAppInfo":true,"betaBranch":true,"inspectAppInfo":true,"rootLayout":true,"disableSteamcmdSelfUpdate":true})
         .as_object()
         .cloned()
         .unwrap_or_default()
@@ -689,9 +689,10 @@ mod tests {
     #[test]
     fn check_advertises_app_info_and_branch_capabilities() {
         let reply = check_reply();
-        assert_eq!(reply.len(), 5);
+        assert_eq!(reply.len(), 6);
         for capability in [
             "safe",
+            "disableSteamcmdSelfUpdate",
             "prefetchAppInfo",
             "betaBranch",
             "inspectAppInfo",

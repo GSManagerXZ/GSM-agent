@@ -147,6 +147,7 @@ async fn password_then_guard_cross_the_original_worker_bridge_once() {
     std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_gsm-plugin-steam-deployment"))
         .env("GSM_NODE_STATE_DIRECTORY", state.path())
+        .env("GSM_PLUGIN_CONFIG_PATH", state.path().join("steam.json"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -187,7 +188,12 @@ async fn password_then_guard_cross_the_original_worker_bridge_once() {
         } = next(&mut reader).await
         {
             assert_eq!(operation, "accountIdle");
-            event(&mut writer, stream_id, json!({"safe":true})).await;
+            event(
+                &mut writer,
+                stream_id,
+                json!({"safe":true,"disableSteamcmdSelfUpdate":true}),
+            )
+            .await;
             break params["accountId"].as_str().unwrap().to_owned();
         }
     };
@@ -201,6 +207,7 @@ async fn password_then_guard_cross_the_original_worker_bridge_once() {
         {
             assert_eq!(operation, "run");
             assert_eq!(params["stage"]["stage"], "login");
+            assert_eq!(params["disableSteamcmdSelfUpdate"], true);
             break stream_id;
         }
     };

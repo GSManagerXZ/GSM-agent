@@ -1,6 +1,7 @@
 use crate::{
     accounts::{Account, BoundLogin, LoginChoice},
     challenge::Broker,
+    config::{Config, Environment, Snapshot},
     drive::{self, error},
     launch::TransientDisposition,
     steamcmd::{self, Action},
@@ -42,12 +43,7 @@ pub(crate) struct Service {
     pub(crate) storage: Storage,
     pub(crate) broker: Broker,
     state: PathBuf,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Environment {
-    pub(crate) steamcmd_directory: Option<PathBuf>,
+    config: gsm_plugin_sdk::PluginConfig<Config>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -136,11 +132,15 @@ impl Game {
 }
 
 impl Service {
-    pub(crate) fn open(state: PathBuf) -> anyhow::Result<Self> {
+    pub(crate) fn open(
+        state: PathBuf,
+        config: gsm_plugin_sdk::PluginConfig<Config>,
+    ) -> anyhow::Result<Self> {
         let state = state.canonicalize()?;
         Ok(Self {
             storage: Storage::open(&state)?,
             broker: Broker::default(),
+            config,
             state,
         })
     }
@@ -150,35 +150,59 @@ impl Service {
         environment: Environment,
         context: &TaskContext,
     ) -> Result<Value> {
+        let snapshot = Snapshot::new(&self.config, environment)?;
+        let mut report = snapshot.settings.report();
         #[cfg(target_os = "linux")]
         {
-            if environment.steamcmd_directory.is_some() {
-                return Err(CallError::invalid(
-                    "Linux Steam 部署只使用节点本地 Docker 镜像",
-                ));
-            }
             let image = crate::linux::preflight(&context.bridge)
                 .await
                 .map_err(unavailable)?;
             require_app_info(&image)?;
-            let ready = image.get("imageId").and_then(Value::as_str).is_some();
-            Ok(
-                json!({"ready":ready, "platform":"linux", "image":image.get("image"), "imageId":image.get("imageId"),
-                    "inspectAppInfo":supports(&image, "inspectAppInfo"), "betaBranch":supports(&image, "betaBranch"),
-                    "rootLayout":supports(&image, "rootLayout")}),
-            )
+            report["image"] = json!(image.get("image"));
+            report["imageId"] = json!(image.get("imageId"));
+            for field in ["inspectAppInfo", "betaBranch", "rootLayout"] {
+                report[field] = json!(supports(&image, field));
+            }
+            if snapshot.require_helper(&image).is_err() {
+                report["steamcmdProblem"] = json!("selfUpdateUnsupported");
+            } else {
+                report["ready"] = json!(report["imageId"].is_string());
+            }
         }
         #[cfg(windows)]
         {
             let _ = context;
-            let tool = tool(&environment)?;
-            let key = tool.probe_key().map_err(unavailable)?;
-            let ready = self.storage.probe_matches(&key).map_err(unavailable)?;
-            Ok(
-                json!({"ready":ready, "platform":"windows", "probeRequired":!ready, "steamcmdDirectory":tool.directory(),
-                    "inspectAppInfo":true, "betaBranch":true,"rootLayout":false}),
-            )
+            report["inspectAppInfo"] = json!(true);
+            report["betaBranch"] = json!(true);
+            report["rootLayout"] = json!(false);
+            if let Some(path) = snapshot
+                .settings
+                .steamcmd_directory
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                let disabled = snapshot.settings.disable_steamcmd_self_update;
+                match crate::windows::Tool::locate(path, disabled) {
+                    Ok(tool) => {
+                        let ready = self
+                            .storage
+                            .probe_matches(&tool.probe_key().map_err(unavailable)?)
+                            .map_err(unavailable)?;
+                        report["ready"] = json!(ready);
+                        report["probeRequired"] = json!(!ready);
+                    }
+                    Err(e) => {
+                        report["steamcmdProblem"] =
+                            json!(if e.is::<crate::windows::NotInitialized>() {
+                                "notInitialized"
+                            } else {
+                                "directoryInvalid"
+                            })
+                    }
+                }
+            }
         }
+        Ok(report)
     }
 
     /// 只读查询公开分支：不占目录、不绑定账号，从入口统一受 90 秒总预算约束。
@@ -189,6 +213,7 @@ impl Service {
     ) -> Result<Value> {
         let task = task_id(context)?;
         let app_id = query.app_id()?;
+        let environment = Snapshot::new(&self.config, query.environment)?;
         // 预检、准备、启动、读取与停机确认共用这一个总预算，各阶段只使用其中的剩余时间。
         let budget = drive::BranchBudget::for_branches(tokio::time::Instant::now());
         drive::phase(context, "listingBranches").await;
@@ -197,9 +222,6 @@ impl Service {
         }
         #[cfg(target_os = "linux")]
         {
-            if query.environment.steamcmd_directory.is_some() {
-                return Err(CallError::invalid("Linux 节点不使用 Windows SteamCMD 目录"));
-            }
             let image = run_branch_preflight(
                 crate::linux::preflight(&context.bridge),
                 context.cancelled(),
@@ -208,6 +230,7 @@ impl Service {
             )
             .await?;
             require_app_info_inspect(&image)?;
+            environment.require_helper(&image)?;
             if image.get("imageId").and_then(Value::as_str).is_none() {
                 return Err(unavailable(
                     "[STEAM_IMAGE_MISSING] 本节点未找到所需的 Steam 镜像；请手动拉取后重新检查",
@@ -221,7 +244,7 @@ impl Service {
                 app_id,
                 task,
                 nonce,
-                &query.environment,
+                &environment,
                 &work_dir,
                 context,
                 budget,
@@ -238,7 +261,7 @@ impl Service {
         app_id: NonZeroU32,
         task: Uuid,
         nonce: Uuid,
-        environment: &Environment,
+        environment: &Snapshot,
         work_dir: &Path,
         context: &TaskContext,
         budget: drive::BranchBudget,
@@ -246,6 +269,7 @@ impl Service {
         let mut parser = AppBranchesParser::new(app_id);
         let request = RunRequest {
             task_id: task,
+            disable_steamcmd_self_update: environment.settings.disable_steamcmd_self_update,
             nonce,
             account_id: None,
             login_name: None,
@@ -299,7 +323,7 @@ impl Service {
     async fn start_branch_inspect(
         &self,
         context: &TaskContext,
-        environment: &Environment,
+        environment: &Snapshot,
         request: RunRequest,
         work_dir: &Path,
         budget: drive::BranchBudget,
@@ -326,7 +350,7 @@ impl Service {
     async fn start_branch_inspect(
         &self,
         context: &TaskContext,
-        environment: &Environment,
+        environment: &Snapshot,
         request: RunRequest,
         work_dir: &Path,
         budget: drive::BranchBudget,
@@ -337,7 +361,12 @@ impl Service {
                 TransientDisposition::ClearNow,
             );
         }
-        let Some(steamcmd_dir) = environment.steamcmd_directory.clone() else {
+        let Some(steamcmd_dir) = environment
+            .settings
+            .steamcmd_directory
+            .clone()
+            .filter(|path| !path.as_os_str().is_empty())
+        else {
             return (
                 Err(error(
                     CallCode::Unavailable,
@@ -355,7 +384,11 @@ impl Service {
         let storage = self.storage.clone();
         crate::launch::prepare_and_spawn(
             move |handle: &crate::launch::PrepareHandle| {
-                let tool = crate::windows::Tool::locate(&steamcmd_dir).map_err(unavailable)?;
+                let tool = crate::windows::Tool::locate(
+                    &steamcmd_dir,
+                    request.disable_steamcmd_self_update,
+                )
+                .map_err(unavailable)?;
                 tool.prepare_run(nonce, &profile, args, || handle.is_abandoned())
                     .map_err(windows_start_error)
             },
@@ -363,7 +396,10 @@ impl Service {
             move || {
                 let _ = storage.clear_transient(nonce);
             },
-            |prepared| prepared.spawn().map_err(windows_start_error),
+            |prepared| {
+                environment.begin()?;
+                prepared.spawn().map_err(windows_start_error)
+            },
             || context.is_cancellation_requested(),
             context.cancelled(),
             || context.complete_cancelled(),
@@ -377,17 +413,29 @@ impl Service {
         environment: Environment,
         context: &TaskContext,
     ) -> Result<Value> {
+        self.probe_with(&Snapshot::new(&self.config, environment)?, context)
+            .await
+    }
+
+    async fn probe_with(&self, environment: &Snapshot, context: &TaskContext) -> Result<Value> {
         let task = task_id(context)?;
         drive::phase(context, "probing").await;
+        #[cfg(target_os = "linux")]
+        environment.require_helper(
+            &crate::linux::preflight(&context.bridge)
+                .await
+                .map_err(unavailable)?,
+        )?;
         #[cfg(windows)]
-        let original = tool(&environment)?.probe_key().map_err(unavailable)?;
+        let original = tool(environment)?.probe_key().map_err(unavailable)?;
         let nonce = Uuid::new_v4();
         let work_dir = self.storage.transient(nonce).map_err(unavailable)?;
         let run = start(
             context,
-            &environment,
+            environment,
             RunRequest {
                 task_id: task,
+                disable_steamcmd_self_update: environment.settings.disable_steamcmd_self_update,
                 nonce,
                 account_id: None,
                 login_name: None,
@@ -407,7 +455,7 @@ impl Service {
         result?;
         #[cfg(windows)]
         {
-            if tool(&environment)?.probe_key().map_err(unavailable)? != original {
+            if tool(environment)?.probe_key().map_err(unavailable)? != original {
                 return Err(error(
                     CallCode::Unavailable,
                     "SteamCMD 探测期间工具已改变，请重新检查",
@@ -420,6 +468,7 @@ impl Service {
 
     pub(crate) async fn auth(&self, request: AuthRequest, context: &TaskContext) -> Result<Value> {
         let task = task_id(context)?;
+        let environment = Snapshot::new(&self.config, request.environment)?;
         let accounts = self.storage.read().map_err(unavailable)?;
         let id = accounts
             .identify_login(&request.login_name, request.account_id)
@@ -427,7 +476,7 @@ impl Service {
                 CallError::invalid("Steam 登录名或原账号标识不符；已存在的账号请用原标识重新认证")
             })?;
         let account = self.storage.lock_account(id).map_err(unavailable)?;
-        account_idle(context, id).await?;
+        account_idle(context, id, Some(&environment)).await?;
         account.prepare().map_err(unavailable)?;
         let session = self
             .broker
@@ -446,19 +495,13 @@ impl Service {
             let nonce = Uuid::new_v4();
             let launch = RunRequest {
                 task_id: task,
+                disable_steamcmd_self_update: environment.settings.disable_steamcmd_self_update,
                 nonce,
                 account_id: Some(id),
                 login_name: Some(request.login_name.clone()),
                 stage: stage.clone(),
             };
-            let run = start(
-                context,
-                &request.environment,
-                launch,
-                &account.runtime,
-                None,
-            )
-            .await;
+            let run = start(context, &environment, launch, &account.runtime, None).await;
             let login = match run {
                 Ok(mut run) => {
                     drive::authenticate(
@@ -501,7 +544,7 @@ impl Service {
             .map_err(unavailable)?
             .get(id)
             .ok_or_else(|| error(CallCode::NotFound, "节点上没有此 Steam 账号"))?;
-        account_idle(context, id).await?;
+        account_idle(context, id, None).await?;
         lease.clear().map_err(unavailable)?;
         self.storage
             .update(|accounts| {
@@ -545,6 +588,7 @@ impl Service {
     ) -> Result<Value> {
         let task = task_id(context)?;
         game.validate()?;
+        let environment = Snapshot::new(&self.config, environment)?;
         let app = steamcmd::app_id(&game.app_id).expect("经过参数校验的 AppID");
         let account = self.resolve_login(login, context).await?;
         drive::phase(context, "checkingInstances").await;
@@ -583,7 +627,7 @@ impl Service {
             })
             .map_err(unavailable)?;
         let before_run: Result<(DirectoryProof, bool)> = async {
-            check_providers(context, task, &game).await?;
+            check_providers(context, task, &game, &environment).await?;
             let stored = self.storage.deployment(scope.path()).map_err(unavailable)?;
             if game.action == Action::Install && stored.is_some() {
                 return Err(error(
@@ -627,6 +671,9 @@ impl Service {
                         &environment,
                         RunRequest {
                             task_id: task,
+                            disable_steamcmd_self_update: environment
+                                .settings
+                                .disable_steamcmd_self_update,
                             nonce: Uuid::new_v4(),
                             account_id: Some(details.account_id),
                             login_name: Some(details.login_name.clone()),
@@ -638,11 +685,14 @@ impl Service {
                     .await?;
                     drive::authenticate(&mut verify, None, context).await?;
                 } else {
-                    self.probe(environment.clone(), context).await?;
+                    self.probe_with(&environment, context).await?;
                 }
                 // 探测期间可能发生 helper 换代；旧 helper 即使通过探测也不能为新布局清空目录。
-                if game.directory_layout == DirectoryLayout::Root {
-                    check_providers(context, task, &game).await?;
+                if game.directory_layout == DirectoryLayout::Root
+                    || (cfg!(target_os = "linux")
+                        && environment.settings.disable_steamcmd_self_update)
+                {
+                    check_providers(context, task, &game, &environment).await?;
                 }
                 if context.is_cancellation_requested() {
                     return Err(context.complete_cancelled());
@@ -679,7 +729,9 @@ impl Service {
             app,
             cfg!(target_os = "linux").then_some(game.directory_layout),
             game.branch.clone(),
-            |launch, profile, verifying| {
+            |mut launch, profile, verifying| {
+                launch.disable_steamcmd_self_update =
+                    environment.settings.disable_steamcmd_self_update;
                 let (environment, scope) = (&environment, &scope);
                 async move {
                     let phase = if verifying {
@@ -813,7 +865,7 @@ impl Service {
             return Ok(None);
         };
         let lease = self.storage.lock_account(account_id).map_err(unavailable)?;
-        account_idle(context, account_id).await?;
+        account_idle(context, account_id, None).await?;
         let account = self.storage.cached(&lease).map_err(|_| {
             error(
                 CallCode::Unavailable,
@@ -923,6 +975,7 @@ async fn download_stages<T, F: Future<Output = Result<()>>>(
         };
         let launch = RunRequest {
             task_id: task,
+            disable_steamcmd_self_update: false,
             nonce,
             account_id: account.map(|(_, details)| details.account_id),
             login_name: account.map(|(_, details)| details.login_name.clone()),
@@ -1049,7 +1102,12 @@ fn supports(reply: &gsm_plugin_sdk::Object, capability: &str) -> bool {
     reply.get(capability) == Some(&Value::Bool(true))
 }
 
-async fn check_providers(context: &TaskContext, task: Uuid, game: &Game) -> Result<()> {
+async fn check_providers(
+    context: &TaskContext,
+    task: Uuid,
+    game: &Game,
+    environment: &Snapshot,
+) -> Result<()> {
     let owner = if cfg!(target_os = "linux") {
         protocol::DOCKER
     } else {
@@ -1115,6 +1173,7 @@ async fn check_providers(context: &TaskContext, task: Uuid, game: &Game) -> Resu
                     if game.branch.is_some() {
                         require_beta_branch(&result)?;
                     }
+                    environment.require_helper(&result)?;
                 }
             }
             _ => return Err(failure()),
@@ -1157,7 +1216,11 @@ fn capability(provider: &str, contract: &str, operations: &[&str]) -> BridgeCapa
 }
 
 #[cfg(target_os = "linux")]
-async fn account_idle(context: &TaskContext, account_id: Uuid) -> Result<()> {
+async fn account_idle(
+    context: &TaskContext,
+    account_id: Uuid,
+    environment: Option<&Snapshot>,
+) -> Result<()> {
     let mut stream = context
         .bridge
         .open(
@@ -1176,6 +1239,9 @@ async fn account_idle(context: &TaskContext, account_id: Uuid) -> Result<()> {
         Ok(Ok(Some(BridgeMessage::Event(result))))
             if result.get("safe") == Some(&Value::Bool(true)) =>
         {
+            if let Some(environment) = environment {
+                environment.require_helper(&result)?;
+            }
             Ok(())
         }
         _ => Err(error(
@@ -1186,23 +1252,32 @@ async fn account_idle(context: &TaskContext, account_id: Uuid) -> Result<()> {
 }
 
 #[cfg(windows)]
-async fn account_idle(_: &TaskContext, _: Uuid) -> Result<()> {
+async fn account_idle(_: &TaskContext, _: Uuid, _: Option<&Snapshot>) -> Result<()> {
     Ok(())
 }
 
 #[cfg(windows)]
-fn tool(environment: &Environment) -> Result<crate::windows::Tool> {
-    let path = environment.steamcmd_directory.as_deref().ok_or_else(|| {
-        error(
-            CallCode::Unavailable,
-            "节点尚未配置 Windows SteamCMD 安装目录",
-        )
-    })?;
-    crate::windows::Tool::locate(path).map_err(unavailable)
+fn tool(environment: &Snapshot) -> Result<crate::windows::Tool> {
+    let path = environment
+        .settings
+        .steamcmd_directory
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            error(
+                CallCode::Unavailable,
+                "节点尚未配置 Windows SteamCMD 安装目录",
+            )
+        })?;
+    crate::windows::Tool::locate(path, environment.settings.disable_steamcmd_self_update)
+        .map_err(unavailable)
 }
 
 #[cfg(windows)]
 fn windows_start_error(cause: anyhow::Error) -> CallError {
+    if cause.to_string().starts_with("[STEAM_") {
+        return unavailable(cause);
+    }
     let code = cause
         .downcast_ref::<std::io::Error>()
         .and_then(|e| e.raw_os_error());
@@ -1216,7 +1291,7 @@ fn windows_start_error(cause: anyhow::Error) -> CallError {
 
 async fn start(
     context: &TaskContext,
-    environment: &Environment,
+    environment: &Snapshot,
     request: RunRequest,
     profile: &Path,
     target: Option<&Path>,
@@ -1226,18 +1301,27 @@ async fn start(
     }
     #[cfg(windows)]
     {
-        let _ = context;
         let args = crate::windows::launch_args(&request, profile, target)?;
-        tool(environment)?
-            .run(request.nonce, profile, args)
-            .map_err(windows_start_error)
+        let prepared = tokio::task::block_in_place(|| {
+            tool(environment)?
+                .prepare_run(request.nonce, profile, args, || {
+                    context.is_cancellation_requested()
+                })
+                .map_err(windows_start_error)
+        });
+        if context.is_cancellation_requested() {
+            return Err(context.complete_cancelled());
+        }
+        let prepared = prepared?;
+        environment.begin()?;
+        prepared.spawn().map_err(windows_start_error)
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = (profile, target);
-        if environment.steamcmd_directory.is_some() {
-            return Err(CallError::invalid("Linux 节点不使用 Windows SteamCMD 目录"));
-        }
+        let _ = target;
+        environment.begin()?;
+        crate::policy::existing(profile, request.disable_steamcmd_self_update)
+            .map_err(unavailable)?;
         Run::start(&context.bridge, &request)
             .await
             .map_err(unknown_error)

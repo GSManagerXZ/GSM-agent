@@ -516,7 +516,7 @@ async fn steam_layout_engine() -> Result<()> {
             env!("CARGO_PKG_VERSION"),
         )
         .await?,
-        docker: Worker::start(&state, "GSM_STEAM_QA_DOCKER", "process.docker", "0.2.17").await?,
+        docker: Worker::start(&state, "GSM_STEAM_QA_DOCKER", "process.docker", "0.2.20").await?,
         state,
         stages: vec![],
     };

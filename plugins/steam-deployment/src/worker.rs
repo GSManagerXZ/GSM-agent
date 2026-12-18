@@ -1,8 +1,9 @@
 use crate::{
     accounts::{BoundLogin, LoginChoice},
     challenge::{Rejected, Secret},
+    config::{Config, Environment},
     drive::error,
-    service::{self, AuthRequest, BranchQuery, Environment, Game, Result, Service, unavailable},
+    service::{self, AuthRequest, BranchQuery, Game, Result, Service, unavailable},
 };
 use gsm_plugin_sdk::{
     Action, Call, CallCode, CallError, Hooks, Object, TaskContext, TaskErrorCode, serve_with_tasks,
@@ -75,7 +76,8 @@ pub async fn run() -> anyhow::Result<()> {
     let state = std::env::var_os("GSM_NODE_STATE_DIRECTORY")
         .filter(|value| !value.is_empty())
         .ok_or_else(|| anyhow::anyhow!("Agent 未提供节点状态目录"))?;
-    let service = Arc::new(Service::open(PathBuf::from(state))?);
+    let config = gsm_plugin_sdk::PluginConfig::new(Config::default());
+    let service = Arc::new(Service::open(PathBuf::from(state), config.clone())?);
     serve_with_tasks(
         ID,
         env!("CARGO_PKG_VERSION"),
@@ -86,6 +88,7 @@ pub async fn run() -> anyhow::Result<()> {
             async move { handler(&service, call, context).await }
         },
         Hooks::default()
+            .with_config_reload(config, Config::validate, |_, _| async { Ok(()) })
             .with_bridge_imports(service::imports())
             .with_cooperative_task_cancellation(COOPERATIVE.iter().copied()),
     )
@@ -269,7 +272,7 @@ async fn submit(
 
 fn actions() -> Vec<Action> {
     let id = json!({"type":"string","format":"uuid"});
-    let environment = json!({"type":"object","properties":{"steamcmdDirectory":{"type":"string"}},"additionalProperties":false});
+    let environment = json!({"type":"object","properties":{"steamcmdDirectory":{"type":"string"},"expectedSteamcmdConfigToken":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"additionalProperties":false});
     let mut game = json!({"type":"object","properties":{
         "action":{"enum":["install","update","validate","reinstall"]},"appId":{"type":"string","pattern":"^[1-9][0-9]*$"},
         "directory":{"type":"string"},"instanceId":id,"revision":{"type":"string"},"confirmReinstall":{"type":"boolean"},

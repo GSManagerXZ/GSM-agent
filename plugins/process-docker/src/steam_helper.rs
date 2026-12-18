@@ -45,7 +45,11 @@ pub(crate) async fn bridge(
                     has_unfinished(service.store.node_state(), Some(input.account_id)),
                     Ok(false)
                 );
-                send(&mut stream, &json!({"safe":safe})).await
+                send(
+                    &mut stream,
+                    &json!({"safe":safe,"disableSteamcmdSelfUpdate":true}),
+                )
+                .await
             }
             _ => return Err(BridgeError::new("invalidArgument", "Steam 账号标识无效")),
         },
@@ -208,7 +212,7 @@ async fn preflight_reply(service: &Service) -> Result<Value> {
     let (engine, _) = engine(service).await?;
     let image_id = engine.steam_image().await?;
     Ok(
-        json!({"imageId":image_id,"image":steam::IMAGE,"prefetchAppInfo":true,"betaBranch":true,"inspectAppInfo":true,"rootLayout":true}),
+        json!({"imageId":image_id,"image":steam::IMAGE,"prefetchAppInfo":true,"betaBranch":true,"inspectAppInfo":true,"rootLayout":true,"disableSteamcmdSelfUpdate":true}),
     )
 }
 
@@ -421,6 +425,7 @@ async fn run(service: &Service, request: RunRequest, stream: &mut BridgeStream) 
         runtime: &profile,
         work_dir: work_dir.as_deref(),
         command_args: &args,
+        disable_self_update: request.disable_steamcmd_self_update,
         labels: &labels,
         interactive,
         uid: meta.uid(),
@@ -711,6 +716,7 @@ mod tests {
             nonce: Uuid::new_v4(),
             account_id: None,
             login_name: None,
+            disable_steamcmd_self_update: false,
             stage: Stage::InspectAppInfo { app_id: APP },
         }
     }
@@ -952,10 +958,11 @@ mod tests {
             "betaBranch",
             "inspectAppInfo",
             "rootLayout",
+            "disableSteamcmdSelfUpdate",
         ] {
             assert_eq!(reply[capability], Value::Bool(true), "{capability}");
         }
-        assert_eq!(reply.as_object().unwrap().len(), 6);
+        assert_eq!(reply.as_object().unwrap().len(), 7);
     }
 
     #[tokio::test]

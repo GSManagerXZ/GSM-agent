@@ -356,6 +356,7 @@ async fn start() -> Host {
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_gsm-plugin-steam-deployment").into());
     let mut child = Command::new(executable)
         .env("GSM_NODE_STATE_DIRECTORY", state.path())
+        .env("GSM_PLUGIN_CONFIG_PATH", state.path().join("steam.json"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -373,7 +374,7 @@ async fn start() -> Host {
         ipc_major: IPC_MAJOR,
         task_protocol: TASK_PROTOCOL,
         stream_protocol: 0,
-        reload_protocol: 0,
+        reload_protocol: gsm_plugin_sdk::RELOAD_PROTOCOL,
         bridge_protocol: BRIDGE_PROTOCOL,
         task_progress_protocol: TASK_PROGRESS_PROTOCOL,
         task_cancel_protocol: TASK_CANCEL_PROTOCOL,
@@ -417,7 +418,78 @@ async fn start() -> Host {
 }
 
 fn ready() -> Value {
-    json!({"imageId":image_id(),"image":IMAGE,"prefetchAppInfo":true,"betaBranch":true,"inspectAppInfo":true})
+    json!({"imageId":image_id(),"image":IMAGE,"prefetchAppInfo":true,"betaBranch":true,"inspectAppInfo":true,"disableSteamcmdSelfUpdate":true})
+}
+
+#[tokio::test]
+async fn reload_during_preflight_does_not_start_or_replay_a_stale_task() {
+    let mut host = start().await;
+    let mut legacy = ready();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("disableSteamcmdSelfUpdate");
+    host.call(
+        1,
+        "branches.list",
+        json!({"appId":"896660"}),
+        Some(Uuid::new_v4()),
+    )
+    .await;
+    let (stream, _) = host.open("preflight").await;
+    host.event(stream, legacy.clone()).await;
+    assert!(
+        host.settled(1)
+            .await
+            .unwrap_err()
+            .1
+            .starts_with("[STEAM_SELF_UPDATE_UNSUPPORTED]")
+    );
+    host.call(
+        2,
+        "branches.list",
+        json!({"appId":"896660"}),
+        Some(Uuid::new_v4()),
+    )
+    .await;
+    let (stream, _) = host.open("preflight").await;
+    std::fs::write(
+        host.state.path().join("steam.json"),
+        br#"{"disableSteamcmdSelfUpdate":false}"#,
+    )
+    .unwrap();
+    host.write(&HostFrame::Reload { sequence: 3 }).await;
+    assert!(matches!(
+        host.significant().await,
+        WorkerFrame::Reloaded {
+            sequence: 3,
+            error: None
+        }
+    ));
+    host.event(stream, ready()).await;
+    assert!(
+        host.settled(2)
+            .await
+            .unwrap_err()
+            .1
+            .starts_with("[STEAM_CONFIG_CHANGED]")
+    );
+    let (run, params) = host
+        .inspect(4, Uuid::new_v4(), json!({"appId":"896660"}), legacy)
+        .await;
+    assert!(params.get("disableSteamcmdSelfUpdate").is_none());
+    host.event(run, json!({"type":"started"})).await;
+    host.event(run, json!({"type":"exited","code":118})).await;
+    host.event(run, json!({"type":"cleaned"})).await;
+    assert!(
+        host.settled(4)
+            .await
+            .unwrap_err()
+            .1
+            .starts_with("[STEAM_CONFIG_CONFLICT]")
+    );
+    assert!(host.transients().is_empty());
+    host.finish().await;
 }
 
 #[tokio::test]
@@ -568,7 +640,9 @@ async fn branch_listing_requires_inspection_support_and_a_local_image() {
     let (preflight, _) = host.open("preflight").await;
     host.event(preflight, legacy).await;
     let environment = host.settled(3).await.unwrap();
-    assert_eq!(environment["ready"], json!(true));
+    assert_eq!(environment["ready"], json!(false));
+    assert_eq!(environment["disableSteamcmdSelfUpdate"], true);
+    assert_eq!(environment["steamcmdProblem"], "selfUpdateUnsupported");
     assert_eq!(environment["rootLayout"], json!(false));
     assert_eq!(environment["inspectAppInfo"], json!(false));
     assert_eq!(environment["betaBranch"], json!(false));

@@ -123,6 +123,7 @@ pub(crate) struct Container<'a> {
     pub(crate) runtime: &'a Path,
     pub(crate) work_dir: Option<&'a Path>,
     pub(crate) command_args: &'a [String],
+    pub(crate) disable_self_update: bool,
     pub(crate) labels: &'a BTreeMap<String, String>,
     pub(crate) interactive: bool,
     pub(crate) uid: u32,
@@ -141,7 +142,8 @@ impl Container<'_> {
             mounts.push(mount(work_dir, "/data")?);
         }
         // Shell 仅部署固定的镜像引导脚本，Steam 参数通过独立的 argv 槽传递。
-        let mut cmd = vec!["-c".into(), ENTRY.into(), "gsm-steam".into()];
+        let entry = format!("disabled={}\n{ENTRY}", u8::from(self.disable_self_update));
+        let mut cmd = vec!["-c".into(), entry, "gsm-steam".into()];
         cmd.extend_from_slice(self.command_args);
         Ok(ContainerRequest {
             image: self.image,
@@ -166,6 +168,7 @@ impl Container<'_> {
 const ENTRY: &str = r#"set -eu
 umask 077
 root=/var/lib/gsm-steam
+[ ! -L "$root/steamcmd" ] || exit 118
 if [ ! -f "$root/steamcmd/steamcmd.sh" ]; then
     stage=$(mktemp -d "$root/.seed.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
@@ -175,6 +178,29 @@ if [ ! -f "$root/steamcmd/steamcmd.sh" ]; then
     trap - EXIT
 fi
 cd "$root/steamcmd"
+owner=.gsm-steam.cfg
+cfg=steam.cfg
+policy() { printf '%s\n' 'BootStrapperInhibitAll=enable' 'BootStrapperForceSelfUpdate=disable'; }
+if [ -e "$owner" ] || [ -L "$owner" ]; then
+    [ -f "$owner" ] && [ ! -L "$owner" ] && policy | cmp -s - "$owner" || exit 118
+    if [ -e "$cfg" ] || [ -L "$cfg" ]; then
+        [ ! -L "$cfg" ] && [ "$cfg" -ef "$owner" ] || exit 118
+    fi
+elif [ "$disabled" = 1 ]; then
+    [ ! -e "$cfg" ] && [ ! -L "$cfg" ] || exit 118
+    tmp=$(mktemp .gsm-policy.XXXXXXXX) || exit 118
+    trap 'rm -f -- "$tmp"' EXIT
+    policy > "$tmp" || exit 118
+    ln -T -- "$tmp" "$owner" || exit 118
+    rm -- "$tmp"
+    trap - EXIT
+fi
+if [ "$disabled" = 1 ]; then
+    [ -e "$cfg" ] || ln -T -- "$owner" "$cfg" || exit 118
+    [ ! -L "$cfg" ] && [ "$cfg" -ef "$owner" ] && policy | cmp -s - "$cfg" || exit 118
+elif [ -f "$owner" ]; then
+    rm -f -- "$cfg" "$owner" || exit 118
+fi
 exec ./steamcmd.sh "$@""#;
 
 fn mount<'a>(source: &'a Path, target: &'static str) -> Result<Mount<'a>> {
@@ -250,6 +276,46 @@ mod tests {
     }
 
     #[test]
+    fn helper_updates_only_owned_root_config() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        for dir in ["source/linux32", "runtime", "game"] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let fake = home.join("source/steamcmd.sh");
+        fs::write(&fake, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let script = ENTRY
+            .replace("/var/lib/gsm-steam", "runtime")
+            .replace("/opt/steamcmd", "source");
+        let run = |value| {
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&script)
+                .env("disabled", value)
+                .current_dir(home)
+                .status()
+                .unwrap()
+                .code()
+        };
+        let cfg = home.join("runtime/steamcmd/steam.cfg");
+        let expected = b"BootStrapperInhibitAll=enable\nBootStrapperForceSelfUpdate=disable\n";
+        assert_eq!(run("1"), Some(0));
+        assert_eq!(run("1"), Some(0));
+        assert_eq!(fs::read(&cfg).unwrap(), expected);
+        assert!(!home.join("runtime/steamcmd/linux32/steam.cfg").exists());
+        assert!(!home.join("source/steam.cfg").exists());
+        assert!(!home.join("game/steam.cfg").exists());
+        assert_eq!(run("0"), Some(0));
+        assert!(!cfg.exists());
+        fs::write(&cfg, expected).unwrap();
+        assert_eq!(run("1"), Some(118));
+        assert_eq!(run("0"), Some(0));
+        assert_eq!(fs::read(&cfg).unwrap(), expected);
+    }
+
+    #[test]
     fn helper_has_no_docker_log_and_does_not_mount_the_game_itself_into_its_cache() {
         let image = format!("sha256:{}", "a".repeat(64));
         let args = vec!["+login".into(), "anonymous".into(), "+quit".into()];
@@ -259,12 +325,14 @@ mod tests {
             runtime: Path::new("/private/cache"),
             work_dir: Some(Path::new("/srv/game one")),
             command_args: &args,
+            disable_self_update: true,
             labels: &labels,
             interactive: false,
             uid: 123,
             gid: 456,
         };
         let wire = serde_json::to_value(config.request().unwrap()).unwrap();
+        assert!(wire["Cmd"][1].as_str().unwrap().starts_with("disabled=1\n"));
         assert_eq!(
             wire["Cmd"].as_array().unwrap()[3..],
             *json!(["+login", "anonymous", "+quit"]).as_array().unwrap()

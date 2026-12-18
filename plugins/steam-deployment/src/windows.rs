@@ -14,7 +14,21 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-pub(crate) struct Tool(PathBuf);
+pub(crate) struct Tool {
+    executable: PathBuf,
+    disabled: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct NotInitialized;
+
+impl std::fmt::Display for NotInitialized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[STEAM_NOT_INITIALIZED] 禁更需要已初始化的 Windows SteamCMD（含 steam.dll）；请先初始化来源或明确关闭禁更，再重新探测")
+    }
+}
+
+impl std::error::Error for NotInitialized {}
 
 // SteamCMD 的工作目录、用户目录和 force_install_dir 使用 Win32 写法。
 // 只有普通路径仍指向同一规范对象时才能去掉扩展前缀。
@@ -85,7 +99,7 @@ impl PreparedRun {
 }
 
 impl Tool {
-    pub(crate) fn locate(directory: &Path) -> Result<Self> {
+    pub(crate) fn locate(directory: &Path, disabled: bool) -> Result<Self> {
         ensure!(
             directory.is_absolute(),
             "SteamCMD 安装目录必须为宿主绝对路径"
@@ -93,7 +107,7 @@ impl Tool {
         let executable = directory
             .join("steamcmd.exe")
             .canonicalize()
-            .context("未在节点管理指定的目录找到 steamcmd.exe")?;
+            .context("未在节点插件指定的目录找到 steamcmd.exe；请检查来源后重试")?;
         let mut file = File::open(&executable).context("无法读取节点 SteamCMD 程序")?;
         ensure!(file.metadata()?.is_file(), "节点 SteamCMD 不是普通文件");
         let mut header = [0; 2];
@@ -103,24 +117,130 @@ impl Tool {
             &header == b"MZ",
             "节点 steamcmd.exe 不是有效的 Windows 程序"
         );
-        Ok(Self(executable))
+        let tool = Self {
+            executable,
+            disabled,
+        };
+        if disabled {
+            let dll = tool.directory().join("steam.dll");
+            let mut header = [0; 2];
+            if !fs::symlink_metadata(&dll).is_ok_and(|m| m.is_file())
+                || File::open(dll)
+                    .and_then(|mut f| f.read_exact(&mut header))
+                    .is_err()
+                || &header != b"MZ"
+            {
+                return Err(NotInitialized.into());
+            }
+        }
+        Ok(tool)
     }
 
     pub(crate) fn directory(&self) -> &Path {
-        self.0.parent().expect("可执行文件一定有父目录")
+        self.executable.parent().expect("可执行文件一定有父目录")
     }
 
     pub(crate) fn probe_key(&self) -> Result<String> {
         use sha2::{Digest, Sha256};
-        let metadata = fs::metadata(&self.0)?;
-        let serial = format!(
-            "{:?}|{}|{:?}|{:?}",
-            self.0,
-            metadata.len(),
-            metadata.modified()?,
-            metadata.created()?
+        let mut hash = Sha256::new();
+        hash.update([self.disabled as u8]);
+        for path in [self.executable.clone(), self.directory().join("steam.dll")] {
+            let metadata = match fs::metadata(&path) {
+                Err(e)
+                    if !self.disabled
+                        && path != self.executable
+                        && e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    continue;
+                }
+                meta => meta?,
+            };
+            hash.update(format!(
+                "{:?}|{}|{:?}|{:?}",
+                path,
+                metadata.len(),
+                metadata.modified()?,
+                metadata.created()?
+            ));
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    fn refresh(&self, profile: &Path, aborted: &impl Fn() -> bool) -> Result<()> {
+        use gsm_steam_maintenance::object_id;
+        ensure!(
+            object_id(self.directory())? != object_id(profile)?,
+            "[STEAM_CONFIG_CONFLICT] SteamCMD 来源与运行副本为同一目录，未写入；请更换来源后重试"
         );
-        Ok(format!("{:x}", Sha256::digest(serial.as_bytes())))
+        let stamp = profile.join(".gsm-source.sha256");
+        let key = self.probe_key()?;
+        // 关闭禁更时复用同一来源的已自更副本；切换来源或策略则重新播种。
+        if !self.disabled
+            && profile.join("steamcmd.exe").is_file()
+            && fs::symlink_metadata(&stamp).is_ok_and(|m| m.is_file() && m.len() == 64)
+            && fs::read(&stamp)? == key.as_bytes()
+        {
+            return Ok(());
+        }
+        let mut copies = Vec::new();
+        let stage = tempfile::tempdir_in(profile)?;
+        for entry in fs::read_dir(self.directory())? {
+            check_active(aborted)?;
+            let entry = entry?;
+            let path = entry.path();
+            if !binary(&path) || !entry.file_type()?.is_file() {
+                continue;
+            }
+            let mut source = File::open(path).context("读取 SteamCMD 来源文件失败")?;
+            let current = source.metadata()?;
+            let mut copy = File::create_new(stage.path().join(entry.file_name()))?;
+            copy_interruptible(&mut source, &mut copy, aborted)
+                .context("准备账号私有 SteamCMD 程序失败")?;
+            copy.sync_all()?;
+            let after = source.metadata()?;
+            ensure!(
+                current.len() == after.len() && current.modified()? == after.modified()?,
+                "[STEAM_CONFIG_CHANGED] SteamCMD 来源在复制时已改变，请重新探测后重试"
+            );
+            copies.push(entry.file_name());
+        }
+        check_active(aborted)?;
+        ensure!(
+            stage.path().join("steamcmd.exe").is_file()
+                && (!self.disabled || stage.path().join("steam.dll").is_file())
+                && self.probe_key()? == key,
+            "[STEAM_CONFIG_CHANGED] SteamCMD 来源在复制时已改变，请重新探测后重试"
+        );
+        // 移开旧来源独有的根级运行库，防止继续加载；不清理登录、缓存及子目录。
+        let mut previous = None;
+        if stamp.try_exists()? {
+            fs::remove_file(&stamp)?;
+        }
+        for old in fs::read_dir(profile)? {
+            let old = old?;
+            if binary(&old.path())
+                && old.file_type()?.is_file()
+                && !stage.path().join(old.file_name()).try_exists()?
+            {
+                let destination = match &previous {
+                    Some(path) => path,
+                    None => previous.insert(
+                        tempfile::Builder::new()
+                            .prefix(".gsm-previous-")
+                            .tempdir_in(profile)?
+                            .keep(),
+                    ),
+                };
+                fs::rename(old.path(), destination.join(old.file_name()))?;
+            }
+        }
+        for name in copies {
+            fs::rename(stage.path().join(&name), profile.join(name))?;
+        }
+        let mut ready = File::create_new(stamp)?;
+        ready.write_all(key.as_bytes())?;
+        ready.sync_all()?;
+        Ok(())
     }
 
     /// 仅准备私有 SteamCMD 副本与隔离环境变量，绝不在准备线程内启动子进程。
@@ -134,16 +254,8 @@ impl Tool {
         check_active(&aborted)?;
         let profile = tool_path(profile);
         let exe = profile.join("steamcmd.exe");
-        if !exe.try_exists()? {
-            let mut source = File::open(&self.0).context("节点 SteamCMD 已改变，未启动")?;
-            let mut staged = tempfile::NamedTempFile::new_in(&profile)?;
-            copy_interruptible(&mut source, &mut staged, &aborted)
-                .context("准备账号私有 SteamCMD 入口失败")?;
-            check_active(&aborted)?;
-            staged.as_file().sync_all()?;
-            check_active(&aborted)?;
-            staged.persist_noclobber(&exe)?;
-        }
+        self.refresh(&profile, &aborted)?;
+        crate::policy::apply(&profile, self.disabled)?;
         let mut environment = BTreeMap::<String, OsString>::new();
         for name in ["SYSTEMROOT", "WINDIR", "PATH"] {
             if let Some(value) = std::env::var_os(name) {
@@ -182,11 +294,16 @@ impl Tool {
         Ok(PreparedRun { spec, environment })
     }
 
-    /// 发行安装目录提供工具入口，不与账号或游戏目录共用运行配置。
+    #[cfg(test)]
     pub(crate) fn run(&self, operation: Uuid, profile: &Path, args: Vec<String>) -> Result<Run> {
         self.prepare_run(operation, profile, args, || false)?
             .spawn()
     }
+}
+
+fn binary(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("dll"))
 }
 
 /// 节点私有 SteamCMD 的命令行：登录与缓存核验以账号目录为工作目录，其余使用调用方给定的目标。
@@ -357,6 +474,46 @@ mod tests {
     }
 
     #[test]
+    fn seeded_tools_switch_source_and_policy_without_copying_login_data() -> Result<()> {
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let account = tempfile::tempdir()?;
+        let profile = account.path();
+        for source in [first.path(), second.path()] {
+            fs::write(source.join("steamcmd.exe"), b"MZ-entry")?;
+            fs::write(source.join("steam.cfg"), b"custom")?;
+            fs::write(source.join("loginusers.vdf"), b"source")?;
+            fs::create_dir(source.join("package"))?;
+            assert!(matches!(Tool::locate(source,true), Err(e) if e.is::<NotInitialized>()));
+            Tool::locate(source, false)?;
+        }
+        fs::write(profile.join("loginusers.vdf"), b"cached")?;
+        fs::write(first.path().join("steam.dll"), b"MZ-first")?;
+        fs::write(first.path().join("runtime.DLL"), b"runtime")?;
+        fs::write(second.path().join("steam.dll"), b"MZ-second")?;
+        let prepare = |dir: &Path, disabled| {
+            Tool::locate(dir, disabled)?.prepare_run(Uuid::new_v4(), profile, vec![], || false)
+        };
+        prepare(first.path(), true)?;
+        assert_eq!(fs::read(profile.join("steam.cfg"))?, crate::policy::CONTENT);
+        assert_eq!(fs::read(profile.join("runtime.DLL"))?, b"runtime");
+        assert!(prepare(profile, true).is_err());
+        prepare(second.path(), true)?;
+        assert_eq!(fs::read(profile.join("steam.dll"))?, b"MZ-second");
+        assert!(!profile.join("runtime.DLL").exists());
+        prepare(second.path(), false)?;
+        assert!(!profile.join("steam.cfg").exists());
+        fs::write(profile.join("steamcmd.exe"), b"self-updated")?;
+        prepare(second.path(), false)?;
+        assert_eq!(fs::read(profile.join("steamcmd.exe"))?, b"self-updated");
+        assert_eq!(fs::read(profile.join("loginusers.vdf"))?, b"cached");
+        assert!(!profile.join("package").exists());
+        assert_eq!(fs::read(first.path().join("steam.cfg"))?, b"custom");
+        assert_eq!(fs::read(second.path().join("steam.cfg"))?, b"custom");
+        Ok(())
+    }
+
+    #[test]
     fn aborted_prepare_stops_before_persisting_the_private_copy_or_user_dirs() -> Result<()> {
         let source_dir = tempfile::tempdir()?;
         let source_exe = source_dir.path().join("steamcmd.exe");
@@ -367,7 +524,7 @@ mod tests {
 
         let profile_dir = tempfile::tempdir()?;
         let profile = profile_dir.path().canonicalize()?;
-        let tool = Tool::locate(source_dir.path())?;
+        let tool = Tool::locate(source_dir.path(), false)?;
 
         // 入口已中止：不复制也不创建用户目录。
         let aborted = tool.prepare_run(Uuid::new_v4(), &profile, vec!["+quit".into()], || true);
@@ -400,7 +557,9 @@ mod tests {
         let plain = tool_path(&profile);
         assert_eq!(plain.canonicalize()?, profile);
         assert!(!plain.starts_with(r"\\?\"));
-        let fixture = Tool(std::env::current_exe()?);
+        let source = tempfile::tempdir()?;
+        fs::copy(std::env::current_exe()?, source.path().join("steamcmd.exe"))?;
+        let fixture = Tool::locate(source.path(), false)?;
         let mut run = fixture.run(Uuid::new_v4(), &profile, vec!["--list".into()])?;
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let mut seen = false;
@@ -434,7 +593,8 @@ mod tests {
             .downloads(id, None, Default::default())
             .args(Some(&target), None)
             .context("构建测试参数失败")?;
-        let mut run = Tool::locate(Path::new(&source))?.run(Uuid::new_v4(), &profile, args)?;
+        let mut run =
+            Tool::locate(Path::new(&source), true)?.run(Uuid::new_v4(), &profile, args)?;
         tokio::time::timeout(std::time::Duration::from_secs(900), async {
             let mut output = crate::steamcmd::Output::new(id);
             while let Some(bytes) = run.read().await? {

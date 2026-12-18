@@ -1,4 +1,6 @@
 mod decode;
+mod expansion;
+pub(crate) use expansion::Expansion;
 mod encode;
 mod limits;
 mod paths;
@@ -118,15 +120,18 @@ pub fn create(
     ))
 }
 
-pub fn extract(
+fn decode_source(
     access: &Access,
     generation: &str,
     source: &str,
-    target: &str,
     format: Format,
-) -> Result<Object, CallError> {
+    expected: Option<&str>,
+) -> Result<(decode::Decoder, Option<String>), CallError> {
     let mut input = access.open_read(source, generation).map_err(fs_error)?;
     let source_meta = input.metadata().clone();
+    if expected.is_some_and(|v| v != source_meta.revision) {
+        return Err(CallError::invalid("源对象已变化，请重新预检归档"));
+    }
     if source_meta.size > MAX_BYTES {
         return Err(tree::budget("压缩正文超过 8 GiB"));
     }
@@ -142,11 +147,27 @@ pub fn extract(
         let stem = name
             .get(..name.len().saturating_sub(3))
             .filter(|_| name.to_ascii_lowercase().ends_with(".gz"));
-        Some(stem.filter(|s| !s.is_empty()).unwrap_or("data"))
+        Some(stem.filter(|s| !s.is_empty()).unwrap_or("data").to_owned())
     } else {
         None
     };
 
+    scratch.flush().map_err(fs_error)?;
+    scratch.rewind().map_err(fs_error)?;
+    Ok((
+        decode::Decoder::start(scratch.into_file(), format)?,
+        gz_name,
+    ))
+}
+
+pub fn extract(
+    access: &Access,
+    generation: &str,
+    source: &str,
+    target: &str,
+    format: Format,
+) -> Result<Object, CallError> {
+    let (mut decoder, gz_name) = decode_source(access, generation, source, format, None)?;
     let existing = match access.stat(target, generation) {
         Ok(entry) if entry.kind == EntryKind::Directory => true,
         Ok(_) => return Err(CallError::invalid("解压目标已存在但不是目录")),
@@ -159,15 +180,8 @@ pub fn extract(
     let result = (|| {
         let mut names = paths::Paths::default();
         let mut bytes = 0u64;
-        scratch.flush().map_err(fs_error)?;
-        scratch.rewind().map_err(fs_error)?;
-        let mut decoder = decode::Decoder::start(scratch.into_file(), format)?;
         while let Some(record) = decoder.record()? {
-            let name = if format == Format::Gz {
-                gz_name.expect("GZ name")
-            } else {
-                record.path.as_str()
-            };
+            let name = gz_name.as_deref().unwrap_or(&record.path);
             let validated = paths::normalize(name, record.directory)?;
             let dirs = names.add(&validated, record.directory)?;
             for dir in dirs {

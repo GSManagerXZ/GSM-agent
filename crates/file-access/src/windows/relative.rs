@@ -387,6 +387,61 @@ fn rename_handle(file: &File, parent: &File, name: &OsStr) -> io::Result<()> {
     }
     Ok(())
 }
+fn replace_handle(
+    file: &File,
+    parent: &File,
+    name: &OsStr,
+    revision: &str,
+    preserve: bool,
+    before: Option<u64>,
+) -> io::Result<(File, OsString)> {
+    let original = child_shared(
+        parent,
+        name,
+        DELETE | if preserve { 0x20000 | 1 } else { 0 },
+        false,
+        1,
+        false,
+        1,
+    )?;
+    instance::canonical(&original, name)?;
+    let current = instance::regular(&original, name)?;
+    if current.kind != EntryKind::File || current.revision != revision {
+        return Err(changed());
+    }
+    if preserve {
+        instance::preserve(&original, file)?;
+    }
+    // NTFS 不允许原文件禁止共享删除时直接覆盖。先用同一独占句柄隔离原件，
+    // 再不可覆盖发布；第三方抢占原名时保留隔离原件，不覆盖第三方文件。
+    let backup = OsString::from(format!(".gsm-stage-{}", uuid::Uuid::new_v4().simple()));
+    if let Some(unix_ms) = before {
+        crate::check_publish_time(unix_ms)?;
+    }
+    rename_handle(&original, parent, &backup)?;
+    if let Err(error) = before
+        .map(crate::check_publish_time)
+        .transpose()
+        .and_then(|_| rename_handle(file, parent, name))
+    {
+        return match rename_handle(&original, parent, name) {
+            Ok(()) => Err(error),
+            Err(restore) => Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                format!("条件发布后无法恢复原位，保留原件 {backup:?}：{error}；{restore}"),
+            )),
+        };
+    }
+    Ok((original, backup))
+}
+fn discard_backup((original, backup): (File, OsString)) -> io::Result<()> {
+    disposition(&original).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            format!("新内容已发布，原件 {backup:?} 未清理：{e}"),
+        )
+    })
+}
 fn disposition(file: &File) -> io::Result<()> {
     let yes: u8 = 1;
     if unsafe { SetFileInformationByHandle(file.as_raw_handle(), 4, (&yes as *const u8).cast(), 1) }
@@ -445,8 +500,8 @@ impl Stage {
         self.publish(None)
     }
     pub(super) fn commit_before(self, unix_ms: u64) -> io::Result<Entry> {
-        if self.pins.is_empty() || self.revision.is_some() {
-            return Err(invalid("到期发布仅允许实例上传新文件"));
+        if self.pins.is_empty() {
+            return Err(invalid("到期发布仅允许实例上传新文件或按版本替换"));
         }
         self.publish(Some(unix_ms))
     }
@@ -459,41 +514,10 @@ impl Stage {
             ordinary(dir)?;
         }
         if let Some(revision) = &self.revision {
-            let original = child_shared(
-                &self.parent,
-                &self.name,
-                DELETE | 0x20000 | 1,
-                false,
-                1,
-                false,
-                1,
-            )?;
-            instance::canonical(&original, &self.name)?;
-            let current = instance::regular(&original, &self.name)?;
-            if current.kind != EntryKind::File || &current.revision != revision {
-                return Err(changed());
-            }
-            instance::preserve(&original, &self.file)?;
-            // NTFS 不允许原文件禁止共享删除时直接覆盖。先用同一独占句柄隔离原件，
-            // 再不可覆盖发布；第三方抢占原名时保留隔离原件，不覆盖第三方文件。
-            let backup = OsString::from(format!(".gsm-stage-{}", uuid::Uuid::new_v4().simple()));
-            rename_handle(&original, &self.parent, &backup)?;
-            if let Err(error) = rename_handle(&self.file, &self.parent, &self.name) {
-                return match rename_handle(&original, &self.parent, &self.name) {
-                    Ok(()) => Err(error),
-                    Err(restore) => Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        format!("条件保存后无法恢复原位，保留原件 {backup:?}：{error}；{restore}"),
-                    )),
-                };
-            }
+            let backup =
+                replace_handle(&self.file, &self.parent, &self.name, revision, true, before)?;
             self.live = false;
-            disposition(&original).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    format!("新内容已发布，原件 {backup:?} 未清理：{e}"),
-                )
-            })?;
+            discard_backup(backup)?;
         } else {
             if let Some(unix_ms) = before {
                 crate::check_publish_time(unix_ms)?;

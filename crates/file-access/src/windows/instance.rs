@@ -278,12 +278,29 @@ impl Instance {
         child(pins.last().unwrap(), name, 0, true, 2, false).map(drop)
     }
 
-    pub(in crate::windows) fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+    pub(in crate::windows) fn rename(
+        &self,
+        from: &str,
+        to: &str,
+        expected: Option<&str>,
+        replacement: Option<&str>,
+    ) -> io::Result<()> {
         let (old, source) = self.target(from)?;
         let (new, dest) = self.target(to)?;
         let file = child_shared(old.last().unwrap(), source, DELETE, false, 1, false, 1)?;
         canonical(&file, source)?;
-        regular(&file, source)?;
+        let actual = regular(&file, source)?;
+        if expected.is_some_and(|v| v != actual.revision) {
+            return Err(changed());
+        }
+        if let Some(revision) = replacement {
+            if actual.kind != EntryKind::File {
+                return Err(changed());
+            }
+            // 移动保留源文件自身的 ACL；同一源句柄一直禁止共享写入和删除。
+            let backup = replace_handle(&file, new.last().unwrap(), dest, revision, false, None)?;
+            return discard_backup(backup);
+        }
         rename_handle(&file, new.last().unwrap(), dest)
     }
 

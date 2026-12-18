@@ -506,7 +506,7 @@ impl Root {
         let a = self.target(from)?;
         let b = self.target(to)?;
         if self.instance.is_some() {
-            return bound::instance_move(&self.staging, &a, &b);
+            return bound::instance_move(&self.staging, &a, &b, None, None);
         }
         let original = raw_entry(&a.parent, &a.name)?;
         a.check()?;
@@ -517,6 +517,28 @@ impl Root {
         move_at(&a.parent, &a.name, &b.parent, &b.name, false)?;
         sync(&a.parent)?;
         sync(&b.parent)
+    }
+    pub(super) fn instance_move(
+        &self,
+        from: &str,
+        to: &str,
+        source: &str,
+        target: Option<&str>,
+    ) -> io::Result<()> {
+        if self.instance.is_none()
+            || from == to
+            || source.len() > 256
+            || target.is_some_and(|v| v.len() > 256)
+        {
+            return Err(invalid("实例条件移动的作用域、路径或版本无效"));
+        }
+        bound::instance_move(
+            &self.staging,
+            &self.target(from)?,
+            &self.target(to)?,
+            Some(source),
+            target,
+        )
     }
     pub(super) fn delete(
         &self,
@@ -658,8 +680,8 @@ impl StagedFile {
         self.publish(None)
     }
     pub(super) fn commit_before(self, unix_ms: u64) -> io::Result<Entry> {
-        if self.target.instance.is_none() || self.mode != WriteMode::CreateNew {
-            return Err(invalid("到期发布仅允许实例上传新文件"));
+        if self.target.instance.is_none() || self.mode == WriteMode::Replace {
+            return Err(invalid("到期发布仅允许实例上传新文件或按版本替换"));
         }
         self.publish(Some(unix_ms))
     }
@@ -692,31 +714,30 @@ impl StagedFile {
         }
         self.file.sync_all()?;
         let mut result = entry(&self.file.metadata()?, self.target.name.clone())?;
-        if self.target.instance.is_some() {
-            self.target.check()?;
-            if let Some(expected) = &self.original
-                && raw_entry(&self.target.parent, &self.target.name)?.revision != expected.revision
-            {
-                return Err(changed());
-            }
-        }
         if let Some(unix_ms) = before {
             crate::check_publish_time(unix_ms)?;
         }
-        move_at(
-            &self.dir,
-            &self.name,
-            &self.target.parent,
-            &self.target.name,
-            self.original.is_some() && self.mode != WriteMode::CreateNew,
-        )?;
-        self.live = false;
-        sync(&self.target.parent)?;
-        sync(&self.dir)?;
         if self.target.instance.is_some() {
-            self.target
-                .check()
-                .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?;
+            let backup = bound::publish_scoped(
+                &self.dir,
+                &self.name,
+                &self.target,
+                self.original.as_ref().map(|e| e.revision.as_str()),
+                || before.map(crate::check_publish_time).transpose().map(drop),
+            )?;
+            self.live = false;
+            bound::finish_publish(&self.dir, &self.target, backup, None)?;
+        } else {
+            move_at(
+                &self.dir,
+                &self.name,
+                &self.target.parent,
+                &self.target.name,
+                self.original.is_some() && self.mode != WriteMode::CreateNew,
+            )?;
+            self.live = false;
+            sync(&self.target.parent)?;
+            sync(&self.dir)?;
         }
         result.revision = entry(
             &self
@@ -724,7 +745,8 @@ impl StagedFile {
                 .metadata()
                 .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?,
             result.name.clone(),
-        )?
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?
         .revision;
         Ok(result)
     }

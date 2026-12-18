@@ -158,6 +158,10 @@ impl Client {
         self.connect(Some(generation))?
             .version(Request::InstanceVersion {})
     }
+    pub(crate) fn instance_batch_available(&self, generation: &str) -> io::Result<bool> {
+        self.connect(Some(generation))?
+            .version(Request::InstanceBatchVersion {})
+    }
     pub(crate) fn instance(&self, scope: &DirectoryBinding) -> io::Result<Self> {
         if scope.file_path == "/" {
             return Err(denied("文件授权根不能作为实例文件根"));
@@ -365,6 +369,25 @@ impl Client {
     }
     pub(crate) fn mkdir(&self, path: &str, generation: &str) -> io::Result<()> {
         self.perform(generation, Request::Mkdir { path: path.into() }, true)
+    }
+    pub(crate) fn instance_move(
+        &self,
+        from: &str,
+        to: &str,
+        generation: &str,
+        source: &str,
+        target: Option<&str>,
+    ) -> io::Result<()> {
+        self.perform(
+            generation,
+            Request::InstanceMove {
+                from: from.into(),
+                to: to.into(),
+                source: source.into(),
+                target: target.map(str::to_owned),
+            },
+            true,
+        )
     }
     pub(crate) fn rename(&self, from: &str, to: &str, generation: &str) -> io::Result<()> {
         self.perform(

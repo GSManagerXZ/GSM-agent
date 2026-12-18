@@ -208,7 +208,7 @@ fn copy_exact_with_check(
     Ok(())
 }
 
-fn abort_stage(cleanup: io::Result<()>, cause: &CallError) -> Result<(), CallError> {
+pub(crate) fn abort_stage(cleanup: io::Result<()>, cause: &CallError) -> Result<(), CallError> {
     cleanup.map_err(|error| CallError {
         code: CallCode::OutcomeUnknown,
         message: format!("{}；无法确认暂存已清理：{error}", cause.message),
@@ -224,6 +224,31 @@ pub fn copy(
     copy_with_check(access, generation, source, target, &|| Ok(()))
 }
 
+pub(crate) fn copy_file(
+    access: &Access,
+    generation: &str,
+    root: &Node,
+    target: &str,
+    mode: WriteMode,
+    check: &impl Fn() -> Result<(), CallError>,
+) -> Result<(), CallError> {
+    if root.entry.size > MAX_BYTES {
+        return Err(budget("文件总大小超过 8 GiB"));
+    }
+    let input = open(access, generation, root)?;
+    let mut writer = access
+        .begin_write(target, generation, mode)
+        .map_err(fs_error)?;
+    if let Err(error) = copy_exact_with_check(input, &mut writer, root.entry.size, check)
+        .and_then(|_| ensure_current(access, generation, root))
+        .and_then(|_| check())
+    {
+        abort_stage(writer.abort(), &error)?;
+        return Err(error);
+    }
+    writer.commit().map(drop).map_err(fs_error)
+}
+
 pub(crate) fn copy_with_check(
     access: &Access,
     generation: &str,
@@ -236,18 +261,14 @@ pub(crate) fn copy_with_check(
     check()?;
     match root.entry.kind {
         EntryKind::File => {
-            let input = open(access, generation, root)?;
-            let mut writer = access
-                .begin_write(target, generation, WriteMode::CreateNew)
-                .map_err(fs_error)?;
-            if let Err(error) = copy_exact_with_check(input, &mut writer, root.entry.size, check)
-                .and_then(|_| ensure_current(access, generation, root))
-                .and_then(|_| check())
-            {
-                abort_stage(writer.abort(), &error)?;
-                return Err(error);
-            }
-            writer.commit().map_err(fs_error)?;
+            copy_file(
+                access,
+                generation,
+                root,
+                target,
+                WriteMode::CreateNew,
+                check,
+            )?;
         }
         EntryKind::Directory => {
             let parent = Path::new(target)

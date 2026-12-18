@@ -43,6 +43,7 @@ struct Ticket {
     limit: Option<NonZeroU64>,
     expires: Instant,
     scope: Option<DirectoryBinding>,
+    revision: Option<String>,
     deadline: Option<Instant>,
     identity: Option<String>,
     state: Mutex<Lifecycle>,
@@ -54,6 +55,7 @@ struct ScopedPath {
     scope: DirectoryBinding,
     path: String,
     expires_at: Option<i64>,
+    revision: Option<String>,
 }
 
 struct Lifecycle {
@@ -109,10 +111,13 @@ impl Transfers {
                     ));
                 }
                 let scoped = decode_path(&path)?;
-                if scoped.is_some() && overwrite {
+                let revision = scoped.as_ref().and_then(|spec| spec.revision.clone());
+                if (scoped.is_some() && overwrite)
+                    || (revision.is_some() && direction != wire::Direction::Upload)
+                {
                     return Err(error(
                         StreamCode::InvalidArgument,
-                        "实例上传不能覆盖已有文件",
+                        "仅实例上传可以按版本替换，禁止无条件覆盖",
                     ));
                 }
                 let path = scoped.as_ref().map_or(path, |spec| spec.path.clone());
@@ -138,18 +143,7 @@ impl Transfers {
                         Ok((generation, Some(entry.size), scope.map(|_| entry.identity)))
                     } else {
                         if scope.is_some() {
-                            let parent = checked.rsplit_once('/').map_or("", |(prefix, _)| prefix);
-                            match access.stat(&checked, &generation) {
-                                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-                                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                                Err(e) => return Err(e),
-                            }
-                            if access.stat(parent, &generation)?.kind != EntryKind::Directory {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidInput,
-                                    "上传父路径不是目录",
-                                ));
-                            }
+                            check_upload(&access, &generation, &checked, revision.as_deref())?;
                         }
                         Ok((generation, None, None))
                     }
@@ -318,6 +312,7 @@ impl Transfers {
                 overwrite,
                 limit,
                 expires,
+                revision: scoped.as_ref().and_then(|spec| spec.revision.clone()),
                 scope: scoped.map(|spec| spec.scope),
                 deadline: business,
                 identity,
@@ -471,15 +466,20 @@ impl Transfers {
         let access = self.access.clone();
         let ticket = active.ticket.clone();
         let mut target = blocking(move || {
-            ticket.access(&access)?.begin_write(
-                &ticket.path,
-                &ticket.generation,
-                if ticket.overwrite {
-                    WriteMode::Replace
-                } else {
-                    WriteMode::CreateNew
-                },
-            )
+            ticket
+                .access(&access)?
+                .begin_write(
+                    &ticket.path,
+                    &ticket.generation,
+                    if let Some(revision) = &ticket.revision {
+                        WriteMode::IfRevision(revision.clone())
+                    } else if ticket.overwrite {
+                        WriteMode::Replace
+                    } else {
+                        WriteMode::CreateNew
+                    },
+                )
+                .map_err(|e| ticket.upload_error(e))
         })
         .await?;
         active.ticket.live()?;
@@ -534,7 +534,9 @@ impl Transfers {
         let committed = spawn_blocking(move || {
             if ticket.scope.is_some() {
                 ticket.access(&access)?;
-                target.commit_before(ticket.begin_publish()?)
+                target
+                    .commit_before(ticket.begin_publish()?)
+                    .map_err(|e| ticket.upload_error(e))
             } else {
                 target.commit()
             }
@@ -559,6 +561,13 @@ impl Transfers {
 }
 
 impl Ticket {
+    fn upload_error(&self, cause: io::Error) -> io::Error {
+        if self.scope.is_some() {
+            upload_error(self.revision.as_deref(), cause)
+        } else {
+            cause
+        }
+    }
     fn clamp(&self, time: Instant) -> Instant {
         self.deadline.map_or(time, |deadline| time.min(deadline))
     }
@@ -598,8 +607,11 @@ impl Ticket {
                 "实例传输已撤销或租期已过，未发布",
             ));
         }
-        let until = state.lease.ok_or_else(|| io::Error::other("缺少实例传输租期"))?;
-        let wall = SystemTime::now().duration_since(UNIX_EPOCH)
+        let until = state
+            .lease
+            .ok_or_else(|| io::Error::other("缺少实例传输租期"))?;
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .map_err(|_| io::Error::other("系统时间无效"))?;
         let cutoff = u64::try_from((wall + until.duration_since(now)).as_millis())
             .map_err(|_| io::Error::other("租期时间溢出"))?;
@@ -681,6 +693,46 @@ impl Drop for Active {
     }
 }
 
+fn upload_error(revision: Option<&str>, cause: io::Error) -> io::Error {
+    use io::ErrorKind::*;
+    match (revision, cause.kind()) {
+        (Some(_), NotFound | NotADirectory | AlreadyExists | InvalidData) => {
+            io::Error::new(InvalidData, "上传目标已变化，请重新预检")
+        }
+        (None, AlreadyExists) => io::Error::new(AlreadyExists, "上传目标已存在，请重新预检"),
+        _ => cause,
+    }
+}
+
+fn check_upload(
+    access: &Access,
+    generation: &str,
+    path: &str,
+    revision: Option<&str>,
+) -> io::Result<()> {
+    if revision.is_some() && !access.instance_batch_available(generation)? {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "请先一起更新文件插件与执行器，再重新预检上传",
+        ));
+    }
+    match (revision, access.stat(path, generation)) {
+        (None, Err(e)) if e.kind() == io::ErrorKind::NotFound => (),
+        (Some(expected), Ok(item)) if item.kind == EntryKind::File && item.revision == expected => {
+        }
+        (_, Ok(_)) => return Err(upload_error(revision, io::ErrorKind::AlreadyExists.into())),
+        (_, Err(e)) => return Err(upload_error(revision, e)),
+    }
+    let parent = path.rsplit_once('/').map_or("", |(prefix, _)| prefix);
+    if access.stat(parent, generation)?.kind != EntryKind::Directory {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "上传父路径不是目录",
+        ));
+    }
+    Ok(())
+}
+
 fn decode_path(path: &str) -> Result<Option<ScopedPath>, StreamError> {
     let Some(encoded) = path.strip_prefix(instance::TRANSFER_PREFIX) else {
         return Ok(None);
@@ -688,6 +740,13 @@ fn decode_path(path: &str) -> Result<Option<ScopedPath>, StreamError> {
     let invalid = || error(StreamCode::InvalidArgument, "实例传输参数无效");
     let raw = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
     let spec: ScopedPath = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+    if spec
+        .revision
+        .as_ref()
+        .is_some_and(|v| v.is_empty() || v.len() > 256)
+    {
+        return Err(invalid());
+    }
     instance::relative_path(&spec.path, false).map_err(io_stream)?;
     Ok(Some(spec))
 }
@@ -789,6 +848,7 @@ mod tests {
             limit: None,
             expires,
             scope: None,
+            revision: None,
             deadline: None,
             identity: None,
             state: Mutex::new(Lifecycle {
@@ -829,6 +889,47 @@ mod tests {
         assert!(matches!(expired.snapshot().state, wire::State::Expired));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn conditional_upload_checks_issue_and_publication_against_same_revision() -> io::Result<()> {
+        use std::fs;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("game");
+        let access = Access::for_node("upload")?;
+        let g = access.generation()?;
+        let bound =
+            access.instance(&access.bind_directory(root.to_str().unwrap(), &g, true, false)?)?;
+        check_upload(&bound, &g, "file", None)?;
+        fs::write(root.join("file"), b"initial")?;
+        let revision = bound.stat("file", &g)?.revision;
+        assert!(
+            check_upload(&bound, &g, "file", None)
+                .unwrap_err()
+                .to_string()
+                .starts_with("上传目标已存在")
+        );
+        check_upload(&bound, &g, "file", Some(&revision))?;
+        let mut pending = bound.begin_write("file", &g, WriteMode::IfRevision(revision.clone()))?;
+        pending.write_all(b"late upload")?;
+        fs::write(root.join("file"), b"changed")?;
+        assert!(check_upload(&bound, &g, "file", Some(&revision)).is_err());
+        let failed = upload_error(
+            Some(&revision),
+            pending.commit_before(u64::MAX).unwrap_err(),
+        );
+        assert!(failed.to_string().starts_with("上传目标已变化"));
+        assert_eq!(fs::read(root.join("file"))?, b"changed");
+        let mut fresh = bound.begin_write(
+            "file",
+            &g,
+            WriteMode::IfRevision(bound.stat("file", &g)?.revision),
+        )?;
+        fresh.write_all(b"accepted")?;
+        fresh.commit_before(u64::MAX)?;
+        assert_eq!(fs::read(root.join("file"))?, b"accepted");
+        Ok(())
+    }
+
     #[test]
     fn instance_ticket_renewal_is_bounded_and_revocation_is_irreversible() {
         let access = Access::for_node(&Uuid::nil().to_string()).unwrap();
@@ -850,6 +951,18 @@ mod tests {
         let mut outside = payload.clone();
         outside["path"] = serde_json::json!("../secret");
         assert!(decode_path(&envelope(&outside)).is_err());
+        let mut replacement = payload.clone();
+        replacement["revision"] = serde_json::json!("r");
+        assert_eq!(
+            decode_path(&envelope(&replacement))
+                .unwrap()
+                .unwrap()
+                .revision
+                .as_deref(),
+            Some("r")
+        );
+        replacement["revision"] = serde_json::json!("a".repeat(257));
+        assert!(decode_path(&envelope(&replacement)).is_err());
         let spec = decode_path(&envelope(&payload)).unwrap().unwrap();
         let grant = transfers
             .issue(

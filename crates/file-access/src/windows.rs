@@ -49,6 +49,9 @@ impl Client {
         self.check(generation)?;
         Ok(true)
     }
+    pub(super) fn instance_batch_available(&self, generation: &str) -> io::Result<bool> {
+        self.instance_available(generation)
+    }
     pub(super) fn instance(&self, scope: &DirectoryBinding) -> io::Result<Self> {
         self.check(&scope.generation)?;
         Ok(Self {
@@ -190,13 +193,30 @@ impl Client {
         }
         fs::create_dir(path_arg(path)?)
     }
+    pub(super) fn instance_move(
+        &self,
+        from: &str,
+        to: &str,
+        generation: &str,
+        source: &str,
+        target: Option<&str>,
+    ) -> io::Result<()> {
+        self.check(generation)?;
+        let _lock = PUBLISH
+            .lock()
+            .map_err(|_| io::Error::other("文件发布锁不可用"))?;
+        self.instance
+            .as_ref()
+            .ok_or_else(|| invalid("缺少实例绑定"))?
+            .rename(from, to, Some(source), target)
+    }
     pub(super) fn rename(&self, from: &str, to: &str, generation: &str) -> io::Result<()> {
         self.check(generation)?;
         let _lock = PUBLISH
             .lock()
             .map_err(|_| io::Error::other("file publication lock poisoned"))?;
         if let Some(instance) = &self.instance {
-            return instance.rename(from, to);
+            return instance.rename(from, to, None, None);
         }
         if self.recursive {
             return relative::rename(path_arg(from)?, path_arg(to)?);

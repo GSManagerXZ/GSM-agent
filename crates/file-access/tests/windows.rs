@@ -233,3 +233,52 @@ fn instance_rejects_aliases_links_and_root_replacement() -> io::Result<()> {
     assert_eq!(fs::read(other.join("private.txt"))?, b"outside");
     Ok(())
 }
+
+#[test]
+fn competing_move_and_upload_publish_only_once() -> io::Result<()> {
+    use std::{fs, sync::Barrier, thread};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("game");
+    let access = Access::for_node("race")?;
+    let g = access.generation()?;
+    let bound =
+        access.instance(&access.bind_directory(root.to_str().unwrap(), &g, true, false)?)?;
+    fs::write(root.join("source"), b"initial")?;
+    fs::write(root.join("target"), b"original")?;
+    let stale = bound.stat("source", &g)?.revision;
+    let dest = bound.stat("target", &g)?.revision;
+    fs::write(root.join("source"), b"changed source")?;
+    assert!(
+        bound
+            .instance_move("source", "target", &g, &stale, Some(&dest))
+            .is_err()
+    );
+    let source = bound.stat("source", &g)?.revision;
+    let mode = WriteMode::IfRevision(dest.clone());
+    let expired = bound.begin_write("target", &g, mode.clone())?;
+    assert!(expired.commit_before(0).is_err());
+    assert_eq!(fs::read(root.join("target"))?, b"original");
+    let mut upload = bound.begin_write("target", &g, mode)?;
+    upload.write_all(b"uploaded")?;
+    let barrier = Barrier::new(2);
+    let (moved, uploaded) = thread::scope(|scope| {
+        let moving = scope.spawn(|| {
+            barrier.wait();
+            bound
+                .instance_move("source", "target", &g, &source, Some(&dest))
+                .is_ok()
+        });
+        barrier.wait();
+        let uploaded = upload.commit_before(u64::MAX).is_ok();
+        (moving.join().unwrap(), uploaded)
+    });
+    assert_ne!(moved, uploaded);
+    if moved {
+        assert!(!root.join("source").exists());
+        assert_eq!(fs::read(root.join("target"))?, b"changed source");
+    } else {
+        assert_eq!(fs::read(root.join("source"))?, b"changed source");
+        assert_eq!(fs::read(root.join("target"))?, b"uploaded");
+    }
+    Ok(())
+}

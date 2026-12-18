@@ -100,6 +100,78 @@ impl Worker {
             .unwrap();
         assert!(self.child.wait().await.unwrap().success());
     }
+
+    async fn submit_batch(&mut self, scope: &Value, mut input: Value) -> Value {
+        use gsm_plugin_sdk::{TaskRequest, TaskSnapshot, TaskState};
+        self.seq += 1;
+        let seq = self.seq;
+        input["scope"] = scope.clone();
+        input["operation"] = json!("batch");
+        write_frame(
+            &mut self.input,
+            &HostFrame::Call {
+                sequence: seq,
+                request_id: format!("batch-{seq}"),
+                action: "file.instance".into(),
+                input: input.as_object().unwrap().clone(),
+                task_id: None,
+                task_generation: None,
+            },
+        )
+        .await
+        .unwrap();
+        let frame = self.receive().await;
+        let WorkerFrame::TaskRequest {
+            sequence,
+            request:
+                TaskRequest::Submit {
+                    action,
+                    request_id,
+                    input,
+                },
+        } = frame
+        else {
+            panic!("未按预期提交持久任务：{frame:?}")
+        };
+        assert_eq!(action, "file.instance.task");
+        assert_eq!(request_id, format!("batch-{seq}"));
+        write_frame(
+            &mut self.input,
+            &HostFrame::TaskReply {
+                sequence,
+                result: Ok(TaskSnapshot {
+                    task_id: format!("id-{seq}"),
+                    plugin_id: "file.manager".into(),
+                    action,
+                    request_id,
+                    state: TaskState::Queued,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    plugin_version: env!("CARGO_PKG_VERSION").into(),
+                    generation: None,
+                    output: None,
+                    error: None,
+                    cancellation_requested: None,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let WorkerFrame::Result {
+            sequence, output, ..
+        } = self.receive().await
+        else {
+            panic!("缺少任务编号")
+        };
+        assert_eq!(sequence, seq);
+        assert_eq!(output["taskId"], format!("id-{seq}"));
+        Value::Object(input)
+    }
+
+    async fn batch(&mut self, scope: &Value, input: Value) -> Value {
+        let queued = self.submit_batch(scope, input).await;
+        self.call("file.instance.task", queued, true).await.unwrap()
+    }
 }
 
 #[tokio::test]
@@ -292,6 +364,7 @@ async fn instance_worker_actions_scope_cursor_and_derive_archive_targets() {
         .unwrap();
     assert_eq!(caps["nodeId"], NODE);
     assert_eq!(caps["version"], 1);
+    assert_eq!(caps["batchVersion"], 1);
     assert_eq!(caps["os"], "windows");
     let resolved = w
         .call(
@@ -362,6 +435,262 @@ async fn instance_worker_actions_scope_cursor_and_derive_archive_targets() {
     assert_eq!(
         std::fs::read(game.join("files/data.txt")).unwrap(),
         b"original"
+    );
+    w.close().await;
+}
+
+fn decision(conflict: &Value, action: &str) -> Value {
+    json!({"index":conflict["index"].as_f64(), "path":conflict["path"], "revision":conflict["revision"], "action":action})
+}
+
+#[tokio::test]
+async fn batch_keeps_sources_and_revalidates_conflicts_per_item() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("game");
+    fs::create_dir_all(game.join("out/dir")).unwrap();
+    fs::create_dir_all(game.join("dir")).unwrap();
+    for name in ["a", "b", "c", "d", "e", "dir/child"] {
+        fs::write(game.join(name), name).unwrap();
+    }
+    for name in ["out/a", "out/b", "out/d"] {
+        fs::write(game.join(name), "old").unwrap();
+    }
+    let mut w = Worker::new(temp.path()).await;
+    let scope = &w
+        .call(
+            "file.resolveDirectory",
+            json!({"path":game,"view":"host"}),
+            false,
+        )
+        .await
+        .unwrap()["binding"];
+    let items = ["a", "b", "dir", "c", "d", "e"]
+        .map(|path| json!({"path":path,"target":format!("out/{path}")}));
+    let preview = w
+        .batch(scope, json!({"action":"move","preview":true,"items":items}))
+        .await;
+    assert_eq!(preview["results"], json!([]));
+    let conflicts = preview["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 4);
+    assert_eq!(conflicts[2]["canReplace"], false);
+    assert_eq!(fs::read(game.join("out/a")).unwrap(), b"old");
+    assert!(!game.join("out/c").exists());
+    fs::write(game.join("out/d"), "changed").unwrap();
+    fs::write(game.join("out/e"), "new conflict").unwrap();
+    let decisions = conflicts
+        .iter()
+        .map(|c| decision(c, if c["index"] == 1 { "skip" } else { "replace" }))
+        .collect::<Vec<_>>();
+    let result = w
+        .batch(
+            scope,
+            json!({"action":"move","items":items,"decisions":decisions}),
+        )
+        .await;
+    let statuses = result["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["status"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        statuses,
+        [
+            "completed",
+            "skipped",
+            "failed",
+            "completed",
+            "failed",
+            "failed"
+        ],
+        "{result}"
+    );
+    assert_eq!(fs::read(game.join("out/a")).unwrap(), b"a");
+    assert_eq!(fs::read(game.join("out/b")).unwrap(), b"old");
+    assert_eq!(fs::read(game.join("out/d")).unwrap(), b"changed");
+    assert_eq!(fs::read(game.join("out/e")).unwrap(), b"new conflict");
+    for name in ["b", "d", "e", "dir/child"] {
+        assert!(game.join(name).exists());
+    }
+    assert!(!game.join("a").exists());
+    let result = w.batch(scope, json!({"action":"copy","items":[items[1],{"path":"dir","target":"new"}],"decisions":[{"index":0.0,"path":"out/b","revision":conflicts[1]["revision"],"action":"replace"}]})).await;
+    assert_eq!(result["results"][0]["status"], "completed", "{result}");
+    assert_eq!(fs::read(game.join("out/b")).unwrap(), b"b");
+    assert!(game.join("new/child").exists());
+    let queued = w.submit_batch(scope, json!({"action":"delete","items":[{"path":"b","kind":"file"},{"path":"new","kind":"directory"}]})).await;
+    fs::write(game.join("b"), "modified").unwrap();
+    let result = w.call("file.instance.task", queued, true).await.unwrap();
+    assert_eq!(result["results"][0]["status"], "failed");
+    assert_eq!(result["results"][1]["status"], "completed");
+    assert!(game.join("b").exists() && !game.join("new").exists());
+    w.close().await;
+}
+
+#[tokio::test]
+async fn extract_merges_nested_files_and_upload_creates_only_directories() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("game");
+    for dir in [
+        "src/dir",
+        "src/missing",
+        "src/blocked",
+        "dir",
+        "src/empty",
+        "src/dir/empty",
+        "dir/empty",
+    ] {
+        fs::create_dir_all(game.join(dir)).unwrap();
+    }
+    for file in ["src/dir/a", "src/dir/b", "src/missing/c", "src/blocked/d"] {
+        fs::write(game.join(file), "fresh").unwrap();
+    }
+    for file in ["dir/a", "dir/b", "dir/other", "blocked"] {
+        fs::write(game.join(file), "keep").unwrap();
+    }
+    let mut w = Worker::new(temp.path()).await;
+    let scope = &w
+        .call(
+            "file.resolveDirectory",
+            json!({"path":game,"view":"host"}),
+            false,
+        )
+        .await
+        .unwrap()["binding"];
+    let packed = w
+        .batch(
+            scope,
+            json!({"action":"archive","items":[{"path":"src","target":"pkg.zip"}]}),
+        )
+        .await;
+    assert_eq!(packed["results"][0]["status"], "completed", "{packed}");
+    let items = json!([{"path":"pkg.zip","target":""}]);
+    let preview = w
+        .batch(
+            scope,
+            json!({"action":"extract","items":items,"preview":true}),
+        )
+        .await;
+    let conflicts = preview["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 3, "{preview}");
+    assert_eq!(conflicts[0]["path"], "blocked");
+    assert_eq!(conflicts[0]["canReplace"], false);
+    assert_eq!(conflicts[1]["path"], "dir/a");
+    let result = w
+        .batch(scope, json!({"action":"extract","items":items}))
+        .await;
+    assert_eq!(result["results"][0]["status"], "failed");
+    assert!(!game.join("missing").exists());
+    let decisions = conflicts
+        .iter()
+        .map(|c| {
+            decision(
+                c,
+                if c["path"] == "dir/a" {
+                    "replace"
+                } else {
+                    "skip"
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let result = w
+        .batch(
+            scope,
+            json!({"action":"extract","items":items,"decisions":decisions}),
+        )
+        .await;
+    assert_eq!(result["results"][0]["status"], "completed", "{result}");
+    assert_eq!(fs::read(game.join("dir/a")).unwrap(), b"fresh");
+    assert_eq!(fs::read(game.join("missing/c")).unwrap(), b"fresh");
+    assert!(game.join("empty").is_dir() && game.join("dir/empty").is_dir());
+    for file in ["dir/b", "dir/other", "blocked"] {
+        assert_eq!(fs::read(game.join(file)).unwrap(), b"keep");
+    }
+    assert!(game.join("pkg.zip").exists());
+    let items = json!([{"path":"folder/child","kind":"directory"},{"path":"folder","kind":"directory"},{"path":"dir","kind":"directory"}]);
+    let upload = w.batch(scope, json!({"action":"upload","preview":true,"items":[items[0],items[2],{"path":"blocked/d","kind":"file"},{"path":"dir/a","kind":"file"}]})).await;
+    assert_eq!(upload["conflicts"][0]["path"], "blocked");
+    assert_eq!(upload["conflicts"][0]["canReplace"], false);
+    assert_eq!(upload["conflicts"][1]["canReplace"], true);
+    assert!(!game.join("folder").exists());
+    let created = w
+        .batch(scope, json!({"action":"upload","items":items}))
+        .await;
+    assert_eq!(created["results"][0]["status"], "completed", "{created}");
+    assert!(game.join("folder/child").is_dir());
+    assert!(w.call("file.instance", json!({"operation":"batch","scope":scope,"action":"upload","items":[{"path":"dir/a","kind":"file"}]}), false).await.is_err());
+    w.close().await;
+}
+
+#[tokio::test]
+async fn batch_rejects_archive_aliases_and_excess_conflicts_before_any_publication() {
+    use std::{fs, io::Write};
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("game");
+    fs::create_dir_all(game.join("dest")).unwrap();
+    let zip = |name: &str, paths: &[String]| {
+        let mut stream = zip::ZipWriter::new(fs::File::create(game.join(name)).unwrap());
+        for path in paths {
+            stream
+                .start_file(path, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            stream.write_all(b"test").unwrap();
+        }
+        stream.finish().unwrap();
+    };
+    zip("dest/pack.zip", &["new.txt".into(), "PACK.ZIP".into()]);
+    zip("normal.zip", &["new.txt".into()]);
+    let before = fs::read(game.join("dest/pack.zip")).unwrap();
+    let mut w = Worker::new(temp.path()).await;
+    let scope = &w
+        .call(
+            "file.resolveDirectory",
+            json!({"path":game,"view":"host"}),
+            false,
+        )
+        .await
+        .unwrap()["binding"];
+    let bad = w
+        .batch(
+            scope,
+            json!({"action":"extract","items":[{"path":"dest/pack.zip","target":"dest"}]}),
+        )
+        .await;
+    assert_eq!(bad["results"][0]["status"], "failed", "{bad}");
+    assert_eq!(bad["conflicts"], json!([]));
+    assert_eq!(fs::read(game.join("dest/pack.zip")).unwrap(), before);
+    assert!(!game.join("dest/new.txt").exists());
+    let names: Vec<_> = (0..129).map(|i| format!("file-{i}")).collect();
+    for path in &names {
+        fs::write(game.join("dest").join(path), "keep").unwrap();
+    }
+    zip("many.zip", &names);
+    let result = w.batch(scope, json!({"action":"extract","items":[{"path":"normal.zip","target":""},{"path":"many.zip","target":"dest"}]})).await;
+    assert!(
+        result["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["status"] == "failed"
+                && v["message"].as_str().unwrap().starts_with("冲突超限")),
+        "{result}"
+    );
+    assert!(!game.join("new.txt").exists());
+    let item = json!({"path":"normal.zip","target":"test.zip"});
+    for invalid in [json!(-1), json!(1), json!(0.5), json!("0")] {
+        assert!(w.call("file.instance", json!({"operation":"batch","scope":scope,"action":"copy","items":[item],"decisions":[{"index":invalid,"path":"test.zip","revision":"r","action":"replace"}]}), false).await.is_err());
+    }
+    let too_many = vec![item; 65];
+    assert!(
+        w.call(
+            "file.instance",
+            json!({"operation":"batch","scope":scope,"action":"copy","items":too_many}),
+            false
+        )
+        .await
+        .is_err()
     );
     w.close().await;
 }

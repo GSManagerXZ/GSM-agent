@@ -493,6 +493,7 @@ impl Session {
                             | Request::BeginDirectory { .. }
                             | Request::Mkdir { .. }
                             | Request::Rename { .. }
+                            | Request::InstanceMove { .. }
                             | Request::Delete { .. }
                     )
                 {
@@ -527,7 +528,15 @@ impl Session {
                     writer.write(&data).map(|()| Value::Unit(()))
                 }
                 Request::Commit => self.writer.take().unwrap().commit().map(Value::Entry),
-                Request::CommitBefore { unix_ms } if self.instance.is_some() && self.directory.is_none() => self.writer.take().unwrap().commit_before(unix_ms).map(Value::Entry),
+                Request::CommitBefore { unix_ms }
+                    if self.instance.is_some() && self.directory.is_none() =>
+                {
+                    self.writer
+                        .take()
+                        .unwrap()
+                        .commit_before(unix_ms)
+                        .map(Value::Entry)
+                }
                 Request::Abort => self
                     .writer
                     .take()
@@ -577,9 +586,9 @@ impl Session {
             };
         }
         match request {
-            Request::DirectoryBindingVersion {} | Request::InstanceVersion {} => {
-                Ok(Value::Text("1".into()))
-            }
+            Request::DirectoryBindingVersion {}
+            | Request::InstanceVersion {}
+            | Request::InstanceBatchVersion {} => Ok(Value::Text("1".into())),
             Request::DirectoryProof { path } => root.directory_proof(&path).map(Value::Proof),
             Request::CreateBoundDirectory { path, parent } => root
                 .create_bound_directory(&path, &parent, peer_uid)
@@ -606,6 +615,14 @@ impl Session {
             }
             Request::Mkdir { path } => root.mkdir(&path).map(|()| Value::Unit(())),
             Request::Rename { from, to } => root.rename(&from, &to).map(|()| Value::Unit(())),
+            Request::InstanceMove {
+                from,
+                to,
+                source,
+                target,
+            } if self.instance.is_some() => root
+                .instance_move(&from, &to, &source, target.as_deref())
+                .map(|()| Value::Unit(())),
             Request::Delete {
                 path,
                 directory,

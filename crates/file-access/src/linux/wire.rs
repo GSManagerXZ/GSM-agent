@@ -14,6 +14,13 @@ pub(super) enum Request {
     Generation {},
     DirectoryBindingVersion {},
     InstanceVersion {},
+    InstanceBatchVersion {},
+    InstanceMove {
+        from: String,
+        to: String,
+        source: String,
+        target: Option<String>,
+    },
     Instance {
         root: String,
         proof: DirectoryProof,
@@ -77,7 +84,9 @@ pub(super) enum Request {
         path: String,
     },
     Commit,
-    CommitBefore { unix_ms: u64 },
+    CommitBefore {
+        unix_ms: u64,
+    },
     Abort,
 }
 

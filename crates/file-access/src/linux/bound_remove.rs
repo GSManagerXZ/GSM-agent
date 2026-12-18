@@ -174,37 +174,159 @@ pub(crate) fn clear_host_directory(path: &Path, expected: &DirectoryProof) -> io
     })
 }
 
-pub(super) fn instance_move(stage: &File, source: &Target, dest: &Target) -> io::Result<()> {
-    source.check()?;
+// 隔离改名会改变 ctime。原句柄保持打开，隔离后比较其余可复核的身份、内容及权限元数据。
+fn unchanged(a: &Metadata, b: &Metadata) -> bool {
+    same(a, b)
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.nlink() == b.nlink()
+        && a.mode() == b.mode()
+        && a.uid() == b.uid()
+        && a.gid() == b.gid()
+}
+
+pub(super) struct Backup {
+    label: String,
+    metadata: Metadata,
+}
+
+// 同一个发布边界用于实例移动和暂存文件。返回成功即已发布，后续错误不能再恢复源。
+pub(super) fn publish_scoped(
+    stage: &File,
+    label: &str,
+    dest: &Target,
+    replacement: Option<&str>,
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Option<Backup>> {
     dest.check()?;
-    match open(&dest.parent, &dest.name, libc::O_PATH) {
-        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e),
+    let Some(expected) = replacement else {
+        check()?;
+        move_at(stage, label, &dest.parent, &dest.name, false)?;
+        return Ok(None);
+    };
+    let handle = open(&dest.parent, &dest.name, libc::O_PATH)?;
+    let node = Node {
+        name: dest.name.clone(),
+        meta: handle.metadata()?,
+        children: vec![],
+    };
+    let original = entry(&node.meta, dest.name.clone())?;
+    if original.kind != EntryKind::File || original.revision != expected {
+        return Err(changed());
     }
+    // cleanup- 前缀不属于启动时自动清理的 UUID 暂存，恢复不明时保留核对。
+    let backup = isolate(stage, &dest.parent, &node)?;
+    let result = (|| {
+        dest.check()?;
+        let metadata = handle.metadata()?;
+        if !unchanged(&node.meta, &metadata) {
+            return Err(changed());
+        }
+        check()?;
+        move_at(stage, label, &dest.parent, &dest.name, false)?;
+        Ok(metadata)
+    })();
+    match result {
+        Ok(metadata) => Ok(Some(Backup {
+            label: backup,
+            metadata,
+        })),
+        Err(error) => {
+            if let Err(lost) = dest.check() {
+                return Err(after_change(io::Error::other(format!(
+                    "目标父目录已变化，保留隔离原件 {backup}：{error}；{lost}"
+                ))));
+            }
+            restore(stage, &backup, &dest.parent, &dest.name, error)
+        }
+    }
+}
+
+pub(super) fn finish_publish(
+    stage: &File,
+    dest: &Target,
+    backup: Option<Backup>,
+    source_parent: Option<&File>,
+) -> io::Result<()> {
+    let finalize = || {
+        if let Some(dir) = source_parent {
+            sync(dir)?;
+        }
+        sync(&dest.parent)?;
+        sync(stage)?;
+        dest.check()?;
+        if let Some(old) = &backup {
+            let current = open(stage, &old.label, libc::O_PATH)?.metadata()?;
+            if !unchanged(&current, &old.metadata)
+                || current.ctime() != old.metadata.ctime()
+                || current.ctime_nsec() != old.metadata.ctime_nsec()
+            {
+                return Err(changed());
+            }
+            remove(stage, &old.label, false)?;
+            sync(stage)?;
+        }
+        Ok(())
+    };
+    finalize().map_err(|e| {
+        after_change(io::Error::other(format!(
+            "已发布，未确认同步或清理，请核对目标及暂存项 {:?}，不要重放：{e}",
+            backup.map(|old| old.label)
+        )))
+    })
+}
+
+pub(super) fn instance_move(
+    stage: &File,
+    source: &Target,
+    dest: &Target,
+    expected: Option<&str>,
+    replacement: Option<&str>,
+) -> io::Result<()> {
+    source.check()?;
+    let check_dest = || {
+        dest.check()?;
+        match (replacement, raw_entry(&dest.parent, &dest.name)) {
+            (None, Ok(_)) => Err(io::ErrorKind::AlreadyExists.into()),
+            (None, Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            (Some(rev), Ok(e)) if e.kind == EntryKind::File && e.revision == rev => Ok(()),
+            (Some(_), Ok(_)) => Err(changed()),
+            (_, Err(e)) => Err(e),
+        }
+    };
+    check_dest()?;
     let source_handle = open(&source.parent, &source.name, libc::O_PATH)?;
     let node = Node {
         name: source.name.clone(),
         meta: source_handle.metadata()?,
         children: vec![],
     };
-    allowed(&node.meta)?;
+    let actual = entry(&node.meta, source.name.clone())?;
+    if expected.is_some_and(|v| v != actual.revision)
+        || (replacement.is_some() && actual.kind != EntryKind::File)
+    {
+        return Err(changed());
+    }
     source.check()?;
     let label = isolate(stage, &source.parent, &node)?;
-    if let Err(error) = dest
-        .check()
-        .and_then(|()| move_at(stage, &label, &dest.parent, &dest.name, false))
-    {
-        if let Err(lost) = source.check() {
-            return Err(after_change(io::Error::other(format!(
-                "原父目录已变化，保留隔离对象 {label}：{error}；{lost}"
-            ))));
+    let result = publish_scoped(stage, &label, dest, replacement, || {
+        if expected.is_some() && !unchanged(&node.meta, &source_handle.metadata()?) {
+            return Err(changed());
         }
-        return restore(stage, &label, &source.parent, &source.name, error);
+        source.check()
+    });
+    match result {
+        Ok(backup) => finish_publish(stage, dest, backup, Some(&source.parent)),
+        Err(error) => {
+            if let Err(lost) = source.check() {
+                return Err(after_change(io::Error::other(format!(
+                    "原父目录已变化，保留隔离对象 {label}：{error}；{lost}"
+                ))));
+            }
+            restore(stage, &label, &source.parent, &source.name, error)
+        }
     }
-    sync(&source.parent)?;
-    sync(&dest.parent)?;
-    sync(stage)
 }
 
 pub(super) fn instance_delete(
@@ -339,13 +461,13 @@ fn isolate(stage: &File, parent: &File, node: &Node) -> io::Result<String> {
     }
 }
 
-fn restore(
+fn restore<T>(
     stage: &File,
     label: &str,
     parent: &File,
     name: &str,
     error: io::Error,
-) -> io::Result<()> {
+) -> io::Result<T> {
     match move_at(stage, label, parent, name, false) {
         Ok(()) => Err(error),
         Err(restore) => Err(after_change(io::Error::other(format!(
@@ -358,6 +480,72 @@ fn restore(
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    #[ignore = "仅在隔离且已具备 root 身份的 Linux 权限夹具中运行，不提权"]
+    fn scoped_replace_keeps_preexisting_container_ownership() -> io::Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let tmp = tempfile::tempdir()?;
+        let game = tmp.path().join("game");
+        fs::create_dir(&game)?;
+        fs::set_permissions(&game, fs::Permissions::from_mode(0o755))?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(tmp.path().join(".stage"))?;
+        let root = Root::new(File::open(tmp.path())?, ".stage".into(), 0)?;
+        let peer = 65534;
+        let scoped = root.instance("/game", root.directory_proof("/game")?, peer)?;
+        let file = game.join("save");
+        fs::write(&file, b"old")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        let revision = scoped.stat("save")?.revision;
+        let mut writer = scoped.writer("save", WriteMode::IfRevision(revision))?;
+        writer.write(b"updated")?;
+        writer.commit_before(u64::MAX)?;
+        assert_eq!(fs::read(&file)?, b"updated");
+        for (path, mode) in [(&game, 0o755), (&file, 0o600)] {
+            let meta = fs::metadata(path)?;
+            assert_eq!((meta.uid(), meta.gid(), meta.mode() & 0o777), (0, 0, mode));
+        }
+        scoped.writer("new", WriteMode::CreateNew)?.commit()?;
+        assert_eq!(fs::metadata(game.join("new"))?.uid(), peer);
+        Ok(())
+    }
+
+    #[test]
+    fn external_create_after_isolation_cannot_be_overwritten() -> io::Result<()> {
+        use std::fs;
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("target");
+        let private = tmp.path().join("stage");
+        fs::create_dir(&private)?;
+        fs::write(&target, b"old")?;
+        fs::write(private.join("pending"), b"pending")?;
+        let dest = Target::new(&File::open(tmp.path())?, "target")?;
+        let stage = File::open(&private)?;
+        let old = raw_entry(&dest.parent, "target")?;
+        let failure = publish_scoped(&stage, "pending", &dest, Some(&old.revision), || {
+            // 不经过执行器锁的宿主写入，精确落在目标隔离之后、提交之前。
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| File::create_new(&target)?.write_all(b"external"))
+                    .join()
+                    .unwrap()
+            })
+        })
+        .err()
+        .expect("外部占用必须拒绝发布");
+        assert_eq!(failure.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(fs::read(&target)?, b"external");
+        assert_eq!(fs::read(private.join("pending"))?, b"pending");
+        let retained = fs::read_dir(&private)?
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("cleanup-"))
+            .unwrap();
+        assert_eq!(fs::read(retained.path())?, b"old");
+        Ok(())
+    }
 
     #[test]
     fn scoped_io_rejects_links_and_checks_original_root_at_publication() -> io::Result<()> {
@@ -410,6 +598,28 @@ mod tests {
         assert_eq!(saved.revision, bound.stat("directory/moved.txt")?.revision);
         assert_eq!(fs::read(game.join("directory/moved.txt"))?, b"def");
         assert_eq!(fs::read(game.join("keep"))?, b"keep");
+        let old = bound.stat("keep")?.revision;
+        assert!(
+            bound
+                .instance_move("keep", "directory/moved.txt", &old, Some("stale"))
+                .is_err()
+        );
+        fs::write(game.join("keep"), b"changed")?;
+        assert!(
+            bound
+                .instance_move("keep", "directory/moved.txt", &old, Some(&saved.revision))
+                .is_err()
+        );
+        assert_eq!(fs::read(game.join("keep"))?, b"changed");
+        assert_eq!(fs::read(game.join("directory/moved.txt"))?, b"def");
+        bound.instance_move(
+            "keep",
+            "directory/moved.txt",
+            &bound.stat("keep")?.revision,
+            Some(&saved.revision),
+        )?;
+        assert_eq!(fs::read(game.join("directory/moved.txt"))?, b"changed");
+        assert!(!game.join("keep").exists());
         let mut expired = bound.writer("expired", WriteMode::CreateNew)?;
         expired.write(b"expired")?;
         assert!(expired.commit_before(0).is_err());

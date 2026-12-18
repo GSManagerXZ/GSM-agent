@@ -95,6 +95,9 @@ impl Access {
     pub fn instance_available(&self, generation: &str) -> io::Result<bool> {
         self.0.instance_available(generation)
     }
+    pub fn instance_batch_available(&self, generation: &str) -> io::Result<bool> {
+        self.0.instance_batch_available(generation)
+    }
     pub fn instance(&self, scope: &DirectoryBinding) -> io::Result<Self> {
         if scope.proof.birth.as_deref().is_none_or(str::is_empty) {
             return Err(unsupported("缺少可核实的工作目录创建时间"));
@@ -137,6 +140,20 @@ impl Access {
     }
     pub fn rename(&self, from: &str, to: &str, generation: &str) -> io::Result<()> {
         self.0.rename(from, to, generation)
+    }
+    /// 仅实例视图；目标版本为空时只允许创建，不向旧执行器降级。
+    pub fn instance_move(
+        &self,
+        from: &str,
+        to: &str,
+        generation: &str,
+        source: &str,
+        target: Option<&str>,
+    ) -> io::Result<()> {
+        if !self.is_instance() || from == to || source.is_empty() || target == Some("") {
+            return Err(invalid("实例移动缺少有效的绑定、路径或版本"));
+        }
+        self.0.instance_move(from, to, generation, source, target)
     }
     pub fn delete(&self, path: &str, generation: &str, directory: bool) -> io::Result<()> {
         self.0.delete(path, generation, directory, None)

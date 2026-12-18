@@ -1,4 +1,5 @@
 //! 仅实例动作使用已绑定的相对文件视图，旧动作不会进入此作用域。
+mod batch;
 use crate::{
     archive::{self, Format},
     management::{
@@ -205,8 +206,15 @@ pub(crate) async fn handle(
         return manager.bridge_short(move || {
             let generation = access.generation().map_err(fs_error)?;
             let available = access.instance_available(&generation).map_err(fs_error)?;
-            Ok(response(json!({"version": if available { 1 } else { 0 }, "nodeId":node, "os":std::env::consts::OS, "generation":generation})))
+            let mut result = response(json!({"version": if available { 1 } else { 0 }, "nodeId":node, "os":std::env::consts::OS, "generation":generation}));
+            if available && access.instance_batch_available(&generation).map_err(fs_error)? {
+                result.insert("batchVersion".into(), json!(1));
+            }
+            Ok(result)
         }).await;
+    }
+    if call.input.get("operation").and_then(Value::as_str) == Some("batch") {
+        return batch::handle(manager, call, context).await;
     }
     if call.action == TASK {
         if !context.is_running_task() {
@@ -278,27 +286,32 @@ pub(crate) fn actions() -> Vec<Action> {
         ("cursor", "string"),
         ("format", "string"),
         ("limit", "integer"),
+        ("action", "string"),
+        ("items", "array"),
+        ("preview", "boolean"),
+        ("decisions", "array"),
     ];
     let mut task_fields = fields.to_vec();
     task_fields.push(("sourceIdentity", "string"));
+    task_fields.push(("sourceRevisions", "array"));
     vec![
         action(
             ACTION,
             &fields,
-            &["scope", "operation", "path"],
+            &["scope", "operation"],
             json!({"taskId":{"type":"string"}, "entries":{"type":"array"}, "nextCursor":{"type":"string"}, "text":{"type":"string"}, "revision":{"type":"string"}}),
         ),
         action(
             CAPABILITIES,
             &[],
             &[],
-            json!({"version":{"type":"integer"},"nodeId":{"type":"string"},"os":{"type":"string"},"generation":{"type":"string"}}),
+            json!({"version":{"type":"integer"},"batchVersion":{"type":"integer"},"nodeId":{"type":"string"},"os":{"type":"string"},"generation":{"type":"string"}}),
         ),
         action(
             TASK,
             &task_fields,
-            &["scope", "operation", "path", "sourceIdentity"],
-            json!({}),
+            &["scope", "operation"],
+            json!({"results":{"type":"array"},"conflicts":{"type":"array"}}),
         ),
         action(
             REVOKE,

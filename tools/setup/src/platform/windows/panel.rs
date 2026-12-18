@@ -115,6 +115,7 @@ fn active(extra: u32) -> Result<Option<(u32, Handle)>> {
     Ok(None)
 }
 
+pub use pid as preview_pid;
 pub fn pid() -> Result<Option<u32>> {
     Ok(active(0)?.map(|(pid, _)| pid))
 }

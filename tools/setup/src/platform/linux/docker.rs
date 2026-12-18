@@ -90,7 +90,9 @@ fn service_check(install: bool) -> Result<()> {
 fn preflight(install: bool) -> Result<()> {
     require_admin()?;
     manager()?;
-    verify_dir(Path::new(RECORDS))?;
+    if Path::new(RECORDS).try_exists()? {
+        verify_dir(Path::new(RECORDS))?;
+    }
     let (apt, names) = packages()?;
     if install {
         ensure!(
@@ -260,7 +262,7 @@ fn stage(bytes: &[u8], mode: u32) -> Result<tempfile::NamedTempFile> {
     temp.as_file().sync_all()?;
     Ok(temp)
 }
-fn apply(ce: Option<&str>, mirror: &str, log: &mut fs::File) -> Result<()> {
+fn preview(ce: Option<&str>, mirror: &str) -> Result<(Option<Vec<u8>>, Value, Plan)> {
     preflight(ce.is_some())?;
     let prior = current()?;
     ensure!(
@@ -274,6 +276,35 @@ fn apply(ce: Option<&str>, mirror: &str, log: &mut fs::File) -> Result<()> {
         .context("现有 daemon.json 无法解析，未更改")?
         .unwrap_or_else(|| json!({}));
     let plan = Plan::new(ce, mirror, cfg.clone())?;
+    Ok((prior, cfg, plan))
+}
+
+pub(crate) struct Online {
+    pub ce: Option<String>,
+    pub mirror: String,
+    prior: Option<Vec<u8>>,
+}
+
+impl Online {
+    pub fn new(ce: Option<String>, mirror: String) -> Result<Self> {
+        let prior = preview(ce.as_deref(), &mirror)?.0;
+        Ok(Self { ce, mirror, prior })
+    }
+    pub fn execute(&self) -> Result<()> {
+        ensure!(
+            self.prior == current()?,
+            "Docker 配置已改变，请重新确认镜像设置"
+        );
+        maintain_locked(self)
+    }
+}
+
+fn apply(online: &Online, log: &mut fs::File) -> Result<()> {
+    let (prior, cfg, plan) = preview(online.ce.as_deref(), &online.mirror)?;
+    ensure!(
+        prior == online.prior,
+        "Docker 配置已改变，请重新确认镜像设置"
+    );
     if !plan.install {
         live().context("无法访问系统 Docker Engine，未更改配置")?;
         if plan.config == cfg {
@@ -355,7 +386,7 @@ fn apply(ce: Option<&str>, mirror: &str, log: &mut fs::File) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn maintain_locked(ce: Option<&str>, mirror: &str) -> Result<()> {
+fn maintain_locked(online: &Online) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     require_admin()?;
     verify_dir(Path::new(RECORDS))?;
@@ -369,13 +400,13 @@ pub(crate) fn maintain_locked(ce: Option<&str>, mirror: &str) -> Result<()> {
         log,
         "{:?} 本机管理员：{}",
         std::time::SystemTime::now(),
-        if ce.is_some() {
+        if online.ce.is_some() {
             "安装 Docker"
         } else {
             "添加加速器"
         }
     )?;
-    let result = apply(ce, mirror, &mut log);
+    let result = apply(online, &mut log);
     if writeln!(
         log,
         "{}",

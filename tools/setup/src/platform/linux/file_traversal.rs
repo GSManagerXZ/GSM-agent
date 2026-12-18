@@ -118,9 +118,9 @@ pub(super) fn recover() -> Result<()> {
     Ok(())
 }
 
-fn chain(runtime: &Runtime) -> Result<Vec<Directory>> {
+pub(super) fn open_chain(root: &Path) -> Result<Vec<Directory>> {
     use std::path::Component;
-    let mut path = runtime.grant.root.components();
+    let mut path = root.components();
     ensure!(
         path.next() == Some(Component::RootDir),
         "授权根不是宿主绝对路径"
@@ -133,6 +133,11 @@ fn chain(runtime: &Runtime) -> Result<Vec<Directory>> {
         };
         dirs.push(dirs.last().unwrap().child(name)?);
     }
+    Ok(dirs)
+}
+
+fn chain(runtime: &Runtime) -> Result<Vec<Directory>> {
+    let dirs = open_chain(&runtime.grant.root)?;
     let root = dirs.last().unwrap();
     ensure!(
         (root.object.dev, root.object.ino) == (runtime.dev, runtime.ino),

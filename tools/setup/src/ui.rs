@@ -129,7 +129,7 @@ impl Menu {
                 let mut items = vec![
                     SelectItem::new("从同目录离线包开始安装")
                         .with_badge(Badge::Ok("推荐".into()))
-                        .with_summary("自动识别本地包，使用空格勾选组件与插件"),
+                        .with_summary("全新安装可选单机、多节点或自定义；已有数据沿用维护流程"),
                     SelectItem::new("高级设置")
                         .with_summary("安装前修改 Agent 安装目录、监听端口或传输协议"),
                 ];
@@ -279,14 +279,6 @@ impl Menu {
         self.theme.kv(
             "预设 Agent 目录",
             visible(&self.installation.service.root().display().to_string()),
-        );
-        self.theme.kv(
-            "预设 Agent 监听",
-            format!(
-                "{} · {}",
-                self.installation.service.listen(),
-                self.installation.service.transport().label()
-            ),
         );
         if self.discovered {
             match self.installation.service.status() {
@@ -922,7 +914,7 @@ impl Menu {
     }
 
     #[cfg(target_os = "linux")]
-    fn docker_online(&self, install: bool, first: bool) -> Result<()> {
+    fn ask_docker_online(&self, install: bool) -> Result<Option<platform::docker::Online>> {
         self.theme.warn("本机管理员在线操作：从锁定提交下载并核验 LinuxMirrors，可能重启 Docker 并中断容器。请先安排停机，操作期间不要并发修改配置。不会关闭防火墙或卸载已有运行环境。");
         let ce = if install {
             self.theme.warn("将从选定的可信 HTTPS 软件源安装最新版 Docker CE 及依赖，并启用系统服务。失败时不会自动卸载已装软件包。");
@@ -931,10 +923,10 @@ impl Menu {
                 "Docker CE 源（如 download.docker.com 或 mirrors.aliyun.com/docker-ce，回车取消）：",
             )?
             else {
-                return Ok(());
+                return Ok(None);
             };
             if value.is_empty() {
-                return Ok(());
+                return Ok(None);
             }
             Some(value)
         } else {
@@ -945,11 +937,19 @@ impl Menu {
             "Docker Hub 加速器域名（HTTPS，可带端口，回车取消）：",
         )?
         else {
-            return Ok(());
+            return Ok(None);
         };
         if mirror.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
+        Ok(Some(platform::docker::Online::new(ce, mirror)?))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn docker_online(&self, install: bool) -> Result<()> {
+        let Some(online) = self.ask_docker_online(install)? else {
+            return Ok(());
+        };
         if !confirm(
             &self.theme,
             "确认执行以上本机联网操作并核验 Engine？",
@@ -957,13 +957,7 @@ impl Menu {
         )? {
             return Ok(());
         }
-        if first {
-            platform::docker::maintain_locked(ce.as_deref(), &mirror)?;
-            self.theme.success("Docker 与镜像源已核验；Agent 授权在首装登记时单独核对。即使后续组件安装失败，也不会卸载 Docker。");
-            Ok(())
-        } else {
-            self.installation.maintain_docker(ce.as_deref(), &mirror)
-        }
+        self.installation.maintain_docker(&online)
     }
 
     fn update_runtime(&self) -> Result<()> {
@@ -1122,8 +1116,8 @@ impl Menu {
             let grant = match select(&self.theme, "Docker 运行环境", &items, 0, true)? {
                 Some(0) => true,
                 Some(1) => false,
-                Some(2) => return self.docker_online(true, false),
-                Some(3) => return self.docker_online(false, false),
+                Some(2) => return self.docker_online(true),
+                Some(3) => return self.docker_online(false),
                 _ => return Ok(()),
             };
             let plan = self.installation.runtime_plan(grant)?;

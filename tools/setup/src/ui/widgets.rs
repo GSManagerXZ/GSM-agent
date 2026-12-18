@@ -102,7 +102,10 @@ pub fn select(
         ));
 
         if start > 0 {
-            lines.push(format!("  {}", theme.muted(format!("▲ 上方还有 {start} 项"))));
+            lines.push(format!(
+                "  {}",
+                theme.muted(format!("▲ 上方还有 {start} 项"))
+            ));
         }
 
         for (idx, item) in items.iter().enumerate().take(end).skip(start) {
@@ -261,12 +264,7 @@ fn select_fallback(
     println!("\n{}", visible(prompt));
     for (idx, item) in items.iter().enumerate() {
         match &item.summary {
-            Some(sum) => println!(
-                "  {}. {} - {}",
-                idx + 1,
-                visible(&item.label),
-                visible(sum)
-            ),
+            Some(sum) => println!("  {}. {} - {}", idx + 1, visible(&item.label), visible(sum)),
             None => println!("  {}. {}", idx + 1, visible(&item.label)),
         }
     }
@@ -436,7 +434,10 @@ pub fn multi_select(
                 ));
 
                 if start > 0 {
-                    lines.push(format!("  {}", theme.muted(format!("▲ 上方还有 {start} 项"))));
+                    lines.push(format!(
+                        "  {}",
+                        theme.muted(format!("▲ 上方还有 {start} 项"))
+                    ));
                 }
 
                 for (idx, item) in items.iter().enumerate().take(end).skip(start) {
@@ -510,8 +511,7 @@ pub fn multi_select(
                         }
                     }
                     Key::Char('a' | 'A') => {
-                        let any_unchecked =
-                            items.iter().any(|it| it.selectable && !it.selected);
+                        let any_unchecked = items.iter().any(|it| it.selectable && !it.selected);
                         for it in &mut items {
                             if it.selectable {
                                 it.selected = any_unchecked;
@@ -660,7 +660,11 @@ fn inspect_multi_item(theme: &Theme, item: &mut MultiSelectItem) -> Result<()> {
             let opts = ["返回组件列表", toggle_text];
             for (i, label) in opts.iter().enumerate() {
                 if i == action_idx {
-                    frame.push(format!("  {} {}", theme.cyan_bold(">"), theme.cyan_bold(label)));
+                    frame.push(format!(
+                        "  {} {}",
+                        theme.cyan_bold(">"),
+                        theme.cyan_bold(label)
+                    ));
                 } else {
                     frame.push(format!("    {}", theme.muted(label)));
                 }
@@ -675,7 +679,10 @@ fn inspect_multi_item(theme: &Theme, item: &mut MultiSelectItem) -> Result<()> {
                 theme.cyan_bold(">"),
                 theme.cyan_bold("返回组件列表")
             ));
-            frame.push(format!("  {}", theme.muted("按 Enter / ← / Esc 返回组件列表")));
+            frame.push(format!(
+                "  {}",
+                theme.muted("按 Enter / ← / Esc 返回组件列表")
+            ));
         }
 
         region.draw(&frame)?;
@@ -797,10 +804,39 @@ pub fn ask_input(theme: &Theme, prompt: &str) -> Result<Option<String>> {
     print!("{} {} ", theme.cyan_bold("?"), theme.bold(visible(prompt)));
     io::stdout().flush()?;
     let mut input = String::new();
-    if io::stdin().read_line(&mut input)? == 0 {
+    if io::stdin().read_line(&mut input)? == 0 || input.contains('\x1b') || !input.ends_with('\n') {
         return Ok(None);
     }
     Ok(Some(input.trim().to_owned()))
+}
+
+pub fn ask_password(theme: &Theme) -> Result<Option<String>> {
+    if !theme.terminal {
+        bail!("管理员密码只能从交互终端输入，请重新打开安装入口");
+    }
+    let mut keys = InputSession::open()?;
+    print!(
+        "{} 管理员密码（12–128 个字符，输入不显示，Esc 取消）：",
+        theme.cyan_bold("?")
+    );
+    io::stdout().flush()?;
+    let mut password = String::new();
+    let result = loop {
+        match keys.next_key()? {
+            Key::Enter => break Some(password),
+            Key::Esc | Key::Eof | Key::Interrupt => break None,
+            Key::Backspace => {
+                password.pop();
+            }
+            Key::Char(c) => password.push(c),
+            Key::Space => password.push(' '),
+            Key::Tab => password.push('\t'),
+            _ => (),
+        }
+    };
+    keys.finish();
+    println!();
+    Ok(result)
 }
 
 pub fn wait_back(theme: &Theme, label: &str) -> Result<()> {
@@ -815,7 +851,7 @@ fn read_line_plain(prompt: &str) -> Result<Option<String>> {
     print!("{prompt}");
     io::stdout().flush()?;
     let mut input = String::new();
-    if io::stdin().read_line(&mut input)? == 0 {
+    if io::stdin().read_line(&mut input)? == 0 || !input.ends_with('\n') || input.contains('\x1b') {
         return Ok(None);
     }
     Ok(Some(input.trim().to_owned()))

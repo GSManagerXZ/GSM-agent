@@ -47,7 +47,7 @@ pub struct Health {
     pub build_id: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Plugin {
     pub plugin_id: String,
@@ -103,6 +103,48 @@ type Plugins = BTreeMap<String, Plugin>;
 pub struct Installation {
     pub service: Service,
     pub files: Files,
+}
+
+#[derive(Default)]
+pub struct HostOptions {
+    pub enable_docker: bool,
+    #[cfg(target_os = "linux")]
+    pub docker_plan: Option<crate::platform::RuntimePlan>,
+    #[cfg(target_os = "linux")]
+    pub engine: Option<Result<crate::platform::Engine, String>>,
+    #[cfg(target_os = "linux")]
+    pub files: Option<file_manager::Authorization>,
+}
+
+impl HostOptions {
+    pub fn file_root(&self) -> Option<&Path> {
+        #[cfg(target_os = "linux")]
+        return self.files.as_ref().map(|plan| plan.root.as_path());
+        #[cfg(windows)]
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn check(&self, service: &Service) -> Result<()> {
+        if let Some(files) = &self.files {
+            files.check(service.root())?;
+        }
+        if let Some(expected) = &self.engine {
+            let actual = crate::platform::running_engine().map_err(|e| format!("{e:#}"));
+            ensure!(
+                &actual == expected,
+                "默认 Docker 运行状态、套接字或组权限已变化，请重新选择组件：{}",
+                actual.err().as_deref().unwrap_or("当前引擎与计划不符")
+            );
+        }
+        if let Some(plan) = self.docker_plan {
+            ensure!(
+                service.plan_runtime(true)? == plan,
+                "Docker 组权限条件已变化，请重新选择组件"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -473,7 +515,7 @@ impl Installation {
         Ok(lock)
     }
 
-    fn no_pending(&self) -> Result<()> {
+    pub(crate) fn no_pending(&self) -> Result<()> {
         ensure!(
             self.files.transaction()?.is_none()
                 && !crate::package_updater::has_pending(&self.service)?,
@@ -892,11 +934,11 @@ impl Installation {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn maintain_docker(&self, ce: Option<&str>, mirror: &str) -> Result<()> {
+    pub fn maintain_docker(&self, online: &crate::platform::docker::Online) -> Result<()> {
         let _lock = self.lock()?;
         self.no_pending()?;
         self.need_record()?;
-        crate::platform::docker::maintain_locked(ce, mirror)?;
+        online.execute()?;
         let access = (|| -> Result<bool> {
             let plan = self.service.plan_runtime(true)?;
             Ok(plan.grants_docker()
@@ -1014,8 +1056,7 @@ impl Installation {
         signature: &SignatureStatus,
         staged: &Staged,
         ids: &BTreeSet<String>,
-        enable_docker: bool,
-        file_root: Option<&Path>,
+        host: &HostOptions,
         deployment: Options,
         unsigned_generation: Option<&str>,
     ) -> Result<()> {
@@ -1024,7 +1065,7 @@ impl Installation {
             signature,
             |_| Ok(staged),
             ids,
-            (enable_docker, file_root, deployment, unsigned_generation),
+            (host, deployment, unsigned_generation),
             None,
         )
     }
@@ -1045,7 +1086,7 @@ impl Installation {
             &SignatureStatus::Verified(package.key_id().to_owned()),
             |ids| package.stage(ids),
             &BTreeSet::from([AGENT.into()]),
-            (false, None, Options::default(), None),
+            (&HostOptions::default(), Options::default(), None),
             Some((request, node_id)),
         )
     }
@@ -1056,10 +1097,12 @@ impl Installation {
         signature: &SignatureStatus,
         stage_package: impl FnOnce(&[&str]) -> Result<S>,
         ids: &BTreeSet<String>,
-        options: (bool, Option<&Path>, Options, Option<&str>),
+        options: (&HostOptions, Options, Option<&str>),
         remote: Option<(&UpdateRequest, &str)>,
     ) -> Result<()> {
-        let (enable_docker, file_root, deployment, unsigned_generation) = options;
+        let (host, deployment, unsigned_generation) = options;
+        let enable_docker = host.enable_docker;
+        let file_root = host.file_root();
         let lock_agent = deployment.unsigned && ids.contains(AGENT);
         let activate_standard = deployment.standard && ids.contains(AGENT);
         let manifest = package.manifest();
@@ -1529,7 +1572,12 @@ impl Installation {
             }
             #[cfg(target_os = "linux")]
             let first_runtime = if tx.old.is_none() && enable_docker {
+                host.check(&self.service)?;
                 let plan = self.service.plan_runtime(true)?;
+                ensure!(
+                    host.docker_plan == Some(plan),
+                    "默认 Docker 组已变化，请重新核对后重试"
+                );
                 println!("{}", plan.note);
                 self.service.configure_runtime(plan.grants_docker())?;
                 Some(plan)
@@ -1569,13 +1617,8 @@ impl Installation {
                 } else {
                     file_manager::publish_executor(&node, &source, digest)?;
                 }
-                if let Some(root) = file_root {
-                    file_manager::configure(
-                        &node,
-                        Some(root),
-                        file_manager::service_peer()?,
-                        self.service.root(),
-                    )?;
+                if let Some(approval) = &host.files {
+                    approval.apply(&node, file_manager::service_peer()?, self.service.root())?;
                     self.agent(&tx.next.agent, ["plugin", "enable", "--id", FILE_PLUGIN])?;
                 }
             }
@@ -1583,6 +1626,17 @@ impl Installation {
                 let health = self.wait_ready(&tx.next.agent)?;
                 #[cfg(target_os = "linux")]
                 if let Some(plan) = first_runtime.filter(|p| p.grants_docker()) {
+                    ensure!(
+                        self.service.plan_runtime(true)? == plan,
+                        "首装期间 Docker 套接字或组权限发生变化"
+                    );
+                    if let Some(expected) = &host.engine {
+                        ensure!(
+                            &crate::platform::running_engine().map_err(|e| format!("{e:#}"))
+                                == expected,
+                            "Docker Engine 已改变或不再可用，无法确认就绪"
+                        );
+                    }
                     ensure!(
                         self.service.check_runtime(plan, true)?,
                         "首装服务进程未取得计划中的 Docker 组权限"
@@ -1685,7 +1739,7 @@ impl Installation {
         Ok(())
     }
 
-    fn ensure_unclaimed(&self) -> Result<()> {
+    pub(crate) fn ensure_unclaimed(&self) -> Result<()> {
         // 自选根允许带无关文件；只拒绝可能冒充受管状态的预置数据。
         if state::directory(&self.files.root)? {
             self.files.ensure_unclaimed_control()?;

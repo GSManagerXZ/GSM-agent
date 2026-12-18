@@ -13,6 +13,8 @@ mod docker_plan;
 #[cfg(target_os = "linux")]
 pub(crate) use os::docker;
 #[cfg(target_os = "linux")]
+pub(crate) use os::runtime::{Engine, existing_access, running_engine};
+#[cfg(target_os = "linux")]
 #[path = "platform/linux.rs"]
 mod os;
 #[cfg(target_os = "linux")]
@@ -160,6 +162,9 @@ impl Service {
     }
     pub fn uses_external_tls(&self) -> bool {
         self.https_files.is_some()
+    }
+    pub fn https_files(&self) -> Option<&(PathBuf, PathBuf)> {
+        self.https_files.as_ref()
     }
     pub(super) fn state(&self) -> PathBuf {
         self.root.join("state")

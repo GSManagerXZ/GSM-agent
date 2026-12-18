@@ -215,6 +215,7 @@ pub enum Key {
     PageUp,
     PageDown,
     Enter,
+    Backspace,
     Space,
     Tab,
     Esc,
@@ -417,10 +418,11 @@ impl InputSession {
             if ch == 0x03 {
                 return Ok(Key::Interrupt);
             }
-            if ch == 0x04 {
+            if matches!(ch, 0x04 | 0x1a) {
                 return Ok(Key::Eof);
             }
             match key.wVirtualKeyCode {
+                0x08 => return Ok(Key::Backspace),
                 VK_UP => return Ok(Key::Up),
                 VK_DOWN => return Ok(Key::Down),
                 VK_LEFT => return Ok(Key::Left),
@@ -477,7 +479,7 @@ impl InputSession {
                 bail!("无法读取终端输入模式：{}", io::Error::last_os_error());
             }
             let mut raw = original;
-            raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+            raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
             raw.c_cc[libc::VMIN] = 1;
             raw.c_cc[libc::VTIME] = 0;
             if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
@@ -563,6 +565,7 @@ fn decode_stream_key(
     match first {
         0x03 => Ok(Some(Key::Interrupt)),
         0x04 => Ok(Some(Key::Eof)),
+        0x08 | 0x7f => Ok(Some(Key::Backspace)),
         b'\r' | b'\n' => Ok(Some(Key::Enter)),
         b' ' => Ok(Some(Key::Space)),
         b'\t' => Ok(Some(Key::Tab)),
@@ -694,6 +697,8 @@ mod tests {
         assert_eq!(decode_bytes(b"\x1b[1~")?, Some(Key::Home));
         assert_eq!(decode_bytes(b"\x1b[4~")?, Some(Key::End));
         assert_eq!(decode_bytes(b"\x1b")?, Some(Key::Esc));
+        assert_eq!(decode_bytes(b"\x04")?, Some(Key::Eof));
+        assert_eq!(decode_bytes(b"\x7f")?, Some(Key::Backspace));
         assert_eq!(decode_bytes(b" ")?, Some(Key::Space));
         assert_eq!(decode_bytes(b"\r")?, Some(Key::Enter));
         assert_eq!(decode_bytes("是".as_bytes())?, Some(Key::Char('是')));

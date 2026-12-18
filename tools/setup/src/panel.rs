@@ -12,7 +12,7 @@ use std::{
     io::{IsTerminal, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
-    process::{Output, Stdio},
+    process::{Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -20,6 +20,100 @@ use std::{
 pub const ID: &str = "gsm-panel";
 pub const LISTEN: &str = "127.0.0.1:2080";
 pub const SETTINGS: &str = "settings.json";
+
+pub struct Bootstrap {
+    pub credentials: Option<Credentials>,
+    pub multi_node: bool,
+    pub retained: bool,
+}
+
+pub struct Credentials {
+    username: String,
+    password: String,
+}
+
+impl Credentials {
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub fn new(username: &str, password: String) -> Result<Self> {
+        let username = username.trim();
+        ensure!(
+            (1..=64).contains(&username.chars().count()) && !username.contains(['\n', '\r']),
+            "管理员用户名去掉首尾空白后须为 1–64 个字符，不能换行，请重试"
+        );
+        ensure!(
+            (12..=128).contains(&password.chars().count())
+                && password.len() <= 512
+                && !password.contains(['\n', '\r']),
+            "管理员密码须为 12–128 个字符，最多 512 字节且不能换行，请重试"
+        );
+        Ok(Self {
+            username: username.into(),
+            password,
+        })
+    }
+
+    fn write_to(&self, mut pipe: impl Write) -> std::io::Result<()> {
+        writeln!(pipe, "{}\n{}", self.username, self.password)
+    }
+}
+
+pub fn has_database() -> Result<bool> {
+    let data = child_path("data")?;
+    Ok(os::owned()? && state::directory(&data)? && state::regular(&data.join("panel.sqlite"))?)
+}
+
+fn init_admin(bootstrap: &Bootstrap) -> Result<()> {
+    ensure!(
+        has_database()? == bootstrap.retained,
+        "面板数据库状态已改变，未初始化管理员；请重新核对安装"
+    );
+    let mut command = os::command(&binary()?)?;
+    command.args(["init-admin", "--if-needed"]);
+    if bootstrap.multi_node {
+        ensure!(
+            !bootstrap.retained,
+            "已有面板数据库不能套用管理节点首装设置"
+        );
+        command.arg("--multi-node");
+    }
+    let mut child = command
+        .stdin(if bootstrap.credentials.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("无法启动受管面板管理员初始化命令，请检查安装后重试")?;
+    let written = bootstrap
+        .credentials
+        .as_ref()
+        .map(|login| login.write_to(child.stdin.take().expect("已创建私有输入管道")))
+        .transpose();
+    let output = child
+        .wait_with_output()
+        .context("无法确认管理员初始化结果，请核对保留的数据库后重试")?;
+    // 已初始化库的 --if-needed 可以不读输入就成功退出，不能因断管把成功报成失败。
+    if !output.status.success() {
+        written.context("向受管面板写入管理员凭据失败，请核对面板版本与数据库后重试")?;
+        let reason = String::from_utf8_lossy(&output.stderr);
+        let reason = if let Some(login) = bootstrap.credentials.as_ref() {
+            reason.replace(&login.password, "[已隐藏]")
+        } else {
+            reason.into_owned()
+        };
+        anyhow::bail!(
+            "面板管理员初始化失败（{}）：{}。检查保留数据；若库尚未初始化，请重装时提前填写管理员凭据，不会覆盖已有管理员",
+            output.status,
+            crate::ui::term::visible(reason.trim())
+        );
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -297,7 +391,7 @@ fn verify_release_info(
     require_web_protocol: bool,
     signing_key_id: &str,
     require_standard: bool,
-) -> Result<()> {
+) -> Result<bool> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Info {
@@ -307,6 +401,8 @@ fn verify_release_info(
         plugin_signing_protocol: Option<u32>,
         plugin_signing_key_id: Option<String>,
         standard_deployment_protocol: Option<u32>,
+        #[serde(default)]
+        multi_node_bootstrap_protocol: serde_json::Value,
     }
     let info: Info = serde_json::from_slice(json).context("面板候选返回无效构建信息")?;
     ensure!(
@@ -328,7 +424,7 @@ fn verify_release_info(
                 == Some(crate::archive::policy::STANDARD_DEPLOYMENT_PROTOCOL),
         "候选面板不支持标准部署协议；请使用同批可信离线包选中兼容的面板本体"
     );
-    Ok(())
+    Ok(info.multi_node_bootstrap_protocol.as_u64() == Some(1))
 }
 
 fn verify_metadata(
@@ -337,9 +433,25 @@ fn verify_metadata(
     require_web_protocol: bool,
     require_standard: bool,
 ) -> Result<()> {
-    let signing_key_id = crate::archive::release_key_id(&crate::archive::build_public_key()?);
     state::verify_digest(path, &expected.build.digest)?;
-    let result = os::command(path)?
+    check_info(
+        os::command(path)?,
+        expected,
+        require_web_protocol,
+        require_standard,
+        false,
+    )
+}
+
+fn check_info(
+    mut command: Command,
+    expected: &Record,
+    require_web_protocol: bool,
+    require_standard: bool,
+    multi_node: bool,
+) -> Result<()> {
+    let signing_key_id = crate::archive::release_key_id(&crate::archive::build_public_key()?);
+    let result = command
         .arg("release-info")
         .output()
         .context("无法核对面板候选制品")?;
@@ -348,13 +460,57 @@ fn verify_metadata(
         "面板候选未通过静态检查：{}",
         String::from_utf8_lossy(&result.stderr).trim()
     );
-    verify_release_info(
+    let supports_multi = verify_release_info(
         &result.stdout,
         expected,
         require_web_protocol,
         &signing_key_id,
         require_standard,
-    )
+    )?;
+    ensure!(
+        !multi_node || supports_multi,
+        "此包的面板未声明 multiNodeBootstrapProtocol: 1，无法首装多节点管理节点。请返回选择自定义，或另选支持该模式的签名包"
+    );
+    Ok(())
+}
+
+/// 只运行验签后的候选，不为预检创建安装目录、服务账号或数据库。
+pub fn preflight(
+    source: &Path,
+    expected: &Record,
+    network: &Network,
+    standard: bool,
+    multi_node: bool,
+) -> Result<()> {
+    compatible(record()?.as_ref(), expected)?;
+    network.validate()?;
+    let temp = tempfile::tempdir()?;
+    let program = temp.path().join(state::executable(ID));
+    state::publish_binary(source, &program, &expected.build.digest, false)?;
+    let settings = temp.path().join(SETTINGS);
+    state::write_settings(&settings, network)?;
+    let probe = || -> Result<Command> {
+        let mut command = Command::new(&program);
+        #[cfg(target_os = "linux")]
+        os::prepare_probe(&mut command, temp.path())?;
+        command
+            .current_dir(temp.path())
+            .env("GSM_PANEL_DATA_DIR", temp.path())
+            .env("GSM_PANEL_SETTINGS", &settings)
+            .stdin(Stdio::null());
+        Ok(command)
+    };
+    check_info(probe()?, expected, false, standard, multi_node)?;
+    let output = probe()?
+        .arg("check-network")
+        .output()
+        .context("无法在临时目录预检面板网络，请核对临时目录执行权限后重试")?;
+    ensure!(
+        output.status.success(),
+        "候选面板网络或证书检查失败：{}；请检查证书对及读取权限后重试",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
 }
 
 fn cache(src: &Path, build: &Record) -> Result<PathBuf> {
@@ -399,6 +555,7 @@ pub fn apply_locked(
     source: &Path,
     initial_network: Option<Network>,
     deployment: plugin_policy::Options,
+    bootstrap: Option<&Bootstrap>,
 ) -> Result<()> {
     panel_updater::ensure_idle()?;
     let root = os::root()?;
@@ -408,6 +565,7 @@ pub fn apply_locked(
         candidate,
         source,
         initial_network,
+        bootstrap,
         false,
         active || activate,
         activate,
@@ -434,6 +592,7 @@ pub(super) fn apply_locked_with(
         candidate,
         source,
         None,
+        None,
         require_running,
         false,
         false,
@@ -445,6 +604,7 @@ fn apply_locked_with_network(
     candidate: Record,
     source: &Path,
     initial_network: Option<Network>,
+    bootstrap: Option<&Bootstrap>,
     require_running: bool,
     standard: bool,
     activate_standard: bool,
@@ -453,6 +613,10 @@ fn apply_locked_with_network(
     ensure!(!pending()?, "面板有未完成事务，请先恢复");
     plugin_policy::panel_locked(&os::root()?)?;
     let old = record()?;
+    ensure!(
+        old.is_none() == bootstrap.is_some(),
+        "面板安装状态发生变化，请重新选择组件"
+    );
     compatible(old.as_ref(), &candidate)?;
     if old.as_ref() == Some(&candidate) {
         verify_metadata(&binary()?, &candidate, require_running, standard)?;
@@ -529,14 +693,8 @@ fn apply_locked_with_network(
         install_binary(&tx.next)?;
         verify_network_with_candidate(&tx.next, &configured)?;
         os::register()?;
-        if tx.old.is_none() {
-            ensure!(
-                os::command(&binary()?)?
-                    .args(["init-admin", "--if-needed"])
-                    .status()?
-                    .success(),
-                "面板管理员初始化未完成"
-            );
+        if let Some(bootstrap) = bootstrap {
+            init_admin(bootstrap)?;
         }
         if tx.running || tx.old.is_none() {
             start_build(&tx.next)?;
@@ -936,6 +1094,50 @@ mod tests {
             },
             schema,
         }
+    }
+
+    #[test]
+    fn bootstrap_protocol_is_optional_but_only_integer_one_enables_manager() -> Result<()> {
+        let key = "ab".repeat(32);
+        let candidate = build("1", 2);
+        let mut info = serde_json::json!({"version":"1","schema":2,"pluginSigningProtocol":1,"pluginSigningKeyId":key});
+        let supported = |info: &serde_json::Value| {
+            verify_release_info(&serde_json::to_vec(info)?, &candidate, false, &key, false)
+        };
+        assert!(!supported(&info)?);
+        for value in [
+            serde_json::json!(0),
+            serde_json::json!(2),
+            serde_json::json!("1"),
+            serde_json::Value::Null,
+        ] {
+            info["multiNodeBootstrapProtocol"] = value;
+            assert!(!supported(&info)?);
+        }
+        info["multiNodeBootstrapProtocol"] = 1.into();
+        assert!(supported(&info)?);
+        Ok(())
+    }
+
+    #[test]
+    fn private_admin_protocol_preserves_whitespace_and_rejects_bad_frames() -> Result<()> {
+        let login = Credentials::new("  管理员  ", "  password  ".into())?;
+        let mut pipe = Vec::new();
+        login.write_to(&mut pipe)?;
+        assert_eq!(pipe, "管理员\n  password  \n".as_bytes());
+        Credentials::new(&"用".repeat(64), "🗝".repeat(128))?;
+        for name in [" ", "a\nb", "a\rb", &"x".repeat(65)] {
+            assert!(Credentials::new(name, "x".repeat(12)).is_err());
+        }
+        for password in [
+            "x".repeat(11),
+            "x".repeat(129),
+            "12345678\n12345678".into(),
+            "123456789012\r".into(),
+        ] {
+            assert!(Credentials::new("u", password).is_err());
+        }
+        Ok(())
     }
 
     #[test]

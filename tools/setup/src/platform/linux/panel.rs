@@ -73,6 +73,29 @@ pub fn prepare() -> Result<()> {
     verify_data(uid, gid)
 }
 
+pub fn prepare_probe(command: &mut Command, temp: &Path) -> Result<()> {
+    require_admin()?;
+    // 首装时尚无专用账号，临时静态检查也不能以 root 运行候选程序。
+    let (uid, gid) = if fs::read_to_string("/etc/passwd")?
+        .lines()
+        .any(|line| line.split(':').next() == Some(USER))
+    {
+        system_account(USER, HOME, false)?
+    } else {
+        let nobody = checked("getent", &["passwd", "nobody"])?;
+        let entry = String::from_utf8(nobody.stdout)?;
+        let mut fields = entry.split(':').skip(2);
+        (
+            fields.next().context("缺少临时低权限 UID")?.parse()?,
+            fields.next().context("缺少临时低权限 GID")?.parse()?,
+        )
+    };
+    ensure!(uid != 0 && gid != 0, "临时面板预检须使用非 root 身份");
+    fs::set_permissions(temp, fs::Permissions::from_mode(0o711))?;
+    command.env_clear().uid(uid).gid(gid);
+    Ok(())
+}
+
 pub fn command(executable: &Path) -> Result<Command> {
     ensure!(
         owned()? && executable.parent() == Some(Path::new(ROOT)) && controlled_file(executable)?,
@@ -308,8 +331,18 @@ pub fn register() -> Result<()> {
     Ok(())
 }
 
+pub fn preview_pid() -> Result<Option<u32>> {
+    // 可修复的旧登记只做归属校验；迁移与 daemon-reload 仍在确认后执行。
+    let info = query()?;
+    needs_reload(registration()?, &info)?;
+    read_pid(info)
+}
+
 pub fn pid() -> Result<Option<u32>> {
-    let info = properties(false)?;
+    read_pid(properties(false)?)
+}
+
+fn read_pid(info: BTreeMap<String, String>) -> Result<Option<u32>> {
     let Some(pid) = info
         .get("MainPID")
         .and_then(|pid| pid.parse::<u32>().ok())

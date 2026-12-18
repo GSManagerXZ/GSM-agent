@@ -17,12 +17,15 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env::consts::{ARCH, OS},
     fs,
     net::{IpAddr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
 };
+
+mod plan;
+use plan::{Mode, clean_root, skip_dependents, tls_snapshot};
 
 impl Menu {
     pub(super) fn package(&self) -> Result<Option<Package>> {
@@ -95,7 +98,23 @@ impl Menu {
         Ok(discovery.packages.into_iter().nth(choice))
     }
 
-    pub(super) fn update(&mut self, only_plugins: Option<()>) -> Result<()> {
+    pub(super) fn update(&self, only_plugins: Option<()>) -> Result<()> {
+        // 自定义路径和监听仅属于本次选择；提交后由主菜单重新发现真实登记。
+        Self {
+            source: self.source.clone(),
+            installation: install::Installation::new(self.installation.service.clone()),
+            discovered: self.discovered,
+            theme: self.theme,
+            deployment: self.deployment,
+        }
+        .update_plan(only_plugins)
+    }
+
+    fn update_plan(mut self, only_plugins: Option<()>) -> Result<()> {
+        ensure!(
+            self.theme.terminal,
+            "安装与更新需要本机交互终端确认，未执行操作"
+        );
         let standard_agent = self.deployment.standard
             || plugin_policy::standard(PolicyTarget::Agent, self.installation.service.root())
                 .unwrap_or(true);
@@ -109,6 +128,54 @@ impl Menu {
         self.theme
             .kv("离线包文件", visible(&package.path().display().to_string()));
         self.theme.kv("整包 SHA-256", package.fingerprint());
+
+        // 读取选择、版本与依赖均绑定同一份私有快照；错误签名不能进入快捷向导。
+        let open = || -> Result<_> {
+            let (pinned, signature) =
+                Package::open_classified_for(package.path(), OS, ARCH, &build_public_key()?)?;
+            ensure!(
+                pinned.fingerprint() == package.fingerprint(),
+                "原归档在选择后改变；请重新选择"
+            );
+            pinned.verify_payloads()?;
+            Ok((pinned, signature))
+        };
+        let (pinned, signature) = open()?;
+        let panel_owned = platform::panel::owned()?;
+        let panel_record = panel::record()?;
+        let default = install::Installation::new(platform::Service::new(
+            &platform::default_root()?,
+            (std::net::Ipv4Addr::LOCALHOST, DEFAULT_PORT).into(),
+            None,
+            Transport::Https,
+        )?);
+        let clean = !self.discovered
+            && !panel_owned
+            && only_plugins.is_none()
+            && clean_root(&default)?
+            && clean_root(&self.installation)?;
+        let mode = if clean {
+            let Some(mode) = self.choose_mode()? else {
+                return Ok(());
+            };
+            mode
+        } else {
+            Mode::Maintain
+        };
+        mode.require_components(&pinned.manifest().components, &signature)?;
+        if mode.quick() {
+            self.installation = default;
+        }
+        let preset_panel = if mode == Mode::Single {
+            let Some(network) = self.quick_panel()? else {
+                return Ok(());
+            };
+            Some(network)
+        } else if mode == Mode::Manager {
+            Some(plan::panel_default())
+        } else {
+            None
+        };
 
         let missing_agent = self.discovered
             && self.installation.files.record()?.is_some()
@@ -142,14 +209,20 @@ impl Menu {
                 Err(error) => return Err(error),
             }
         } else {
-            (None, Default::default())
+            (
+                if self.discovered {
+                    self.installation.files.record()?
+                } else {
+                    None
+                },
+                Default::default(),
+            )
         };
 
         let missing_client = record.as_ref().is_some_and(|r| r.client.is_some())
             && !state::regular(&self.installation.files.binary(CLIENT))?;
-        let panel_record = panel::record()?;
         let agent_first = record.is_none();
-        let first = agent_first && panel_record.is_none();
+        let first = clean;
 
         let mut listed: Vec<&Component> = package
             .manifest()
@@ -200,7 +273,7 @@ impl Menu {
             let mut extra_detail_rows = Vec::new();
 
             let (display_name, display_desc) = if component.kind == "plugin" {
-                match package.plugin_manifest(&component.id) {
+                match pinned.plugin_manifest(&component.id) {
                     Ok(manifest) => {
                         let name = plugin_name(&component.id, Some(&manifest));
                         let desc = plugin_desc(Some(&manifest), "离线包插件组件");
@@ -359,24 +432,64 @@ impl Menu {
             return Ok(());
         }
 
+        let mut skipped = BTreeMap::new();
+        let mut host = install::HostOptions::default();
         let ids = loop {
-            let prompt = if only_plugins.is_some() {
+            let prompt = if mode == Mode::Single {
+                "单机：固定安装面板与 Agent，空格调整插件，Enter 进入预检"
+            } else if only_plugins.is_some() {
                 "勾选要安装或更新的插件（空格勾选，→ 查看插件详情）"
             } else if first {
                 "选择要安装的组件与插件（空格勾选，→ 查看详情）"
             } else {
                 "勾选要安装或更新的组件与插件（未勾选项保持不变）"
             };
-            let Some(chosen) = multi_select(&self.theme, prompt, selector_items.clone(), first)?
-            else {
-                self.theme.info("已返回，未修改安装。");
-                return Ok(());
+            let mut chosen = match mode {
+                Mode::Manager => BTreeSet::from([panel::ID.to_owned()]),
+                Mode::Process => std::iter::once(AGENT.to_owned())
+                    .chain(
+                        selector_items
+                            .iter()
+                            .filter(|item| item.selected && plugin_manifests.contains_key(&item.id))
+                            .map(|item| item.id.clone()),
+                    )
+                    .collect(),
+                Mode::Single | Mode::Custom | Mode::Maintain => {
+                    let items = selector_items
+                        .iter()
+                        .filter(|item| {
+                            mode != Mode::Single
+                                || listed.iter().any(|c| c.kind == "plugin" && c.id == item.id)
+                        })
+                        .cloned()
+                        .collect();
+                    let Some(mut chosen) = multi_select(&self.theme, prompt, items, first)? else {
+                        return Ok(());
+                    };
+                    if mode == Mode::Single {
+                        chosen.extend([AGENT.into(), panel::ID.into()]);
+                    }
+                    chosen
+                }
             };
             if chosen.is_empty() {
                 self.theme.info("未勾选任何组件，未作修改。");
                 return Ok(());
             }
 
+            skipped.clear();
+            #[cfg(target_os = "linux")]
+            if mode.quick() && chosen.contains(install::DOCKER_PLUGIN) {
+                let engine = platform::running_engine().map_err(|e| format!("{e:#}"));
+                if let Err(reason) = &engine {
+                    chosen.remove(install::DOCKER_PLUGIN);
+                    skipped.insert(install::DOCKER_PLUGIN.to_owned(), reason.clone());
+                }
+                host.engine = Some(engine);
+            }
+            if mode.quick() {
+                skip_dependents(&mut chosen, &plugin_manifests, &listed, &mut skipped);
+            }
             let selected_agent_side: Vec<_> = listed
                 .iter()
                 .copied()
@@ -417,7 +530,11 @@ impl Menu {
 
             match check_result {
                 Ok(()) => break chosen,
+                Err(err) if matches!(mode, Mode::Process | Mode::Manager) => {
+                    return Err(err).context("快捷安装组合不兼容，请改用自定义调整组件");
+                }
                 Err(err) => {
+                    host = install::HostOptions::default();
                     self.theme.warn(format!("所选组合需调整：{err:#}"));
                     for item in &mut selector_items {
                         if item.selectable {
@@ -434,118 +551,72 @@ impl Menu {
             .filter(|c| ids.contains(&c.id) && c.id != panel::ID)
             .collect();
 
-        // 安装/更新前确认摘要：插件同样只简洁展示名称与描述
-        self.theme.section("待应用组件与插件");
-        for item in selector_items.iter().filter(|it| ids.contains(&it.id)) {
-            println!(
-                "  {} {}  {}",
-                self.theme.green_bold("+"),
-                self.theme.bold(visible(&item.name)),
-                self.theme
-                    .muted(format!("- {}", visible(&item.description)))
-            );
-        }
-        println!();
-
-        if ids.contains(panel::ID) {
-            self.theme.info(format!(
-                "管理面板受管位置：{}（默认监听 {}）；未勾选组件保持原状。",
-                platform::panel::root()?.display(),
-                panel::LISTEN
-            ));
-        }
-        if agent_first && ids.contains(AGENT) {
-            self.theme.info(format!(
-                "Agent 将安装至 {}，管理传输 {}，监听 {}；安装后自动启动并验证节点就绪。",
-                visible(&self.installation.service.root().display().to_string()),
-                self.installation.service.transport().label(),
-                self.installation.service.listen()
-            ));
-            if self.installation.service.transport() == Transport::Plaintext {
-                self.theme.warn(PLAINTEXT_WARNING);
-            }
-        } else if !selected.is_empty() {
-            self.theme.info(if standard_agent && ids.iter().any(|id| id != panel::ID) {
-                "标准部署只应用已勾选的可信覆盖项。标准节点应用插件变更时短暂重启 Agent；已停止的服务保持停止，不停止独立游戏进程。"
-            } else {
-                "仅应用已勾选变更：运行中的插件单独热更新，Agent 框架变化才重启一次，原先停止的服务保持停止。请先关闭正在占用待更新程序的调试客户端。"
-            });
-        }
-
-        #[cfg(target_os = "linux")]
-        let enable_docker = if ids.contains(install::DOCKER_PLUGIN)
-            && !plugins.contains_key(install::DOCKER_PLUGIN)
+        let new_agent = agent_first && ids.contains(AGENT);
+        let new_panel = panel_record.is_none() && ids.contains(panel::ID);
+        let retained = new_panel && panel::has_database()?;
+        let existing_network = if ids.contains(panel::ID)
+            && panel_owned
+            && state::regular(&platform::panel::root()?.join(panel::SETTINGS))?
         {
-            if agent_first {
-                self.theme.warn(DOCKER_ACCESS_WARNING);
-                confirm(
-                    &self.theme,
-                    "启用 Docker 实例插件并确认配置默认 Docker Engine 组权限？",
-                    false,
-                )?
-            } else {
-                let existing_access = self
-                    .installation
-                    .service
-                    .plan_runtime(true)
-                    .and_then(|plan| {
-                        if !plan.grants_docker() || !self.installation.service.resync_runtime()? {
-                            return Ok(false);
-                        }
-                        self.installation.service.check_runtime(plan, true)
-                    })
-                    .unwrap_or(false);
-                if existing_access {
-                    true
-                } else {
-                    self.theme.warn(
-                        "当前未核实到默认 Docker Engine 组权限；插件安装后将保持禁用。可稍后在「更新运行环境」中配置权限，再从「管理插件」启用。",
-                    );
-                    false
-                }
-            }
-        } else {
-            false
-        };
-        #[cfg(not(target_os = "linux"))]
-        let enable_docker = false;
-
-        #[cfg(target_os = "linux")]
-        let file_root = if agent_first
-            && ids.contains(install::FILE_PLUGIN)
-            && !plugins.contains_key(install::FILE_PLUGIN)
-        {
-            self.ask_file_root()?
+            Some(panel::network()?)
         } else {
             None
         };
-        #[cfg(target_os = "linux")]
-        if !agent_first
-            && ids.contains(install::FILE_PLUGIN)
-            && !plugins.contains_key(install::FILE_PLUGIN)
-        {
-            self.theme.info(
-                "存量 Agent 的文件授权不在插件安装事务中直接变更；新装「节点文件管理」保持禁用。请稍后在「更新运行环境」中设置授权目录，再到「管理插件」启用。",
-            );
+        if new_agent && !self.discovered && !mode.quick() {
+            let Some(path) = ask_input(
+                &self.theme,
+                &format!(
+                    "Agent 安装绝对目录（回车保持 {}）：",
+                    self.installation.service.root().display()
+                ),
+            )?
+            else {
+                return Ok(());
+            };
+            if !path.is_empty() {
+                self.installation = install::Installation::new(platform::Service::new(
+                    Path::new(&path),
+                    self.installation.service.listen(),
+                    None,
+                    Transport::Https,
+                )?);
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        let file_root: Option<PathBuf> = None;
-        install::validate_plugin_dependencies(
+        #[cfg(target_os = "linux")]
+        let online = self.host_inputs(mode, &ids, agent_first, &plugins, &mut host)?;
+        let enabled = install::validate_plugin_dependencies(
             plugin_manifests
                 .values()
                 .filter(|m| ids.contains(&m.plugin_id)),
             &plugins,
-            enable_docker,
-            file_root.is_some(),
+            host.enable_docker,
+            host.file_root().is_some(),
         )?;
 
-        let _lock = platform::installation_lock()?;
-        let (pinned, signature) =
-            Package::open_classified_for(package.path(), OS, ARCH, &build_public_key()?)?;
-        ensure!(
-            pinned.fingerprint() == package.fingerprint(),
-            "原归档在选择后改变；请重新选择"
+        let register_after_commit = should_register_local_node(
+            ids.contains(AGENT),
+            ids.contains(panel::ID),
+            !agent_first,
+            panel_record.is_some(),
         );
+        let Some((agent_network, panel_network, reservations)) = self.initial_networks(
+            new_agent && !self.discovered,
+            new_panel,
+            mode,
+            preset_panel.or_else(|| existing_network.clone()),
+        )?
+        else {
+            return Ok(());
+        };
+        let agent_target = agent_network.as_ref().unwrap_or(&self.installation.service);
+        let actual_panel = panel_network
+            .clone()
+            .or(existing_network.clone())
+            .unwrap_or_default();
+        let agent = (!selected.is_empty()).then_some(agent_target);
+        let panel = ids.contains(panel::ID).then_some(&actual_panel);
+        let certificates = || tls_snapshot(agent.filter(|_| new_agent), panel);
+        let tls = certificates()?;
         let standard_agent = ids.iter().any(|id| id != panel::ID)
             && plugin_policy::require_complete(
                 PolicyTarget::Agent,
@@ -562,7 +633,10 @@ impl Menu {
                 true,
                 &signature,
             )?;
-        if standard_agent || standard_panel {
+        let source_check = || -> Result<()> {
+            if !standard_agent && !standard_panel {
+                return Ok(());
+            }
             let path = package.path().canonicalize()?;
             ensure!(
                 path.parent() == Some(self.source.as_path()),
@@ -573,7 +647,9 @@ impl Menu {
                 std::env::current_exe()?.canonicalize()?.parent() == path.parent(),
                 "标准覆盖不接受通过 --source-dir 指定其他目录"
             );
-        }
+            Ok(())
+        };
+        source_check()?;
         let unsigned_generation = install::check_signing(
             &pinned,
             &signature,
@@ -581,7 +657,187 @@ impl Menu {
             self.installation.service.root(),
             self.deployment.unsigned && ids.contains(AGENT),
         )?;
-        pinned.verify_payloads()?;
+        let mut stage_ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        #[cfg(target_os = "linux")]
+        if ids.contains(install::FILE_PLUGIN) {
+            stage_ids.push(platform::file_manager::EXECUTOR);
+        }
+        #[cfg(windows)]
+        let _ = &mut stage_ids;
+        let staged = pinned
+            .stage(&stage_ids)
+            .context("选中载荷校验失败，未应用任何组件")?;
+        let panel_build = if panel.is_some() {
+            let component = pinned
+                .manifest()
+                .components
+                .iter()
+                .find(|c| c.id == panel::ID)
+                .context("缺少面板组件")?;
+            let build = panel::candidate(component)?;
+            let source = staged.path().join(&component.path);
+            panel::preflight(
+                &source,
+                &build,
+                &actual_panel,
+                standard_panel,
+                mode == Mode::Manager,
+            )?;
+            Some((build, source))
+        } else {
+            None
+        };
+
+        let snapshot = || -> Result<_> {
+            ensure!(
+                platform::discover()?.as_ref()
+                    == self.discovered.then_some(&self.installation.service),
+                "Agent 登记已变化，请重新打开入口"
+            );
+            ensure!(
+                !panel::recovery_pending()?
+                    && panel::record()? == panel_record
+                    && platform::panel::owned()? == panel_owned
+                    && (!new_panel || panel::has_database()? == retained),
+                "面板安装、数据库或事务状态已变化，请重新核对"
+            );
+            let settings = platform::panel::root()?.join(panel::SETTINGS);
+            ensure!(
+                panel.is_none()
+                    || !panel_owned
+                    || state::read::<panel::Network>(&settings)? == existing_network,
+                "面板配置已改变，请重新选择"
+            );
+            ensure!(
+                !mode.quick() || clean_root(&self.installation)?,
+                "检测到存量状态，不能套用首装预设，请重新打开入口"
+            );
+            let agent_state = if let Some(service) = agent {
+                if self.discovered {
+                    self.installation.no_pending()?;
+                    ensure!(
+                        self.installation.files.record()? == record
+                            && (record.is_some()
+                                && !state::regular(&self.installation.files.binary(AGENT))?)
+                                == missing_agent
+                            && (record.as_ref().is_some_and(|r| r.client.is_some())
+                                && !state::regular(&self.installation.files.binary(CLIENT))?)
+                                == missing_client,
+                        "Agent 构建或登记发生变化，请重新核对"
+                    );
+                    if !missing_agent {
+                        ensure!(
+                            self.installation.overview()?.1 == plugins,
+                            "插件列表、版本或启用状态已变化，请重新选择"
+                        );
+                    }
+                } else {
+                    self.installation.ensure_unclaimed()?;
+                }
+                let status = service.status()?;
+                ensure!(
+                    !matches!(
+                        status,
+                        platform::Status::Starting | platform::Status::Stopping
+                    ) && (!new_agent || !install::running(&status)),
+                    "Agent 正在切换状态或仍在运行但缺少完整登记；请核对后重试"
+                );
+                Some((
+                    status,
+                    archive::policy::PluginPolicy::read(service.root())?,
+                    plugin_policy::standard(PolicyTarget::Agent, service.root())?,
+                ))
+            } else {
+                None
+            };
+            let panel_state = if panel.is_some() {
+                let root = platform::panel::root()?;
+                let binary = root.join(state::executable(panel::ID));
+                if let Some(record) = &panel_record {
+                    state::verify_digest(&binary, &record.build.digest)?;
+                } else {
+                    ensure!(
+                        panel_owned
+                            || !state::directory(&root)?
+                            || fs::read_dir(&root)?.next().transpose()?.is_none(),
+                        "面板安装目录包含未登记文件，请核对后重试"
+                    );
+                    ensure!(
+                        !state::regular(&binary)?,
+                        "检测到未登记面板程序，拒绝覆盖，请先核对残留"
+                    );
+                }
+                let db = if retained && new_panel {
+                    Some(plan::database_snapshot(&root.join("data"))?)
+                } else {
+                    None
+                };
+                let pid = platform::panel::preview_pid()?;
+                ensure!(
+                    !new_panel || pid.is_none(),
+                    "面板仍在运行但缺少安装记录，请先检查受管登记"
+                );
+                Some((
+                    pid,
+                    plugin_policy::panel_locked(&root)?,
+                    plugin_policy::standard(PolicyTarget::Panel, &root)?,
+                    db,
+                ))
+            } else {
+                None
+            };
+            Ok((agent_state, panel_state))
+        };
+        let expected = snapshot()?;
+        let bootstrap = if new_panel {
+            let Some(bootstrap) = self.ask_bootstrap(retained, mode == Mode::Manager)? else {
+                return Ok(());
+            };
+            Some(bootstrap)
+        } else {
+            None
+        };
+        self.theme.section("最终安装摘要（确认前尚未应用）");
+        self.theme.kv("模式", mode.label());
+        self.theme
+            .kv("离线包", visible(&package.path().display().to_string()));
+        self.theme.kv("整包 SHA-256", pinned.fingerprint());
+        for component in &listed {
+            let Some(item) = selector_items.iter().find(|it| it.id == component.id) else {
+                continue;
+            };
+            let id = &component.id;
+            let note = if ids.contains(id) {
+                match enabled.get(id) {
+                    Some(true) => "启用",
+                    Some(false) => "禁用",
+                    None => "应用",
+                }
+            } else {
+                skipped
+                    .get(id)
+                    .map(String::as_str)
+                    .or(item.unselectable_reason.as_deref())
+                    .unwrap_or(
+                        if mode == Mode::Manager
+                            || (mode == Mode::Process && component.kind != "plugin")
+                        {
+                            "此角色不安装"
+                        } else if !component.default_selected() {
+                            "包内默认不选"
+                        } else {
+                            "未勾选，保持原状"
+                        },
+                    )
+            };
+            self.theme.kv(
+                if ids.contains(id) { "选中" } else { "跳过" },
+                visible(&format!(
+                    "{} ({id}) @ {} · {note}",
+                    item.name, component.version
+                )),
+            );
+        }
         if let Some(key) = signature.key_id() {
             self.theme.kv("已验证所有者指纹", key);
         } else {
@@ -597,63 +853,162 @@ impl Menu {
                 "覆盖成功后，仅为勾选的 Agent 本体或面板设置持久标准部署；未勾选的组件不受影响。",
             );
         }
-        let agent_previously_installed = self.installation.files.record()?.is_some();
-        let panel_previously_installed = panel::record()?.is_some();
-        let register_after_commit = should_register_local_node(
-            ids.contains(AGENT),
-            ids.contains(panel::ID),
-            agent_previously_installed,
-            panel_previously_installed,
-        );
-        let Some((agent_network, panel_network, reservations)) = self.initial_networks(
-            ids.contains(AGENT) && !agent_previously_installed,
-            ids.contains(panel::ID) && !panel_previously_installed,
-        )?
-        else {
-            self.theme.info("已取消网络首装配置，未修改安装。");
-            return Ok(());
-        };
-        if let Some(service) = agent_network.as_ref() {
+        if let Some(service) = agent {
+            self.theme
+                .kv("Agent 目录", visible(&service.root().display().to_string()));
+            self.theme.info(if new_agent {
+                "安装后自动启动 Agent 并检查就绪。"
+            } else if standard_agent {
+                "标准部署：插件或本体变更需重启运行中的 Agent；已停止则保持停止。"
+            } else {
+                "保留网络和插件启用状态；插件热更新，Agent 本体变化才重启运行中的服务，已停止则保持停止。"
+            });
             self.theme.info(format!(
-                "Agent 首装：{}，监听 {}，接入 {}。",
+                "Agent：{}，监听 {}，接入 {}。",
                 if service.transport() == Transport::Plaintext {
-                    "HTTP 明文"
+                    "HTTP/2 明文（h2c）"
                 } else if service.uses_external_tls() {
                     "HTTPS（已有 PEM 证书）"
                 } else {
                     "HTTPS（自动签发自签证书）"
                 },
                 service.listen(),
-                service.advertise().map(str::to_owned).unwrap_or_else(|| {
+                service.advertise().map(visible).unwrap_or_else(|| {
                     format!("{}://{}", service.transport().scheme(), service.listen())
                 })
             ));
+            if service.transport() == Transport::Plaintext {
+                self.theme.warn(PLAINTEXT_WARNING);
+            }
+            if let Some((cert, key)) = service.https_files() {
+                self.theme.kv(
+                    "Agent 证书与私钥路径",
+                    format!("{} · {}", cert.display(), key.display()),
+                );
+            }
         }
-        if let Some(network) = panel_network.as_ref() {
+        if let Some(network) = panel {
+            self.theme
+                .kv("面板受管目录", platform::panel::root()?.display());
+            self.theme.info(if new_panel {
+                "安装后启动面板并检查就绪；仅在数据库尚未初始化时创建首个管理员，不覆盖已有账号。"
+            } else {
+                "保留管理员、数据库与监听；切换构建或启用标准部署时重启运行中的面板，已停止则保持停止。"
+            });
+            if let Some(login) = bootstrap.as_ref().and_then(|b| b.credentials.as_ref()) {
+                self.theme.kv("待初始化管理员", visible(login.username()));
+            }
+            if retained && new_panel {
+                self.theme.info(
+                    if bootstrap.as_ref().is_some_and(|b| b.credentials.is_some()) {
+                        "保留原库，仅未初始化时使用已输入的凭据。"
+                    } else {
+                        "沿用保留库管理员，若未初始化将停止安装并提示重试。"
+                    },
+                );
+            }
             self.theme.info(format!(
-                "面板首装：{}，监听 {}。",
+                "面板：{}，监听 {}。",
                 if network.tls_cert.is_some() {
                     "HTTPS（已有 PEM 证书）"
+                } else if network.external_https {
+                    "HTTP（反向代理终止 HTTPS）"
                 } else {
                     "HTTP"
                 },
                 network.listen
             ));
+            if let (Some(cert), Some(key)) = (&network.tls_cert, &network.tls_key) {
+                self.theme.kv(
+                    "面板证书与私钥路径",
+                    format!("{} · {}", cert.display(), key.display()),
+                );
+            } else if !network.listen.ip().is_loopback() {
+                self.theme
+                    .warn("面板 HTTP 将明文传输凭据和数据，仅建议可信内网或已有加密反向代理。");
+            }
         }
-        if !confirm(&self.theme, "确认开始安装 / 应用所选变更？", false)? {
+        if register_after_commit {
+            self.theme.info(
+                "双组件已提交后尝试将本机节点登记到本机面板；回环节点的实例文件通过面板代理。",
+            );
+        }
+        #[cfg(windows)]
+        self.theme.info("只用本地包，不联网下载；以当前用户身份后台运行，不注册系统服务。部署策略锁可能请求 UAC。");
+        #[cfg(target_os = "linux")]
+        {
+            self.theme
+                .info("由管理员登记受管 systemd 单元与所需专用账号；不停止独立游戏进程。");
+            if agent.is_some() {
+                self.theme.info("核对 Agent 与独立 PTY Runner 登记；选中原生进程插件时按启用状态配置 Runner 资源委派。");
+            }
+            if !self.deployment.standard && (ids.contains(AGENT) || panel.is_some()) {
+                self.theme.info("按所选核心部署对应的受管更新执行器。");
+            }
+            if let Some(online) = &online {
+                self.theme.warn("联网核验并执行 LinuxMirrors，修改 Docker 镜像配置并可能重启 Docker、中断容器；后续组件失败不卸载已装软件。");
+                if let Some(ce) = &online.ce {
+                    self.theme.kv("安装并启动 Docker CE，源", ce);
+                }
+                self.theme.kv("添加镜像加速器", &online.mirror);
+                self.theme
+                    .info("安装后按可核实的默认 Docker 套接字授予 Agent 服务 docker 补充组。");
+            } else {
+                self.theme
+                    .info("仅离线安装，不联网下载，不启动、重启或修改 Docker。");
+            }
+            if host.enable_docker {
+                if let Some(Ok(engine)) = &host.engine {
+                    self.theme
+                        .kv("复用 Docker Engine", visible(&engine.version));
+                }
+                self.theme.warn(DOCKER_ACCESS_WARNING);
+                if let Some(plan) = host.docker_plan {
+                    self.theme.info(plan.note);
+                } else if !new_agent {
+                    self.theme.info("复用已核实的 Docker 补充组，不更改授权。");
+                }
+            }
+            if ids.contains(install::FILE_PLUGIN) {
+                let executor = pinned
+                    .manifest()
+                    .components
+                    .iter()
+                    .find(|c| c.id == platform::file_manager::EXECUTOR)
+                    .context("缺少可信文件执行器")?;
+                self.theme.kv(
+                    "签名文件执行器",
+                    format!(
+                        "{} @ {}（按原授权核对、保留或部署）",
+                        executor.id, executor.version
+                    ),
+                );
+                if let Some(root) = host.file_root() {
+                    self.theme.kv("文件管理授权根", root.display());
+                    self.theme.warn("Agent 账号及其插件可读写、遍历该根并可能访问已有数据。仅按需补齐根目录 rwx 和上级遍历 x ACL，不给上级列举或写权限，不递归改属主或权限；操作期间请勿并发改 ACL。");
+                } else {
+                    self.theme.info("不变更宿主文件授权；新装文件管理插件保持禁用，可从「更新运行环境」授权后启用。");
+                }
+            }
+        }
+        super::term::discard_pending_input()?;
+        if !plan::confirm_install(&self.theme, confirm)? {
             self.theme.info("已取消，未修改安装。");
             return Ok(());
         }
-        if let Some(service) = agent_network {
-            self.installation.service = service;
-        }
-        let mut stage_ids: Vec<_> = ids.iter().map(String::as_str).collect();
-        #[cfg(target_os = "linux")]
-        if ids.contains(install::FILE_PLUGIN) {
-            stage_ids.push("gsm-file-executor");
-        }
-        #[cfg(windows)]
-        let _ = &mut stage_ids;
+        let _lock = platform::installation_lock()?;
+        source_check()?;
+        let (reopened, status) = open()?;
+        ensure!(
+            status == signature && reopened.fingerprint() == pinned.fingerprint(),
+            "离线包或签名已变化，请重新选择"
+        );
+        drop(reopened);
+        ensure!(
+            snapshot()? == expected,
+            "安装、运行状态或信任策略已变化；未应用计划，请重新核对"
+        );
+        ensure!(tls == certificates()?, "证书或私钥已变化，请重新确认");
         let checked = install::check_signing(
             &pinned,
             &signature,
@@ -665,43 +1020,43 @@ impl Menu {
             checked == unsigned_generation,
             "本机未签名例外已改变；请重新选择归档"
         );
-        let staged = pinned
-            .stage(&stage_ids)
-            .context("选中载荷校验失败，未应用任何组件")?;
         #[cfg(target_os = "linux")]
-        if enable_docker && agent_first && !agent_previously_installed && ids.contains(AGENT) {
-            let items = [
-                SelectItem::new("仅使用已有环境（离线）"),
-                SelectItem::new("安装 Docker（联网）"),
-                SelectItem::new("添加镜像加速器（联网，不升级 Engine）"),
-            ];
-            match select(
-                &self.theme,
-                "首装 Docker 运行环境（取消联网仍继续离线安装）",
-                &items,
-                0,
-                true,
-            )? {
-                Some(1) => self.docker_online(true, true)?,
-                Some(2) => self.docker_online(false, true)?,
-                _ => (),
+        {
+            host.check(agent_target)?;
+            if !agent_first
+                && ids.contains(install::DOCKER_PLUGIN)
+                && !plugins.contains_key(install::DOCKER_PLUGIN)
+            {
+                ensure!(
+                    host.enable_docker == platform::existing_access(agent_target).unwrap_or(false),
+                    "存量 Docker 授权状态已改变，请重新核对"
+                );
             }
+            if let Some(online) = online {
+                online.execute()?;
+                self.theme
+                    .success("Docker 与镜像源已核验；后续组件失败不会卸载 Docker。");
+                host.docker_plan = Some(agent_target.plan_runtime(true)?);
+                ensure!(
+                    snapshot()? == expected && tls == certificates()?,
+                    "联网操作期间安装状态发生变化，未继续应用组件，请重新核对"
+                );
+                host.check(agent_target)?;
+            }
+        }
+        if let Some(service) = agent_network {
+            self.installation.service = service;
         }
         let mut agent_ids = ids.clone();
         let panel_changed = agent_ids.remove(panel::ID);
         drop(reservations);
-        if panel_changed {
-            let component = pinned
-                .manifest()
-                .components
-                .iter()
-                .find(|c| c.id == panel::ID)
-                .context("缺少面板组件")?;
+        if let Some((build, source)) = panel_build {
             panel::apply_locked(
-                panel::candidate(component)?,
-                &staged.path().join(&component.path),
+                build,
+                &source,
                 panel_network,
                 self.deployment,
+                bootstrap.as_ref(),
             )?;
         }
         if !agent_ids.is_empty() {
@@ -711,14 +1066,13 @@ impl Menu {
                     &signature,
                     &staged,
                     &agent_ids,
-                    enable_docker,
-                    file_root.as_deref(),
+                    &host,
                     self.deployment,
                     unsigned_generation.as_deref(),
                 )
                 .with_context(|| {
                     if panel_changed {
-                        "Agent 组件未完成；上面的面板结果已经单独提交"
+                        "面板已单独提交，但 Agent 未完成；保留面板与管理员，请从管理菜单恢复或核对后单独修复 Agent"
                     } else {
                         "Agent 组件未完成"
                     }
@@ -726,11 +1080,32 @@ impl Menu {
         }
         if register_after_commit {
             self.register_local_node_after_commit();
+            return Ok(());
+        }
+        if mode == Mode::Process {
+            let (_, access) = self
+                .installation
+                .access_details()
+                .context("Agent 已提交，但无法读取接入信息；请从管理菜单检查运行状态")?;
+            let fingerprint = access
+                .fingerprint
+                .filter(|fp| state::valid_digest(fp))
+                .context("Agent 已提交，但未核实 HTTPS 指纹，请从管理菜单检查")?;
+            ensure!(
+                !access.token.is_empty() && access.endpoint.starts_with("https://"),
+                "Agent 已提交，但接入凭据不完整，暂勿登记"
+            );
+            self.theme
+                .section("进程节点已就绪，请在管理面板的「节点」中手工登记，妥善保管令牌");
+            self.theme.kv("接入地址", visible(&access.endpoint));
+            self.theme.kv("节点令牌", visible(&access.token));
+            self.theme.kv("TLS 证书指纹", fingerprint);
+            return Ok(());
         }
         self.theme.success(
             "所选组件已应用完成；返回管理首页后可直接查看面板地址、Agent 地址与连接凭证。",
         );
-        if agent_first && ids.contains(AGENT) && !panel_changed && !panel_previously_installed {
+        if new_agent && !panel_changed && panel_record.is_none() {
             self.client_hint();
         }
         Ok(())
@@ -829,6 +1204,15 @@ impl Menu {
                 return;
             }
         };
+        let manual = if panel::record()
+            .ok()
+            .flatten()
+            .is_some_and(|record| panel::verify_running(&record).is_ok())
+        {
+            "面板和 Agent 均已就绪；请在面板「节点」核对登记结果，未登记时手工添加，不要重复安装。"
+        } else {
+            "面板和 Agent 已提交，Agent 已就绪；请核对面板运行状态和「节点」登记结果，未登记时手工添加，不要重复安装。"
+        };
         match panel::register_local_node(&input) {
             Ok(output) if output.status.success() => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
@@ -882,6 +1266,8 @@ impl Menu {
         &self,
         new_agent: bool,
         new_panel: bool,
+        mode: Mode,
+        preset_panel: Option<panel::Network>,
     ) -> Result<
         Option<(
             Option<platform::Service>,
@@ -892,143 +1278,132 @@ impl Menu {
         if !new_agent && !new_panel {
             return Ok(Some((None, None, Vec::new())));
         }
-        loop {
-            let mut reservations = Vec::new();
-            let mut addresses = Vec::new();
-            let result =
-                (|| -> Result<Option<(Option<platform::Service>, Option<panel::Network>)>> {
-                    let agent = if new_agent {
-                        self.theme.info("配置新装 Agent 的管理监听与客户端接入信息。默认 HTTPS 使用 Agent 自动签发的本机自签证书；HTTP 会明文传输令牌和请求。"
+        let agent = if new_agent && mode.quick() {
+            let host = if mode == Mode::Process {
+                let Some(host) =
+                    ask_input(&self.theme, "管理节点可达的主机名或 IP（不含协议和端口）：")?
+                else {
+                    return Ok(None);
+                };
+                Some(host)
+            } else {
+                None
+            };
+            Some(plan::quick_agent(
+                &self.installation.service,
+                host.as_deref(),
+            )?)
+        } else if new_agent {
+            self.theme.info("配置新装 Agent 的管理监听与客户端接入信息。默认 HTTPS 使用 Agent 自动签发的本机自签证书；HTTP 会明文传输令牌和请求。"
                     );
-                        let modes = [
-                            SelectItem::new("HTTPS（自动签发自签证书）")
-                                .with_badge(Badge::Ok("默认推荐".into()))
-                                .with_summary("Agent 自动生成 TLS 证书，不需要外部证书"),
-                            SelectItem::new("HTTPS（使用已有证书）")
-                                .with_summary("输入包含标准 PEM 证书与私钥的目录，不复制私钥"),
-                            SelectItem::new("HTTP 明文")
-                                .with_badge(Badge::Warn("明文传输".into()))
-                                .with_summary("仅建议可信内网或加密隧道"),
-                        ];
-                        let Some(mode) =
-                            select(&self.theme, "选择 Agent 管理传输协议", &modes, 0, true)?
-                        else {
-                            return Ok(None);
-                        };
-                        let imported = if mode == 1 {
-                            self.ask_certificate_pair("Agent")?
-                        } else {
-                            None
-                        };
-                        if mode == 1 && imported.is_none() {
-                            return Ok(None);
-                        }
-                        let transport = if mode == 2 {
-                            Transport::Plaintext
-                        } else {
-                            Transport::Https
-                        };
-                        let Some(listen) = ask_listener(&self.theme, "Agent", DEFAULT_PORT)? else {
-                            return Ok(None);
-                        };
-                        ensure!(
-                            addresses
-                                .iter()
-                                .all(|existing| !listener_overlap(*existing, listen)),
-                            "同批安装组件的监听地址 {listen} 与已选地址冲突"
-                        );
-                        addresses.push(listen);
-                        reservations.push(gsm_node_api::bind_tcp_listener(listen).with_context(
-                            || format!("Agent 监听地址 {listen} 无法试绑，可能与本机服务冲突"),
-                        )?);
-                        let Some(advertise) = self.ask_advertise(listen, transport)? else {
-                            return Ok(None);
-                        };
-                        let mut candidate = self.installation.service.with_network(
-                            listen,
-                            advertise.as_deref(),
-                            transport,
-                        )?;
-                        if let Some((cert, key)) = imported {
-                            candidate = candidate.with_https_files(Some((cert, key)))?;
-                        }
-                        if transport == Transport::Plaintext && !listen.ip().is_loopback() {
-                            self.theme.warn(PLAINTEXT_WARNING);
-                        }
-                        Some(candidate)
-                    } else {
-                        None
-                    };
+            let modes = [
+                SelectItem::new("HTTPS（自动签发自签证书）")
+                    .with_badge(Badge::Ok("默认推荐".into()))
+                    .with_summary("Agent 自动生成 TLS 证书，不需要外部证书"),
+                SelectItem::new("HTTPS（使用已有证书）")
+                    .with_summary("输入包含标准 PEM 证书与私钥的目录，不复制私钥"),
+                SelectItem::new("HTTP 明文")
+                    .with_badge(Badge::Warn("明文传输".into()))
+                    .with_summary("仅建议可信内网或加密隧道"),
+            ];
+            let Some(mode) = select(&self.theme, "选择 Agent 管理传输协议", &modes, 0, true)?
+            else {
+                return Ok(None);
+            };
+            let imported = if mode == 1 {
+                self.ask_certificate_pair("Agent")?
+            } else {
+                None
+            };
+            if mode == 1 && imported.is_none() {
+                return Ok(None);
+            }
+            let transport = if mode == 2 {
+                Transport::Plaintext
+            } else {
+                Transport::Https
+            };
+            let Some(listen) = ask_listener(&self.theme, "Agent", DEFAULT_PORT)? else {
+                return Ok(None);
+            };
+            let Some(advertise) = self.ask_advertise(listen, transport)? else {
+                return Ok(None);
+            };
+            let mut candidate =
+                self.installation
+                    .service
+                    .with_network(listen, advertise.as_deref(), transport)?;
+            candidate = candidate.with_https_files(imported)?;
+            if transport == Transport::Plaintext && !listen.ip().is_loopback() {
+                self.theme.warn(PLAINTEXT_WARNING);
+            }
+            Some(candidate)
+        } else {
+            None
+        };
 
-                    let panel_network = if new_panel {
-                        self.theme.info("配置新装面板监听。可选择 HTTP 或使用已有 PEM 证书的 HTTPS；更新和已安装组件增装不会改现有监听。"
+        let panel_network = if !new_panel {
+            None
+        } else if preset_panel.is_some() {
+            preset_panel
+        } else {
+            self.theme.info("配置新装面板监听。可选择 HTTP 或使用已有 PEM 证书的 HTTPS；更新和已安装组件增装不会改现有监听。"
                     );
-                        let modes = [
-                            SelectItem::new("HTTP")
-                                .with_badge(Badge::Ok("默认".into()))
-                                .with_summary("普通 HTTP，不使用 TLS 证书"),
-                            SelectItem::new("HTTPS（使用已有证书）")
-                                .with_summary("输入包含标准 PEM 证书与私钥的目录，不复制私钥"),
-                        ];
-                        let Some(mode) =
-                            select(&self.theme, "选择面板管理传输协议", &modes, 0, true)?
-                        else {
-                            return Ok(None);
-                        };
-                        let imported = if mode == 1 {
-                            self.ask_certificate_pair("面板")?
-                        } else {
-                            None
-                        };
-                        if mode == 1 && imported.is_none() {
-                            return Ok(None);
-                        }
-                        let Some(listen) = ask_listener(
-                            &self.theme,
-                            "面板",
-                            panel::LISTEN.parse::<SocketAddr>()?.port(),
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        ensure!(
-                            addresses
-                                .iter()
-                                .all(|existing| !listener_overlap(*existing, listen)),
-                            "同批安装组件的监听地址 {listen} 与已选地址冲突"
-                        );
-                        addresses.push(listen);
-                        reservations.push(gsm_node_api::bind_tcp_listener(listen).with_context(
-                            || format!("面板监听地址 {listen} 无法试绑，可能与本机服务冲突"),
-                        )?);
-                        let mut network = panel::Network::default();
-                        network.listen = listen;
-                        if let Some((cert, key)) = imported {
-                            network.tls_cert = Some(cert);
-                            network.tls_key = Some(key);
-                        }
-                        if network.tls_cert.is_none() && !listen.ip().is_loopback() {
-                            self.theme.warn("面板监听使用 HTTP，凭据和数据将以明文传输；仅建议可信内网或已部署加密反向代理。 ");
-                        }
-                        Some(network)
-                    } else {
-                        None
-                    };
-                    Ok(Some((agent, panel_network)))
-                })();
-            match result {
-                Ok(Some((agent, panel))) => return Ok(Some((agent, panel, reservations))),
-                Ok(None) => return Ok(None),
-                Err(error) => {
-                    self.theme
-                        .warn(format!("监听或证书预检失败：{error:#}。未应用网络配置。"));
-                    if !confirm(&self.theme, "重新填写新装组件的监听和证书信息？", true)?
-                    {
-                        return Ok(None);
-                    }
-                }
+            let modes = [
+                SelectItem::new("HTTP")
+                    .with_badge(Badge::Ok("默认".into()))
+                    .with_summary("普通 HTTP，不使用 TLS 证书"),
+                SelectItem::new("HTTPS（使用已有证书）")
+                    .with_summary("输入包含标准 PEM 证书与私钥的目录，不复制私钥"),
+            ];
+            let Some(mode) = select(&self.theme, "选择面板管理传输协议", &modes, 0, true)?
+            else {
+                return Ok(None);
+            };
+            let imported = if mode == 1 {
+                self.ask_certificate_pair("面板")?
+            } else {
+                None
+            };
+            if mode == 1 && imported.is_none() {
+                return Ok(None);
+            }
+            let Some(listen) = ask_listener(
+                &self.theme,
+                "面板",
+                panel::LISTEN.parse::<SocketAddr>()?.port(),
+            )?
+            else {
+                return Ok(None);
+            };
+            let mut network = panel::Network::default();
+            network.listen = listen;
+            if let Some((cert, key)) = imported {
+                network.tls_cert = Some(cert);
+                network.tls_key = Some(key);
+            }
+            if network.tls_cert.is_none() && !listen.ip().is_loopback() {
+                self.theme.warn("面板监听使用 HTTP，凭据和数据将以明文传输；仅建议可信内网或已部署加密反向代理。 ");
+            }
+            Some(network)
+        };
+        let mut reservations = Vec::new();
+        let agent_addr = agent.as_ref().map(platform::Service::listen);
+        let panel_addr = panel_network.as_ref().map(|n| n.listen);
+        ensure!(
+            !agent_addr
+                .zip(panel_addr)
+                .is_some_and(|(a, b)| listener_overlap(a, b)),
+            "同批安装组件监听地址冲突，请使用自定义调整后重试"
+        );
+        for (name, addr) in [("Agent", agent_addr), ("面板", panel_addr)] {
+            if let Some(addr) = addr {
+                reservations.push(gsm_node_api::bind_tcp_listener(addr).with_context(|| {
+                    format!("{name} 监听地址 {addr} 试绑失败，请检查端口或改用自定义后重试")
+                })?);
             }
         }
+        Ok(Some((agent, panel_network, reservations)))
     }
 
     fn ask_advertise(

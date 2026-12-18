@@ -140,6 +140,35 @@ pub(crate) fn root_dir(input: &Path, protected: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct Authorization {
+    pub root: PathBuf,
+    chain: Vec<(super::file_acl::Object, super::file_acl::Acl)>,
+}
+
+impl Authorization {
+    pub fn inspect(input: &Path, protected: &Path) -> Result<Self> {
+        let root = root_dir(input, protected)?;
+        let mut chain = Vec::new();
+        for dir in traversal::open_chain(&root)? {
+            let acl = dir.snapshot()?;
+            chain.push((dir.object, acl));
+        }
+        Ok(Self { root, chain })
+    }
+    pub fn check(&self, protected: &Path) -> Result<()> {
+        ensure!(
+            self == &Self::inspect(&self.root, protected)?,
+            "文件授权目录对象、属主或 ACL 已改变；未授权，请重新核对"
+        );
+        Ok(())
+    }
+
+    pub fn apply(&self, id: &str, peer: (u32, u32), protected: &Path) -> Result<()> {
+        configure_with_groups(id, Some(&self.root), peer, protected, false, Some(self))
+    }
+}
+
 fn check_reusable_build(version: &str, same_digest: bool) -> Result<()> {
     ensure!(
         same_digest || version == REUSABLE_EXECUTOR_VERSION,
@@ -724,7 +753,7 @@ pub(crate) fn configure(
     peer: (u32, u32),
     protected: &Path,
 ) -> Result<()> {
-    configure_with_groups(id, root, peer, protected, false)
+    configure_with_groups(id, root, peer, protected, false, None)
 }
 
 fn configure_with_groups(
@@ -733,6 +762,7 @@ fn configure_with_groups(
     peer: (u32, u32),
     protected: &Path,
     development: bool,
+    approval: Option<&Authorization>,
 ) -> Result<()> {
     require_admin()?;
     traversal::recover()?;
@@ -766,6 +796,17 @@ fn configure_with_groups(
     let next = if let Some(path) = requested_root {
         let path = root_dir(path, protected)?;
         let m = fs::metadata(&path)?;
+        if let Some(approval) = approval {
+            approval.check(protected)?;
+            ensure!(
+                approval.root == path
+                    && approval
+                        .chain
+                        .last()
+                        .is_some_and(|(object, _)| (object.dev, object.ino) == (m.dev(), m.ino())),
+                "授权根与已确认的目录对象不符，请重新核对"
+            );
+        }
         if let Some(previous) = old.as_ref().filter(|old| old.grant.root == path) {
             ensure!(
                 (previous.dev, previous.ino) == (m.dev(), m.ino())
@@ -1037,7 +1078,7 @@ pub(crate) fn development(source: &Path, args: &[std::ffi::OsString]) -> Result<
         &stage.path().join(&component.path),
         &component.files[0].sha256,
     )?;
-    configure_with_groups(&id, Some(&root), (uid, gid), protected, true)?;
+    configure_with_groups(&id, Some(&root), (uid, gid), protected, true, None)?;
     println!("开发节点文件授权已生效。");
     Ok(())
 }
@@ -1129,6 +1170,11 @@ mod tests {
         fs::create_dir(&install)?;
         fs::create_dir(&data)?;
         assert_eq!(root_dir(&data, &install)?, data);
+        let approval = Authorization::inspect(&data, &install)?;
+        approval.check(&install)?;
+        fs::rename(&data, temp.path().join("previous"))?;
+        fs::create_dir(&data)?;
+        assert!(approval.check(&install).is_err());
         assert!(root_dir(temp.path(), &install).is_err());
         assert!(root_dir(Path::new("/"), &install).is_err());
         assert!(root_dir(Path::new("/etc"), &install).is_err());

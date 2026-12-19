@@ -56,15 +56,16 @@ fn reject_existing_ipv4_listener(address: SocketAddr) -> io::Result<()> {
         Ipv4Addr::LOCALHOST
     };
     let target = SocketAddrV4::new(ip, address.port());
-    match TcpStream::connect_timeout(&target.into(), Duration::from_millis(250)) {
+    // Windows 空闲回环端口可能约 2 秒才返回连接被拒绝，超时不能当作空闲。
+    match TcpStream::connect_timeout(&target.into(), Duration::from_millis(3500)) {
         Ok(_) => Err(io::Error::new(
             ErrorKind::AddrInUse,
-            "IPv4 loopback probe found a listener sharing this TCP port",
+            format!("IPv4 地址 {target} 已有 TCP 监听，请释放端口或更换端口后重试"),
         )),
         Err(error) if error.kind() == ErrorKind::ConnectionRefused => Ok(()),
         Err(error) => Err(io::Error::new(
             error.kind(),
-            format!("cannot verify IPv4 listener state at {target}: {error}"),
+            format!("无法确认 IPv4 地址 {target} 的监听状态：{error}，请检查本机网络后重试"),
         )),
     }
 }
@@ -98,6 +99,33 @@ fn set_exclusive_address_use(socket: &Socket) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+
+    #[cfg(windows)]
+    #[test]
+    fn released_ipv4_port_can_be_bound_again_but_not_shared() {
+        let address = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let listener = bind_tcp_listener(address).unwrap();
+        assert_eq!(listener.local_addr().unwrap(), address);
+        assert_eq!(
+            bind_tcp_listener(address).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn released_dual_stack_port_can_be_bound_again() {
+        let address = bind_tcp_listener("[::]:0".parse().unwrap())
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let listener = bind_tcp_listener(address).unwrap();
+        assert_eq!(listener.local_addr().unwrap(), address);
+        TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, address.port())).unwrap();
+    }
 
     #[test]
     fn ipv6_wildcard_is_dual_stack_and_existing_binding_conflicts() {
@@ -134,7 +162,11 @@ mod tests {
             .unwrap();
         socket.listen(16).unwrap();
         let port = socket.local_addr().unwrap().as_socket().unwrap().port();
-        assert!(bind_tcp_listener(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into()).is_err());
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        assert_eq!(
+            bind_tcp_listener(address.into()).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
     }
 
     #[test]

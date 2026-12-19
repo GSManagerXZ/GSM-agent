@@ -57,13 +57,29 @@ impl Mode {
     }
 }
 
-pub(super) fn clean_root(installation: &install::Installation) -> Result<bool> {
-    let panel = platform::panel::root()?;
+pub(super) fn clean_root(
+    installation: &install::Installation,
+    panel_root: &Path,
+    panel_owned: bool,
+) -> Result<bool> {
+    // 全卸后仍保留 Agent 日志、面板目录归属和网络设置；它们不是安装记录。
+    if installation.ensure_unclaimed().is_err() {
+        return Ok(false);
+    }
+    if !state::directory(panel_root)? {
+        return Ok(true);
+    }
+    if !panel_owned {
+        // 与两端安装预检一致，未登记的非空面板目录不能接管。
+        return Ok(fs::read_dir(panel_root)?.next().transpose()?.is_none());
+    }
+    let data = panel_root.join("data");
+    let updater = panel_root.join("updater");
     Ok(
-        (!state::directory(&panel)? || fs::read_dir(panel)?.next().transpose()?.is_none())
-            && !installation.service.state().try_exists()?
-            && !installation.service.management().try_exists()?
-            && installation.ensure_unclaimed().is_ok(),
+        !state::regular(&panel_root.join(state::executable(panel::ID)))?
+            && (!state::directory(&data)? || fs::read_dir(data)?.next().transpose()?.is_none())
+            && (!state::directory(&updater)?
+                || !state::regular(&updater.join(state::executable("gsm-panel-updater")))?),
     )
 }
 
@@ -358,6 +374,60 @@ mod tests {
 
     fn component(id: &str, kind: &str) -> Component {
         serde_json::from_value(serde_json::json!({"id":id,"kind":kind,"version":"1.0.0","path":"x","dependencies":[],"files":[]})).unwrap()
+    }
+
+    #[test]
+    fn clean_root_after_uninstall_ignores_history_but_rechecks_installation_data() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let agent = install::Installation::new(platform::Service::new(
+            &temp.path().join("agent"),
+            "127.0.0.1:4941".parse()?,
+            None,
+            Transport::Https,
+        )?);
+        let panel_root = temp.path().join("panel");
+        assert!(clean_root(&agent, &panel_root, false)?);
+
+        fs::create_dir_all(agent.service.state().join("logs"))?;
+        fs::create_dir_all(&agent.files.control)?;
+        fs::create_dir_all(agent.files.root.join("bin"))?;
+        fs::create_dir_all(&panel_root)?;
+        assert!(clean_root(&agent, &panel_root, false)?);
+        fs::write(agent.files.control.join("background.log"), b"history")?;
+        let sentinel = panel_root.join("unrelated.txt");
+        fs::write(&sentinel, b"keep")?;
+        assert!(!clean_root(&agent, &panel_root, false)?);
+        fs::write(panel_root.join("panel-owned.json"), b"1")?;
+        state::write_settings(&panel_root.join(panel::SETTINGS), &panel_default())?;
+        assert!(clean_root(&agent, &panel_root, true)?);
+
+        fs::create_dir(panel_root.join("data"))?;
+        fs::create_dir_all(panel_root.join("updater/results"))?;
+        fs::write(panel_root.join("updater/results/old.json"), b"history")?;
+        for path in [
+            panel_root.join("data/panel.sqlite"),
+            panel_root.join("data/panel.sqlite-wal"),
+            panel_root
+                .join("updater")
+                .join(state::executable("gsm-panel-updater")),
+            panel_root.join(state::executable(panel::ID)),
+            agent.files.control.join("install.json"),
+            agent.files.control.join("transaction.json"),
+            agent.service.state().join("node-identity.json"),
+            agent.files.binary(AGENT),
+        ] {
+            assert!(clean_root(&agent, &panel_root, true)?);
+            fs::write(&path, b"existing")?;
+            assert!(
+                !clean_root(&agent, &panel_root, true)?,
+                "{}",
+                path.display()
+            );
+            assert_eq!(fs::read(&path)?, b"existing");
+            fs::remove_file(path)?;
+        }
+        assert_eq!(fs::read(sentinel)?, b"keep");
+        Ok(())
     }
 
     #[test]

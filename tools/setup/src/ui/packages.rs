@@ -143,6 +143,7 @@ impl Menu {
         let (pinned, signature) = open()?;
         let panel_owned = platform::panel::owned()?;
         let panel_record = panel::record()?;
+        let panel_root = platform::panel::root()?;
         let default = install::Installation::new(platform::Service::new(
             &platform::default_root()?,
             (std::net::Ipv4Addr::LOCALHOST, DEFAULT_PORT).into(),
@@ -150,10 +151,11 @@ impl Menu {
             Transport::Https,
         )?);
         let clean = !self.discovered
-            && !panel_owned
+            && panel_record.is_none()
             && only_plugins.is_none()
-            && clean_root(&default)?
-            && clean_root(&self.installation)?;
+            && !panel::recovery_pending()?
+            && clean_root(&self.installation, &panel_root, panel_owned)?
+            && default.ensure_unclaimed().is_ok();
         let mode = if clean {
             let Some(mode) = self.choose_mode()? else {
                 return Ok(());
@@ -556,7 +558,7 @@ impl Menu {
         let retained = new_panel && panel::has_database()?;
         let existing_network = if ids.contains(panel::ID)
             && panel_owned
-            && state::regular(&platform::panel::root()?.join(panel::SETTINGS))?
+            && state::regular(&panel_root.join(panel::SETTINGS))?
         {
             Some(panel::network()?)
         } else {
@@ -701,7 +703,7 @@ impl Menu {
                     && (!new_panel || panel::has_database()? == retained),
                 "面板安装、数据库或事务状态已变化，请重新核对"
             );
-            let settings = platform::panel::root()?.join(panel::SETTINGS);
+            let settings = panel_root.join(panel::SETTINGS);
             ensure!(
                 panel.is_none()
                     || !panel_owned
@@ -709,7 +711,7 @@ impl Menu {
                 "面板配置已改变，请重新选择"
             );
             ensure!(
-                !mode.quick() || clean_root(&self.installation)?,
+                !mode.quick() || clean_root(&self.installation, &panel_root, panel_owned)?,
                 "检测到存量状态，不能套用首装预设，请重新打开入口"
             );
             let agent_state = if let Some(service) = agent {
@@ -888,8 +890,12 @@ impl Menu {
             }
         }
         if let Some(network) = panel {
-            self.theme
-                .kv("面板受管目录", platform::panel::root()?.display());
+            self.theme.kv("面板受管目录", panel_root.display());
+            if mode.quick() && existing_network.as_ref().is_some_and(|old| old != network) {
+                self.theme.warn(
+                    "将按本次选择替换卸载前的面板网络设置。要沿用原设置，请取消并选择自定义安装。",
+                );
+            }
             self.theme.info(if new_panel {
                 "安装后启动面板并检查就绪；仅在数据库尚未初始化时创建首个管理员，不覆盖已有账号。"
             } else {

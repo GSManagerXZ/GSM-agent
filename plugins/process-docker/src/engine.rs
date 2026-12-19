@@ -18,11 +18,12 @@ use std::{
 use hyper::{Method, StatusCode};
 use tokio::sync::Semaphore;
 
+pub(crate) use crate::image::ImageMetadata;
 pub(crate) use stats::Stats;
 pub(crate) use transport::{AttachStream, MinecraftImage};
 pub(crate) use wire::{
-    BindMount, ContainerInspect, CreateConfig, CreateHostConfig, Created, HostLimits, ImageConfig,
-    ImageMetadata, ImageSummary, PortBinding, ResourceCapabilities,
+    BindMount, ContainerInspect, CreateConfig, CreateHostConfig, Created, HostLimits, ImageSummary,
+    PortBinding, ResourceCapabilities,
 };
 use wire::{ContainerListEntry, InfoReply, VersionReply};
 

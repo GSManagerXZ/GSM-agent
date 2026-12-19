@@ -909,9 +909,14 @@ mod tests {
                 .starts_with("上传目标已存在")
         );
         check_upload(&bound, &g, "file", Some(&revision))?;
+        let old_modified = fs::metadata(root.join("file"))?.modified()?;
         let mut pending = bound.begin_write("file", &g, WriteMode::IfRevision(revision.clone()))?;
         pending.write_all(b"late upload")?;
         fs::write(root.join("file"), b"changed")?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("file"))?
+            .set_times(fs::FileTimes::new().set_modified(old_modified + Duration::from_secs(2)))?;
         assert!(check_upload(&bound, &g, "file", Some(&revision)).is_err());
         let failed = upload_error(
             Some(&revision),

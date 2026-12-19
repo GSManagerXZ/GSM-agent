@@ -422,13 +422,13 @@ fn retry_sharing_violation<T>(
     enabled: bool,
     mut operation: impl FnMut() -> io::Result<T>,
 ) -> io::Result<T> {
-    for attempt in 0..=6 {
+    for attempt in 0..=7 {
         match operation() {
-            Err(error) if enabled && sharing_violation(&error) && attempt < 6 => {
+            Err(error) if enabled && sharing_violation(&error) && attempt < 7 => {
                 // Windows Defender/indexers may briefly hold a staged file. Opening an existing
                 // file and NT rename both report sharing violation before the operation occurs,
                 // so retrying only this error cannot duplicate publication.
-                std::thread::sleep(std::time::Duration::from_millis(10 << attempt));
+                std::thread::sleep(std::time::Duration::from_millis(25 << attempt));
             }
             result => return result,
         }
@@ -478,7 +478,7 @@ mod rename_retry_tests {
             Err(io::Error::from_raw_os_error(32))
         });
         assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
-        assert_eq!(attempts.get(), 7);
+        assert_eq!(attempts.get(), 8);
     }
 }
 fn replace_handle(

@@ -365,27 +365,77 @@ fn rename_handle(file: &File, parent: &File, name: &OsStr) -> io::Result<()> {
     ];
     let raw = data.as_mut_ptr().cast::<Rename>();
     // 按系统结构对齐，并在可变长字段中复制名称。
-    unsafe {
-        (*raw).root = parent.as_raw_handle();
-        (*raw).length = (name.len() * 2) as u32;
-        std::ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            data.as_mut_ptr().cast::<u8>().add(start).cast::<u16>(),
-            name.len(),
-        );
+    retry_sharing_violation(|| {
         let mut status = Status {
             status: 0,
             bytes: 0,
         };
-        nt(NtSetInformationFile(
-            file.as_raw_handle(),
-            &mut status,
-            data.as_ptr().cast(),
-            len.max(size_of::<Rename>()) as u32,
-            10,
-        ))?;
+        unsafe {
+            (*raw).root = parent.as_raw_handle();
+            (*raw).length = (name.len() * 2) as u32;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                data.as_mut_ptr().cast::<u8>().add(start).cast::<u16>(),
+                name.len(),
+            );
+            nt(NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut status,
+                data.as_ptr().cast(),
+                len.max(size_of::<Rename>()) as u32,
+                10,
+            ))
+        }
+    })
+}
+
+fn sharing_violation(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(32)
+}
+
+fn retry_sharing_violation<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for attempt in 0..=6 {
+        match operation() {
+            Err(error) if sharing_violation(&error) && attempt < 6 => {
+                // Windows Defender/indexers may briefly open a just-written staged file without
+                // FILE_SHARE_DELETE. NT returns sharing violation before performing the rename,
+                // so retrying this specific pre-operation error cannot duplicate publication.
+                std::thread::sleep(std::time::Duration::from_millis(10 << attempt));
+            }
+            result => return result,
+        }
     }
-    Ok(())
+    unreachable!("the bounded retry loop always returns")
+}
+
+#[cfg(test)]
+mod rename_retry_tests {
+    use super::retry_sharing_violation;
+    use std::{cell::Cell, io};
+
+    #[test]
+    fn retries_only_transient_windows_sharing_violations() {
+        let attempts = Cell::new(0);
+        let result = retry_sharing_violation(|| {
+            let attempt = attempts.get();
+            attempts.set(attempt + 1);
+            if attempt < 2 {
+                Err(io::Error::from_raw_os_error(32))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(attempts.get(), 3);
+
+        let attempts = Cell::new(0);
+        let result: io::Result<()> = retry_sharing_violation(|| {
+            attempts.set(attempts.get() + 1);
+            Err(io::Error::from_raw_os_error(5))
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
+        assert_eq!(attempts.get(), 1);
+    }
 }
 fn replace_handle(
     file: &File,

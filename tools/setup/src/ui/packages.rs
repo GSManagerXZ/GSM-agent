@@ -932,6 +932,23 @@ impl Menu {
         }
         #[cfg(windows)]
         self.theme.info("只用本地包，不联网下载；以当前用户身份后台运行，不注册系统服务。部署策略锁可能请求 UAC。");
+        #[cfg(windows)]
+        if new_panel || new_agent {
+            self.theme.info("Windows 防火墙：仅对已开启且允许本地入站的配置文件按程序和监听地址放通 TCP，不开关防火墙，不开放游戏端口。规则变更可能逐组件请求 UAC，取消不影响安装。");
+            for (name, addr) in [
+                ("面板", new_panel.then_some(actual_panel.listen)),
+                ("Agent", new_agent.then_some(agent_target.listen())),
+            ] {
+                if let Some(addr) = addr {
+                    let action = if platform::firewall::inbound(addr) {
+                        "按需放通"
+                    } else {
+                        "回环，不放通"
+                    };
+                    self.theme.kv(name, format!("TCP {addr}（{action}）"));
+                }
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             self.theme
@@ -1055,6 +1072,15 @@ impl Menu {
                 self.deployment,
                 bootstrap.as_ref(),
             )?;
+            #[cfg(windows)]
+            if new_panel && platform::firewall::inbound(actual_panel.listen) {
+                platform::firewall::after_commit(
+                    PolicyTarget::Panel,
+                    &platform::panel::root()?,
+                    actual_panel.listen,
+                    false,
+                );
+            }
         }
         if !agent_ids.is_empty() {
             self.installation
@@ -1074,6 +1100,15 @@ impl Menu {
                         "Agent 组件未完成"
                     }
                 })?;
+            #[cfg(windows)]
+            if new_agent && platform::firewall::inbound(self.installation.service.listen()) {
+                platform::firewall::after_commit(
+                    PolicyTarget::Agent,
+                    self.installation.service.root(),
+                    self.installation.service.listen(),
+                    false,
+                );
+            }
         }
         if register_after_commit {
             self.register_local_node_after_commit();

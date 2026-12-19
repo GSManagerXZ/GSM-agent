@@ -2228,6 +2228,9 @@ impl Installation {
                 .agent;
             self.agent(build, ["plugin", "removal-preflight"])?;
         }
+        #[cfg(windows)]
+        crate::platform::firewall::reconcile(Target::Agent, self.service.root(), None, false)
+            .context("Agent 尚未卸载，防火墙清理未确认；请核对受管规则及管理员权限后重试卸载")?;
         self.stop_checked()?;
         self.ensure_no_foreign_agent()?;
         if let Some(record) = &record {
@@ -2348,7 +2351,18 @@ impl Installation {
             Ok(installation)
         })();
         match change {
-            Ok(installation) => Ok(installation),
+            Ok(installation) => {
+                #[cfg(windows)]
+                if self.service.listen() != installation.service.listen() {
+                    crate::platform::firewall::after_commit(
+                        Target::Agent,
+                        self.service.root(),
+                        installation.service.listen(),
+                        true,
+                    );
+                }
+                Ok(installation)
+            }
             Err(error) => {
                 let recovered = (|| -> Result<()> {
                     let service =

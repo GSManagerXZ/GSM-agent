@@ -26,7 +26,7 @@ pub(crate) use os::{
 mod os;
 pub(crate) use os::panel;
 #[cfg(windows)]
-pub(crate) use os::write_policy_lock;
+pub(crate) use os::{firewall, write_policy_lock};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg(target_os = "linux")]

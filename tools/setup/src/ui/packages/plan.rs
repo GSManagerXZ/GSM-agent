@@ -401,6 +401,8 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let mut panel = panel_default();
         assert_eq!(panel.listen, "[::]:2080".parse()?);
+        #[cfg(windows)]
+        assert!(platform::firewall::inbound(panel.listen));
         assert!(panel.tls_cert.is_none());
         assert!(panel.public_origin.is_none() && !panel.external_https);
         let base =
@@ -410,6 +412,8 @@ mod tests {
             panel.tls_cert = tls.then(|| temp.path().join("cert"));
             let single = quick_agent(&base, None)?;
             assert_eq!(single.listen(), "127.0.0.1:4941".parse()?);
+            #[cfg(windows)]
+            assert!(!platform::firewall::inbound(single.listen()));
             assert_eq!(single.transport(), Transport::Plaintext);
             assert!(!single.uses_external_tls());
             assert_eq!(panel.url().starts_with("https://"), tls);
@@ -422,6 +426,8 @@ mod tests {
         ] {
             let process = quick_agent(&base, Some(host))?;
             assert_eq!(process.listen(), "[::]:4941".parse()?);
+            #[cfg(windows)]
+            assert!(platform::firewall::inbound(process.listen()));
             assert_eq!(process.advertise(), Some(endpoint));
             assert_eq!(process.transport(), Transport::Https);
             assert!(!process.uses_external_tls());

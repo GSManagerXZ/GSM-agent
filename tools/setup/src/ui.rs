@@ -24,6 +24,11 @@ use term::{Theme, visible, visible_multiline};
 use widgets::{Badge, SelectItem, ask_input, confirm, print_detail_box, select, wait_back};
 
 const DEFAULT_PORT: u16 = 4941;
+#[cfg(windows)]
+const FIREWALL_REMOVE: &str =
+    "卸载前将撤销对应部署的 Windows 防火墙受管规则，可能请求 UAC；清理失败将暂停该组件卸载。";
+#[cfg(windows)]
+const FIREWALL_SYNC: &str = "将同步已有 Windows 防火墙受管规则（回环则清除），可能请求 UAC；未设置规则时，请从「更新运行环境 → Windows 防火墙」按需应用。";
 #[cfg(target_os = "linux")]
 pub(super) const DOCKER_ACCESS_WARNING: &str =
     "访问 rootful Docker Engine 通常等同于宿主管理权限；仅在信任此节点所有管理客户端时授权。";
@@ -223,8 +228,11 @@ impl Menu {
 
             actions.push(ManageAction::Runtime);
             items.push(
-                SelectItem::new("更新运行环境")
-                    .with_summary("宿主权限协调、资源委派、网页升级公钥与更新执行器"),
+                SelectItem::new("更新运行环境").with_summary(if cfg!(windows) {
+                    "Windows 防火墙、网页升级公钥与更新执行器"
+                } else {
+                    "宿主权限协调、资源委派、网页升级公钥与更新执行器"
+                }),
             );
 
             if self.discovered || has_panel {
@@ -544,6 +552,20 @@ impl Menu {
     }
 
     fn component_runtime(&self, agent: bool, has_panel: bool) -> Result<()> {
+        #[cfg(windows)]
+        {
+            let items = [
+                SelectItem::new("Windows 防火墙")
+                    .with_summary("按当前监听应用或撤销入站规则，不重启服务"),
+                SelectItem::new("其他运行环境与部署策略"),
+                SelectItem::new("返回主菜单"),
+            ];
+            match select(&self.theme, "更新运行环境", &items, 0, true)? {
+                Some(0) => return self.firewall_runtime(agent, has_panel),
+                Some(1) => (),
+                _ => return Ok(()),
+            }
+        }
         match (agent, has_panel) {
             (true, true) => {
                 let mut items = vec![
@@ -571,6 +593,89 @@ impl Menu {
             (false, true) => self.update_panel_runtime(),
             _ => self.update_runtime(),
         }
+    }
+
+    #[cfg(windows)]
+    fn firewall_runtime(&self, agent: bool, has_panel: bool) -> Result<()> {
+        use platform::firewall;
+        let mut choices = Vec::new();
+        if has_panel {
+            choices.push((
+                PolicyTarget::Panel,
+                "面板",
+                platform::panel::root()?,
+                panel::network()?.listen,
+            ));
+        }
+        let service = &self.installation.service;
+        if agent {
+            choices.push((
+                PolicyTarget::Agent,
+                "Agent",
+                service.root().to_owned(),
+                service.listen(),
+            ));
+        }
+        let mut items = Vec::new();
+        for (_, name, _, addr) in &choices {
+            let effect = if firewall::inbound(*addr) {
+                "仅放通此程序的 TCP 监听"
+            } else {
+                "回环，清除旧规则"
+            };
+            items.push(SelectItem::new(format!("应用{name}监听规则：{addr}")).with_summary(effect));
+            items.push(SelectItem::new(format!("撤销{name}受管规则")));
+        }
+        items.push(SelectItem::new("返回"));
+        let Some(index) = select(&self.theme, "Windows 防火墙", &items, 0, true)? else {
+            return Ok(());
+        };
+        let Some((target, name, root, addr)) = choices.get(index / 2) else {
+            return Ok(());
+        };
+        let listen = (index % 2 == 0 && firewall::inbound(*addr)).then_some(*addr);
+        self.theme.info("仅管理本部署规则，不开关防火墙，不重启组件；放通只适用于已开启并允许本地入站的配置文件。可能请求 UAC。");
+        self.theme
+            .kv("目标目录", visible(&root.display().to_string()));
+        let prompt = match listen {
+            Some(addr) => format!("确认按{name}的 TCP 监听 {addr} 应用入站规则？"),
+            None => format!("确认撤销{name}的受管入站规则？"),
+        };
+        if !confirm(&self.theme, &prompt, false)? {
+            return Ok(());
+        }
+        let _lock = platform::installation_lock()?;
+        match target {
+            PolicyTarget::Agent => {
+                ensure!(
+                    platform::discover()?.as_ref() == Some(service),
+                    "Agent 登记已变化，请重新核对"
+                );
+                self.installation.no_pending()?;
+                let record = self.installation.need_record()?;
+                if listen.is_some() {
+                    self.installation
+                        .files
+                        .verify_build(crate::state::AGENT, &record.agent)?;
+                }
+            }
+            PolicyTarget::Panel => {
+                ensure!(
+                    !panel::recovery_pending()?
+                        && panel::network()?.listen == *addr
+                        && platform::panel::root()? == *root,
+                    "面板登记已变化或存在未完成事务，请重新核对"
+                );
+                let record = panel::record()?.context("面板已移除，请重新核对")?;
+                if listen.is_some() {
+                    crate::state::verify_digest(
+                        &root.join(crate::state::executable(panel::ID)),
+                        &record.build.digest,
+                    )?;
+                }
+            }
+        }
+        firewall::reconcile(*target, root, listen, false).context(firewall::RETRY)
     }
 
     fn update_panel_runtime(&self) -> Result<()> {
@@ -750,6 +855,10 @@ impl Menu {
                 "面板本机 HTTP 监听会明文传递凭据和数据；仅建议在可信网络或已部署加密反向代理时使用。",
             );
         }
+        #[cfg(windows)]
+        if current.listen != next.listen {
+            self.theme.info(FIREWALL_SYNC);
+        }
         if confirm(
             &self.theme,
             "确认应用面板网络设置？（原先运行中的面板将自动重启）",
@@ -913,6 +1022,8 @@ impl Menu {
         } else {
             "确认卸载面板（保留面板数据，不影响 Agent）？"
         };
+        #[cfg(windows)]
+        self.theme.info(FIREWALL_REMOVE);
         if confirm(&self.theme, prompt, false)? {
             panel::remove(erase)?;
             if both {
@@ -1262,6 +1373,8 @@ impl Menu {
                     "将停止并取消后台登记，删除所管理的程序、插件和节点凭据；保留安装根目录、插件配置、历史日志及其他无关文件。请先关闭调试客户端。\n目标目录：{}",
                     visible(&self.installation.service.root().display().to_string())
                 ));
+                #[cfg(windows)]
+                self.theme.info(FIREWALL_REMOVE);
                 if confirm(&self.theme, "确认全部卸载 Agent 及其受管组件？", false)? {
                     self.installation.uninstall()?;
                     self.theme.success("Agent 及受管组件已卸载。");
@@ -1593,6 +1706,10 @@ impl Menu {
             self.theme.warn(
                 "网络设置不支持热重载：应用后，运行中的 Agent 将重启一次并断开当前连接；已停止状态保持停止。",
             );
+            #[cfg(windows)]
+            if next.listen() != current {
+                self.theme.info(FIREWALL_SYNC);
+            }
             if !confirm(&self.theme, "确认保存并应用新的网络设置？", false)? {
                 self.theme.info("已取消，未修改设置。");
                 return Ok(());

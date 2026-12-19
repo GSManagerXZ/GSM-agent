@@ -247,6 +247,10 @@ pub fn reconfigure(expected: &Network, next: Network) -> Result<()> {
         }
         return Err(error).context("新配置未生效，已恢复原配置");
     }
+    #[cfg(windows)]
+    if old.listen != next.listen {
+        platform::firewall::after_commit(Target::Panel, &os::root()?, next.listen, true);
+    }
     status()
 }
 
@@ -1012,6 +1016,9 @@ pub fn remove(erase: bool) -> Result<()> {
     if state::regular(&path)? {
         state::verify_digest(&path, &build.build.digest)?;
     }
+    #[cfg(windows)]
+    platform::firewall::reconcile(Target::Panel, &os::root()?, None, false)
+        .context("面板尚未卸载，防火墙清理未确认；请核对受管规则及管理员权限后重试卸载")?;
     os::stop()?;
     os::unregister()?;
     panel_updater::remove_locked()?;

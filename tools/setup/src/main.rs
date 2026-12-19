@@ -99,6 +99,16 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
     #[cfg(windows)]
+    if command.as_deref().and_then(OsStr::to_str) == Some(platform::firewall::HELPER) {
+        return match platform::firewall::elevated(args) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("Windows 防火墙操作未完成：{error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(windows)]
     if command.as_deref().and_then(OsStr::to_str) == Some(plugin_policy::LOCK_HELPER) {
         return match plugin_policy::elevated_lock(args) {
             Ok(()) => ExitCode::SUCCESS,

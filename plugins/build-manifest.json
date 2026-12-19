@@ -145,13 +145,16 @@
       "id": "minecraft.deployment",
       "package": "gsm-plugin-minecraft-deployment",
       "binary": "gsm-plugin-minecraft-deployment",
-      "version": "0.2.3",
+      "version": "0.2.4",
       "name": "Minecraft 服务端部署",
-      "description": "部署 Minecraft Java 服务端，核对部署产物并在停服时安装模组或插件。",
+      "description": "部署 Minecraft Java 与 Bedrock 服务端，核对部署产物并在停服时安装 Java 模组或插件。",
       "defaultSelected": false,
       "defaultEnabled": true,
       "agentVersionRequirement": ">=0.8.0",
-      "dependencies": [{"id": "network.egress", "versionRequirement": ">=0.1.1"}],
+      "dependencies": [
+        {"id": "network.egress", "versionRequirement": ">=0.1.1"},
+        {"id": "process.native", "versionRequirement": ">=0.3.9"}
+      ],
       "supportedTargets": [
         {"os": "windows", "arch": "x86_64"},
         {"os": "linux", "arch": "x86_64"}

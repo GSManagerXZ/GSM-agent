@@ -95,6 +95,27 @@ pub(crate) async fn download(
     overwrite: bool,
     context: &TaskContext,
 ) -> Result<Downloaded, CallError> {
+    download_bounded(
+        client,
+        url,
+        destination,
+        expected,
+        overwrite,
+        u64::MAX,
+        context,
+    )
+    .await
+}
+
+pub(crate) async fn download_bounded(
+    client: &NetworkClient,
+    url: &str,
+    destination: &Path,
+    expected: Expected<'_>,
+    overwrite: bool,
+    max_bytes: u64,
+    context: &TaskContext,
+) -> Result<Downloaded, CallError> {
     if !download_verified(url, expected) {
         return Err(error(
             CallCode::Unavailable,
@@ -143,6 +164,12 @@ pub(crate) async fn download(
                 size = size
                     .checked_add(bytes.len() as u64)
                     .ok_or_else(|| error(CallCode::Unavailable, "下载文件超过可表示的大小"))?;
+                if size > max_bytes {
+                    return Err(error(
+                        CallCode::ResourceExhausted,
+                        format!("下载内容超过本次允许的 {max_bytes} 字节上限；已丢弃暂存文件"),
+                    ));
+                }
                 sha1.update(&bytes);
                 sha256.update(&bytes);
                 writer.write_all(&bytes).await.map_err(|cause| {

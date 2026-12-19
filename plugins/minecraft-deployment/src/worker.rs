@@ -9,7 +9,14 @@ use std::{path::PathBuf, sync::Arc};
 
 pub(crate) const ID: &str = "minecraft.deployment";
 pub(crate) const DEPLOY: &str = "deployment.run";
-pub(crate) const TASKS: &[&str] = &[DEPLOY, "mods.list", "mods.install", "mods.reconcile"];
+pub(crate) const BEDROCK_DEPLOY: &str = "bedrock.deploy";
+pub(crate) const TASKS: &[&str] = &[
+    DEPLOY,
+    BEDROCK_DEPLOY,
+    "mods.list",
+    "mods.install",
+    "mods.reconcile",
+];
 
 pub async fn run() -> anyhow::Result<()> {
     let state = std::env::var_os("GSM_NODE_STATE_DIRECTORY")
@@ -30,7 +37,7 @@ pub async fn run() -> anyhow::Result<()> {
         Hooks::default()
             .with_bridge_imports(imports())
             .with_config(config, Config::validate)
-            .with_cooperative_task_cancellation([DEPLOY, "mods.install"]),
+            .with_cooperative_task_cancellation([DEPLOY, BEDROCK_DEPLOY, "mods.install"]),
     )
     .await
 }
@@ -103,6 +110,33 @@ fn declarations() -> Vec<Action> {
         }),
         &["core", "minecraftVersion", "directory", "memory"],
     );
+    let bedrock_settings = schema(
+        json!({
+            "serverName":{"type":"string","maxLength":64},
+            "levelName":{"type":"string","maxLength":64},
+            "gamemode":{"enum":["survival","creative","adventure"]},
+            "difficulty":{"enum":["peaceful","easy","normal","hard"]},
+            "maxPlayers":{"type":"integer","minimum":1,"maximum":1000},
+            "serverPort":{"type":"integer","minimum":1,"maximum":65535},
+            "serverPortV6":{"type":"integer","minimum":1,"maximum":65535},
+            "transport":{"enum":["nethernet","raknet"]},
+            "onlineMode":{"type":"boolean"},
+            "allowCheats":{"type":"boolean"},
+            "allowList":{"type":"boolean"},
+            "enableLanVisibility":{"type":"boolean"}
+        }),
+        &[],
+    );
+    let bedrock_request = schema(
+        json!({
+            "serverVersion":{"type":"string","pattern":"^[0-9][0-9.]{0,31}$"},
+            "directory":path.clone(),
+            "acceptEula":{"type":"boolean"},
+            "settings":bedrock_settings,
+            "instanceName":{"type":["string","null"],"maxLength":64}
+        }),
+        &["serverVersion", "directory", "acceptEula"],
+    );
     let id = json!({"type":"string","format":"uuid"});
     let text = json!({"type":"string","minLength":1});
     // 模组与插件的加载器与部署核心是两套枚举：十种加载器只决定子目录和 JAR 描述文件。
@@ -163,6 +197,9 @@ fn declarations() -> Vec<Action> {
         ("mods.install",schema(json!({"ticketId":id}), &["ticketId"])),
         ("mods.reconcile",schema(json!({"taskId":id,"requestId":text}), &["taskId","requestId"])),
         ("environment.get", schema(json!({}), &[])),
+        ("bedrock.catalog", schema(json!({}), &[])),
+        (BEDROCK_DEPLOY, bedrock_request.clone()),
+        ("bedrock.submit", bedrock_request),
         (
             "catalog.get",
             schema(

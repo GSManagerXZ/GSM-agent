@@ -1,8 +1,9 @@
 use crate::{
+    bedrock,
     catalog::Catalog,
     config::Config,
     deploy, docker, java, mirror,
-    model::{CatalogQuery, DeploymentQuery, DeploymentRequest, error, invalid},
+    model::{BedrockRequest, CatalogQuery, DeploymentQuery, DeploymentRequest, error, invalid},
     net, paths,
     state::Store,
     worker::{DEPLOY, TASKS},
@@ -62,6 +63,28 @@ impl Service {
             "environment.get" => {
                 let _: Empty = decode(input)?;
                 self.environment(&context).await
+            }
+            "bedrock.catalog" => {
+                let _: Empty = decode(input)?;
+                object(bedrock::catalog(&NetworkClient::new(&context)).await?)
+            }
+            "bedrock.submit" => {
+                let request: BedrockRequest = decode(input)?;
+                request.validate()?;
+                let input = serde_json::to_value(&request)
+                    .map_err(|_| error(CallCode::Internal, "Bedrock 部署参数无法编码"))?;
+                let input = as_object(input)?;
+                let snapshot = context
+                    .tasks
+                    .submit("bedrock.deploy", call.request_id, input)
+                    .await
+                    .map_err(|failure| error(CallCode::Unavailable, failure.message))?;
+                object(json!({"task": snapshot}))
+            }
+            "bedrock.deploy" => {
+                let request: BedrockRequest = decode(input)?;
+                request.validate()?;
+                object(bedrock::deploy(&self.store, request, &context).await?)
             }
             "catalog.get" => {
                 let query: CatalogQuery = decode(input)?;
@@ -164,8 +187,13 @@ impl Service {
 
     fn deployment_get(&self, query: DeploymentQuery) -> Result<Object, CallError> {
         let target = paths::normalize(&query.directory)?;
-        let record = self.store.record(&target)?;
-        object(json!({"directory": target, "deployment": record}))
+        match self.store.record(&target)? {
+            Some(record) if record.core == crate::model::Core::Bedrock => object(json!({
+                "directory": target,
+                "deployment": bedrock::record_view(&record)?
+            })),
+            record => object(json!({"directory": target, "deployment": record})),
+        }
     }
 }
 

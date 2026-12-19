@@ -20,6 +20,7 @@ pub(crate) enum Core {
     Paper,
     Fabric,
     Forge,
+    Bedrock,
 }
 
 impl Core {
@@ -29,6 +30,7 @@ impl Core {
             Core::Paper => "Paper",
             Core::Fabric => "Fabric",
             Core::Forge => "Forge",
+            Core::Bedrock => "Bedrock",
         }
     }
 }
@@ -234,6 +236,9 @@ pub(crate) struct DeploymentRequest {
 
 impl DeploymentRequest {
     pub(crate) fn validate(&self) -> Result<(), CallError> {
+        if self.core == Core::Bedrock {
+            return Err(invalid("Bedrock 部署须使用独立的 bedrock.submit 动作"));
+        }
         if !version_token(&self.minecraft_version) {
             return Err(invalid(
                 "Minecraft 版本只能是 1 到 32 个字母、数字或 ._+- 字符",
@@ -322,6 +327,174 @@ pub(crate) struct CatalogQuery {
     pub(crate) minecraft_version: Option<String>,
     #[serde(default)]
     pub(crate) build: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct BedrockRequest {
+    pub(crate) server_version: String,
+    pub(crate) directory: PathBuf,
+    pub(crate) accept_eula: bool,
+    #[serde(default)]
+    pub(crate) settings: BedrockSettings,
+    #[serde(default)]
+    pub(crate) instance_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct BedrockSettings {
+    #[serde(default = "default_server_name")]
+    pub(crate) server_name: String,
+    #[serde(default = "default_level_name")]
+    pub(crate) level_name: String,
+    #[serde(default = "default_gamemode")]
+    pub(crate) gamemode: String,
+    #[serde(default = "default_difficulty")]
+    pub(crate) difficulty: String,
+    #[serde(default = "default_max_players")]
+    pub(crate) max_players: u32,
+    #[serde(default = "default_server_port")]
+    pub(crate) server_port: u16,
+    #[serde(default = "default_server_port_v6")]
+    pub(crate) server_port_v6: u16,
+    #[serde(default = "default_transport")]
+    pub(crate) transport: String,
+    #[serde(default = "default_true")]
+    pub(crate) online_mode: bool,
+    #[serde(default)]
+    pub(crate) allow_cheats: bool,
+    #[serde(default)]
+    pub(crate) allow_list: bool,
+    #[serde(default)]
+    pub(crate) enable_lan_visibility: bool,
+}
+
+impl BedrockRequest {
+    pub(crate) fn validate(&self) -> Result<(), CallError> {
+        if !bedrock_version(&self.server_version) {
+            return Err(invalid(
+                "Bedrock 服务端版本格式无效；请从 bedrock.catalog 读取稳定版",
+            ));
+        }
+        if !self.accept_eula {
+            return Err(invalid(
+                "须先阅读并明确接受 Minecraft EULA 才能部署 Bedrock 服务端",
+            ));
+        }
+        self.settings.validate()?;
+        if let Some(name) = &self.instance_name
+            && (name.trim().is_empty() || name.len() > 64 || name.chars().any(char::is_control))
+        {
+            return Err(invalid(
+                "实例名不能为空、不能包含控制字符，且长度不能超过 64",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl BedrockSettings {
+    fn validate(&self) -> Result<(), CallError> {
+        if self.server_name.len() > 64
+            || self.server_name.contains(';')
+            || self.server_name.chars().any(char::is_control)
+        {
+            return Err(invalid(
+                "Bedrock 服务端名称不能包含分号或控制字符，长度不得超过 64",
+            ));
+        }
+        if self.level_name.is_empty()
+            || self.level_name.len() > 64
+            || self.level_name == "."
+            || self.level_name == ".."
+            || !self
+                .level_name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b' ' | b'.' | b'_' | b'-'))
+        {
+            return Err(invalid(
+                "Bedrock 世界名只能包含字母、数字、空格、点、下划线和连字符",
+            ));
+        }
+        if !matches!(
+            self.gamemode.as_str(),
+            "survival" | "creative" | "adventure"
+        ) {
+            return Err(invalid(
+                "Bedrock 游戏模式须为 survival、creative 或 adventure",
+            ));
+        }
+        if !matches!(
+            self.difficulty.as_str(),
+            "peaceful" | "easy" | "normal" | "hard"
+        ) {
+            return Err(invalid("Bedrock 难度须为 peaceful、easy、normal 或 hard"));
+        }
+        if !matches!(self.transport.as_str(), "nethernet" | "raknet") {
+            return Err(invalid("Bedrock transport 须为 nethernet 或 raknet"));
+        }
+        if self.max_players == 0 || self.max_players > 1000 {
+            return Err(invalid("Bedrock 最大玩家数须为 1 到 1000"));
+        }
+        if self.server_port == 0 || self.server_port_v6 == 0 {
+            return Err(invalid("Bedrock IPv4 和 IPv6 服务端端口须为 1 到 65535"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn bedrock_version(value: &str) -> bool {
+    (1..=32).contains(&value.len())
+        && value.starts_with(|c: char| c.is_ascii_digit())
+        && value.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+}
+
+fn default_server_name() -> String {
+    "Dedicated Server".into()
+}
+fn default_level_name() -> String {
+    "Bedrock level".into()
+}
+fn default_gamemode() -> String {
+    "survival".into()
+}
+fn default_difficulty() -> String {
+    "easy".into()
+}
+fn default_max_players() -> u32 {
+    10
+}
+fn default_server_port() -> u16 {
+    19132
+}
+fn default_server_port_v6() -> u16 {
+    19133
+}
+fn default_transport() -> String {
+    "nethernet".into()
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for BedrockSettings {
+    fn default() -> Self {
+        Self {
+            server_name: default_server_name(),
+            level_name: default_level_name(),
+            gamemode: default_gamemode(),
+            difficulty: default_difficulty(),
+            max_players: default_max_players(),
+            server_port: default_server_port(),
+            server_port_v6: default_server_port_v6(),
+            transport: default_transport(),
+            online_mode: true,
+            allow_cheats: false,
+            allow_list: false,
+            enable_lan_visibility: false,
+        }
+    }
 }
 
 impl CatalogQuery {

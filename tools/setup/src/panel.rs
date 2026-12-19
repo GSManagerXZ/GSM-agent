@@ -122,6 +122,8 @@ pub struct Network {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub external_https: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_origin: Option<String>,
 }
 
 impl Default for Network {
@@ -131,6 +133,7 @@ impl Default for Network {
             tls_cert: None,
             tls_key: None,
             external_https: false,
+            public_origin: None,
         }
     }
 }
@@ -153,6 +156,40 @@ impl Network {
         }
         Ok(())
     }
+
+    fn check_network(&self, command: &mut Command) -> Result<()> {
+        command.arg("check-network");
+        // 旧面板可能忽略未知 JSON 字段，必须让它明确拒绝新参数。
+        if self.public_origin.is_some() {
+            command.arg("--public-origin");
+        }
+        let output = command
+            .output()
+            .context("无法运行面板网络预检，请核对执行权限后重试")?;
+        if !output.status.success() {
+            let reason = String::from_utf8_lossy(&output.stderr);
+            let hint = if self.public_origin.is_some() {
+                "若提示参数不受支持，请先更新面板再设置外部访问地址。否则请核对地址、传输模式及证书后重试"
+            } else {
+                "请核对面板网络设置、证书及读取权限后重试"
+            };
+            anyhow::bail!(
+                "面板网络预检失败（{}）：{}。{hint}",
+                output.status,
+                crate::ui::term::visible(reason.trim())
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_change(&self, expected: &Network, next: &Network) -> Result<()> {
+        ensure!(
+            self == expected,
+            "面板网络设置已被更改，未覆盖。请重新打开设置核对后重试"
+        );
+        next.validate()
+    }
+
     pub fn url(&self) -> String {
         let mut address = self.listen;
         if address.ip().is_unspecified() {
@@ -183,30 +220,18 @@ pub fn network() -> Result<Network> {
     Ok(result)
 }
 
-pub fn reconfigure(next: Network) -> Result<()> {
+pub fn reconfigure(expected: &Network, next: Network) -> Result<()> {
     let _lock = platform::installation_lock()?;
     ensure!(!pending()?, "请先恢复面板安装事务");
     panel_updater::ensure_idle()?;
     let build = record()?.context("尚未安装面板")?;
-    state::verify_digest(&binary()?, &build.build.digest)?;
-    next.validate()?;
     let old = network()?;
+    old.validate_change(expected, &next)?;
     if old == next {
+        state::verify_digest(&binary()?, &build.build.digest)?;
         return Ok(());
     }
-    let candidate = child_path("settings-candidate.json")?;
-    state::write_settings(&candidate, &next)?;
-    let checked = os::command(&binary()?)?
-        .env("GSM_PANEL_SETTINGS", &candidate)
-        .arg("check-network")
-        .output();
-    state::remove_file(&candidate)?;
-    let checked = checked.context("无法验证面板网络配置")?;
-    ensure!(
-        checked.status.success(),
-        "面板配置未通过检查：{}",
-        String::from_utf8_lossy(&checked.stderr).trim()
-    );
+    verify_network_with_candidate(&build, &next)?;
     let running = os::pid()?.is_some();
     if running {
         os::stop()?;
@@ -497,20 +522,14 @@ pub fn preflight(
             .current_dir(temp.path())
             .env("GSM_PANEL_DATA_DIR", temp.path())
             .env("GSM_PANEL_SETTINGS", &settings)
+            .env_remove("GSM_PANEL_PUBLIC_ORIGIN")
             .stdin(Stdio::null());
         Ok(command)
     };
     check_info(probe()?, expected, false, standard, multi_node)?;
-    let output = probe()?
-        .arg("check-network")
-        .output()
-        .context("无法在临时目录预检面板网络，请核对临时目录执行权限后重试")?;
-    ensure!(
-        output.status.success(),
-        "候选面板网络或证书检查失败：{}；请检查证书对及读取权限后重试",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(())
+    network
+        .check_network(&mut probe()?)
+        .context("临时目录中的候选面板预检失败")
 }
 
 fn cache(src: &Path, build: &Record) -> Result<PathBuf> {
@@ -1045,22 +1064,14 @@ fn start_build(build: &Record) -> Result<()> {
 }
 
 fn verify_network_with_candidate(build: &Record, network: &Network) -> Result<()> {
-    state::verify_digest(&binary()?, &build.build.digest)?;
+    let executable = binary()?;
+    state::verify_digest(&executable, &build.build.digest)?;
+    let mut command = os::command(&executable)?;
     let candidate = child_path("settings-candidate.json")?;
     state::write_settings(&candidate, network)?;
-    let result = os::command(&binary()?)?
-        .env("GSM_PANEL_SETTINGS", &candidate)
-        .arg("check-network")
-        .output();
-    let cleanup = state::remove_file(&candidate);
-    cleanup.context("面板网络预检完成，但候选设置清理失败")?;
-    let result = result.context("无法运行面板网络与证书预检")?;
-    ensure!(
-        result.status.success(),
-        "面板网络或证书预检失败：{}",
-        String::from_utf8_lossy(&result.stderr).trim()
-    );
-    Ok(())
+    let result = network.check_network(command.env("GSM_PANEL_SETTINGS", &candidate));
+    state::remove_file(&candidate).context("面板网络预检完成，但候选设置清理失败")?;
+    result
 }
 
 fn probe(pid: u32, version: &str) -> Result<()> {
@@ -1085,6 +1096,77 @@ pub(super) fn clear_data(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_origin_round_trips_and_clearing_restores_legacy_settings() -> Result<()> {
+        let legacy = serde_json::json!({"listen": LISTEN, "tlsCert": null, "tlsKey": null, "externalHttps": true});
+        let mut network: Network = serde_json::from_value(legacy.clone())?;
+        assert_eq!(network.public_origin, None);
+        let origin = "https://panel.example.com:8443";
+        network.public_origin = Some(origin.into());
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(SETTINGS);
+        state::write_settings(&path, &network)?;
+        assert_eq!(
+            state::read::<serde_json::Value>(&path)?.unwrap()["publicOrigin"],
+            origin
+        );
+        let mut saved = state::read::<Network>(&path)?.unwrap();
+        assert_eq!(saved, network);
+        assert_eq!(saved.url(), format!("http://{LISTEN}/"));
+        saved.public_origin = None;
+        assert_eq!(serde_json::to_value(saved)?, legacy);
+        Ok(())
+    }
+
+    #[test]
+    fn public_origin_requires_explicit_probe_support() -> Result<()> {
+        // 测试程序的 --list 允许位置参数，但会像旧面板一样拒绝未知选项。
+        let executable = std::env::current_exe()?;
+        let mut network = Network::default();
+        let mut legacy = Command::new(&executable);
+        network.check_network(legacy.arg("--list"))?;
+        assert!(legacy.get_args().eq(["--list", "check-network"]));
+        network.public_origin = Some("http://panel.example.com".into());
+        let mut unsupported = Command::new(executable);
+        let error = network
+            .check_network(unsupported.arg("--list"))
+            .unwrap_err();
+        assert!(
+            unsupported
+                .get_args()
+                .eq(["--list", "check-network", "--public-origin"])
+        );
+        assert!(error.to_string().contains("先更新面板"));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_network_edits_do_not_overwrite_a_new_origin() {
+        use std::sync::{Barrier, Mutex};
+        let settings = Mutex::new(Network::default());
+        let ready = Barrier::new(2);
+        let edit = |origin: &str| {
+            let expected = settings.lock().unwrap().clone();
+            let mut next = expected.clone();
+            next.public_origin = Some(origin.into());
+            ready.wait();
+            let mut current = settings.lock().unwrap();
+            current.validate_change(&expected, &next)?;
+            *current = next;
+            Ok::<_, anyhow::Error>(origin.to_string())
+        };
+        thread::scope(|scope| {
+            let first = scope.spawn(|| edit("http://one.example.com"));
+            let second = edit("http://two.example.com");
+            let results = [first.join().unwrap(), second];
+            assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+            assert_eq!(
+                settings.lock().unwrap().public_origin,
+                results.into_iter().find_map(Result::ok)
+            );
+        });
+    }
 
     fn build(version: &str, schema: u32) -> Record {
         Record {

@@ -133,7 +133,7 @@ impl Menu {
             };
             self.theme.kv("运行状态", state_text);
             if let Some(net) = &info.network {
-                self.theme.kv("访问地址", self.theme.cyan_bold(net.url()));
+                self.panel_addresses(net);
             }
             self.theme.kv("SHA-256", &info.digest);
             if info.pending {

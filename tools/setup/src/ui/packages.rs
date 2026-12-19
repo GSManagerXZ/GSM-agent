@@ -909,15 +909,12 @@ impl Menu {
             }
             self.theme.info(format!(
                 "面板：{}，监听 {}。",
-                if network.tls_cert.is_some() {
-                    "HTTPS（已有 PEM 证书）"
-                } else if network.external_https {
-                    "HTTP（反向代理终止 HTTPS）"
-                } else {
-                    "HTTP"
-                },
+                super::panel_mode(network),
                 network.listen
             ));
+            if let Some(origin) = &network.public_origin {
+                self.theme.kv("面板外部访问地址", visible(origin));
+            }
             if let (Some(cert), Some(key)) = (&network.tls_cert, &network.tls_key) {
                 self.theme.kv(
                     "面板证书与私钥路径",
@@ -1347,14 +1344,16 @@ impl Menu {
         } else if preset_panel.is_some() {
             preset_panel
         } else {
-            self.theme.info("配置新装面板监听。可选择 HTTP 或使用已有 PEM 证书的 HTTPS；更新和已安装组件增装不会改现有监听。"
-                    );
+            self.theme
+                .info("配置新装面板监听。更新或增装其他组件时会保留已有面板网络设置。");
             let modes = [
                 SelectItem::new("HTTP")
                     .with_badge(Badge::Ok("默认".into()))
                     .with_summary("普通 HTTP，不使用 TLS 证书"),
                 SelectItem::new("HTTPS（使用已有证书）")
                     .with_summary("输入包含标准 PEM 证书与私钥的目录，不复制私钥"),
+                SelectItem::new("反向代理终止 HTTPS")
+                    .with_summary("浏览器用 HTTPS，CDN 或代理用 HTTP 回源"),
             ];
             let Some(mode) = select(&self.theme, "选择面板管理传输协议", &modes, 0, true)?
             else {
@@ -1378,9 +1377,13 @@ impl Menu {
             };
             let mut network = panel::Network::default();
             network.listen = listen;
+            network.external_https = mode == 2;
             if let Some((cert, key)) = imported {
                 network.tls_cert = Some(cert);
                 network.tls_key = Some(key);
+            }
+            if !self.ask_public_origin(&mut network)? {
+                return Ok(None);
             }
             if network.tls_cert.is_none() && !listen.ip().is_loopback() {
                 self.theme.warn("面板监听使用 HTTP，凭据和数据将以明文传输；仅建议可信内网或已部署加密反向代理。 ");

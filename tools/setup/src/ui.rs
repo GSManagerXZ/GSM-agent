@@ -339,21 +339,13 @@ impl Menu {
                 }
 
                 if let Some(net) = &info.network {
-                    let mode_label = if net.tls_cert.is_some() {
-                        "原生 HTTPS"
-                    } else if net.external_https {
-                        "HTTP（反向代理终止 HTTPS）"
-                    } else {
-                        "HTTP"
-                    };
-                    self.theme
-                        .kv("面板访问地址", self.theme.cyan_bold(net.url()));
+                    self.panel_addresses(net);
                     self.theme.kv(
                         "面板监听绑定",
                         format!(
                             "{}  {}",
                             net.listen,
-                            self.theme.muted(format!("({mode_label})"))
+                            self.theme.muted(format!("({})", panel_mode(net)))
                         ),
                     );
                 } else if let Some(err) = &info.network_error {
@@ -648,6 +640,28 @@ impl Menu {
         plugin_policy::set_agent_exception(root, enabled, confirmation)
     }
 
+    fn panel_addresses(&self, network: &panel::Network) {
+        self.theme
+            .kv("面板直连地址", self.theme.cyan_bold(network.url()));
+        if let Some(origin) = &network.public_origin {
+            self.theme.kv("面板外部访问地址", visible(origin));
+        }
+    }
+
+    fn ask_public_origin(&self, network: &mut panel::Network) -> Result<bool> {
+        self.theme.info("CDN 或反向代理改写 Host 时，填写浏览器访问面板的协议、主机和可选端口，如 https://panel.example.com。只填一个地址，不带路径、参数、账号或通配符。");
+        let prompt = if network.public_origin.is_some() {
+            "面板外部访问地址（回车保持，输入 - 清除）："
+        } else {
+            "面板外部访问地址（可选，回车不设置）："
+        };
+        let Some(input) = ask_input(&self.theme, prompt)? else {
+            return Ok(false);
+        };
+        set_public_origin(network, input);
+        Ok(true)
+    }
+
     fn component_advanced(&mut self, agent: bool, has_panel: bool) -> Result<()> {
         if !has_panel {
             return self.advanced(!agent);
@@ -656,7 +670,7 @@ impl Menu {
             SelectItem::new("Agent 高级设置")
                 .with_summary("配置 Agent 网络监听、HTTPS 证书、查看日志或调试客户端"),
             SelectItem::new("面板监听与 HTTPS 设置")
-                .with_summary("修改面板绑定地址、HTTP / 反向代理 HTTPS / 原生 HTTPS 证书"),
+                .with_summary("修改监听、HTTPS 证书或 CDN / 反向代理的外部访问地址"),
             SelectItem::new("返回主菜单"),
         ];
         match select(&self.theme, "选择高级设置目标", &items, 0, true)? {
@@ -665,10 +679,12 @@ impl Menu {
             _ => return Ok(()),
         }
 
-        let mut next = panel::network()?;
+        let current = panel::network()?;
+        let mut next = current.clone();
         self.theme.section("面板监听与 HTTPS 设置");
-        self.theme.kv("当前监听地址", next.listen);
-        self.theme.kv("当前访问 URL", next.url());
+        self.theme.kv("当前监听地址", current.listen);
+        self.theme.kv("当前传输模式", panel_mode(&current));
+        self.panel_addresses(&current);
 
         let Some(bind) = ask_input(
             &self.theme,
@@ -686,7 +702,7 @@ impl Menu {
         let mode_items = vec![
             SelectItem::new("保持当前传输模式"),
             SelectItem::new("HTTP（本机或内网明文监听）"),
-            SelectItem::new("反向代理终止 HTTPS（由前置 Nginx/Caddy 提供 HTTPS）"),
+            SelectItem::new("反向代理终止 HTTPS（浏览器用 HTTPS，CDN 或代理用 HTTP 回源）"),
             SelectItem::new("面板原生 HTTPS（指定服务器证书与私钥绝对路径）"),
             SelectItem::new("取消并返回"),
         ];
@@ -720,6 +736,15 @@ impl Menu {
             _ => return Ok(()),
         }
 
+        if !self.ask_public_origin(&mut next)? {
+            return Ok(());
+        }
+        self.theme.kv("将使用的监听地址", next.listen);
+        self.theme.kv("将使用的传输模式", panel_mode(&next));
+        self.theme.kv(
+            "面板外部访问地址",
+            visible(next.public_origin.as_deref().unwrap_or("未设置")),
+        );
         if next.tls_cert.is_none() && !next.listen.ip().is_loopback() {
             self.theme.warn(
                 "面板本机 HTTP 监听会明文传递凭据和数据；仅建议在可信网络或已部署加密反向代理时使用。",
@@ -730,7 +755,7 @@ impl Menu {
             "确认应用面板网络设置？（原先运行中的面板将自动重启）",
             false,
         )? {
-            panel::reconfigure(next)?;
+            panel::reconfigure(&current, next)?;
             self.theme.success("面板网络设置已生效。");
         }
         Ok(())
@@ -1658,6 +1683,24 @@ fn parse_selection(
     }
 }
 
+fn panel_mode(network: &panel::Network) -> &'static str {
+    if network.tls_cert.is_some() {
+        "原生 HTTPS"
+    } else if network.external_https {
+        "HTTP（反向代理终止 HTTPS）"
+    } else {
+        "HTTP"
+    }
+}
+
+fn set_public_origin(network: &mut panel::Network, input: String) {
+    match input.as_str() {
+        "" => (),
+        "-" => network.public_origin = None,
+        _ => network.public_origin = Some(input),
+    }
+}
+
 pub(super) fn compatibility_choice(
     manifest: &Manifest,
     current: Option<&str>,
@@ -1693,6 +1736,23 @@ pub(super) fn compatibility_choice(
 mod tests {
     use super::*;
     use crate::state::{AGENT, Build};
+
+    #[test]
+    fn panel_public_origin_can_be_set_kept_replaced_and_cleared() {
+        let mut network = panel::Network::default();
+        set_public_origin(&mut network, String::new());
+        assert_eq!(network.public_origin, None);
+        for origin in [
+            "http://panel.example.com:8080",
+            "https://panel.example.com/",
+        ] {
+            set_public_origin(&mut network, origin.into());
+            set_public_origin(&mut network, String::new());
+            assert_eq!(network.public_origin.as_deref(), Some(origin));
+        }
+        set_public_origin(&mut network, "-".into());
+        assert_eq!(network, panel::Network::default());
+    }
 
     #[test]
     fn network_menu_never_selects_plaintext_by_default_but_keeps_a_saved_choice() -> Result<()> {

@@ -61,6 +61,7 @@ pub fn command(executable: &Path) -> Result<Command> {
         .env_remove("GSM_PANEL_TLS_CERT")
         .env_remove("GSM_PANEL_TLS_KEY")
         .env_remove("GSM_PANEL_EXTERNAL_HTTPS")
+        .env_remove("GSM_PANEL_PUBLIC_ORIGIN")
         .env_remove("GSM_PANEL_LAUNCH_ACK")
         .env_remove(panel_updater::ENV);
     Ok(command)

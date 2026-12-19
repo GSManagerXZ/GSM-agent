@@ -402,6 +402,7 @@ mod tests {
         let mut panel = panel_default();
         assert_eq!(panel.listen, "[::]:2080".parse()?);
         assert!(panel.tls_cert.is_none());
+        assert!(panel.public_origin.is_none() && !panel.external_https);
         let base =
             platform::Service::new(temp.path(), "[::]:443".parse()?, None, Transport::Https)?
                 .with_https_files(Some((temp.path().join("cert"), temp.path().join("key"))))?;

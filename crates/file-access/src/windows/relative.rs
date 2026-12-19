@@ -164,21 +164,46 @@ fn child_shared(
     let opts = 0x20
         | if directory { DIRECTORY } else { 0 }
         | if allow_leaf_reparse { NOFOLLOW } else { 0 };
-    nt(unsafe {
-        NtCreateFile(
-            &mut raw,
-            access | ATTR | SYNC,
-            &attributes,
-            &mut status,
-            std::ptr::null(),
-            0x80,
-            sharing,
-            disposition,
-            opts,
-            std::ptr::null(),
-            0,
-        )
-    })?;
+    if disposition == 1 {
+        retry_sharing_violation(true, || {
+            raw = std::ptr::null_mut();
+            status = Status {
+                status: 0,
+                bytes: 0,
+            };
+            unsafe {
+                nt(NtCreateFile(
+                    &mut raw,
+                    access | ATTR | SYNC,
+                    &attributes,
+                    &mut status,
+                    std::ptr::null(),
+                    0x80,
+                    sharing,
+                    disposition,
+                    opts,
+                    std::ptr::null(),
+                    0,
+                ))
+            }
+        })?;
+    } else {
+        nt(unsafe {
+            NtCreateFile(
+                &mut raw,
+                access | ATTR | SYNC,
+                &attributes,
+                &mut status,
+                std::ptr::null(),
+                0x80,
+                sharing,
+                disposition,
+                opts,
+                std::ptr::null(),
+                0,
+            )
+        })?;
+    }
     let file = unsafe { File::from_raw_handle(raw) };
     if !allow_leaf_reparse {
         ordinary(&file)?;
@@ -365,7 +390,7 @@ fn rename_handle(file: &File, parent: &File, name: &OsStr) -> io::Result<()> {
     ];
     let raw = data.as_mut_ptr().cast::<Rename>();
     // 按系统结构对齐，并在可变长字段中复制名称。
-    retry_sharing_violation(|| {
+    retry_sharing_violation(true, || {
         let mut status = Status {
             status: 0,
             bytes: 0,
@@ -393,13 +418,16 @@ fn sharing_violation(error: &io::Error) -> bool {
     error.raw_os_error() == Some(32)
 }
 
-fn retry_sharing_violation<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+fn retry_sharing_violation<T>(
+    enabled: bool,
+    mut operation: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
     for attempt in 0..=6 {
         match operation() {
-            Err(error) if sharing_violation(&error) && attempt < 6 => {
-                // Windows Defender/indexers may briefly open a just-written staged file without
-                // FILE_SHARE_DELETE. NT returns sharing violation before performing the rename,
-                // so retrying this specific pre-operation error cannot duplicate publication.
+            Err(error) if enabled && sharing_violation(&error) && attempt < 6 => {
+                // Windows Defender/indexers may briefly hold a staged file. Opening an existing
+                // file and NT rename both report sharing violation before the operation occurs,
+                // so retrying only this error cannot duplicate publication.
                 std::thread::sleep(std::time::Duration::from_millis(10 << attempt));
             }
             result => return result,
@@ -416,7 +444,7 @@ mod rename_retry_tests {
     #[test]
     fn retries_only_transient_windows_sharing_violations() {
         let attempts = Cell::new(0);
-        let result = retry_sharing_violation(|| {
+        let result = retry_sharing_violation(true, || {
             let attempt = attempts.get();
             attempts.set(attempt + 1);
             if attempt < 2 {
@@ -429,12 +457,28 @@ mod rename_retry_tests {
         assert_eq!(attempts.get(), 3);
 
         let attempts = Cell::new(0);
-        let result: io::Result<()> = retry_sharing_violation(|| {
+        let result: io::Result<()> = retry_sharing_violation(true, || {
             attempts.set(attempts.get() + 1);
             Err(io::Error::from_raw_os_error(5))
         });
         assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
         assert_eq!(attempts.get(), 1);
+
+        let attempts = Cell::new(0);
+        let result: io::Result<()> = retry_sharing_violation(false, || {
+            attempts.set(attempts.get() + 1);
+            Err(io::Error::from_raw_os_error(32))
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(attempts.get(), 1);
+
+        let attempts = Cell::new(0);
+        let result: io::Result<()> = retry_sharing_violation(true, || {
+            attempts.set(attempts.get() + 1);
+            Err(io::Error::from_raw_os_error(32))
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(attempts.get(), 7);
     }
 }
 fn replace_handle(

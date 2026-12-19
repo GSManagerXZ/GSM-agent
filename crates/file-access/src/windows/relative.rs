@@ -387,6 +387,20 @@ fn rename_handle(file: &File, parent: &File, name: &OsStr) -> io::Result<()> {
     }
     Ok(())
 }
+/// 发布本进程刚创建的私有暂存对象（`.gsm-stage-<uuid>` 文件或私有暂存目录）：
+/// 仅对防毒软件扫描窗口内可能自行消失的瞬态 `ERROR_SHARING_VIOLATION`
+/// 做有限短退避重试，其余错误零重试立即返回。
+///
+/// 严禁用于用户既有文件或目录（`rename`、条件保存隔离原件）：
+/// 外部进程锁住既有对象时必须立刻准确报错，不得重试掩盖。
+fn rename_stage_handle(file: &File, parent: &File, name: &OsStr) -> io::Result<()> {
+    crate::retry::retry_transient_sharing(|| rename_handle(file, parent, name))
+}
+/// 以独占隔离原件后发布 `file` 覆盖 `name`。`retry_stage` 显式区分发布来源：
+/// - `true`：`Stage::publish` 的 `file` 是本进程刚创建的私有暂存文件，对防毒
+///   扫描窗口内瞬态 `os error 32` 做有限退避重试；
+/// - `false`：`Instance::rename`（携带 `replacement`）传入的是用户既有源文件，
+///   底层改名仅执行一次，任何错误零重试立即返回，绝不掩盖共享冲突。
 fn replace_handle(
     file: &File,
     parent: &File,
@@ -394,6 +408,7 @@ fn replace_handle(
     revision: &str,
     preserve: bool,
     before: Option<u64>,
+    retry_stage: bool,
 ) -> io::Result<(File, OsString)> {
     let original = child_shared(
         parent,
@@ -418,12 +433,19 @@ fn replace_handle(
     if let Some(unix_ms) = before {
         crate::check_publish_time(unix_ms)?;
     }
+    // 隔离原件绝不重试：`original` 是用户既有文件，被外部进程占用时必须立刻报错。
     rename_handle(&original, parent, &backup)?;
-    if let Err(error) = before
-        .map(crate::check_publish_time)
-        .transpose()
-        .and_then(|_| rename_handle(file, parent, name))
-    {
+    // 租期校验必须在重试闭包内部、于每一次发布尝试前重新执行：
+    // 首次尝试遭遇瞬态共享冲突并退避等待后可能已跨过发布许可的截止时刻，
+    // 此时必须立刻报错并恢复原位，绝不在许可过期后发布文件。
+    // `retry_stage` 由调用方按发布来源显式分流（见 retry_by_source）：
+    // 私有暂存文件可有限退避重试，用户既有源文件绝不重试。
+    if let Err(error) = crate::retry::retry_by_source(retry_stage, || {
+        before
+            .map(crate::check_publish_time)
+            .transpose()
+            .and_then(|_| rename_handle(file, parent, name))
+    }) {
         return match rename_handle(&original, parent, name) {
             Ok(()) => Err(error),
             Err(restore) => Err(io::Error::new(
@@ -467,16 +489,19 @@ impl Stage {
         Self::new(parent, name)
     }
     fn new(parent: File, name: OsString) -> io::Result<Self> {
-        Self::new_inner(parent, name, vec![], None, false)
+        Self::new_inner(parent, name, vec![], None)
     }
     fn new_inner(
         parent: File,
         name: OsString,
         pins: Vec<File>,
         revision: Option<String>,
-        scoped: bool,
     ) -> io::Result<Self> {
         let temp = OsString::from(format!(".gsm-stage-{}", uuid::Uuid::new_v4().simple()));
+        // 私有随机名暂存文件全程仅经本句柄访问（write/flush/sync_all/preserve/
+        // rename_handle/tree.remember/entry/disposition/abort/drop 均不按路径二次
+        // 打开），因此禁止共享打开：防止防毒软件在写入与发布窗口抢先扫描，
+        // 使随后基于句柄的改名收到共享冲突。
         let file = child_shared(
             &parent,
             &temp,
@@ -484,7 +509,7 @@ impl Stage {
             false,
             2,
             false,
-            if scoped { 0 } else { 7 },
+            0,
         )?;
         Ok(Self {
             file,
@@ -514,15 +539,27 @@ impl Stage {
             ordinary(dir)?;
         }
         if let Some(revision) = &self.revision {
-            let backup =
-                replace_handle(&self.file, &self.parent, &self.name, revision, true, before)?;
+            let backup = replace_handle(
+                &self.file,
+                &self.parent,
+                &self.name,
+                revision,
+                true,
+                before,
+                true,
+            )?;
             self.live = false;
             discard_backup(backup)?;
         } else {
-            if let Some(unix_ms) = before {
-                crate::check_publish_time(unix_ms)?;
-            }
-            rename_handle(&self.file, &self.parent, &self.name)?;
+            // 租期校验必须在重试闭包内部、于每一次改名尝试前重新执行：
+            // 首次尝试遭遇瞬态共享冲突并退避等待后可能已跨过发布许可的
+            // 截止时刻，此时必须立刻报错，绝不在许可过期后发布文件。
+            crate::retry::retry_transient_sharing(|| {
+                if let Some(unix_ms) = before {
+                    crate::check_publish_time(unix_ms)?;
+                }
+                rename_handle(&self.file, &self.parent, &self.name)
+            })?;
         }
         self.live = false;
         if let Some((tree, path)) = &self.owner {
@@ -622,7 +659,7 @@ impl TreeStage {
     }
     pub(super) fn writer(&self, rel: &str) -> io::Result<Stage> {
         let (parent, name) = self.tree.target(rel)?;
-        let mut writer = Stage::new_inner(parent, name, vec![], None, self.tree.scoped)?;
+        let mut writer = Stage::new_inner(parent, name, vec![], None)?;
         writer.owner = Some((self.tree.clone(), rel.into()));
         Ok(writer)
     }
@@ -650,7 +687,7 @@ impl TreeStage {
             ordinary(merge)?;
             self.tree.verify(&file, Some(rel))?;
         }
-        rename_handle(&file, merge, OsStr::new(rel))?;
+        rename_stage_handle(&file, merge, OsStr::new(rel))?;
         self.tree
             .children
             .lock()
@@ -678,7 +715,7 @@ impl TreeStage {
             self.pins.iter().try_for_each(ordinary)?;
             self.tree.verify(&self.tree.dir, None)?;
         }
-        rename_handle(&self.tree.dir, parent, name)?;
+        rename_stage_handle(&self.tree.dir, parent, name)?;
         self.live = false;
         Ok(())
     }

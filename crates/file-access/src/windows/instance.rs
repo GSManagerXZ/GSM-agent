@@ -270,7 +270,7 @@ impl Instance {
                 Some(revision)
             }
         };
-        Stage::new_inner(parent.try_clone()?, name.into(), pins, revision, true)
+        Stage::new_inner(parent.try_clone()?, name.into(), pins, revision)
     }
 
     pub(in crate::windows) fn mkdir(&self, path: &str) -> io::Result<()> {
@@ -298,7 +298,17 @@ impl Instance {
                 return Err(changed());
             }
             // 移动保留源文件自身的 ACL；同一源句柄一直禁止共享写入和删除。
-            let backup = replace_handle(&file, new.last().unwrap(), dest, revision, false, None)?;
+            // `file` 是用户既有源文件而非私有暂存文件，发布遇共享冲突必须
+            // 首次失败立刻报错，绝不重试（retry_stage = false）。
+            let backup = replace_handle(
+                &file,
+                new.last().unwrap(),
+                dest,
+                revision,
+                false,
+                None,
+                false,
+            )?;
             return discard_backup(backup);
         }
         rename_handle(&file, new.last().unwrap(), dest)

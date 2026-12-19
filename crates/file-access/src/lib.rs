@@ -14,6 +14,10 @@ use windows as platform;
 #[doc(hidden)]
 pub use linux::executor_main;
 
+/// 发布私有暂存对象时的瞬态共享冲突退避重试；平台中立纯逻辑，供 Windows 暂存发布使用。
+#[doc(hidden)]
+pub mod retry;
+
 pub const CHUNK_SIZE: usize = 64 * 1024;
 pub const MAX_PAGE_SIZE: usize = 1024;
 
@@ -262,10 +266,14 @@ impl DirectoryStage {
 }
 
 fn check_publish_time(unix_ms: u64) -> io::Result<()> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    if SystemTime::now()
+    check_publish_time_at(unix_ms, std::time::SystemTime::now())
+}
+/// [`check_publish_time`] 的可注入时钟变体；单测借此模拟退避等待跨过截止时刻。
+fn check_publish_time_at(unix_ms: u64, now: std::time::SystemTime) -> io::Result<()> {
+    use std::time::UNIX_EPOCH;
+    if now
         .duration_since(UNIX_EPOCH)
-        .is_ok_and(|now| now.as_millis() < u128::from(unix_ms))
+        .is_ok_and(|elapsed| elapsed.as_millis() < u128::from(unix_ms))
     {
         Ok(())
     } else {
@@ -313,5 +321,15 @@ mod tests {
         for path in ["", "/a", "a//b", "a/../b", "a/./b", "a/", "a\0b"] {
             assert!(super::relative_components(path).is_err(), "{path:?}");
         }
+    }
+
+    #[test]
+    fn publish_time_permits_only_strictly_before_deadline() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let deadline = 1_500_u64;
+        let at = |ms: u64| UNIX_EPOCH + Duration::from_millis(ms);
+        assert!(super::check_publish_time_at(deadline, at(1_499)).is_ok());
+        let error = super::check_publish_time_at(deadline, at(1_500)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

@@ -37,7 +37,7 @@ cd GSM-agent
 在本仓根目录可用 `cargo check --workspace --locked` 检查 Rust 工作区，或用 `cargo test --workspace --locked` 运行 Rust 测试。开发插件时优先使用 SDK：短操作直接返回，长操作交给 Agent 的持久任务框架，不另起任务队列或直接写任务数据库。
 
 - **开发与贡献：** [开发文档](docs/development.md)、[项目规则](AGENTS.md)和[交付约束](docs/constraints/delivery.md)。
-- **协议与调试：** [节点通信约定](docs/constraints/node-protocol.md)和[开发菜单、构建与调试说明](docs/usage.md#development-menu)。
+- **协议与调试：** [节点通信约定](docs/constraints/node-protocol.md)和[开发菜单、构建与调试说明](../GSM-Docs/docs-agent/cli-and-diagnostics.mdx)。
 - **与面板联调：** 从 [GSManager4 主仓](https://github.com/GSManagerXZ/GSManager4)递归检出两个子模块，使用主仓统一开发入口。只想安装使用，请从主仓获取发布包，不必自行编译 Agent。
 
 ## 开源许可与闭源授权

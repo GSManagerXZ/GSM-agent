@@ -27,6 +27,7 @@ pub(crate) const SIGNING_KEY_ENV: &str = "GSM_RELEASE_SIGNING_KEY";
 pub(crate) const PUBLIC_KEY_ENV: &str = "GSM_RELEASE_PUBLIC_KEY_HEX";
 const RELEASE_MANIFEST_PATH: &str = "release-manifest.json";
 pub(crate) const MAX_SIGNING_KEY_BYTES: u64 = 4096;
+const PACKAGE_README: &str = "GSManager 4.0 安装与使用说明\n\n本离线包由统一安装入口读取。面向用户的安装、更新、回退、节点和插件操作见公开文档：\nhttps://gsmanagerxz.github.io/GSM-Docs/docs/deploy/\nAgent 插件开发说明：\nhttps://gsmanagerxz.github.io/GSM-Docs/docs/agent-dev/\n\n请将安装入口和离线包保留在同一目录，不要手工解压内层包。具体可用组件和插件以本包的平台、架构及清单为准。\n";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -879,13 +880,8 @@ fn build_selected(
             dependencies: vec![],
             files: vec![file],
         });
-        fs::copy(panel_root.join("docs/usage.md"), stage.join("README.md"))?;
-    } else {
-        fs::write(
-            stage.join("README.md"),
-            include_str!("../../../docs/usage.md"),
-        )?;
     }
+    fs::write(stage.join("README.md"), PACKAGE_README)?;
     files.push(payload(&stage, "README.md")?);
     let manifest = ReleaseManifest {
         format_version: format_version(&components),

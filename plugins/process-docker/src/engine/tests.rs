@@ -315,6 +315,117 @@ async fn ping_and_version(listener: &UnixListener, ping_api: &str, min: &str, ma
 }
 
 #[tokio::test]
+async fn inspect_and_verified_save_recheck_the_selected_tag_and_never_overwrite() {
+    use crate::{image, model::Settings, reconcile::Service, steam_helper::minecraft};
+    use uuid::Uuid;
+
+    let (dir, engine, listener) = socket();
+    let identity = crate::store::secure_open(&dir.path().join("node-identity.json"), true).unwrap();
+    serde_json::to_writer(identity, &json!({"nodeId":Uuid::new_v4()})).unwrap();
+    let settings = Settings {
+        socket_path: engine.socket_path().into(),
+    };
+    let service = Service::new(dir.path(), &settings).unwrap();
+    let game = dir.path().join("game");
+    std::fs::create_dir(&game).unwrap();
+    let image_id = format!("sha256:{ID}");
+    let info = json!({"ID":"local-engine","OSType":"linux","Architecture":"x86_64","ServerVersion":"29.0.0"});
+    assert!(service.inspect_image("no-tag").await.is_err());
+    let other = "ghcr.io/team/game:v1";
+    for reference in [minecraft::BEDROCK_IMAGE, steam::IMAGE, minecraft::IMAGE, other] {
+        let short = reference
+            .trim_start_matches("docker.io/")
+            .trim_start_matches("library/");
+        let probe = || async {
+            ping_and_version(&listener, "1.44", "1.43", "1.44").await;
+            let (socket, _, _) = accept(&listener, "GET /v1.44/info").await;
+            response(socket, "200 OK", "", &info.to_string()).await;
+        };
+        let inspect = |id: Option<String>| {
+            let reply = match id {
+                Some(id) => (
+                    "200 OK",
+                    json!({"Id":id,"Os":"linux","Architecture":"amd64","RepoTags":[short]}),
+                ),
+                None => ("404 Not Found", json!({"message":"镜像不存在"})),
+            };
+            let path = format!("GET /v1.44/images/{}/json", query_value(reference));
+            let script = vec![
+                ("GET /v1.44/info".into(), Some(("200 OK", info.clone()))),
+                (path, Some(reply)),
+            ];
+            image_removal_mock(&listener, script)
+        };
+        let serve = async |id| {
+            probe().await;
+            inspect(id).await;
+        };
+        let ((), missing) = tokio::join!(serve(None), service.inspect_image(reference));
+        assert_eq!(missing.unwrap_err().message, image::MISSING);
+        let ((), result) = tokio::join!(serve(Some(image_id.clone())), service.inspect_image(reference));
+        assert_eq!(
+            result.unwrap(),
+            json!({"reference":reference,"engineId":"local-engine","id":image_id,"os":"linux","architecture":"amd64"})
+        );
+        let id = Uuid::new_v4();
+        let input = json!({
+            "createId":id,"name":"original","expectedEngineId":"local-engine","expectedImageId":image_id,
+            "config":{"mode":"docker","image":reference,"workingDir":"/data","mounts":[{"source":game,"target":"/data"}]}
+        });
+        let request = || serde_json::from_value::<crate::model::Save>(input.clone()).unwrap();
+        if reference == other {
+            assert!(service.save_with_image(request()).await.is_err());
+            continue;
+        }
+        let mut invalid = request();
+        invalid.config.mounts[0].read_only = true;
+        assert!(service.save_with_image(invalid).await.is_err());
+        if reference != minecraft::IMAGE {
+            let mut extra = request();
+            let mut mount = extra.config.mounts[0].clone();
+            mount.target = "/other".into();
+            extra.config.mounts.push(mount);
+            assert!(service.save_with_image(extra).await.is_err());
+        }
+        let mut stale = request();
+        stale.expected_engine_id = Some("other-engine".into());
+        let ((), result) = tokio::join!(probe(), service.save_with_image(stale));
+        assert_eq!(result.unwrap_err().message, minecraft::CHANGED);
+        let ((), result) = tokio::join!(
+            serve(Some(format!("sha256:{ALT_ID}"))),
+            service.save_with_image(request())
+        );
+        assert_eq!(result.unwrap_err().message, minecraft::CHANGED);
+        let snapshot = service.store.snapshot().unwrap();
+        assert!(!snapshot.instances.contains_key(&id));
+
+        // 首个保存正等待 Engine 回执时，让同号保存和短标签移除与其竞争。
+        let server = async {
+            probe().await;
+            let competing = service.save_with_image(request()).await.unwrap_err();
+            assert_eq!(competing.message, minecraft::UNAVAILABLE);
+            let remove = image::Remove {
+                reference: short.into(),
+                engine_id: "local-engine".into(),
+                expected_image_id: image_id.clone(),
+            };
+            let busy = service.remove_image(remove).await.unwrap_err();
+            assert!(busy.message.contains("[IMAGE_BUSY]"));
+            inspect(Some(image_id.clone())).await;
+        };
+        let ((), result) = tokio::join!(server, service.save_with_image(request()));
+        let saved = result.unwrap();
+        assert_eq!(saved["config"]["image"], reference);
+        assert_eq!(saved["state"], "stopped");
+        let mut duplicate = request();
+        duplicate.name = "changed".into();
+        let existing = service.save_with_image(duplicate).await.unwrap_err();
+        assert!(existing.message.contains("[MC_CREATE_ID_EXISTS]"));
+        assert_eq!(service.query(Some(id)).await.unwrap(), saved);
+    }
+}
+
+#[tokio::test]
 async fn probes_supported_range_and_checks_engine_identity() {
     for (min, max, selected) in [("1.44", "1.52", "1.44"), ("1.24", "1.43", "1.43")] {
         let (_dir, engine, listener) = socket();

@@ -15,7 +15,7 @@ pub(crate) enum Kind {
 }
 
 #[derive(Debug)]
-struct UnsafeEntry;
+pub(crate) struct UnsafeEntry;
 
 impl std::fmt::Display for UnsafeEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -63,12 +63,10 @@ fn extract_zip(archive: &Path, destination: &Path) -> Result<()> {
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).context("读取 ZIP 条目失败")?;
         let name = entry.name().context("读取 ZIP 条目名称失败")?;
+        let mode = entry.unix_mode().unwrap_or(0);
         if entry.encrypted()
             || entry.is_symlink()
-            || !matches!(
-                entry.unix_mode().unwrap_or(0) & 0o170000,
-                0 | 0o040000 | 0o100000
-            )
+            || !matches!(mode & 0o170000, 0 | 0o040000 | 0o100000)
         {
             return Err(UnsafeEntry.into());
         }
@@ -77,7 +75,9 @@ fn extract_zip(archive: &Path, destination: &Path) -> Result<()> {
         if entry.is_dir() {
             create_directory(&target)?;
         } else {
-            copy(&target, &mut entry, &mut remaining, false)?;
+            // 仅采信普通文件的执行标记，沿用 TAR 的固定权限，不照搬归档权限。
+            let executable = mode & 0o170000 == 0o100000 && mode & 0o111 != 0;
+            copy(&target, &mut entry, &mut remaining, executable)?;
         }
     }
     Ok(())

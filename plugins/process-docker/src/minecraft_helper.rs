@@ -13,9 +13,10 @@ pub(crate) const CONTRACT: &str = "minecraft.deployment.helper";
 pub(crate) const OPS: &[&str] = &["minecraftPreflight", "minecraftRun", "minecraftImage"];
 const INSTANCE_IMAGE: &str = "minecraftImage";
 pub(crate) const IMAGE: &str = "docker.io/xiaozhu674/game_container:minecraft-java-latest";
+pub(crate) const BEDROCK_IMAGE: &str = "docker.io/library/ubuntu:22.04";
 pub(crate) const CHANGED: &str =
     "[MC_IMAGE_CHANGED] 目标 Docker Engine 或准确标签的镜像 ID 已变化；请刷新后重新选择";
-pub(crate) const UNAVAILABLE: &str = "[MC_IMAGE_UNAVAILABLE] 未核实 Linux amd64 的 Minecraft 项目镜像，或其标签正在维护；请检查环境后刷新";
+pub(crate) const UNAVAILABLE: &str = "[MC_IMAGE_UNAVAILABLE] 未核实 Linux amd64 的 Minecraft 运行时镜像，或其标签正在维护；请检查环境后刷新";
 pub(super) const NODE: &str = "io.gsm.minecraft.node";
 pub(super) const NONCE: &str = "io.gsm.minecraft.helper";
 pub(super) const TASK: &str = "io.gsm.minecraft.task";
@@ -28,10 +29,11 @@ pub(crate) fn image_lock(service: &Service) -> Result<(File, File), Fault> {
 
 pub(crate) async fn verified_image(
     engine: &Engine,
+    reference: &str,
     expected: Option<&str>,
 ) -> Result<String, Fault> {
     let image = engine
-        .minecraft_image(IMAGE)
+        .inspect_tag(reference)
         .await
         .map_err(|cause| match cause {
             crate::engine::EngineError::Connect(ref reason) if reason == CHANGED => {
@@ -222,7 +224,9 @@ pub(crate) async fn bridge(
         let (engine, id) = engine(service)
             .await
             .map_err(|_| BridgeError::new("imageUnavailable", UNAVAILABLE))?;
-        let image = verified_image(&engine, None).await.map_err(image_error)?;
+        let image = verified_image(&engine, IMAGE, None)
+            .await
+            .map_err(image_error)?;
         return send(&mut stream, &json!({"ready":true,"engineId":id,"expectedImageId":image,"reference":IMAGE,"javaMajors":MAJORS}))
             .await.map_err(|_| BridgeError::new("imageUnavailable", UNAVAILABLE));
     }
@@ -464,9 +468,11 @@ async fn run(
         MinecraftImage::Id(&request.expected_image_id)
     };
     let image = match selector {
-        MinecraftImage::Reference(_) => verified_image(&engine, Some(&request.expected_image_id))
-            .await
-            .map_err(image_error)?,
+        MinecraftImage::Reference(reference) => {
+            verified_image(&engine, reference, Some(&request.expected_image_id))
+                .await
+                .map_err(image_error)?
+        }
         MinecraftImage::Id(id) => id.to_owned(),
     };
     let before_create = |_| {

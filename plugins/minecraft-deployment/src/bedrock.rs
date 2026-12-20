@@ -17,6 +17,24 @@ use std::{
 const LINKS_API: &str = "https://net-secondary.web.minecraft-services.net/api/v1.0/download/links";
 const LICENSE_URL: &str = "https://www.minecraft.net/eula";
 const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+const DOWNLOAD_FAILED: &str = "[MC_BEDROCK_DOWNLOAD_FAILED] 下载或暂存基岩版归档失败；未发布，请检查节点联网、目录权限和剩余空间后重试";
+const ARCHIVE_FAILED: &str = "[MC_BEDROCK_ARCHIVE_FAILED] 读取、校验或解包基岩版归档失败；未发布，请检查归档、目录权限和剩余空间后重试";
+
+fn download_error(cause: CallError) -> CallError {
+    match cause.code {
+        CallCode::Cancelled | CallCode::OutcomeUnknown => cause,
+        _ => error(cause.code, DOWNLOAD_FAILED),
+    }
+}
+
+fn archive_error(cause: anyhow::Error) -> CallError {
+    let message = if cause.is::<archive::UnsafeEntry>() {
+        "[MC_BEDROCK_ARCHIVE_UNSAFE] 基岩版归档有不安全或不支持的条目，或超过解包上限；未发布，请核对官方归档后重试"
+    } else {
+        ARCHIVE_FAILED
+    };
+    error(CallCode::Unavailable, message)
+}
 
 struct Release {
     version: String,
@@ -104,12 +122,7 @@ pub(crate) async fn deploy(
     let staged = tempfile::Builder::new()
         .prefix(".gsm-bedrock-")
         .tempdir_in(parent)
-        .map_err(|cause| {
-            error(
-                CallCode::Unavailable,
-                format!("创建 Bedrock 安装暂存目录失败：{cause}"),
-            )
-        })?;
+        .map_err(|_| error(CallCode::Unavailable, DOWNLOAD_FAILED))?;
     let archive_path = staged.path().join("server.zip");
     let downloaded = net::download_bounded(
         &client,
@@ -120,7 +133,8 @@ pub(crate) async fn deploy(
         MAX_ARCHIVE_BYTES,
         context,
     )
-    .await?;
+    .await
+    .map_err(download_error)?;
     checked(context)?;
     phase(context, "extracting").await;
     let package = staged.path().join("package");
@@ -128,13 +142,8 @@ pub(crate) async fn deploy(
     let package_path = package.clone();
     tokio::task::spawn_blocking(move || archive::extract(&archive_file, Kind::Zip, &package_path))
         .await
-        .map_err(|cause| error(CallCode::Internal, format!("Bedrock 解包任务失败：{cause}")))?
-        .map_err(|cause| {
-            error(
-                CallCode::Unavailable,
-                format!("Bedrock 服务端归档解包失败：{cause}；目标目录未更改"),
-            )
-        })?;
+        .map_err(|_| error(CallCode::Internal, ARCHIVE_FAILED))?
+        .map_err(archive_error)?;
     checked(context)?;
 
     let server_binary = binary_path(&package)?;
@@ -304,16 +313,16 @@ fn parse_release_url(url: &str, path_prefix: &str) -> Result<String, CallError> 
 
 fn binary_path(package: &Path) -> Result<PathBuf, CallError> {
     let path = package.join(binary_path_name());
-    let metadata = std::fs::symlink_metadata(&path).map_err(|cause| {
+    let metadata = std::fs::symlink_metadata(&path).map_err(|_| {
         error(
             CallCode::Unavailable,
-            format!("Bedrock 压缩包缺少服务端程序 {}：{cause}", path.display()),
+            "[MC_BEDROCK_EXECUTABLE_INVALID] 基岩版服务端程序缺失或无法读取属性；未发布，请核对归档和权限后重试",
         )
     })?;
     if !metadata.is_file() || paths::redirected(&metadata) {
         return Err(error(
             CallCode::InvalidArgument,
-            "Bedrock 服务端程序不是普通文件；拒绝发布归档",
+            "[MC_BEDROCK_EXECUTABLE_INVALID] 基岩版服务端程序不是普通文件；未发布，请核对官方归档后重试",
         ));
     }
     #[cfg(unix)]
@@ -322,7 +331,7 @@ fn binary_path(package: &Path) -> Result<PathBuf, CallError> {
         if metadata.permissions().mode() & 0o111 == 0 {
             return Err(error(
                 CallCode::Unavailable,
-                "Linux Bedrock 服务端文件缺少可执行位；未发布归档",
+                "[MC_BEDROCK_EXECUTABLE_INVALID] Linux 基岩版服务端程序缺少可执行位；未发布，请核对官方归档和文件系统权限后重试",
             ));
         }
     }
@@ -574,5 +583,107 @@ fn checked(context: &TaskContext) -> Result<(), CallError> {
         Err(context.complete_cancelled())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, io::Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn zip_executable_and_data_permissions() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        for mode in [0o755, 0o644] {
+            let zip = root.path().join("server.zip");
+            let mut writer = ZipWriter::new(fs::File::create(&zip)?);
+            for (name, perms) in [(binary_path_name(), mode), ("server.properties", 0o644)] {
+                writer.start_file(name, SimpleFileOptions::default().unix_permissions(perms))?;
+                writer.write_all(b"test")?;
+            }
+            writer.finish()?;
+            let package = root.path().join(format!("{mode:o}"));
+            archive::extract(&zip, Kind::Zip, &package)?;
+            let data = package.join("server.properties");
+            assert_eq!(fs::read(&data)?, b"test");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(fs::metadata(data)?.permissions().mode() & 0o111, 0);
+                if mode == 0o644 {
+                    let failure = binary_path(&package).unwrap_err();
+                    assert!(matches!(failure.code, CallCode::Unavailable));
+                    assert!(
+                        failure
+                            .message
+                            .starts_with("[MC_BEDROCK_EXECUTABLE_INVALID] ")
+                    );
+                    continue;
+                }
+                let file = fs::metadata(package.join(binary_path_name()))?;
+                assert_eq!(file.permissions().mode() & 0o7777, 0o755);
+            }
+            assert_eq!(
+                binary_path(&package).ok(),
+                Some(package.join(binary_path_name()))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn archive_failures_are_distinct_and_safe() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let zip = root.path().join("server.zip");
+        let mut writer = ZipWriter::new(fs::File::create(&zip)?);
+        writer.add_symlink(
+            binary_path_name(),
+            "../target",
+            SimpleFileOptions::default(),
+        )?;
+        writer.finish()?;
+        let package = root.path().join("package");
+        let unsafe_entry = archive::extract(&zip, Kind::Zip, &package).unwrap_err();
+        assert!(
+            archive_error(unsafe_entry)
+                .message
+                .starts_with("[MC_BEDROCK_ARCHIVE_UNSAFE] ")
+        );
+        assert!(fs::symlink_metadata(package.join(binary_path_name())).is_err());
+        let missing = binary_path(&package).unwrap_err();
+        assert!(
+            missing
+                .message
+                .starts_with("[MC_BEDROCK_EXECUTABLE_INVALID] ")
+        );
+        assert!(!missing.message.contains(&*package.to_string_lossy()));
+
+        // 仅改坏本地头的文件名，不能绕过与中央目录的一致性校验。
+        let mut bytes = fs::read(&zip)?;
+        bytes[30] ^= 1;
+        fs::write(&zip, bytes)?;
+        let corrupt = archive::extract(&zip, Kind::Zip, &root.path().join("bad")).unwrap_err();
+        assert_eq!(archive_error(corrupt).message, ARCHIVE_FAILED);
+        Ok(())
+    }
+
+    #[test]
+    fn download_failure_redacts_details_without_changing_outcomes() {
+        let failed = download_error(error(
+            CallCode::ResourceExhausted,
+            "https://example.invalid",
+        ));
+        assert!(matches!(failed.code, CallCode::ResourceExhausted));
+        assert_eq!(failed.message, DOWNLOAD_FAILED);
+        assert!(!failed.message.contains("https://"));
+        for code in [CallCode::Cancelled, CallCode::OutcomeUnknown] {
+            let preserved = download_error(error(code, "原回执"));
+            assert_eq!(preserved.message, "原回执");
+            assert_eq!(
+                std::mem::discriminant(&preserved.code),
+                std::mem::discriminant(&code)
+            );
+        }
     }
 }

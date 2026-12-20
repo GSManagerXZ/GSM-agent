@@ -270,10 +270,12 @@ pub fn inspect(reference: &str, reply: &Value) -> Result<Value, &'static str> {
         .as_str()
         .filter(|s| digest(s))
         .ok_or("Engine 未返回完整镜像 ID")?;
+    // 不能仅去掉 docker.io/：Hub 下同名命名空间并不等于显式指定的第三方仓库。
+    let target = named(reference);
     if !reply["RepoTags"].as_array().is_some_and(|tags| {
         tags.iter()
             .filter_map(Value::as_str)
-            .any(|s| canonical(s) == canonical(reference))
+            .any(|s| named(s) == target)
     }) {
         return Err("本地镜像不包含所请求的准确标签，请刷新列表");
     }
@@ -288,7 +290,7 @@ pub fn inspect(reference: &str, reply: &Value) -> Result<Value, &'static str> {
         .filter_map(Value::as_str)
         .filter(|v| {
             v.split_once('@')
-                .is_some_and(|(r, d)| canonical(r) == canonical(repo) && digest(d))
+                .is_some_and(|(r, d)| named(r) == named(repo) && digest(d))
         })
         .collect();
     Ok(json!({"reference":reference,"id":id,"platform":"linux/amd64","digests":digests}))
@@ -539,6 +541,57 @@ mod tests {
         drop(legacy);
         let _update = lock(state, "org/app:v1")?;
         Ok(())
+    }
+
+    #[test]
+    fn inspect_preserves_explicit_registry_even_with_a_like_named_hub_namespace() {
+        let reference = "ghcr.io/team/game:v1";
+        let hub = "docker.io/ghcr.io/team/game:v1";
+        let id = format!("sha256:{}", "b".repeat(64));
+        let digest = format!("ghcr.io/team/game@{id}");
+        let mut reply = json!({"Id":id,"Os":"linux","Architecture":"amd64","RepoTags":[hub],
+            "RepoDigests":[digest,format!("docker.io/{digest}")]});
+        assert!(inspect(reference, &reply).is_err());
+        reply["RepoTags"] = json!([reference]);
+        assert!(inspect(hub, &reply).is_err());
+        let verified = inspect(reference, &reply).unwrap();
+        assert_eq!(verified["reference"], reference);
+        assert_eq!(verified["digests"], json!([digest]));
+    }
+
+    #[test]
+    fn ubuntu_short_tag_matches_pull_inspect_lock_and_removal() {
+        let reference = "docker.io/library/ubuntu:22.04";
+        let short = "ubuntu:22.04";
+        let id = format!("sha256:{}", "a".repeat(64));
+        let reply = json!({"Id":id,"Os":"linux","Architecture":"amd64","RepoTags":[short]});
+        let pull: Pull = serde_json::from_value(json!({"reference":reference})).unwrap();
+        assert!(pull.validate().is_ok());
+        assert_eq!(
+            split(reference),
+            Some(("docker.io/library/ubuntu", "22.04"))
+        );
+        assert_eq!(inspect(reference, &reply).unwrap()["reference"], reference);
+        assert!(inspect("docker.io/library/ubuntu:24.04", &reply).is_err());
+        assert!(inspect("docker.io/other/ubuntu:22.04", &reply).is_err());
+        let state = tempfile::tempdir().unwrap();
+        let _tag = lock(state.path(), reference).unwrap();
+        assert!(lock(state.path(), short).is_err());
+        let remove = Remove {
+            reference: reference.into(),
+            engine_id: "fixture".into(),
+            expected_image_id: id.clone(),
+        };
+        assert!(remove.validate().is_ok());
+        let tags = verified_tags(&reply).unwrap();
+        assert_eq!(tags, [remove.tag()]);
+        assert!(configuration_uses(short, &remove, &reply, &tags));
+        assert!(configuration_uses(reference, &remove, &reply, &tags));
+        assert!(verify_removed_receipt(
+            &[json!({"Untagged":short}), json!({"Deleted":id})],
+            &remove,
+            &[]
+        ));
     }
 
     #[test]

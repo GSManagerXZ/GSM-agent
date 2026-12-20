@@ -282,10 +282,7 @@ impl Engine {
         .await
     }
 
-    pub(crate) async fn minecraft_image(
-        &self,
-        reference: &str,
-    ) -> Result<Option<serde_json::Value>> {
+    pub(crate) async fn inspect_tag(&self, reference: &str) -> Result<Option<serde_json::Value>> {
         self.minecraft_check(MinecraftImage::Reference(reference), None)
             .await
     }
@@ -350,7 +347,13 @@ impl Engine {
                 MinecraftImage::Reference(reference) => image::inspect(reference, &reply),
                 MinecraftImage::Id(id) => image::inspect_id(id, &reply),
             }
-            .map_err(|_| EngineError::Connect(minecraft::UNAVAILABLE.into()))?;
+            .map_err(|reason| {
+                if create.is_some() {
+                    EngineError::Connect(minecraft::UNAVAILABLE.into())
+                } else {
+                    EngineError::Protocol(reason.into())
+                }
+            })?;
             if let Some((expected, request)) = create {
                 // 在同一连接核验准确标签或完整 ID 后创建，套接字换代不会把挂载提交到另一 Engine。
                 if verified["id"] != expected {

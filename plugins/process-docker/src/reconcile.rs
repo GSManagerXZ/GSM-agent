@@ -264,6 +264,24 @@ impl Service {
         result
     }
 
+    pub async fn inspect_image(&self, reference: &str) -> Result<Value, Fault> {
+        use crate::image;
+        if image::split(reference).is_none() {
+            return Err(Fault::invalid("核验镜像需要明确的仓库和标签，请修正后重试"));
+        }
+        // 只读快照，不创建标签锁；保存时在锁内重新核验，不能用这次结果代替。
+        let (engine, engine_id) = self.engine(&self.store.snapshot()?).await?;
+        let verified = engine
+            .inspect_tag(reference)
+            .await
+            .map_err(|e| Fault::unavailable(format!("本地镜像核验失败：{e}；请检查环境后刷新")))?
+            .ok_or_else(|| Fault::missing(image::MISSING))?;
+        Ok(
+            json!({"reference":reference,"engineId":engine_id,"id":verified["id"],
+            "os":"linux","architecture":"amd64"}),
+        )
+    }
+
     pub async fn images(&self) -> Result<Value, Fault> {
         let data = self.store.lock()?.read()?;
         let (engine, _) = self.engine(&data).await?;
@@ -286,6 +304,14 @@ impl Service {
             }
             return self.save(input);
         };
+        let reference = input.config.image.as_str();
+        let valid_runtime = match reference {
+            minecraft::IMAGE => true,
+            minecraft::BEDROCK_IMAGE | crate::engine::steam::IMAGE => {
+                input.config.mounts.len() == 1
+            }
+            _ => false,
+        };
         let data_mounts: Vec<_> = input
             .config
             .mounts
@@ -294,7 +320,7 @@ impl Service {
             .collect();
         if input.instance_id.is_some()
             || input.create_id.is_none_or(|id| id.is_nil())
-            || input.config.image != minecraft::IMAGE
+            || !valid_runtime
             || input.config.working_dir.as_deref() != Some("/data")
             || data_mounts.len() != 1
             || data_mounts[0].read_only
@@ -310,10 +336,11 @@ impl Service {
             || !crate::image::digest(image_id)
         {
             return Err(Fault::invalid(
-                "Minecraft 镜像核验仅用于指定 createId、项目镜像和可写 /data 部署挂载的创建请求",
+                "Minecraft 镜像核验需要有效的 createId、运行时标签、Engine 和镜像 ID 以及可写 /data 工作目录挂载；基岩版仅挂载 /data，请核对后重试",
             ));
         }
-        let _tag = minecraft::image_lock(self).map_err(|error| Fault::invalid(error.message))?;
+        let _tag = crate::image::lock(self.store.node_state(), reference)
+            .map_err(|_| Fault::invalid(minecraft::UNAVAILABLE))?;
         let guard = self.store.lock()?;
         let data = guard.read()?;
         if input
@@ -331,7 +358,7 @@ impl Service {
         if &id != engine_id {
             return Err(Fault::invalid(minecraft::CHANGED));
         }
-        minecraft::verified_image(&engine, Some(image_id))
+        minecraft::verified_image(&engine, reference, Some(image_id))
             .await
             .map_err(|error| Fault::invalid(error.message))?;
         self.save_locked(input, guard, data)

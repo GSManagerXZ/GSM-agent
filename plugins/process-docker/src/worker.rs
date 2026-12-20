@@ -172,6 +172,11 @@ struct Task {
 #[serde(deny_unknown_fields)]
 struct Empty {}
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectImage {
+    reference: String,
+}
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StopTarget {
     instance_id: Uuid,
@@ -229,6 +234,10 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
             service.probe_environment().await?
         }
         "image.pull" => service.pull_image(parse(input)?, &context).await?,
+        "image.inspect" => {
+            let request: InspectImage = parse(input)?;
+            service.inspect_image(&request.reference).await?
+        }
         "image.remove" => service.remove_image(parse(input)?).await?,
         "image.list" => {
             let _: Empty = parse(input)?;
@@ -415,10 +424,12 @@ fn declarations() -> Vec<Action> {
         json!({"instanceId":id,"events":event_policy,"eventState":event_state}),
     );
     let engine_id = json!({"type":"string","minLength":1,"maxLength":256});
+    let reference = json!({"type":"string","minLength":3,"maxLength":384});
+    let image_id = json!({"type":"string","pattern":"^sha256:[0-9a-f]{64}$"});
     let mut save_schema = schema(
         &["name", "config"],
         json!({"instanceId":id,"createId":{"type":"string","format":"uuid","not":{"const":"00000000-0000-0000-0000-000000000000"},"description":"仅创建：指定未使用的非全零实例 ID，不可与 instanceId 同传。"},"name":{"type":"string","minLength":1},"config":config,
-            "expectedEngineId":engine_id,"expectedImageId":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}}),
+            "expectedEngineId":engine_id,"expectedImageId":image_id}),
     );
     save_schema["not"] = json!({"required":["instanceId","createId"]});
     save_schema["if"] =
@@ -427,7 +438,7 @@ fn declarations() -> Vec<Action> {
     let mut pull = schema(
         &["reference"],
         json!({
-            "reference":{"type":"string","minLength":3,"maxLength":384},
+            "reference":reference,
             "update":{"type":"boolean","default":false},"engineId":engine_id
         }),
     );
@@ -451,7 +462,8 @@ fn declarations() -> Vec<Action> {
         ("instance.operation", schema(&["taskId"], json!({"taskId":{"type":"string","minLength":1}})), json!({"type":"object","anyOf":[instance,deleted]})),
         ("engine.probe",schema(&[],json!({})),json!({"type":"object","required":["ready","status"],"properties":{"ready":{"type":"boolean"},"status":{"type":"string"},"engineId":engine_id,"registryMirrors":{"type":"array","items":{"type":"string"}},"linuxAmd64":{"type":"boolean"}}})),
         ("image.pull",pull,schema(&["reference","id","platform","alreadyInstalled","updated","digests"],json!({"reference":{"type":"string"},"id":{"type":"string"},"platform":{"const":"linux/amd64"},"alreadyInstalled":{"type":"boolean"},"updated":{"type":"boolean"},"digests":{"type":"array","items":{"type":"string"}}}))),
-        ("image.remove",schema(&["reference","engineId","expectedImageId"],json!({"reference":{"type":"string","minLength":3,"maxLength":384},"engineId":engine_id,"expectedImageId":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}})),schema(&["reference","engineId","id","removed"],json!({"reference":{"type":"string"},"engineId":engine_id,"id":{"type":"string"},"removed":{"const":true}}))),
+        ("image.inspect",schema(&["reference"],json!({"reference":reference})),schema(&["reference","engineId","id","os","architecture"],json!({"reference":reference,"engineId":engine_id,"id":image_id,"os":{"const":"linux"},"architecture":{"const":"amd64"}}))),
+        ("image.remove",schema(&["reference","engineId","expectedImageId"],json!({"reference":reference,"engineId":engine_id,"expectedImageId":image_id})),schema(&["reference","engineId","id","removed"],json!({"reference":{"type":"string"},"engineId":engine_id,"id":{"type":"string"},"removed":{"const":true}}))),
         ("image.list", schema(&[], json!({})),  json!({"type":"object","required":["images"],"properties":{"images":{"type":"array","items":image}}})),
     ].into_iter().map(|(name,input,output)| Action { name: name.into(), input_schema: input.as_object().unwrap().clone(), output_schema: output.as_object().unwrap().clone() }).collect()
 }
@@ -459,6 +471,21 @@ fn declarations() -> Vec<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_inspect_only_accepts_a_reference_and_is_synchronous() {
+        let action = declarations()
+            .into_iter()
+            .find(|a| a.name == "image.inspect")
+            .unwrap();
+        assert!(!ASYNC.contains(&action.name.as_str()));
+        assert_eq!(action.input_schema["required"], json!(["reference"]));
+        assert_eq!(
+            action.output_schema["required"],
+            json!(["reference", "engineId", "id", "os", "architecture"])
+        );
+        assert!(parse::<InspectImage>(json!({"reference":"ubuntu:22.04","update":true})).is_err());
+    }
 
     #[test]
     fn image_update_is_discoverable_on_existing_task() {

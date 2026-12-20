@@ -7,6 +7,34 @@ use std::io::Write;
 const CONFIG: &str = "/etc/docker/daemon.json";
 const RECORDS: &str = "/etc/gsm-agent-setup";
 const SOCKET: &str = "unix:///run/docker.sock";
+pub(crate) const OFFICIAL_INSTALL_COMMAND: &str =
+    "bash <(curl -sSL https://linuxmirrors.cn/docker.sh)";
+
+pub(crate) fn ensure_installable() -> Result<()> {
+    preflight(true)
+}
+
+/// 首装仅在最终确认后调用；脚本自行处理软件源、软件包和 Docker 服务。
+pub(crate) fn install_official() -> Result<super::runtime::Engine> {
+    require_admin()?;
+    ensure!(
+        tool("curl").is_ok(),
+        "缺少系统命令 curl，无法下载 LinuxMirrors 安装脚本"
+    );
+    preflight(true).context("Docker 安装前核对未通过，未运行安装脚本")?;
+    println!("执行：{OFFICIAL_INSTALL_COMMAND}");
+    let status = Command::new(tool("bash")?)
+        .arg("-c")
+        .arg(OFFICIAL_INSTALL_COMMAND)
+        .status()
+        .context("无法启动 LinuxMirrors Docker 安装脚本")?;
+    ensure!(
+        status.success(),
+        "LinuxMirrors Docker 安装脚本执行失败（{status}）；请查看上方脚本输出，核对网络、软件源和系统权限后重试；不会自动卸载已安装的软件包"
+    );
+    super::runtime::running_engine()
+        .context("LinuxMirrors 脚本已结束，但未检测到可用的 Docker Engine；请检查脚本输出与 Docker 服务后重试")
+}
 
 fn packages() -> Result<(bool, Vec<String>)> {
     let release = fs::read_to_string("/etc/os-release")?;
@@ -422,4 +450,17 @@ fn maintain_locked(online: &Online) -> Result<()> {
         eprintln!("本机 Docker 维护结果未能写入日志，不要因此重复执行操作")
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_install_uses_the_requested_linuxmirrors_command() {
+        assert_eq!(
+            OFFICIAL_INSTALL_COMMAND,
+            "bash <(curl -sSL https://linuxmirrors.cn/docker.sh)"
+        );
+    }
 }

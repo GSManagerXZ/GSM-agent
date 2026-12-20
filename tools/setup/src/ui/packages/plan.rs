@@ -11,6 +11,18 @@ pub(super) fn confirm_install(
     ask(theme, "确认按以上摘要安装或更新？", true)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn confirm_docker_install(
+    theme: &super::super::term::Theme,
+    ask: impl FnOnce(&super::super::term::Theme, &str, bool) -> Result<bool>,
+) -> Result<bool> {
+    ask(
+        theme,
+        "未检测到可用的 Docker Engine，是否现在运行 LinuxMirrors 脚本安装？",
+        true,
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Mode {
     Single,
@@ -186,6 +198,20 @@ pub(super) fn skip_dependents(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn skip_docker(
+    ids: &mut BTreeSet<String>,
+    manifests: &BTreeMap<String, Manifest>,
+    components: &[&Component],
+    skipped: &mut BTreeMap<String, String>,
+    reason: &str,
+) {
+    if ids.remove(install::DOCKER_PLUGIN) {
+        skipped.insert(install::DOCKER_PLUGIN.to_owned(), reason.to_owned());
+        skip_dependents(ids, manifests, components, skipped);
+    }
+}
+
 pub(super) fn tls_snapshot(
     agent: Option<&platform::Service>,
     panel: Option<&panel::Network>,
@@ -293,34 +319,11 @@ impl Menu {
         agent_first: bool,
         plugins: &BTreeMap<String, install::Plugin>,
         host: &mut install::HostOptions,
-    ) -> Result<Option<platform::docker::Online>> {
-        let mut online = None;
+    ) -> Result<()> {
         if ids.contains(install::DOCKER_PLUGIN) && !plugins.contains_key(install::DOCKER_PLUGIN) {
             if !agent_first {
                 host.enable_docker =
                     platform::existing_access(&self.installation.service).unwrap_or(false);
-            } else if let Some(Ok(engine)) = &host.engine {
-                host.enable_docker = true;
-                host.docker_plan = Some(engine.plan);
-            } else {
-                self.theme.warn(DOCKER_ACCESS_WARNING);
-                let items = [
-                    SelectItem::new("安装插件但暂不启用或授权"),
-                    SelectItem::new("启用并使用现有 Docker（离线）"),
-                    SelectItem::new("启用并安装 Docker（联网）"),
-                    SelectItem::new("启用并添加镜像加速器（联网，不升级 Engine）"),
-                ];
-                let choice = select(&self.theme, "Docker 插件运行环境", &items, 0, true)?
-                    .context("已取消 Docker 配置，未安装")?;
-                host.enable_docker = choice != 0;
-                if choice >= 2 {
-                    online = Some(
-                        self.ask_docker_online(choice == 2)?
-                            .context("已取消联网配置，未安装")?,
-                    );
-                } else if host.enable_docker {
-                    host.docker_plan = Some(self.installation.service.plan_runtime(true)?);
-                }
             }
         }
         if agent_first && ids.contains(install::FILE_PLUGIN) {
@@ -341,7 +344,55 @@ impl Menu {
                 )?);
             }
         }
-        Ok(online)
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn fresh_docker_host(
+        &self,
+        ids: &mut BTreeSet<String>,
+        manifests: &BTreeMap<String, Manifest>,
+        components: &[&Component],
+        skipped: &mut BTreeMap<String, String>,
+        host: &mut install::HostOptions,
+    ) -> Result<bool> {
+        if !ids.contains(install::DOCKER_PLUGIN) {
+            return Ok(false);
+        }
+        match platform::running_engine() {
+            Ok(engine) => {
+                host.enable_docker = true;
+                host.docker_plan = Some(engine.plan);
+                host.engine = Some(Ok(engine));
+                Ok(false)
+            }
+            Err(reason) => {
+                if let Err(unavailable) = platform::docker::ensure_installable() {
+                    let note = format!("无法复用或自动安装 Docker：{unavailable:#}");
+                    self.theme.warn(&note);
+                    skip_docker(ids, manifests, components, skipped, &note);
+                    return Ok(false);
+                }
+                self.theme
+                    .warn(format!("未检测到可用的 Docker Engine：{reason:#}"));
+                self.theme.warn(
+                    "选择「是」后需继续核对最终安装摘要；确认安装时会联网运行 LinuxMirrors 脚本，可能修改软件源、重启 Docker 并中断容器。",
+                );
+                if confirm_docker_install(&self.theme, confirm)? {
+                    host.enable_docker = true;
+                    Ok(true)
+                } else {
+                    skip_docker(
+                        ids,
+                        manifests,
+                        components,
+                        skipped,
+                        "未自动安装 Docker，跳过 Docker 实例及依赖它的插件",
+                    );
+                    Ok(false)
+                }
+            }
+        }
     }
 }
 
@@ -520,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn docker_skip_is_transitive_and_does_not_remove_minecraft() {
+    fn declining_docker_skips_plugin_and_dependents_but_keeps_minecraft() {
         let list = [
             ("dependent", "steam.deployment"),
             ("steam.deployment", install::DOCKER_PLUGIN),
@@ -550,11 +601,16 @@ mod tests {
         ]);
         ids.extend(list.map(|(id, _)| id.to_owned()));
         let mut skipped = BTreeMap::new();
-        skip_dependents(&mut ids, &manifests, &components.each_ref(), &mut skipped);
-        assert!(skipped.is_empty());
-        ids.remove(install::DOCKER_PLUGIN);
-        skip_dependents(&mut ids, &manifests, &components.each_ref(), &mut skipped);
-        assert_eq!(skipped.len(), 2);
+        skip_docker(
+            &mut ids,
+            &manifests,
+            &components.each_ref(),
+            &mut skipped,
+            "未自动安装 Docker",
+        );
+        assert!(!ids.contains(install::DOCKER_PLUGIN));
+        assert_eq!(skipped.len(), 3);
+        assert_eq!(skipped[install::DOCKER_PLUGIN], "未自动安装 Docker");
         assert!(skipped["steam.deployment"].contains(install::DOCKER_PLUGIN));
         assert!(skipped["dependent"].contains("steam.deployment"));
         assert!(ids.contains("minecraft.deployment"));
@@ -571,6 +627,24 @@ mod tests {
             let mut count = 0;
             let result = confirm_install(&theme, |_, _, default| {
                 count += 1;
+                assert!(default);
+                Ok(answer)
+            })?;
+            assert_eq!(count, 1);
+            assert_eq!(result, answer);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn docker_install_prompt_defaults_to_yes() -> Result<()> {
+        let theme = Theme::plain();
+        for answer in [true, false] {
+            let mut count = 0;
+            let result = confirm_docker_install(&theme, |_, prompt, default| {
+                count += 1;
+                assert!(prompt.contains("LinuxMirrors"));
                 assert!(default);
                 Ok(answer)
             })?;

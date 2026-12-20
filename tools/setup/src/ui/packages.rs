@@ -436,7 +436,8 @@ impl Menu {
 
         let mut skipped = BTreeMap::new();
         let mut host = install::HostOptions::default();
-        let ids = loop {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut ids = loop {
             let prompt = if mode == Mode::Single {
                 "单机：固定安装面板与 Agent，空格调整插件，Enter 进入预检"
             } else if only_plugins.is_some() {
@@ -480,15 +481,6 @@ impl Menu {
             }
 
             skipped.clear();
-            #[cfg(target_os = "linux")]
-            if mode.quick() && chosen.contains(install::DOCKER_PLUGIN) {
-                let engine = platform::running_engine().map_err(|e| format!("{e:#}"));
-                if let Err(reason) = &engine {
-                    chosen.remove(install::DOCKER_PLUGIN);
-                    skipped.insert(install::DOCKER_PLUGIN.to_owned(), reason.clone());
-                }
-                host.engine = Some(engine);
-            }
             if mode.quick() {
                 skip_dependents(&mut chosen, &plugin_manifests, &listed, &mut skipped);
             }
@@ -547,6 +539,24 @@ impl Menu {
             }
         };
 
+        #[cfg(target_os = "linux")]
+        let install_docker = if agent_first && !plugins.contains_key(install::DOCKER_PLUGIN) {
+            self.fresh_docker_host(
+                &mut ids,
+                &plugin_manifests,
+                &listed,
+                &mut skipped,
+                &mut host,
+            )?
+        } else {
+            false
+        };
+        if ids.is_empty() {
+            self.theme
+                .info("已跳过 Docker 插件，没有其他要安装的组件；未作修改。");
+            return Ok(());
+        }
+
         let selected: Vec<_> = listed
             .iter()
             .copied()
@@ -585,7 +595,7 @@ impl Menu {
             }
         }
         #[cfg(target_os = "linux")]
-        let online = self.host_inputs(mode, &ids, agent_first, &plugins, &mut host)?;
+        self.host_inputs(mode, &ids, agent_first, &plugins, &mut host)?;
         let enabled = install::validate_plugin_dependencies(
             plugin_manifests
                 .values()
@@ -965,14 +975,13 @@ impl Menu {
             if !self.deployment.standard && (ids.contains(AGENT) || panel.is_some()) {
                 self.theme.info("按所选核心部署对应的受管更新执行器。");
             }
-            if let Some(online) = &online {
-                self.theme.warn("联网核验并执行 LinuxMirrors，修改 Docker 镜像配置并可能重启 Docker、中断容器；后续组件失败不卸载已装软件。");
-                if let Some(ce) = &online.ce {
-                    self.theme.kv("安装并启动 Docker CE，源", ce);
-                }
-                self.theme.kv("添加镜像加速器", &online.mirror);
+            if install_docker {
+                self.theme.warn(format!(
+                    "将联网执行 {} 安装 Docker；脚本可能修改软件源、重启 Docker 并中断容器，也可能继续询问安装选项。",
+                    platform::docker::OFFICIAL_INSTALL_COMMAND
+                ));
                 self.theme
-                    .info("安装后按可核实的默认 Docker 套接字授予 Agent 服务 docker 补充组。");
+                    .info("脚本成功并核验 Docker Engine 后，按默认 Docker 套接字授予 Agent 服务 docker 补充组；脚本失败时不会安装所选组件，也不会自动卸载已安装的软件包。");
             } else {
                 self.theme
                     .info("仅离线安装，不联网下载，不启动、重启或修改 Docker。");
@@ -1052,11 +1061,15 @@ impl Menu {
                     "存量 Docker 授权状态已改变，请重新核对"
                 );
             }
-            if let Some(online) = online {
-                online.execute()?;
-                self.theme
-                    .success("Docker 与镜像源已核验；后续组件失败不会卸载 Docker。");
-                host.docker_plan = Some(agent_target.plan_runtime(true)?);
+            if install_docker {
+                let engine = platform::docker::install_official()
+                    .context("Docker 安装未完成，所选组件尚未安装；请核对上方脚本输出后重试")?;
+                self.theme.success(format!(
+                    "Docker Engine {} 已安装并核验；后续组件失败不会卸载 Docker。",
+                    visible(&engine.version)
+                ));
+                host.docker_plan = Some(engine.plan);
+                host.engine = Some(Ok(engine));
                 ensure!(
                     snapshot()? == expected && tls == certificates()?,
                     "联网操作期间安装状态发生变化，未继续应用组件，请重新核对"

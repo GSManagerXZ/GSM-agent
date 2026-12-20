@@ -126,8 +126,11 @@ fn rejected(reason: Rejection, cached: bool) -> CallError {
             Rejection::Unsupported => {
                 "[STEAM_PROMPT_UNSUPPORTED] 无法安全识别 SteamCMD 当前提示；已停止应答，请检查工具版本后重新认证"
             }
-            Rejection::Authentication if cached => {
+            Rejection::Authentication | Rejection::InvalidCredentials if cached => {
                 "[STEAM_AUTH_REQUIRED] SteamCMD 无法使用缓存免交互登录；请重新认证此账号"
+            }
+            Rejection::InvalidCredentials => {
+                "[STEAM_LOGIN_CREDENTIALS_INVALID] Steam 账号或密码错误；请核对后重新认证，不要重发原输入"
             }
             Rejection::Authentication => {
                 "[STEAM_AUTH_REJECTED] SteamCMD 未接受本次认证；请重新认证，不要重发原输入"
@@ -637,6 +640,89 @@ mod tests {
         assert!(error.message.ends_with("（退出码 8）"));
         assert!(!error.message.contains("example.invalid"));
         assert!(!error.message.contains("2394010"));
+    }
+
+    #[test]
+    fn invalid_credentials_require_a_complete_login_receipt_and_never_echo_it() {
+        for line in [
+            "Logging in user 'fixture_account' [U:1:0] to Steam Public...ERROR (Invalid Password)",
+            "Logging in user 'fixture_account' [U:1:0] to Steam Public...\x1b[31mERROR (Invalid Password)\x1b[0m\r\n",
+            "Logging in user 'fixture_account' to Steam Public...FAILED (Invalid Password)\n",
+            "Logging in user...FAILED (Invalid Password)",
+            "FAILED (Invalid Password)",
+        ] {
+            for cached in [false, true] {
+                let mut output = LoginOutput::default();
+                for bytes in line.as_bytes().chunks(1) {
+                    assert_eq!(output.read(bytes), None);
+                    assert!(matches!(output.phase, None | Some("connecting")));
+                }
+                if line.ends_with('\n') {
+                    assert_eq!(output.failure, Some(Rejection::InvalidCredentials));
+                }
+                let failure = authentication_result(&mut output, 5, false, cached).unwrap_err();
+                assert!(failure.message.starts_with(if cached {
+                    "[STEAM_AUTH_REQUIRED]"
+                } else {
+                    "[STEAM_LOGIN_CREDENTIALS_INVALID]"
+                }));
+                for text in [
+                    "fixture_account",
+                    "Logging in user",
+                    "[U:1:0]",
+                    "Invalid Password",
+                ] {
+                    assert!(!failure.message.contains(text));
+                }
+            }
+            let mut download = Output::new(NonZeroU32::new(123).unwrap());
+            download.read(line.as_bytes());
+            assert!(
+                download_result(download, 5)
+                    .unwrap_err()
+                    .message
+                    .starts_with("[STEAM_AUTH_REQUIRED]")
+            );
+        }
+    }
+
+    #[test]
+    fn exit_five_and_non_login_text_do_not_identify_credentials() {
+        for line in [
+            "",
+            "ERROR (Invalid Password)",
+            "Other...ERROR (Invalid Password)",
+            "Logging in user 'fixture_account' [U:1:0] to Steam Public...ERROR (Invalid Password) extra",
+            "Logging in user 'fixture_account' [U:1:0] to Steam Public...ERROR (Invalid Password extra)",
+            "Logging in user 'fixture_account' [U:1:0] to Steam Public...ERROR (Timeout)",
+            "Logging in user 'fixture_account' [U:1:0] to Steam Public...\nERROR (Invalid Password)",
+            "\"name\"\t\"Logging in user 'fixture_account' [U:1:0] to Steam Public...ERROR (Invalid Password)\"",
+        ] {
+            let mut output = LoginOutput::default();
+            for bytes in line.as_bytes().chunks(1) {
+                output.read(bytes);
+            }
+            let failure = authentication_result(&mut output, 5, false, false).unwrap_err();
+            assert!(failure.message.starts_with("[STEAM_AUTH_PROCESS_FAILED]"));
+            assert!(failure.message.contains("退出码 5"));
+            assert!(!failure.message.contains("fixture_account"));
+        }
+        for (line, code) in [
+            (
+                "That Steam Guard code was invalid.",
+                "[STEAM_AUTH_REJECTED]",
+            ),
+            (
+                "Logging in user...FAILED (No Connection)",
+                "[STEAM_CONNECTION_FAILED]",
+            ),
+            ("Other...FAILED (Invalid Password)", "[STEAM_AUTH_REJECTED]"),
+        ] {
+            let mut output = LoginOutput::default();
+            output.read(line.as_bytes());
+            let failure = authentication_result(&mut output, 5, false, false).unwrap_err();
+            assert!(failure.message.starts_with(code));
+        }
     }
 
     #[test]

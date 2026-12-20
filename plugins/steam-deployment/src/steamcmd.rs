@@ -57,6 +57,7 @@ fn install_args(
 pub(crate) enum Rejection {
     NoSubscription,
     Authentication,
+    InvalidCredentials,
     Expired,
     Unsupported,
     Connection,
@@ -84,7 +85,39 @@ fn install_rejection(line: &str, app: Option<NonZeroU32>) -> Option<Rejection> {
     })
 }
 
+fn invalid_credentials(line: &str) -> bool {
+    if matches!(
+        line,
+        "FAILED (Invalid Password)" | "Logging in user...FAILED (Invalid Password)"
+    ) {
+        return true;
+    }
+    let Some((name, rest)) = line
+        .strip_prefix("Logging in user '")
+        .and_then(|s| s.split_once('\''))
+    else {
+        return false;
+    };
+    let Some((identity, result)) = rest.split_once(" to Steam Public...") else {
+        return false;
+    };
+    // 无感叹号的 ERROR 只认带 Steam 用户标识的完整登录回执，不放宽通用错误前缀。
+    let identified = identity
+        .strip_prefix(" [U:1:")
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+    login_name(name)
+        && match result {
+            "ERROR (Invalid Password)" => identified,
+            "FAILED (Invalid Password)" => identified || identity.is_empty(),
+            _ => false,
+        }
+}
+
 pub(crate) fn rejection(line: &str) -> Option<Rejection> {
+    if invalid_credentials(line) {
+        return Some(Rejection::InvalidCredentials);
+    }
     if matches!(
         line,
         "Timed out waiting for confirmation." | "Timed out waiting for confirmation"
@@ -563,7 +596,7 @@ mod tests {
             ("Success! App '638500' fully installed.", Ok(true)),
             (
                 "Logging in user...FAILED (Invalid Password)",
-                Err(Rejection::Authentication),
+                Err(Rejection::InvalidCredentials),
             ),
             (
                 "ERROR! Failed to install app '638500' (Missing configuration)",
@@ -837,7 +870,7 @@ mod tests {
             (
                 "FAILED (Invalid Password)",
                 true,
-                Err(Rejection::Authentication),
+                Err(Rejection::InvalidCredentials),
             ),
             ("OK", true, Ok(false)),
         ] {

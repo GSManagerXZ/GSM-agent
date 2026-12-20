@@ -94,7 +94,11 @@ impl LoginOutput {
             || line.ends_with([')', '.'])
             || line == "Timed out waiting for confirmation"
         {
-            self.failure = self.failure.or_else(|| rejection(line));
+            // 分片刚好停在右括号时仍可能有后缀，凭据错误须等换行或 EOF。
+            self.failure = self.failure.or_else(|| {
+                rejection(line)
+                    .filter(|reason| complete || *reason != Rejection::InvalidCredentials)
+            });
         }
         if line.starts_with(
             "Please check your email for the message from Steam, and enter the Steam Guard",

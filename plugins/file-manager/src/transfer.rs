@@ -911,14 +911,14 @@ mod tests {
         check_upload(&bound, &g, "file", Some(&revision))?;
         let mut pending = bound.begin_write("file", &g, WriteMode::IfRevision(revision.clone()))?;
         pending.write_all(b"late upload")?;
-        fs::write(root.join("file"), b"changed")?;
+        fs::write(root.join("file"), b"changed!")?;
         assert!(check_upload(&bound, &g, "file", Some(&revision)).is_err());
         let failed = upload_error(
             Some(&revision),
             pending.commit_before(u64::MAX).unwrap_err(),
         );
         assert!(failed.to_string().starts_with("上传目标已变化"));
-        assert_eq!(fs::read(root.join("file"))?, b"changed");
+        assert_eq!(fs::read(root.join("file"))?, b"changed!");
         let mut fresh = bound.begin_write(
             "file",
             &g,

@@ -54,7 +54,7 @@ impl Worker {
         w
     }
     async fn receive(&mut self) -> WorkerFrame {
-        tokio::time::timeout(Duration::from_secs(12), read_frame(&mut self.output))
+        tokio::time::timeout(Duration::from_secs(40), read_frame(&mut self.output))
             .await
             .unwrap()
             .unwrap()

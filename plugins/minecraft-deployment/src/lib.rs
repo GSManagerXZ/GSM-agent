@@ -1,6 +1,7 @@
 #![cfg(any(windows, target_os = "linux"))]
 
 mod archive;
+mod bedrock;
 mod catalog;
 mod config;
 mod deploy;

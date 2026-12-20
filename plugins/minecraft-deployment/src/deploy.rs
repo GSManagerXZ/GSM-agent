@@ -194,6 +194,9 @@ pub(crate) async fn run(
         phase(context, "downloading").await;
         checked(context)?;
         let prepared = match request.core {
+            Core::Bedrock => {
+                return Err(invalid("Bedrock 部署须使用 bedrock.submit 提交"));
+            }
             Core::Vanilla => {
                 vanilla(
                     &client, &catalog, &target, &request, &version, previous, context,
@@ -1007,6 +1010,7 @@ async fn fetch_core(
         Core::Paper => "paper",
         Core::Fabric => "fabric",
         Core::Forge => "forge",
+        Core::Bedrock => "bedrock",
     };
     let mut notes = None;
     if let Some(previous) = previous

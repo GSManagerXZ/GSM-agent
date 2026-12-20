@@ -161,6 +161,9 @@ impl<'a> Catalog<'a> {
         build: Option<&str>,
     ) -> Result<Plan, CallError> {
         Ok(match core {
+            Core::Bedrock => {
+                return Err(invalid("Bedrock 版本请使用 bedrock.catalog 查询"));
+            }
             Core::Vanilla => Plan::Vanilla(self.vanilla(version).await?),
             Core::Paper => Plan::Paper(self.paper_artifact(version, build).await?),
             Core::Fabric => {
@@ -225,6 +228,7 @@ impl<'a> Catalog<'a> {
         mirror_failure: CallError,
     ) -> Result<CatalogList, CallError> {
         let (url, key, stage) = match core {
+            Core::Bedrock => return Err(invalid("Bedrock 版本请使用 bedrock.catalog 查询")),
             Core::Vanilla | Core::Fabric => {
                 (MOJANG_MANIFEST, "mojang.manifest", "Mojang 版本清单获取")
             }
@@ -236,6 +240,7 @@ impl<'a> Catalog<'a> {
             .await
             .map_err(|official| both_failed(&mirror_failure, &official))?;
         let (versions, source) = match core {
+            Core::Bedrock => return Err(invalid("Bedrock 版本请使用 bedrock.catalog 查询")),
             Core::Vanilla | Core::Fabric => (vanilla_release_ids(&body)?, "mojang"),
             Core::Paper => (paper_version_ids(&body)?, "papermc"),
             Core::Forge => (forge_minecraft_versions(&body), "forge"),
@@ -412,6 +417,7 @@ fn server_name(core: Core) -> &'static str {
         Core::Paper => "paper",
         Core::Fabric => "fabric",
         Core::Forge => "forge",
+        Core::Bedrock => "bedrock",
     }
 }
 

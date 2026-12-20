@@ -291,10 +291,16 @@ async fn cached(home: &Path, required_major: u32) -> Option<Runtime> {
 
 async fn adoptium_asset(client: &NetworkClient, required_major: u32) -> Result<Asset, CallError> {
     let os = if cfg!(windows) { "windows" } else { "linux" };
-    let url = format!(
-        "{ADOPTIUM_LATEST}/{required_major}/hotspot?architecture=x64&image_type=jre&os={os}&vendor=eclipse"
-    );
-    let body = net::get_json(client, &url, "Adoptium JRE 清单获取").await?;
+    let url = |image_type: &str| {
+        format!(
+            "{ADOPTIUM_LATEST}/{required_major}/hotspot?architecture=x64&image_type={image_type}&os={os}&vendor=eclipse"
+        )
+    };
+    let mut body = net::get_json(client, &url("jre"), "Adoptium JRE 清单获取").await?;
+    // Adoptium 不发布 Java 16 的 JRE；该主版本回退到同版本 JDK，解包和启动方式不变。
+    if body.as_array().is_none_or(|items| items.is_empty()) {
+        body = net::get_json(client, &url("jdk"), "Adoptium JDK 清单获取").await?;
+    }
     let package = body
         .as_array()
         .and_then(|items| items.first())
@@ -302,7 +308,7 @@ async fn adoptium_asset(client: &NetworkClient, required_major: u32) -> Result<A
         .ok_or_else(|| {
             error(
                 CallCode::Unavailable,
-                format!("Adoptium 没有 Java {required_major} 的 {os} x64 JRE"),
+                format!("Adoptium 没有 Java {required_major} 的 {os} x64 JRE 或 JDK"),
             )
         })?;
     let link = package

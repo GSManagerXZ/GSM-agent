@@ -180,7 +180,11 @@ pub(crate) async fn run(
         drop(binding);
         (prepared, runtime, build)
     } else {
-        let version = catalog.vanilla(&request.minecraft_version).await?;
+        let mut version = catalog.vanilla(&request.minecraft_version).await?;
+        if request.core == Core::Paper {
+            version.java_major = crate::catalog::paper_java_major(&request.minecraft_version)
+                .ok_or_else(|| error(CallCode::Unavailable, REQUIREMENT))?;
+        }
         java::check_required(version.java_major)?;
         let runtime = java::ensure(
             &client,
@@ -467,18 +471,22 @@ async fn modern_install(
                 ],
             )
         }
-        Plan::Forge(plan, _) => (
-            &plan.installer_url,
-            plan.installer_sha1
-                .clone()
-                .ok_or_else(|| error(CallCode::Unavailable, REQUIREMENT))?,
-            JarKind::ForgeInstaller,
-            json!({"kind":"forge"}),
-            vec![
-                "--installServer".into(),
-                target.to_string_lossy().into_owned(),
-            ],
-        ),
+        Plan::Forge(plan, _) => {
+            let mut args = vec!["--installServer".into()];
+            // 旧安装器只从当前工作目录安装，传入目标路径会被当成多余参数拒绝。
+            if !plan.legacy_installer {
+                args.push(target.to_string_lossy().into_owned());
+            }
+            (
+                &plan.installer_url,
+                plan.installer_sha1
+                    .clone()
+                    .ok_or_else(|| error(CallCode::Unavailable, REQUIREMENT))?,
+                JarKind::ForgeInstaller,
+                json!({"kind":"forge"}),
+                args,
+            )
+        }
         _ => unreachable!(),
     };
     let (url, sha, kind, stage, args) = phase_spec;
@@ -530,21 +538,12 @@ async fn modern_install(
     checked(context)?;
     let file = match plan {
         Plan::Fabric(..) => find_fabric_launcher(target)?,
-        Plan::Forge(plan, _) => {
-            let relative = forge_args(&plan.tag);
-            if artifact_path(target, &relative).is_some() {
-                relative
-            } else {
-                let jar = format!("forge-{}.jar", plan.tag);
-                if artifact_path(target, &jar).is_none() {
-                    return Err(error(
-                        CallCode::Unavailable,
-                        "Forge 安装完成后没有与所选构建匹配的参数文件或服务端 JAR；未发布启动预设",
-                    ));
-                }
-                jar
-            }
-        }
+        Plan::Forge(plan, _) => forge_installed_file(target, &plan.tag)?.ok_or_else(|| {
+            error(
+                CallCode::Unavailable,
+                "Forge 安装完成后没有与所选构建匹配的参数文件或服务端 JAR；未发布启动预设",
+            )
+        })?,
         _ => unreachable!(),
     };
     let path = artifact_path(target, &file)
@@ -862,12 +861,14 @@ async fn forge(
         "forge-{}-{}.log",
         request.minecraft_version, nonce
     ))?;
-    let args = vec![
+    let mut args = vec![
         "-jar".to_owned(),
         installer_path.to_string_lossy().into_owned(),
         "--installServer".to_owned(),
-        target.to_string_lossy().into_owned(),
     ];
+    if !plan.legacy_installer {
+        args.push(target.to_string_lossy().into_owned());
+    }
     let outcome = installer::run(
         &runtime.program,
         None,
@@ -1184,6 +1185,45 @@ fn forge_args(tag: &str) -> String {
     format!("libraries/net/minecraftforge/forge/{tag}/{flavor}_args.txt")
 }
 
+fn forge_installed_file(target: &Path, tag: &str) -> Result<Option<String>, CallError> {
+    let args = forge_args(tag);
+    if artifact_path(target, &args).is_some() {
+        return Ok(Some(args));
+    }
+    for name in [
+        format!("forge-{tag}.jar"),
+        format!("forge-{tag}-universal.jar"),
+    ] {
+        if artifact_path(target, &name).is_some() {
+            return Ok(Some(name));
+        }
+    }
+    // 旧安装器生成 forge-<构建>-universal.jar 或 minecraftforge-universal-<构建>.jar，
+    // 文件名不与新版的参数文件或主 JAR 相同。
+    let mut newest: Option<(SystemTime, String)> = None;
+    let entries = std::fs::read_dir(target)
+        .map_err(|cause| error(CallCode::Unavailable, format!("读取目标目录失败：{cause}")))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|cause| error(CallCode::Unavailable, format!("读取目标目录失败：{cause}")))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".jar") || !name.contains(tag) || name.contains("installer") {
+            continue;
+        }
+        if artifact_path(target, &name).is_none() {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(UNIX_EPOCH);
+        if newest.as_ref().is_none_or(|(at, _)| modified > *at) {
+            newest = Some((modified, name));
+        }
+    }
+    Ok(newest.map(|(_, name)| name))
+}
+
 fn find_fabric_launcher(target: &Path) -> Result<String, CallError> {
     let mut newest: Option<(SystemTime, String)> = None;
     let entries = std::fs::read_dir(target)
@@ -1498,6 +1538,47 @@ mod tests {
         assert!(!forge_matches(None, "abc"));
         assert!(!forge_matches(Some("def"), "abc"));
         assert!(forge_matches(Some("ABC"), "abc"));
+    }
+
+    #[test]
+    fn installed_forge_files_accept_modern_args_and_legacy_universal_jar() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path();
+        std::fs::write(
+            target.join("forge-1.7.10-10.13.4.1614-1.7.10-universal.jar"),
+            b"x",
+        )
+        .unwrap();
+        assert_eq!(
+            forge_installed_file(target, "1.7.10-10.13.4.1614-1.7.10")
+                .unwrap_or_else(|failure| panic!("{}", failure.message)),
+            Some("forge-1.7.10-10.13.4.1614-1.7.10-universal.jar".into())
+        );
+        assert_eq!(
+            forge_installed_file(target, "1.7.10-10.13.4.1558-1.7.10")
+                .unwrap_or_else(|failure| panic!("{}", failure.message)),
+            None
+        );
+        std::fs::write(
+            target.join("minecraftforge-universal-1.6.4-9.11.1.1345.jar"),
+            b"x",
+        )
+        .unwrap();
+        std::fs::write(target.join("minecraft_server.1.6.4.jar"), b"x").unwrap();
+        assert_eq!(
+            forge_installed_file(target, "1.6.4-9.11.1.1345")
+                .unwrap_or_else(|failure| panic!("{}", failure.message)),
+            Some("minecraftforge-universal-1.6.4-9.11.1.1345.jar".into())
+        );
+        let args = forge_args("1.21.1-52.1.22");
+        let path = target.join(&args);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"args").unwrap();
+        assert_eq!(
+            forge_installed_file(target, "1.21.1-52.1.22")
+                .unwrap_or_else(|failure| panic!("{}", failure.message)),
+            Some(args)
+        );
     }
 
     #[test]

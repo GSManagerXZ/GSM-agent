@@ -8,7 +8,8 @@ pub const STAR: &str = "https://download.xiaozhuhouses.asia";
 pub const UA: &str = "GSManager4/java-runtime";
 const OS: &str = std::env::consts::OS;
 const WIN: bool = cfg!(windows);
-const PRESETS: [u16; 7] = [8, 11, 17, 21, 25, 27, 28];
+// 含 Minecraft 1.17 / Forge 1.17 与 Paper 1.16.5 所需的 Java 16；星辰没有 16 的固定资产，由其他发行方提供。
+const PRESETS: [u16; 8] = [8, 11, 16, 17, 21, 25, 27, 28];
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
@@ -65,8 +66,8 @@ pub fn presets() -> Value {
         .collect();
     json!({"os":OS,"arch":std::env::consts::ARCH,"presets":PRESETS,"providers":[
         {"id":"sponsor","label":"星辰全球下载源","majors":star_versions,"channels":["ga"]},
-        {"id":"adoptium","label":"Eclipse Temurin","custom":true,"channels":["ga","ea"]},
-        {"id":"azul","label":"Azul Zulu","custom":true,"channels":["ga","ea"]}]})
+        {"id":"adoptium","label":"Eclipse Temurin","majors":PRESETS,"custom":true,"channels":["ga","ea"]},
+        {"id":"azul","label":"Azul Zulu","majors":PRESETS,"custom":true,"channels":["ga","ea"]}]})
 }
 
 pub struct Asset {
@@ -187,6 +188,28 @@ mod tests {
     fn platform_and_input() {
         assert!(star(8, true).is_none());
         assert!(star(8, false).is_some());
+        assert!(star(16, true).is_none());
+        assert!(star(16, false).is_none());
+        assert!(
+            presets()["presets"]
+                .as_array()
+                .is_some_and(|items| items.contains(&json!(16)))
+        );
+        let sponsors = presets()["providers"]
+            .as_array()
+            .and_then(|providers| providers.first())
+            .and_then(|provider| provider["majors"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(!sponsors.contains(&json!(16)));
+        for provider in &presets()["providers"].as_array().unwrap()[1..] {
+            assert!(
+                provider["majors"]
+                    .as_array()
+                    .is_some_and(|items| items.contains(&json!(16)))
+            );
+            assert_eq!(provider["custom"], true);
+        }
         assert!(star(28, false).is_none());
         let mut input = json!({"provider":"sponsor","channel":"ga","major":21.0});
         assert!(

@@ -23,6 +23,8 @@ const VERIFIED_FABRIC_INSTALLER_JAVA: u32 = 8;
 const FORGE_PROMOTIONS: &str =
     "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json";
 const FORGE_MAVEN: &str = "https://maven.minecraftforge.net/net/minecraftforge/forge";
+// 这些旧版原版的详情没有 javaVersion；它们与同期 Forge 在受管 Java 8 上运行。
+const LEGACY_JAVA_UNSPECIFIED: [&str; 4] = ["1.6.1", "1.6.2", "1.6.3", "1.6.4"];
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +67,9 @@ pub(crate) struct ForgePlan {
     pub(crate) installer_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) installer_sha1: Option<String>,
+    /// 1.12.2 之前的安装器只从当前目录安装服务端，不接受目标目录参数。
+    #[serde(skip)]
+    pub(crate) legacy_installer: bool,
 }
 
 pub(crate) enum Plan {
@@ -165,7 +170,12 @@ impl<'a> Catalog<'a> {
                 return Err(invalid("Bedrock 版本请使用 bedrock.catalog 查询"));
             }
             Core::Vanilla => Plan::Vanilla(self.vanilla(version).await?),
-            Core::Paper => Plan::Paper(self.paper_artifact(version, build).await?),
+            Core::Paper => {
+                let mut artifact = self.paper_artifact(version, build).await?;
+                // Paper 的 Java 要求高于同版原版，按 Paper 官方版本矩阵而不是 Mojang 字段。
+                artifact.java_major = paper_java_major(version);
+                Plan::Paper(artifact)
+            }
             Core::Fabric => {
                 let mut plan = self.fabric_plan(version, build).await?;
                 let loader = &plan.loader;
@@ -198,10 +208,12 @@ impl<'a> Catalog<'a> {
                         self.forge_component_java(&plan.tag, "fmlloader"),
                         self.forge_component_java(&plan.tag, "fmlcore")
                     );
-                    game.ok()
-                        .zip(loader)
-                        .zip(core)
-                        .map(|((game, loader), core)| game.java_major.max(loader).max(core))
+                    // 1.17 起组件模块声明实际所需 Java；更早的 Forge 没有模块元数据，
+                    // 沿用同版原版的正式要求（受管 Java 8），不从缺失的字段推断。
+                    let component = loader.zip(core).map(|(loader, core)| loader.max(core));
+                    game.ok().map(|game| {
+                        component.map_or(game.java_major, |required| game.java_major.max(required))
+                    })
                 } else {
                     None
                 };
@@ -333,7 +345,7 @@ impl<'a> Catalog<'a> {
                 "Paper 构建详情获取",
             )
             .await?;
-        parse_paper_build(&builds, selected, &detail)
+        parse_paper_build(selected, &detail)
     }
 
     pub(crate) async fn fabric_plan(
@@ -373,23 +385,37 @@ impl<'a> Catalog<'a> {
             .json(FORGE_PROMOTIONS, "forge.promotions", "Forge 版本清单获取")
             .await?;
         let forge = forge_version(&promotions, version, requested)?;
-        let tag = format!("{version}-{forge}");
-        let installer_url = format!("{FORGE_MAVEN}/{tag}/forge-{tag}-installer.jar");
-        let installer_sha1 = match net::get_text(
-            self.client,
-            &format!("{installer_url}.sha1"),
-            "Forge 安装器摘要获取",
-        )
-        .await
-        {
-            Ok(text) => dense_sha1(&text),
-            Err(_) => None,
-        };
+        let base = format!("{version}-{forge}");
+        let mut resolved = None;
+        for tag in forge_tag_candidates(version, &base) {
+            let installer_url = format!("{FORGE_MAVEN}/{tag}/forge-{tag}-installer.jar");
+            let Ok(text) = net::get_text(
+                self.client,
+                &format!("{installer_url}.sha1"),
+                "Forge 安装器摘要获取",
+            )
+            .await
+            else {
+                continue;
+            };
+            if let Some(sha1) = dense_sha1(&text) {
+                resolved = Some((tag, installer_url, sha1));
+                break;
+            }
+        }
+        let (tag, installer_url, installer_sha1) = resolved.unwrap_or_else(|| {
+            (
+                base.clone(),
+                format!("{FORGE_MAVEN}/{base}/forge-{base}-installer.jar"),
+                String::new(),
+            )
+        });
         Ok(ForgePlan {
             version: forge,
             tag,
             installer_url,
-            installer_sha1,
+            installer_sha1: (!installer_sha1.is_empty()).then_some(installer_sha1),
+            legacy_installer: legacy_forge_installer(version),
         })
     }
 
@@ -449,6 +475,13 @@ pub(crate) fn parse_version_detail(detail: &Value) -> Result<VanillaVersion, Cal
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
         .filter(|major| (1..=64).contains(major))
+        .or_else(|| {
+            // 字段缺失与字段存在但无效要区分：只给明确缺少该字段的历史正式版补基线。
+            detail
+                .get("javaVersion")
+                .is_none()
+                .then(|| legacy_java_major(detail.get("id").and_then(Value::as_str)?))?
+        })
         .ok_or_else(|| error(CallCode::Unavailable, REQUIREMENT))?;
     Ok(VanillaVersion {
         server: ServerFile {
@@ -458,6 +491,69 @@ pub(crate) fn parse_version_detail(detail: &Value) -> Result<VanillaVersion, Cal
         },
         java_major,
     })
+}
+
+fn legacy_java_major(version: &str) -> Option<u32> {
+    LEGACY_JAVA_UNSPECIFIED.contains(&version).then_some(8)
+}
+
+fn mc_numbers(version: &str) -> Vec<u32> {
+    version
+        .split('.')
+        .map_while(|part| {
+            let digits: String = part.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                None
+            } else {
+                digits.parse::<u32>().ok()
+            }
+        })
+        .collect()
+}
+
+/// Paper 官方要求与原版不同：Java 16 只用于 1.16.5，1.12–1.16.4 仍需 Java 11。
+pub(crate) fn paper_java_major(version: &str) -> Option<u32> {
+    let numbers = mc_numbers(version);
+    let major = *numbers.first()?;
+    let minor = *numbers.get(1)?;
+    let patch = numbers.get(2).copied().unwrap_or(0);
+    if major == 26 {
+        return Some(25);
+    }
+    if major != 1 {
+        return None;
+    }
+    match minor {
+        7..=11 => Some(8),
+        12..=15 => Some(11),
+        16 if patch >= 5 => Some(16),
+        16 => Some(11),
+        17..=19 => Some(17),
+        20..=21 => Some(21),
+        _ => None,
+    }
+}
+
+fn legacy_forge_installer(version: &str) -> bool {
+    let numbers = mc_numbers(version);
+    if numbers.first() != Some(&1) {
+        return false;
+    }
+    let minor = numbers.get(1).copied().unwrap_or(0);
+    let patch = numbers.get(2).copied().unwrap_or(0);
+    (minor, patch) < (12, 2)
+}
+
+/// 旧版 Forge 的 Maven 坐标会带 `-<mc>`、`-mc172` 等后缀；先核对摘要再采用。
+fn forge_tag_candidates(minecraft: &str, base: &str) -> Vec<String> {
+    let mut candidates = vec![base.to_owned()];
+    let suffixes: Vec<String> = match minecraft {
+        "1.7.2" => vec!["-mc172".into(), "-1.7.2".into()],
+        "1.10" => vec!["-1.10.0".into(), "-1.10".into()],
+        _ => vec![format!("-{minecraft}")],
+    };
+    candidates.extend(suffixes.into_iter().map(|suffix| format!("{base}{suffix}")));
+    candidates
 }
 
 fn vanilla_release_ids(manifest: &Value) -> Result<Vec<String>, CallError> {
@@ -497,13 +593,21 @@ fn paper_version_ids(body: &Value) -> Result<Vec<String>, CallError> {
 }
 
 fn paper_build_ids(body: &Value) -> Result<Vec<u32>, CallError> {
-    let builds = body
-        .get("builds")
-        .and_then(Value::as_array)
-        .ok_or_else(|| error(CallCode::Unavailable, "Paper 构建列表缺少 builds"))?;
+    // v3 实际返回构建对象数组；兼容带 builds 包装的旧响应与纯编号测试夹具。
+    let builds = match body {
+        Value::Array(items) => items,
+        _ => body
+            .get("builds")
+            .and_then(Value::as_array)
+            .ok_or_else(|| error(CallCode::Unavailable, "Paper 构建列表缺少 builds"))?,
+    };
     let mut ids: Vec<u32> = builds
         .iter()
-        .filter_map(Value::as_u64)
+        .filter_map(|item| match item {
+            Value::Number(number) => number.as_u64(),
+            Value::Object(_) => item.get("id").and_then(Value::as_u64),
+            _ => None,
+        })
         .filter_map(|value| u32::try_from(value).ok())
         .collect();
     if ids.is_empty() {
@@ -516,11 +620,7 @@ fn paper_build_ids(body: &Value) -> Result<Vec<u32>, CallError> {
     Ok(ids)
 }
 
-fn parse_paper_build(
-    version: &Value,
-    selected: u32,
-    body: &Value,
-) -> Result<PaperArtifact, CallError> {
+fn parse_paper_build(selected: u32, body: &Value) -> Result<PaperArtifact, CallError> {
     if body.get("id").and_then(Value::as_u64) != Some(u64::from(selected)) {
         return Err(error(
             CallCode::Unavailable,
@@ -555,18 +655,13 @@ fn parse_paper_build(
             "Paper 构建的下载地址与官方摘要对象不一致",
         ));
     }
-    let java_major = version
-        .pointer("/version/java/version/minimum")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|n| (1..=64).contains(n));
     Ok(PaperArtifact {
         build: selected,
         file: name.into(),
         url,
         sha256,
         size: application.get("size").and_then(Value::as_u64).unwrap_or(0),
-        java_major,
+        java_major: None,
     })
 }
 
@@ -595,6 +690,10 @@ fn forge_java(body: &Value, component: &str, tag: &str) -> Option<u32> {
             .pointer("/attributes/org.gradle.usage")
             .and_then(Value::as_str)
             == Some("java-runtime")
+            && variant
+                .pointer("/attributes/org.gradle.category")
+                .and_then(Value::as_str)
+                == Some("library")
     });
     let requirement = java_number(
         runtimes
@@ -777,28 +876,50 @@ mod tests {
                 .unwrap_or_else(|failure| panic!("{}", failure.message)),
             vec![1, 2, 3]
         );
+        assert_eq!(
+            paper_build_ids(&json!([{"id": 196}, {"id": "bad"}, {"id": 18}]))
+                .unwrap_or_else(|failure| panic!("{}", failure.message)),
+            vec![18, 196]
+        );
         assert!(paper_build_ids(&json!({"builds": []})).is_err());
+        assert!(paper_build_ids(&json!([])).is_err());
         assert!(paper_build_ids(&json!({})).is_err());
         let sha256 = "a".repeat(64);
         let detail = json!({"id":232,"downloads": {"server:default": {
             "name": "paper-1.21.4-232.jar", "checksums":{"sha256":sha256},
             "url":format!("https://fill-data.papermc.io/v1/objects/{sha256}/paper-1.21.4-232.jar")
         }}});
-        let version = json!({"version":{"id":"1.21.4","java":{"version":{"minimum":21}}}});
-        let verified = parse_paper_build(&version, 232, &detail)
-            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        let verified =
+            parse_paper_build(232, &detail).unwrap_or_else(|failure| panic!("{}", failure.message));
         assert_eq!(verified.file, "paper-1.21.4-232.jar");
-        assert_eq!(verified.java_major, Some(21));
-        assert!(parse_paper_build(&version, 231, &detail).is_err());
-        assert_eq!(
-            parse_paper_build(&json!({}), 232, &detail)
-                .ok()
-                .and_then(|artifact| artifact.java_major),
-            None
-        );
+        assert_eq!(verified.java_major, None);
+        assert!(parse_paper_build(231, &detail).is_err());
         let mut bad = detail;
         bad["downloads"]["server:default"]["name"] = json!("../x.jar");
-        assert!(parse_paper_build(&version, 232, &bad).is_err());
+        assert!(parse_paper_build(232, &bad).is_err());
+    }
+
+    #[test]
+    fn paper_java_requirement_follows_the_paper_version_matrix() {
+        for (version, expected) in [
+            ("1.7.10", Some(8)),
+            ("1.11.2", Some(8)),
+            ("1.12", Some(11)),
+            ("1.13-pre7", Some(11)),
+            ("1.16.4", Some(11)),
+            ("1.16.5", Some(16)),
+            ("1.17", Some(17)),
+            ("1.19.4", Some(17)),
+            ("1.20", Some(21)),
+            ("1.21.11-pre3", Some(21)),
+            ("26.1", Some(25)),
+            ("26.4-rc-1", Some(25)),
+            ("26.4.1", Some(25)),
+            ("1.6.4", None),
+            ("27.0", None),
+        ] {
+            assert_eq!(paper_java_major(version), expected, "{version}");
+        }
     }
 
     #[test]
@@ -861,12 +982,92 @@ mod tests {
         );
         let mut forge = json!({"component":{"group":"net.minecraftforge","module":"fmlloader","version":"1.20.1-47.2.0"},
             "variants":[{"attributes":{"org.gradle.usage":"java-api","org.gradle.jvm.version":8}},
-                {"attributes":{"org.gradle.usage":"java-runtime","org.gradle.jvm.version":17}}]});
+                {"attributes":{"org.gradle.usage":"java-runtime","org.gradle.category":"library","org.gradle.jvm.version":17}}]});
+        assert_eq!(forge_java(&forge, "fmlloader", "1.20.1-47.2.0"), Some(17));
+        // 1.20.3 起同一组件还发布 documentation 变体，它没有 jvm.version，不能据此否决运行时要求。
+        forge["variants"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"attributes":{
+                "org.gradle.usage":"java-runtime","org.gradle.category":"documentation"
+            }}));
         assert_eq!(forge_java(&forge, "fmlloader", "1.20.1-47.2.0"), Some(17));
         assert_eq!(forge_java(&forge, "fmlcore", "1.20.1-47.2.0"), None);
         assert_eq!(forge_java(&forge, "fmlloader", "1.20.1-47.2.1"), None);
         forge["variants"][1]["attributes"]["org.gradle.jvm.version"] = json!("17");
         assert_eq!(forge_java(&forge, "fmlloader", "1.20.1-47.2.0"), None);
+        forge["variants"][1]["attributes"]["org.gradle.jvm.version"] = json!(17);
+        forge["variants"].as_array_mut().unwrap().push(json!({"attributes":{
+            "org.gradle.usage":"java-runtime","org.gradle.category":"library","org.gradle.jvm.version":21
+        }}));
+        assert_eq!(forge_java(&forge, "fmlloader", "1.20.1-47.2.0"), None);
+    }
+
+    #[test]
+    fn legacy_forge_coordinates_and_installer_styles_are_bounded() {
+        assert_eq!(
+            forge_tag_candidates("1.16.5", "1.16.5-36.2.34"),
+            vec!["1.16.5-36.2.34", "1.16.5-36.2.34-1.16.5"]
+        );
+        assert_eq!(
+            forge_tag_candidates("1.7.10", "1.7.10-10.13.4.1614"),
+            vec!["1.7.10-10.13.4.1614", "1.7.10-10.13.4.1614-1.7.10"]
+        );
+        assert_eq!(
+            forge_tag_candidates("1.7.2", "1.7.2-10.12.2.1161"),
+            vec![
+                "1.7.2-10.12.2.1161",
+                "1.7.2-10.12.2.1161-mc172",
+                "1.7.2-10.12.2.1161-1.7.2"
+            ]
+        );
+        assert_eq!(
+            forge_tag_candidates("1.10", "1.10-12.18.0.2000"),
+            vec![
+                "1.10-12.18.0.2000",
+                "1.10-12.18.0.2000-1.10.0",
+                "1.10-12.18.0.2000-1.10"
+            ]
+        );
+        for version in ["1.5.2", "1.6.4", "1.7.10", "1.11.2", "1.12", "1.12.1"] {
+            assert!(legacy_forge_installer(version), "{version}");
+        }
+        for version in ["1.12.2", "1.13.2", "1.16.5", "1.21.11", "26.4.1"] {
+            assert!(!legacy_forge_installer(version), "{version}");
+        }
+    }
+
+    #[test]
+    fn legacy_mojang_metadata_only_falls_back_when_the_field_is_absent() {
+        let detail = |id: &str, java: &str| {
+            let mut value = json!({
+                "id": id,
+                "downloads": {"server": {"url": "https://piston.example/server.jar", "sha1": "ABCD", "size": 5}}
+            });
+            if !java.is_empty() {
+                value["javaVersion"] = serde_json::from_str(java).unwrap();
+            }
+            value
+        };
+        let legacy = parse_version_detail(&detail("1.6.4", ""))
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        assert_eq!(legacy.java_major, 8);
+        assert_eq!(
+            parse_version_detail(&detail("1.6.3", ""))
+                .unwrap_or_else(|failure| panic!("{}", failure.message))
+                .java_major,
+            8
+        );
+        let declared = parse_version_detail(&detail("1.16.5", r#"{"majorVersion":8}"#))
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        assert_eq!(declared.java_major, 8);
+        assert!(parse_version_detail(&detail("1.6.4", "null")).is_err());
+        assert!(parse_version_detail(&detail("1.6.4", r#"{"majorVersion":"bad"}"#)).is_err());
+        assert!(parse_version_detail(&detail("1.7.10", "")).is_err());
+        assert!(
+            parse_version_detail(&detail("1.6.4", r#"{"majorVersion":21}"#))
+                .is_ok_and(|parsed| parsed.java_major == 21)
+        );
     }
 
     #[test]

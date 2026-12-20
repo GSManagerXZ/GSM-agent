@@ -47,7 +47,6 @@ fn star(major: u16, win: bool) -> Option<&'static str> {
     Some(match (major, win) {
         (8, false) => "eba19d9b0eb2f5ee0af4aa1410e7e8ea/openjdk-8u44-linux-x64.tar.gz",
         (11, true) => "09844c5699181cace0c50838a01b3afa/openjdk-11.0.0.2_windows-x64.zip",
-        (11, false) => "1ad2d19275d387bf474186213159971b/openjdk-11.0.0.2_linux-x64.tar.gz",
         (17, true) => "7dc046a7855530363fac794781bdf767/openjdk-17.0.0.1+2_windows-x64_bin.zip",
         (17, false) => "25b171ae761d3222bd0f91ddca373d32/openjdk-17.0.0.1+2_linux-x64_bin.tar.gz",
         (21, true) => "a436ba580cf68550b0a14408105eb8d5/openjdk-21+35_windows-x64_bin.zip",
@@ -188,6 +187,9 @@ mod tests {
     fn platform_and_input() {
         assert!(star(8, true).is_none());
         assert!(star(8, false).is_some());
+        // 星辰 Linux Java 11 的旧下载入口已返回 HTTP 410，不能再作为可选资产。
+        assert!(star(11, false).is_none());
+        assert!(star(11, true).is_some());
         assert!(star(16, true).is_none());
         assert!(star(16, false).is_none());
         assert!(
@@ -209,6 +211,11 @@ mod tests {
                     .is_some_and(|items| items.contains(&json!(16)))
             );
             assert_eq!(provider["custom"], true);
+            assert!(
+                provider["majors"]
+                    .as_array()
+                    .is_some_and(|items| items.contains(&json!(11)))
+            );
         }
         assert!(star(28, false).is_none());
         let mut input = json!({"provider":"sponsor","channel":"ga","major":21.0});

@@ -128,7 +128,7 @@
       "id": "java.runtime",
       "package": "gsm-plugin-java-runtime",
       "binary": "gsm-plugin-java-runtime",
-      "version": "0.1.3",
+      "version": "0.1.4",
       "name": "Java 运行环境",
       "description": "从星辰、Temurin 或 Zulu 安装节点 JDK，供原生实例选择。",
       "defaultSelected": false,

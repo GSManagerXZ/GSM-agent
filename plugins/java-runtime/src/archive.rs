@@ -116,7 +116,7 @@ fn extract_with(
                 break;
             }
         }
-        // 所有普通文件落盘后才建链接，且只允许指向同一 JDK 已存在的普通文件。
+        // 所有普通文件和目录落盘后才建链接，目标必须已存在且仍位于同一 JDK 顶层目录。
         let root = dir.canonicalize()?;
         for (path, target) in links {
             let mut components = path
@@ -138,7 +138,7 @@ fn extract_with(
             }
             let dest = path.parent().unwrap().join(&target).canonicalize()?;
             ensure!(
-                dest.starts_with(root.join(top)) && dest.is_file(),
+                dest.starts_with(root.join(top)) && (dest.is_file() || dest.is_dir()),
                 "JDK 链接越出本次安装目录"
             );
             link(&target, &path)?;
@@ -230,6 +230,53 @@ mod tests {
         zip.finish()?;
         assert!(extract(&bad, &tmp.path().join("windows"), true).is_err());
         assert!(!tmp.path().join("escaped").exists());
+        Ok(())
+    }
+    #[test]
+    fn directory_symlink_inside_jdk_is_allowed_but_escape_is_rejected() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("jdk.tar.gz");
+        let gzip = flate2::write::GzEncoder::new(File::create(&file)?, Default::default());
+        let mut tar = tar::Builder::new(gzip);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, "jdk-11/man/ja_JP.UTF-8/README", &b"x"[..])?;
+        let mut header = tar::Header::new_gnu();
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_entry_type(tar::EntryType::Symlink);
+        tar.append_link(&mut header, "jdk-11/man/ja", "ja_JP.UTF-8")?;
+        tar.into_inner()?.finish()?;
+        let out = tmp.path().join("out");
+        #[cfg(unix)]
+        let home = extract(&file, &out, false)?;
+        #[cfg(not(unix))]
+        let home = extract_with(&file, &out, false, |target, path| {
+            fs::create_dir(path)?;
+            fs::copy(
+                path.parent().unwrap().join(target).join("README"),
+                path.join("README"),
+            )?;
+            Ok(())
+        });
+        assert!(home.join("man/ja").is_dir());
+        assert_eq!(fs::read(home.join("man/ja/README"))?, b"x");
+
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside)?;
+        let escape = tmp.path().join("escape.tar.gz");
+        let gzip = flate2::write::GzEncoder::new(File::create(&escape)?, Default::default());
+        let mut tar = tar::Builder::new(gzip);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_entry_type(tar::EntryType::Symlink);
+        tar.append_link(&mut header, "jdk-11/escape", "../../outside")?;
+        tar.into_inner()?.finish()?;
+        let failed = tmp.path().join("failed");
+        assert!(extract(&escape, &failed, false).is_err());
+        assert!(failed.join("jdk-11/escape").symlink_metadata().is_err());
         Ok(())
     }
     #[test]

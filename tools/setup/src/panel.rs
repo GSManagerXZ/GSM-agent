@@ -842,12 +842,24 @@ pub struct PanelOverview {
     pub root: PathBuf,
     pub network: Option<Network>,
     pub network_error: Option<String>,
-    pub pending: bool,
     pub state: PanelState,
 }
 
+fn inspect_process(pid: Result<Option<u32>>, version: &str) -> PanelState {
+    match pid {
+        Err(error) => PanelState::Broken(format!("无法确认面板服务状态：{error:#}")),
+        Ok(None) => PanelState::Stopped,
+        Ok(Some(pid)) => match probe(pid, version) {
+            Ok(()) => PanelState::Running { pid },
+            Err(error) => PanelState::Unready {
+                pid,
+                reason: format!("{error:#}"),
+            },
+        },
+    }
+}
+
 pub fn inspect() -> Result<Option<PanelOverview>> {
-    let pending = recovery_pending()?;
     let Some(record) = record()? else {
         return Ok(None);
     };
@@ -860,16 +872,7 @@ pub fn inspect() -> Result<Option<PanelOverview>> {
         .context("安装记录存在，但面板载荷缺失或摘要不匹配")
     {
         Err(err) => PanelState::Broken(format!("{err:#}")),
-        Ok(()) => match os::pid()? {
-            Some(pid) => match probe(pid, &record.build.version) {
-                Ok(()) => PanelState::Running { pid },
-                Err(error) => PanelState::Unready {
-                    pid,
-                    reason: format!("{error:#}"),
-                },
-            },
-            None => PanelState::Stopped,
-        },
+        Ok(()) => inspect_process(os::pid(), &record.build.version),
     };
     Ok(Some(PanelOverview {
         version: record.build.version,
@@ -877,7 +880,6 @@ pub fn inspect() -> Result<Option<PanelOverview>> {
         root,
         network,
         network_error,
-        pending,
         state,
     }))
 }
@@ -976,7 +978,8 @@ pub fn refresh_runtime(deployment: plugin_policy::Options, restart_running: bool
     plugin_policy::panel_locked(&root)?;
     let standard = plugin_policy::standard(Target::Panel, &root)?;
     verify_metadata(&binary()?, &build, true, standard || deployment.standard)?;
-    let pid = os::pid()?;
+    // 先核对归属和原运行状态；下方 prepare 才会同步已确认的自有单元。
+    let pid = os::preview_pid()?;
     #[cfg(target_os = "linux")]
     if disable_unsigned
         && !restart_running
@@ -1052,6 +1055,11 @@ pub(super) fn verify_running(build: &Record) -> Result<()> {
 }
 
 pub(super) fn restore_running(build: &Record) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        state::verify_digest(&binary()?, &build.build.digest)?;
+        os::register()?;
+    }
     if os::pid()?.is_none() {
         return start_build(build);
     }
@@ -1110,6 +1118,19 @@ pub(super) fn clear_data(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsynced_service_is_reported_without_losing_the_panel() {
+        let error = anyhow::anyhow!("面板 systemd 尚未同步；请使用菜单「更新运行环境」");
+        assert!(
+            matches!(inspect_process(Err(error), "1"), PanelState::Broken(reason)
+            if reason.contains("更新运行环境"))
+        );
+        assert!(matches!(
+            inspect_process(Ok(None), "1"),
+            PanelState::Stopped
+        ));
+    }
 
     #[test]
     fn public_origin_round_trips_and_clearing_restores_legacy_settings() -> Result<()> {

@@ -117,8 +117,8 @@ pub fn installed_plugin_details(plugin: &install::Plugin) -> Vec<(String, String
 }
 
 impl Menu {
-    pub(super) fn component_status(&self, has_agent: bool, has_panel: bool) -> Result<()> {
-        if has_panel && let Some(info) = panel::inspect()? {
+    pub(super) fn component_status(&self, overview: &super::Overview) -> Result<()> {
+        if let Ok(Some(info)) = &overview.panel {
             self.theme.section("面板状态与构建");
             self.theme.kv("版本", visible(&info.version));
             let state_text = match &info.state {
@@ -136,13 +136,13 @@ impl Menu {
                 self.panel_addresses(net);
             }
             self.theme.kv("SHA-256", &info.digest);
-            if info.pending {
+            if matches!(overview.panel_pending, Ok(true)) {
                 self.theme.kv("更新事务", self.theme.yellow_bold("存在未收尾的更新事务"));
             }
         }
-        if has_agent {
+        if matches!(overview.agent, Ok(Some(_))) {
             self.status_overview()?;
-        } else if has_panel {
+        } else if matches!(overview.panel, Ok(Some(_))) {
             wait_back(&self.theme, "返回主菜单")?;
         }
         Ok(())

@@ -43,215 +43,222 @@ pub(super) struct Menu {
 }
 
 pub fn run(source: &Path, deployment: plugin_policy::Options) -> Result<()> {
-    let discovered = platform::discover()?;
-    let managed = discovered.is_some();
-    let service = match discovered {
-        Some(service) => service,
-        None => Service::new(
-            &platform::default_root()?,
-            (Ipv4Addr::LOCALHOST, DEFAULT_PORT).into(),
-            None,
-            Transport::default(),
-        )?,
-    };
-    let theme = Theme::detect();
+    let service = Service::new(
+        &platform::default_root()?,
+        (Ipv4Addr::LOCALHOST, DEFAULT_PORT).into(),
+        None,
+        Transport::default(),
+    )?;
     Menu {
         source: source.to_owned(),
         installation: Installation::new(service),
-        discovered: managed,
-        theme,
+        discovered: false,
+        theme: Theme::detect(),
         deployment,
     }
     .run()
 }
 
-impl Menu {
-    fn run(mut self) -> Result<()> {
-        loop {
-            let agent_pending = self.discovered
-                && (self.installation.files.transaction()?.is_some()
-                    || crate::package_updater::has_pending(&self.installation.service)?);
-            let panel_pending = panel::recovery_pending()?;
-            let pending = agent_pending || panel_pending;
+struct Overview {
+    agent: Result<Option<Record>>,
+    panel: Result<Option<PanelOverview>>,
+    agent_pending: Result<bool>,
+    panel_pending: Result<bool>,
+}
 
-            let panel_overview = panel::inspect()?;
-            let has_panel = panel_overview.is_some();
-            let agent_record = if self.discovered {
-                self.installation.files.record()?
-            } else {
-                None
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManageAction {
+    Status,
+    RecoverAgent,
+    RecoverPanel,
+    Power,
+    PluginManage,
+    PluginReload,
+    UpdateFromPackage,
+    Advanced,
+    Credentials,
+    Runtime,
+    Remove,
+    Exit,
+}
+
+impl Overview {
+    fn first_install(&self, discovered: bool) -> bool {
+        !discovered
+            && matches!(self.agent, Ok(None))
+            && matches!(self.panel, Ok(None))
+            && matches!(self.agent_pending, Ok(false))
+            && matches!(self.panel_pending, Ok(false))
+    }
+
+    fn management_items(&self, discovered: bool) -> (Vec<ManageAction>, Vec<SelectItem>) {
+        use ManageAction::*;
+        let mut items = vec![(
+            Status,
+            SelectItem::new("查看状态与已装插件")
+                .with_summary("刷新安装状态，查看构建摘要和插件详情"),
+        )];
+        for (name, pending, action) in [
+            ("Agent", &self.agent_pending, RecoverAgent),
+            ("面板", &self.panel_pending, RecoverPanel),
+        ] {
+            let badge = match pending {
+                Ok(false) => continue,
+                Ok(true) => "待恢复",
+                Err(_) => "状态未知",
             };
-            let has_agent = agent_record.is_some();
-            let first = !has_agent && !has_panel;
-
-            if first {
-                self.render_first_install_header();
+            items.push((
+                action,
+                SelectItem::new(format!("恢复或收尾未完成事务（{name}）"))
+                    .with_badge(Badge::Warn(badge.into())),
+            ));
+        }
+        items.push((
+            Power,
+            SelectItem::new("启动 / 停止 / 重启")
+                .with_summary("控制面板或 Agent 节点服务的运行状态"),
+        ));
+        if discovered && !matches!(self.agent, Ok(None)) {
+            items.push((
+                PluginManage,
+                SelectItem::new("管理插件")
+                    .with_summary("选择插件查看详情、启用/禁用、热重载、卸载或从包增装插件"),
+            ));
+            items.push((
+                PluginReload,
+                SelectItem::new("热重载插件").with_summary("选择已启用插件重新加载配置或 Worker"),
+            ));
+        }
+        items.push((
+            UpdateFromPackage,
+            SelectItem::new("从离线包安装 / 更新组件")
+                .with_summary("使用空格勾选面板、Agent 或可选插件"),
+        ));
+        items.push((
+            Advanced,
+            SelectItem::new("高级设置")
+                .with_summary("网络监听、HTTPS 证书、Agent 日志与调试客户端"),
+        ));
+        items.push((
+            Credentials,
+            SelectItem::new("重置本机凭据").with_summary("轮换 Agent 节点令牌或重置面板管理员密码"),
+        ));
+        items.push((
+            Runtime,
+            SelectItem::new("更新运行环境").with_summary(if cfg!(windows) {
+                "Windows 防火墙、网页升级公钥与更新执行器"
             } else {
-                self.render_management_dashboard(panel_overview.as_ref(), agent_record.as_ref());
-            }
+                "面板 systemd 同步、宿主权限协调、资源委派、网页升级公钥与更新执行器"
+            }),
+        ));
+        if discovered && matches!(self.agent, Ok(None)) && matches!(self.panel, Ok(None)) {
+            items.push((
+                Remove,
+                SelectItem::new("清理未完成安装的登记和自有文件")
+                    .with_badge(Badge::Warn("残留清理".into())),
+            ));
+        } else if discovered || !matches!(self.panel, Ok(None)) {
+            items.push((
+                Remove,
+                SelectItem::new("卸载组件").with_summary("卸载指定插件、单组件或全部卸载"),
+            ));
+        }
+        items.push((Exit, SelectItem::new("退出")));
+        items.into_iter().unzip()
+    }
+}
 
-            if pending {
-                self.theme
-                    .warn("检测到上次未收尾的安装或更新事务，请先执行恢复后再继续其他操作。");
-                let items = vec![
-                    SelectItem::new("恢复或收尾未完成事务")
-                        .with_badge(Badge::Warn("必选".into()))
-                        .with_summary("自动校验并恢复中断的安装或升级状态"),
-                    SelectItem::new("退出"),
-                ];
-                println!();
-                let Some(choice) = select(&self.theme, "请选择操作", &items, 0, false)? else {
-                    return Ok(());
-                };
-                if choice == 1 {
-                    return Ok(());
-                }
-                let result = (|| -> Result<()> {
-                    if agent_pending {
-                        self.installation.recover()?;
-                    }
-                    if panel_pending {
-                        panel::recover()?;
-                    }
-                    self.theme.success("恢复已完成；请核对上方最新状态。");
-                    Ok(())
-                })();
-                if let Err(error) = result {
-                    self.theme.error(format!("操作未完成：{error:#}"));
-                }
-                self.refresh_discovery()?;
-                continue;
-            }
+impl Menu {
+    fn overview(&mut self, default_service: &Service) -> Overview {
+        // 每轮重新发现；读取失败既不是首装，也不能继续使用上一轮的登记。
+        if self.discovered {
+            self.installation = Installation::new(default_service.clone());
+            self.discovered = false;
+        }
+        let agent = platform::discover().and_then(|service| {
+            let Some(service) = service else {
+                return Ok(None);
+            };
+            self.installation = Installation::new(service);
+            self.discovered = true;
+            self.installation.files.record()
+        });
+        Overview {
+            agent,
+            panel: panel::inspect(),
+            agent_pending: self.installation_pending(),
+            panel_pending: panel::recovery_pending(),
+        }
+    }
 
-            if first {
-                enum FirstAction {
-                    Install,
-                    Advanced,
-                    Cleanup,
-                    Exit,
-                }
-                let mut actions = vec![FirstAction::Install, FirstAction::Advanced];
-                let mut items = vec![
+    fn installation_pending(&self) -> Result<bool> {
+        Ok(self.discovered
+            && (self.installation.files.transaction()?.is_some()
+                || crate::package_updater::has_pending(&self.installation.service)?))
+    }
+
+    fn run(mut self) -> Result<()> {
+        let default_service = self.installation.service.clone();
+        let mut management = false;
+        loop {
+            let overview = self.overview(&default_service);
+            if !management && overview.first_install(self.discovered) {
+                self.render_first_install_header();
+                let items = [
                     SelectItem::new("从同目录离线包开始安装")
                         .with_badge(Badge::Ok("推荐".into()))
                         .with_summary("全新安装可选单机、多节点或自定义；已有数据沿用维护流程"),
                     SelectItem::new("高级设置")
                         .with_summary("安装前修改 Agent 安装目录、监听端口或传输协议"),
+                    SelectItem::new("进入管理菜单"),
+                    SelectItem::new("退出"),
                 ];
-                if self.discovered {
-                    actions.push(FirstAction::Cleanup);
-                    items.push(
-                        SelectItem::new("清理未完成安装的登记和自有文件")
-                            .with_badge(Badge::Warn("残留清理".into())),
-                    );
-                }
-                actions.push(FirstAction::Exit);
-                items.push(SelectItem::new("退出"));
-
                 println!();
-                let Some(choice) = select(&self.theme, "安装向导主菜单", &items, 0, false)?
-                else {
-                    return Ok(());
-                };
-                let result = match actions[choice] {
-                    FirstAction::Exit => return Ok(()),
-                    FirstAction::Install => self.update(None),
-                    FirstAction::Advanced => self.component_advanced(false, false),
-                    FirstAction::Cleanup => self.component_remove(false, false),
+                let result = match select(&self.theme, "安装向导主菜单", &items, 0, false)? {
+                    Some(0) => self.update(None),
+                    Some(1) => self.component_advanced(false, false),
+                    Some(2) => {
+                        management = true;
+                        continue;
+                    }
+                    _ => return Ok(()),
                 };
                 if let Err(error) = result {
                     self.theme.error(format!("操作未完成：{error:#}"));
                 }
-                self.refresh_discovery()?;
                 continue;
             }
 
-            enum ManageAction {
-                Status,
-                Power,
-                PluginManage,
-                PluginReload,
-                UpdateFromPackage,
-                Advanced,
-                Credentials,
-                Runtime,
-                Remove,
-                Exit,
-            }
-
-            let mut actions = Vec::new();
-            let mut items = Vec::new();
-
-            actions.push(ManageAction::Status);
-            items.push(
-                SelectItem::new("查看状态与已装插件")
-                    .with_summary("查看构建摘要，选择插件查看完整详细信息"),
-            );
-
-            actions.push(ManageAction::Power);
-            items.push(
-                SelectItem::new("启动 / 停止 / 重启")
-                    .with_summary("控制面板或 Agent 节点服务的运行状态"),
-            );
-
-            if has_agent {
-                actions.push(ManageAction::PluginManage);
-                items.push(
-                    SelectItem::new("管理插件")
-                        .with_summary("选择插件查看详情、启用/禁用、热重载、卸载或从包增装插件"),
-                );
-
-                actions.push(ManageAction::PluginReload);
-                items.push(
-                    SelectItem::new("热重载插件")
-                        .with_summary("选择已启用插件重新加载配置或 Worker"),
-                );
-            }
-
-            actions.push(ManageAction::UpdateFromPackage);
-            items.push(
-                SelectItem::new("从离线包安装 / 更新组件")
-                    .with_summary("使用空格勾选面板、Agent 或可选插件"),
-            );
-
-            actions.push(ManageAction::Advanced);
-            items.push(
-                SelectItem::new("高级设置")
-                    .with_summary("网络监听、HTTPS 证书、Agent 日志与调试客户端"),
-            );
-
-            actions.push(ManageAction::Credentials);
-            items.push(
-                SelectItem::new("重置本机凭据")
-                    .with_summary("轮换 Agent 节点令牌或重置面板管理员密码"),
-            );
-
-            actions.push(ManageAction::Runtime);
-            items.push(
-                SelectItem::new("更新运行环境").with_summary(if cfg!(windows) {
-                    "Windows 防火墙、网页升级公钥与更新执行器"
-                } else {
-                    "宿主权限协调、资源委派、网页升级公钥与更新执行器"
-                }),
-            );
-
-            if self.discovered || has_panel {
-                actions.push(ManageAction::Remove);
-                items.push(
-                    SelectItem::new("卸载组件").with_summary("卸载指定插件、单组件或全部卸载"),
-                );
-            }
-
-            actions.push(ManageAction::Exit);
-            items.push(SelectItem::new("退出"));
-
+            self.render_management_dashboard(&overview);
+            let has_panel = !matches!(overview.panel, Ok(None));
+            let has_agent = self.discovered && !matches!(overview.agent, Ok(None));
+            let (actions, items) = overview.management_items(self.discovered);
             println!();
             let Some(choice) = select(&self.theme, "管理菜单", &items, 0, false)? else {
                 return Ok(());
             };
             let result = match actions[choice] {
                 ManageAction::Exit => return Ok(()),
-                ManageAction::Status => self.component_status(has_agent, has_panel),
+                ManageAction::Status => self.component_status(&overview),
+                ManageAction::RecoverAgent => self.installation.recover().and_then(|()| {
+                    ensure!(
+                        !self.installation_pending()?,
+                        "Agent 仍有未完成事务，请核对后重试"
+                    );
+                    self.theme.success("Agent 事务已收尾。");
+                    Ok(())
+                }),
+                ManageAction::RecoverPanel => panel::recover().and_then(|()| {
+                    ensure!(
+                        !panel::recovery_pending()?,
+                        "面板仍有未完成事务，请核对后重试"
+                    );
+                    self.theme.success("面板事务已收尾。");
+                    Ok(())
+                }),
+                ManageAction::Power | ManageAction::Runtime if !has_agent && !has_panel => {
+                    Err(anyhow::anyhow!("没有可确认的组件，请核对安装登记后重试"))
+                }
                 ManageAction::Power => self.component_power(has_agent, has_panel),
                 ManageAction::PluginManage => self.plugin_menu(),
                 ManageAction::PluginReload => self.plugin_operation(true),
@@ -264,19 +271,7 @@ impl Menu {
             if let Err(error) = result {
                 self.theme.error(format!("操作未完成：{error:#}"));
             }
-            self.refresh_discovery()?;
         }
-    }
-
-    fn refresh_discovery(&mut self) -> Result<()> {
-        // 首装失败也可能留下平台登记，不能把它当作任意未受管目录。
-        if let Some(service) = platform::discover()? {
-            self.installation = Installation::new(service);
-            self.discovered = true;
-        } else {
-            self.discovered = false;
-        }
-        Ok(())
     }
 
     fn render_first_install_header(&self) {
@@ -288,28 +283,19 @@ impl Menu {
             "预设 Agent 目录",
             visible(&self.installation.service.root().display().to_string()),
         );
-        if self.discovered {
-            match self.installation.service.status() {
-                Ok(status) => self
-                    .theme
-                    .kv("检测到残留状态", visible(&install::status_text(&status))),
-                Err(error) => self.theme.error(format!("无法确认托管状态：{error:#}")),
-            }
-        }
     }
 
-    fn render_management_dashboard(
-        &self,
-        panel_overview: Option<&PanelOverview>,
-        agent_record: Option<&Record>,
-    ) {
+    fn render_management_dashboard(&self, overview: &Overview) {
         self.theme
             .banner("GSManager 管理中心", Some("统一安装与管理模式"));
 
         // 1. 面板地址与运行状态
         self.theme.section("面板信息 (Panel)");
-        match panel_overview {
-            Some(info) => {
+        match &overview.panel {
+            Err(error) => self
+                .theme
+                .warn(format!("无法读取面板安装状态：{error:#}。请核对后重试。")),
+            Ok(Some(info)) => {
                 let state_display = match &info.state {
                     PanelState::Running { pid } => format!(
                         "{}  {}",
@@ -333,18 +319,12 @@ impl Menu {
                     ),
                     PanelState::Broken(err) => format!(
                         "{}  {}",
-                        self.theme.red_bold("× 载荷异常"),
+                        self.theme.red_bold("× 状态异常"),
                         self.theme
                             .red(format!("v{}（{}）", visible(&info.version), visible(err)))
                     ),
                 };
                 self.theme.kv("运行状态", state_display);
-                if info.pending {
-                    self.theme.kv(
-                        "事务状态",
-                        self.theme.yellow_bold("检测到待恢复的面板安装或升级事务"),
-                    );
-                }
 
                 if let Some(net) = &info.network {
                     self.panel_addresses(net);
@@ -362,18 +342,19 @@ impl Menu {
                 self.theme
                     .kv("面板受管目录", visible(&info.root.display().to_string()));
             }
-            None => {
-                self.theme.kv(
-                    "运行状态",
-                    self.theme.muted("未安装（可从同目录离线包增装面板）"),
-                );
+            Ok(None) => {
+                self.theme
+                    .kv("运行状态", self.theme.muted("未找到面板安装记录"));
             }
         }
 
         // 2. Agent 地址与状态 + 3. Agent 凭证相关信息
         self.theme.section("Agent 节点与凭证信息");
-        match agent_record {
-            Some(record) => {
+        match &overview.agent {
+            Err(error) => self.theme.warn(format!(
+                "无法读取 Agent 安装状态：{error:#}。请核对后重试。"
+            )),
+            Ok(Some(record)) => {
                 let status_res = self.installation.service.status();
                 let is_running = status_res.as_ref().is_ok_and(install::running);
                 let status_display = match &status_res {
@@ -533,7 +514,7 @@ impl Menu {
                     }
                 }
             }
-            None => {
+            Ok(None) => {
                 if self.discovered {
                     self.theme.kv(
                         "运行状态",
@@ -541,12 +522,23 @@ impl Menu {
                             .yellow("检测到未完成安装的残留登记（可在菜单中清理或继续安装）"),
                     );
                 } else {
-                    self.theme.kv(
-                        "运行状态",
-                        self.theme
-                            .muted("未安装（当前仅安装面板；可从同目录离线包增装 Agent）"),
-                    );
+                    self.theme
+                        .kv("运行状态", self.theme.muted("未找到 Agent 安装登记"));
                 }
+            }
+        }
+        for (name, pending) in [
+            ("Agent", &overview.agent_pending),
+            ("面板", &overview.panel_pending),
+        ] {
+            match pending {
+                Ok(true) => self.theme.warn(format!(
+                    "{name} 有未完成事务，建议选择「恢复或收尾未完成事务（{name}）」。"
+                )),
+                Err(error) => self
+                    .theme
+                    .warn(format!("无法读取 {name} 事务：{error:#}。请核对后重试。")),
+                Ok(false) => (),
             }
         }
     }
@@ -572,7 +564,7 @@ impl Menu {
                     SelectItem::new("Agent 节点运行环境")
                         .with_summary("更新节点宿主权限、资源委派或远程更新执行器"),
                     SelectItem::new("面板网页升级运行环境")
-                        .with_summary("同步构建内置所有者身份并部署面板更新执行器"),
+                        .with_summary("同步受管面板服务、构建内置所有者身份和面板更新执行器"),
                 ];
                 if self.deployment.unsigned || self.deployment.standard {
                     items.push(SelectItem::new("分别应用 Agent 和面板两项部署策略"));
@@ -1853,6 +1845,88 @@ pub(super) fn compatibility_choice(
 mod tests {
     use super::*;
     use crate::state::{AGENT, Build};
+
+    fn empty_overview() -> Overview {
+        Overview {
+            agent: Ok(None),
+            panel: Ok(None),
+            agent_pending: Ok(false),
+            panel_pending: Ok(false),
+        }
+    }
+
+    #[test]
+    fn only_confirmed_empty_state_defaults_to_first_install() {
+        assert!(empty_overview().first_install(false));
+        assert!(!empty_overview().first_install(true));
+        for overview in [
+            Overview {
+                agent: Err(anyhow::anyhow!("Agent 登记不可读")),
+                ..empty_overview()
+            },
+            Overview {
+                panel: Err(anyhow::anyhow!("面板记录损坏")),
+                ..empty_overview()
+            },
+            Overview {
+                agent_pending: Err(anyhow::anyhow!("交接记录损坏")),
+                ..empty_overview()
+            },
+            Overview {
+                panel_pending: Ok(true),
+                ..empty_overview()
+            },
+        ] {
+            assert!(!overview.first_install(false));
+            let (actions, items) = overview.management_items(false);
+            assert!(actions.contains(&ManageAction::Runtime));
+            assert!(actions.contains(&ManageAction::UpdateFromPackage));
+            assert!(items.iter().all(|item| item.enabled));
+        }
+    }
+
+    #[test]
+    fn interrupted_updates_keep_recovery_and_regular_actions_together() {
+        let overview = Overview {
+            panel: Ok(Some(PanelOverview {
+                version: "1".into(),
+                digest: "a".repeat(64),
+                root: PathBuf::new(),
+                network: None,
+                network_error: None,
+                state: PanelState::Broken("面板 systemd 尚未同步".into()),
+            })),
+            ..empty_overview()
+        };
+        assert!(!overview.first_install(false));
+        assert!(
+            overview
+                .management_items(false)
+                .0
+                .contains(&ManageAction::Runtime)
+        );
+        let overview = Overview {
+            agent_pending: Err(anyhow::anyhow!("Agent 事务读取失败")),
+            panel_pending: Ok(true),
+            ..overview
+        };
+        let (actions, items) = overview.management_items(true);
+        assert_eq!(actions.first(), Some(&ManageAction::Status));
+        for action in [
+            ManageAction::RecoverPanel,
+            ManageAction::RecoverAgent,
+            ManageAction::Runtime,
+            ManageAction::Power,
+            ManageAction::Remove,
+            ManageAction::Exit,
+        ] {
+            let index = actions
+                .iter()
+                .position(|candidate| *candidate == action)
+                .unwrap();
+            assert!(items[index].enabled);
+        }
+    }
 
     #[test]
     fn panel_public_origin_can_be_set_kept_replaced_and_cleared() {

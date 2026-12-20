@@ -137,7 +137,7 @@ pub(super) fn pending() -> Result<bool> {
 pub(super) fn ensure_idle() -> Result<()> {
     ensure!(
         !pending()?,
-        "面板仍有网页更新交接；请等待执行器或从菜单 8 恢复"
+        "面板仍有网页更新交接；请等待执行器或在管理菜单选择「恢复或收尾未完成事务」"
     );
     Ok(())
 }

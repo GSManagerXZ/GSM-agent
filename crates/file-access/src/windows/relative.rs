@@ -164,46 +164,21 @@ fn child_shared(
     let opts = 0x20
         | if directory { DIRECTORY } else { 0 }
         | if allow_leaf_reparse { NOFOLLOW } else { 0 };
-    if disposition == 1 {
-        retry_sharing_violation(true, || {
-            raw = std::ptr::null_mut();
-            status = Status {
-                status: 0,
-                bytes: 0,
-            };
-            unsafe {
-                nt(NtCreateFile(
-                    &mut raw,
-                    access | ATTR | SYNC,
-                    &attributes,
-                    &mut status,
-                    std::ptr::null(),
-                    0x80,
-                    sharing,
-                    disposition,
-                    opts,
-                    std::ptr::null(),
-                    0,
-                ))
-            }
-        })?;
-    } else {
-        nt(unsafe {
-            NtCreateFile(
-                &mut raw,
-                access | ATTR | SYNC,
-                &attributes,
-                &mut status,
-                std::ptr::null(),
-                0x80,
-                sharing,
-                disposition,
-                opts,
-                std::ptr::null(),
-                0,
-            )
-        })?;
-    }
+    nt(unsafe {
+        NtCreateFile(
+            &mut raw,
+            access | ATTR | SYNC,
+            &attributes,
+            &mut status,
+            std::ptr::null(),
+            0x80,
+            sharing,
+            disposition,
+            opts,
+            std::ptr::null(),
+            0,
+        )
+    })?;
     let file = unsafe { File::from_raw_handle(raw) };
     if !allow_leaf_reparse {
         ordinary(&file)?;
@@ -390,53 +365,35 @@ fn rename_handle(file: &File, parent: &File, name: &OsStr) -> io::Result<()> {
     ];
     let raw = data.as_mut_ptr().cast::<Rename>();
     // 按系统结构对齐，并在可变长字段中复制名称。
-    retry_sharing_violation(true, || {
+    unsafe {
+        (*raw).root = parent.as_raw_handle();
+        (*raw).length = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            data.as_mut_ptr().cast::<u8>().add(start).cast::<u16>(),
+            name.len(),
+        );
         let mut status = Status {
             status: 0,
             bytes: 0,
         };
-        unsafe {
-            (*raw).root = parent.as_raw_handle();
-            (*raw).length = (name.len() * 2) as u32;
-            std::ptr::copy_nonoverlapping(
-                name.as_ptr(),
-                data.as_mut_ptr().cast::<u8>().add(start).cast::<u16>(),
-                name.len(),
-            );
-            nt(NtSetInformationFile(
-                file.as_raw_handle(),
-                &mut status,
-                data.as_ptr().cast(),
-                len.max(size_of::<Rename>()) as u32,
-                10,
-            ))
-        }
-    })
+        nt(NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut status,
+            data.as_ptr().cast(),
+            len.max(size_of::<Rename>()) as u32,
+            10,
+        ))
+    }
 }
 
-fn sharing_violation(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(32)
-}
-
-fn retry_sharing_violation<T>(
-    enabled: bool,
-    operation: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
-    retry_sharing_violation_with(enabled, operation, std::thread::sleep)
-}
-
-fn retry_sharing_violation_with<T>(
-    enabled: bool,
+fn retry_staged_open<T>(
     mut operation: impl FnMut() -> io::Result<T>,
     mut wait: impl FnMut(std::time::Duration),
 ) -> io::Result<T> {
     for attempt in 0..=13 {
         match operation() {
-            Err(error) if enabled && sharing_violation(&error) && attempt < 13 => {
-                // Windows Defender/indexers may briefly hold a staged file. Opening an existing
-                // file and NT rename both report sharing violation before the operation occurs,
-                // so retrying only this error cannot duplicate publication. Cap each wait at five
-                // seconds and the total retry window at about 31 seconds for slow scans.
+            Err(error) if error.raw_os_error() == Some(32) && attempt < 13 => {
                 wait(std::time::Duration::from_millis(
                     (25u64 << attempt).min(5_000),
                 ));
@@ -444,20 +401,51 @@ fn retry_sharing_violation_with<T>(
             result => return result,
         }
     }
-    unreachable!("the bounded retry loop always returns")
+    unreachable!("最后一次打开必定返回结果")
 }
 
 #[cfg(test)]
-mod rename_retry_tests {
-    use super::retry_sharing_violation_with;
+mod staged_open_tests {
+    use super::{TreeStage, retry_staged_open};
     use std::{cell::Cell, io, time::Duration};
+
+    #[test]
+    fn merging_waits_only_for_the_staged_reader() -> io::Result<()> {
+        use std::{fs, io::Write, os::windows::fs::OpenOptionsExt, thread};
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("target");
+        fs::create_dir(&target)?;
+        let mut stage = TreeStage::create(&target)?;
+        let mut writer = stage.writer("child")?;
+        writer.write_all(b"original")?;
+        writer.commit()?;
+        let path = crate::windows::binding::final_path(&stage.tree.dir)?;
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(std::path::Path::new(&path).join("child"))?;
+        assert_eq!(
+            stage.tree.owned("child").unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        thread::scope(|s| {
+            s.spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                drop(reader);
+            });
+            stage.publish_child("child")
+        })?;
+        stage.abort()?;
+        assert_eq!(fs::read(target.join("child"))?, b"original");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn retries_only_transient_windows_sharing_violations() {
         let attempts = Cell::new(0);
         let waited = Cell::new(Duration::ZERO);
-        let result = retry_sharing_violation_with(
-            true,
+        let result = retry_staged_open(
             || {
                 let attempt = attempts.get();
                 attempts.set(attempt + 1);
@@ -474,8 +462,7 @@ mod rename_retry_tests {
         assert!(waited.get() > Duration::from_millis(6_375));
 
         let attempts = Cell::new(0);
-        let result: io::Result<()> = retry_sharing_violation_with(
-            true,
+        let result: io::Result<()> = retry_staged_open(
             || {
                 attempts.set(attempts.get() + 1);
                 Err(io::Error::from_raw_os_error(5))
@@ -486,21 +473,8 @@ mod rename_retry_tests {
         assert_eq!(attempts.get(), 1);
 
         let attempts = Cell::new(0);
-        let result: io::Result<()> = retry_sharing_violation_with(
-            false,
-            || {
-                attempts.set(attempts.get() + 1);
-                Err(io::Error::from_raw_os_error(32))
-            },
-            |_| {},
-        );
-        assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
-        assert_eq!(attempts.get(), 1);
-
-        let attempts = Cell::new(0);
         let waited = Cell::new(Duration::ZERO);
-        let result: io::Result<()> = retry_sharing_violation_with(
-            true,
+        let result: io::Result<()> = retry_staged_open(
             || {
                 attempts.set(attempts.get() + 1);
                 Err(io::Error::from_raw_os_error(32))
@@ -632,6 +606,12 @@ impl Stage {
     }
     fn publish(mut self, before: Option<u64>) -> io::Result<Entry> {
         self.file.sync_all()?;
+        if let Some((tree, path)) = &self.owner {
+            let entry = entry(Path::new(&self.name), &self.file)?;
+            tree.remember(path, entry.identity.clone());
+            self.live = false;
+            return Ok(entry);
+        }
         let _guard = PUBLISH
             .lock()
             .map_err(|_| io::Error::other("file publication lock poisoned"))?;
@@ -650,10 +630,6 @@ impl Stage {
             rename_handle(&self.file, &self.parent, &self.name)?;
         }
         self.live = false;
-        if let Some((tree, path)) = &self.owner {
-            tree.remember(path, &self.file)
-                .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?;
-        }
         if self.pins.is_empty() {
             entry(Path::new(&self.name), &self.file)
         } else {
@@ -743,33 +719,49 @@ impl TreeStage {
     pub(super) fn mkdir(&self, rel: &str) -> io::Result<()> {
         let (parent, name) = self.tree.target(rel)?;
         let file = child(&parent, &name, DELETE, true, 2, false)?;
-        self.tree.remember(rel, &file)
+        self.tree
+            .remember(rel, entry(Path::new(""), &file)?.identity);
+        Ok(())
     }
     pub(super) fn writer(&self, rel: &str) -> io::Result<Stage> {
         let (parent, name) = self.tree.target(rel)?;
-        let mut writer = Stage::new_inner(parent, name, vec![], None, self.tree.scoped)?;
-        writer.owner = Some((self.tree.clone(), rel.into()));
-        Ok(writer)
+        // 整棵树尚未发布，直接以 FILE_CREATE 独占新子项，不在持有删除句柄的树根内二次改名。
+        let file = child_shared(&parent, &name, DELETE | 2, false, 2, false, 0)?;
+        Ok(Stage {
+            file,
+            parent,
+            name,
+            live: true,
+            owner: Some((self.tree.clone(), rel.into())),
+            pins: vec![],
+            revision: None,
+        })
     }
     pub(super) fn publish_child(&mut self, rel: &str) -> io::Result<()> {
         self.idle()?;
         if relative_components(rel)?.len() != 1 {
             return Err(invalid("expected top-level staged child"));
         }
-        let _lock = PUBLISH
-            .lock()
-            .map_err(|_| io::Error::other("file publication lock poisoned"))?;
         let merge = self
             .merge
             .as_ref()
             .ok_or_else(|| invalid("merge target does not exist"))?;
+        // 只重试打开私有子项；等待时释放发布锁，成功后持锁核对身份和目标再改名一次。
+        let (_lock, file) = retry_staged_open(
+            || {
+                let lock = PUBLISH
+                    .lock()
+                    .map_err(|_| io::Error::other("file publication lock poisoned"))?;
+                Ok((lock, self.tree.owned(rel)?))
+            },
+            std::thread::sleep,
+        )?;
         if let Some((p, n)) = &self.parent {
             let current = child(p, n, 0, true, 1, false)?;
             if entry(Path::new(""), &current)?.identity != entry(Path::new(""), merge)?.identity {
                 return Err(changed());
             }
         }
-        let file = self.tree.owned(rel)?;
         if self.tree.scoped {
             self.pins.iter().try_for_each(ordinary)?;
             ordinary(merge)?;
@@ -859,12 +851,8 @@ impl Tree {
         let parts: Vec<_> = parts.into_iter().map(OsString::from).collect();
         Ok((descend(self.dir.try_clone()?, &parts)?, name.into()))
     }
-    fn remember(&self, path: &str, file: &File) -> io::Result<()> {
-        self.children
-            .lock()
-            .unwrap()
-            .push((path.into(), entry(Path::new(""), file)?.identity));
-        Ok(())
+    fn remember(&self, path: &str, identity: String) {
+        self.children.lock().unwrap().push((path.into(), identity));
     }
     fn owned(&self, path: &str) -> io::Result<File> {
         let id = self

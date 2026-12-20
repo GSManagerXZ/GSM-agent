@@ -235,6 +235,73 @@ fn instance_rejects_aliases_links_and_root_replacement() -> io::Result<()> {
 }
 
 #[test]
+fn tree_writes_direct_children_once_and_publishes_only_on_commit() -> io::Result<()> {
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("game");
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let scoped =
+        access.instance(&access.bind_directory(root.to_str().unwrap(), &g, true, false)?)?;
+    for (client, name) in [(&scoped, "new"), (&access.recursive(), "copied")] {
+        let target = root.join(name);
+        let dest = if client.is_instance() {
+            name
+        } else {
+            target.to_str().unwrap()
+        };
+        let stage = client.begin_directory(dest, &g)?;
+        let mut partial = stage.begin_write("child")?;
+        partial.write_all(b"partial")?;
+        assert!(!target.exists());
+        // 树内直接占用最终子项名，同名写入不能同时成功，也无需提交时二次改名。
+        assert!(stage.begin_write("child").is_err());
+        partial.abort()?;
+        let mut writer = stage.begin_write("child")?;
+        writer.write_all(b"original")?;
+        writer.commit()?;
+        assert!(stage.begin_write("child").is_err());
+        assert!(!target.exists());
+        stage.commit()?;
+        assert_eq!(fs::read(target.join("child"))?, b"original");
+        assert_eq!(fs::read_dir(target)?.count(), 1);
+    }
+    assert_eq!(fs::read_dir(root)?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn busy_user_file_is_not_moved_after_reader_releases_it() -> io::Result<()> {
+    use std::{fs, os::windows::fs::OpenOptionsExt, sync::mpsc, thread, time::Duration};
+    let temp = tempfile::tempdir()?;
+    let access = Access::for_node("test")?.recursive();
+    let g = access.generation()?;
+    let source = temp.path().join("save");
+    let dest = temp.path().join("moved");
+    fs::write(&source, b"original")?;
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&source)?;
+    let (done, release) = mpsc::channel();
+    let result = thread::scope(|s| {
+        s.spawn(move || {
+            let _ = release.recv_timeout(Duration::from_secs(1));
+            drop(reader);
+        });
+        let result = access.rename(source.to_str().unwrap(), dest.to_str().unwrap(), &g);
+        let _ = done.send(());
+        result
+    });
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
+    assert_eq!(fs::read(&source)?, b"original");
+    assert!(!dest.exists());
+    access.rename(source.to_str().unwrap(), dest.to_str().unwrap(), &g)?;
+    assert_eq!(fs::read(dest)?, b"original");
+    Ok(())
+}
+
+#[test]
 fn competing_move_and_upload_publish_only_once() -> io::Result<()> {
     use std::{fs, sync::Barrier, thread};
     let temp = tempfile::tempdir()?;

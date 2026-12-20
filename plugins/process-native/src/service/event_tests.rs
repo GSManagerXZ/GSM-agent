@@ -851,17 +851,17 @@ fn delayed_autostart_waits_for_its_delay_and_yields_to_a_manual_start() {
         std::thread::sleep(Duration::from_millis(10));
     }
     eventually(Duration::from_secs(5), "延迟自启动", || {
-        current(&service, delayed).state == State::Running
-    });
-    assert!(Instant::now() >= began + DELAY, "自启动早于其延迟");
-    assert_eq!(
-        current(&service, delayed)
+        let instance = current(&service, delayed);
+        if instance.state != State::Running {
+            return false;
+        }
+        // 运行状态先于事件提交；首次看到运行就检查延迟，不让等事件掩盖早启动。
+        assert!(Instant::now() >= began + DELAY, "自启动早于其延迟");
+        instance
             .event_state
             .last_event
-            .unwrap()
-            .outcome,
-        "started"
-    );
+            .is_some_and(|event| event.outcome == "started")
+    });
     std::thread::sleep(WINDOW);
     assert_eq!(runs(&service, manual).len(), 1, "手动启动后不再自启动");
     assert_eq!(current(&service, manual).event_state.last_event, None);

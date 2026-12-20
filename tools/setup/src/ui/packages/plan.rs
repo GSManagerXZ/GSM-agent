@@ -300,11 +300,17 @@ impl Menu {
                 _ => return Ok(None),
             }
         }
-        let Some(name) = ask_input(&self.theme, "首个管理员用户名（1–64 个字符）：")?
+        let Some(name) = super::super::widgets::retry_valid(
+            &self.theme,
+            || ask_input(&self.theme, "首个管理员用户名（1–64 个字符）："),
+            |name| panel::validate_username(&name),
+        )?
         else {
             return Ok(None);
         };
-        let Some(password) = super::super::widgets::ask_password(&self.theme)? else {
+        let Some(password) =
+            super::super::widgets::ask_new_password(&self.theme, panel::validate_password)?
+        else {
             return Ok(None);
         };
         bootstrap.credentials = Some(panel::Credentials::new(&name, password)?);

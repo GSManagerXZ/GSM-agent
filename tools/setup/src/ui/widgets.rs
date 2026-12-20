@@ -810,15 +810,12 @@ pub fn ask_input(theme: &Theme, prompt: &str) -> Result<Option<String>> {
     Ok(Some(input.trim().to_owned()))
 }
 
-pub fn ask_password(theme: &Theme) -> Result<Option<String>> {
+fn read_masked_secret(theme: &Theme, prompt: &str) -> Result<Option<String>> {
     if !theme.terminal {
         bail!("管理员密码只能从交互终端输入，请重新打开安装入口");
     }
     let mut keys = InputSession::open()?;
-    print!(
-        "{} 管理员密码（12–128 个字符，输入不显示，Esc 取消）：",
-        theme.cyan_bold("?")
-    );
+    print!("{} {} ", theme.cyan_bold("?"), theme.bold(visible(prompt)));
     io::stdout().flush()?;
     let mut password = String::new();
     let result = loop {
@@ -826,17 +823,90 @@ pub fn ask_password(theme: &Theme) -> Result<Option<String>> {
             Key::Enter => break Some(password),
             Key::Esc | Key::Eof | Key::Interrupt => break None,
             Key::Backspace => {
-                password.pop();
+                if password.pop().is_some() {
+                    print!("\u{8} \u{8}");
+                    io::stdout().flush()?;
+                }
             }
-            Key::Char(c) => password.push(c),
-            Key::Space => password.push(' '),
-            Key::Tab => password.push('\t'),
+            Key::Char(c) => {
+                password.push(c);
+                print!("*");
+                io::stdout().flush()?;
+            }
+            Key::Space => {
+                password.push(' ');
+                print!("*");
+                io::stdout().flush()?;
+            }
+            Key::Tab => {
+                password.push('\t');
+                print!("*");
+                io::stdout().flush()?;
+            }
             _ => (),
         }
     };
     keys.finish();
     println!();
     Ok(result)
+}
+
+fn prompt_new_password(
+    theme: &Theme,
+    validate: impl Fn(&str) -> Result<()>,
+    mut read: impl FnMut(&Theme, &str) -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    loop {
+        let Some(password) = read(
+            theme,
+            "管理员密码（12–128 个字符，输入显示为星号，Esc 取消）：",
+        )?
+        else {
+            return Ok(None);
+        };
+        if let Err(error) = validate(&password) {
+            theme.error(format!("{error:#}"));
+            continue;
+        }
+        let Some(confirmation) = read(
+            theme,
+            "再次输入管理员密码以确认（输入显示为星号，Esc 取消）：",
+        )?
+        else {
+            return Ok(None);
+        };
+        if password != confirmation {
+            theme.error("两次输入的密码不一致，请重新输入密码。");
+            continue;
+        }
+        return Ok(Some(password));
+    }
+}
+
+pub fn ask_new_password(
+    theme: &Theme,
+    validate: impl Fn(&str) -> Result<()>,
+) -> Result<Option<String>> {
+    if !theme.terminal {
+        bail!("管理员密码只能从交互终端输入，请重新打开安装入口");
+    }
+    prompt_new_password(theme, validate, read_masked_secret)
+}
+
+pub fn retry_valid<T>(
+    theme: &Theme,
+    mut read: impl FnMut() -> Result<Option<T>>,
+    mut validate: impl FnMut(T) -> Result<T>,
+) -> Result<Option<T>> {
+    loop {
+        let Some(value) = read()? else {
+            return Ok(None);
+        };
+        match validate(value) {
+            Ok(value) => return Ok(Some(value)),
+            Err(error) => theme.error(format!("{error:#}")),
+        }
+    }
 }
 
 pub fn wait_back(theme: &Theme, label: &str) -> Result<()> {
@@ -867,4 +937,57 @@ fn viewport(total: usize, cursor: usize, max_visible: usize) -> (usize, usize) {
         start = total - max_visible;
     }
     (start, start + max_visible)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_password_prompts_again_only_for_password_after_invalid_or_mismatch() -> Result<()> {
+        let inputs = [
+            "short",
+            "123456789012",
+            "123456789013",
+            "123456789012",
+            "123456789012",
+        ];
+        let mut calls = Vec::new();
+        let mut index = 0;
+        let password = prompt_new_password(
+            &Theme::plain(),
+            crate::panel::validate_password,
+            |_, prompt| {
+                calls.push(if prompt.contains("再次输入") {
+                    "确认"
+                } else {
+                    "密码"
+                });
+                let value = inputs[index].to_owned();
+                index += 1;
+                Ok(Some(value))
+            },
+        )?;
+        assert_eq!(password.as_deref(), Some("123456789012"));
+        assert_eq!(calls, ["密码", "密码", "确认", "密码", "确认"]);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_username_is_reasked_without_touching_other_inputs() -> Result<()> {
+        let mut attempts = 0;
+        let name = retry_valid(
+            &Theme::plain(),
+            || {
+                attempts += 1;
+                Ok(Some(
+                    if attempts == 1 { "   " } else { " 管理员 " }.to_owned(),
+                ))
+            },
+            |name| crate::panel::validate_username(&name),
+        )?;
+        assert_eq!(name.as_deref(), Some("管理员"));
+        assert_eq!(attempts, 2);
+        Ok(())
+    }
 }

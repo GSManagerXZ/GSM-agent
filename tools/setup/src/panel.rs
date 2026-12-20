@@ -38,26 +38,33 @@ impl Credentials {
     }
 
     pub fn new(username: &str, password: String) -> Result<Self> {
-        let username = username.trim();
-        ensure!(
-            (1..=64).contains(&username.chars().count()) && !username.contains(['\n', '\r']),
-            "管理员用户名去掉首尾空白后须为 1–64 个字符，不能换行，请重试"
-        );
-        ensure!(
-            (12..=128).contains(&password.chars().count())
-                && password.len() <= 512
-                && !password.contains(['\n', '\r']),
-            "管理员密码须为 12–128 个字符，最多 512 字节且不能换行，请重试"
-        );
-        Ok(Self {
-            username: username.into(),
-            password,
-        })
+        let username = validate_username(username)?;
+        validate_password(&password)?;
+        Ok(Self { username, password })
     }
 
     fn write_to(&self, mut pipe: impl Write) -> std::io::Result<()> {
         writeln!(pipe, "{}\n{}", self.username, self.password)
     }
+}
+
+pub fn validate_username(username: &str) -> Result<String> {
+    let username = username.trim();
+    ensure!(
+        (1..=64).contains(&username.chars().count()) && !username.contains(['\n', '\r']),
+        "管理员用户名去掉首尾空白后须为 1–64 个字符，不能换行，请重试"
+    );
+    Ok(username.to_owned())
+}
+
+pub fn validate_password(password: &str) -> Result<()> {
+    ensure!(
+        (12..=128).contains(&password.chars().count())
+            && password.len() <= 512
+            && !password.contains(['\n', '\r']),
+        "管理员密码须为 12–128 个字符，最多 512 字节且不能换行，请重试"
+    );
+    Ok(())
 }
 
 pub fn has_database() -> Result<bool> {

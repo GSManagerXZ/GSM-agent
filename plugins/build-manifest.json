@@ -109,7 +109,7 @@
       "id": "steam.deployment",
       "package": "gsm-plugin-steam-deployment",
       "binary": "gsm-plugin-steam-deployment",
-      "version": "0.1.11",
+      "version": "0.1.15",
       "name": "Steam 游戏部署",
       "description": "在目标节点管理 Steam 登录缓存并持久执行安装、更新、校验与重装。",
       "defaultSelected": false,

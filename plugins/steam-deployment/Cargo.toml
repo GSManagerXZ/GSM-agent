@@ -1,6 +1,6 @@
 [package]
 name = "gsm-plugin-steam-deployment"
-version = "0.1.11"
+version = "0.1.15"
 edition.workspace = true
 rust-version.workspace = true
 publish = false

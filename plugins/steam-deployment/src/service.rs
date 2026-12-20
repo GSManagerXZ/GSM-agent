@@ -2,7 +2,7 @@ use crate::{
     accounts::{Account, BoundLogin, LoginChoice},
     challenge::Broker,
     config::{Config, Environment, Snapshot},
-    drive::{self, error},
+    drive::{self, AuthMode, AuthReceipt, error},
     launch::TransientDisposition,
     steamcmd::{self, Action},
     storage::{AccountLease, DeploymentReceipt, Storage},
@@ -477,12 +477,33 @@ impl Service {
             })?;
         let account = self.storage.lock_account(id).map_err(unavailable)?;
         account_idle(context, id, Some(&environment)).await?;
-        account.prepare().map_err(unavailable)?;
+        let created = account.prepare().map_err(unavailable)?;
+        let fresh = request.account_id.is_none() && created;
+        if request.account_id.is_none() && !created {
+            return Err(error(
+                CallCode::Unavailable,
+                "新增 Steam 账号时私有目录已存在，未使用或清理该目录；请检查节点状态后重试",
+            ));
+        }
+        let check_cancelled = || {
+            if context.is_cancellation_requested() {
+                if fresh {
+                    account.clear().map_err(unavailable)?;
+                }
+                return Err(context.complete_cancelled());
+            }
+            Ok(())
+        };
         let session = self
             .broker
             .begin(&task.to_string(), id)
             .map_err(|_| error(CallCode::Unavailable, "已经有正在进行的 Steam 认证"))?;
+        let mut mode = AuthMode::Login {
+            session: &session,
+            fresh,
+        };
         for stage in [Stage::Login, Stage::VerifyLogin] {
+            check_cancelled()?;
             drive::phase(
                 context,
                 if stage == Stage::Login {
@@ -503,24 +524,26 @@ impl Service {
             };
             let run = start(context, &environment, launch, &account.runtime, None).await;
             let login = match run {
-                Ok(mut run) => {
-                    drive::authenticate(
-                        &mut run,
-                        (stage == Stage::Login).then_some(&session),
-                        context,
-                    )
-                    .await
-                }
+                Ok(mut run) => drive::authenticate(&mut run, mode, context).await,
                 Err(failure) => Err(failure),
             };
-            if let Err(failure) = login {
-                if request.account_id.is_none() && !matches!(failure.code, CallCode::OutcomeUnknown)
-                {
-                    account.clear().map_err(unavailable)?;
+            mode = match login {
+                Ok(receipt) => AuthMode::Cache(receipt),
+                Err(failure) => {
+                    if fresh && !matches!(failure.code, CallCode::OutcomeUnknown) {
+                        account.clear().map_err(unavailable)?;
+                    }
+                    return Err(failure);
                 }
-                return Err(failure);
-            }
+            };
         }
+        if !matches!(mode, AuthMode::Cache(AuthReceipt::Confirmed)) {
+            return Err(error(
+                CallCode::OutcomeUnknown,
+                "未能确认 Steam 缓存复验终态，账号未登记；请按原任务核对，不要重放认证",
+            ));
+        }
+        check_cancelled()?;
         let account = Account {
             account_id: id,
             login_name: request.login_name,
@@ -683,7 +706,12 @@ impl Service {
                         None,
                     )
                     .await?;
-                    drive::authenticate(&mut verify, None, context).await?;
+                    drive::authenticate(
+                        &mut verify,
+                        AuthMode::Cache(AuthReceipt::Confirmed),
+                        context,
+                    )
+                    .await?;
                 } else {
                     self.probe_with(&environment, context).await?;
                 }

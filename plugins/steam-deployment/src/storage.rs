@@ -161,7 +161,7 @@ impl Storage {
 }
 
 impl AccountLease {
-    pub(crate) fn prepare(&self) -> Result<()> {
+    pub(crate) fn prepare(&self) -> Result<bool> {
         private_dir(&self.runtime)
     }
 
@@ -198,7 +198,8 @@ fn persist(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn private_dir(path: &Path) -> Result<()> {
+// 只以持锁期间原子创建目录的结果区分新缓存与旧缓存。
+fn private_dir(path: &Path) -> Result<bool> {
     let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     let builder = {
@@ -207,12 +208,16 @@ fn private_dir(path: &Path) -> Result<()> {
         builder.mode(0o700);
         builder
     };
-    match builder.create(path) {
-        Ok(()) => sync_directory(path.parent().context("Steam 状态目录没有父目录")?)?,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+    let created = match builder.create(path) {
+        Ok(()) => {
+            sync_directory(path.parent().context("Steam 状态目录没有父目录")?)?;
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
         Err(error) => return Err(error.into()),
-    }
-    check_directory(path)
+    };
+    check_directory(path)?;
+    Ok(created)
 }
 
 fn check_directory(path: &Path) -> Result<()> {
@@ -309,7 +314,8 @@ mod tests {
         let id = Uuid::new_v4();
         let other = Uuid::new_v4();
         let leased = storage.lock_account(id).unwrap();
-        leased.prepare().unwrap();
+        assert!(leased.prepare().unwrap());
+        assert!(!leased.prepare().unwrap());
         let unrelated = storage.lock_account(other).unwrap();
         unrelated.prepare().unwrap();
         storage

@@ -9,7 +9,7 @@ use serde_json::json;
 use std::process::Stdio;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    process::Command,
+    process::{Child, ChildStdin, ChildStdout, Command},
     time::{Duration, timeout},
 };
 use uuid::Uuid;
@@ -140,9 +140,17 @@ async fn wait_phase(reader: &mut (impl AsyncRead + Unpin), phase: &str) {
     }
 }
 
-#[tokio::test]
-async fn password_then_guard_cross_the_original_worker_bridge_once() {
-    let state = tempfile::tempdir().unwrap();
+async fn begin(
+    state: &tempfile::TempDir,
+) -> (
+    Child,
+    ChildStdin,
+    ChildStdout,
+    Uuid,
+    String,
+    u64,
+    serde_json::Value,
+) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_gsm-plugin-steam-deployment"))
@@ -197,7 +205,7 @@ async fn password_then_guard_cross_the_original_worker_bridge_once() {
             break params["accountId"].as_str().unwrap().to_owned();
         }
     };
-    let run = loop {
+    let (run, nonce) = loop {
         if let WorkerFrame::BridgeOpen {
             stream_id,
             operation,
@@ -208,10 +216,19 @@ async fn password_then_guard_cross_the_original_worker_bridge_once() {
             assert_eq!(operation, "run");
             assert_eq!(params["stage"]["stage"], "login");
             assert_eq!(params["disableSteamcmdSelfUpdate"], true);
-            break stream_id;
+            assert_eq!(params["taskId"], task.to_string());
+            assert_eq!(params["accountId"], account);
+            break (stream_id, params["nonce"].clone());
         }
     };
     event(&mut writer, run, json!({"type":"started"})).await;
+    (child, writer, reader, task, account, run, nonce)
+}
+
+#[tokio::test]
+async fn password_then_guard_cross_the_original_worker_bridge_once() {
+    let state = tempfile::tempdir().unwrap();
+    let (mut child, mut writer, mut reader, task, account, run, _) = begin(&state).await;
     data(&mut writer, run, b"Pass").await;
     data(&mut writer, run, b"word:").await;
     wait_phase(&mut reader, "waitingForInput").await;
@@ -322,4 +339,108 @@ async fn password_then_guard_cross_the_original_worker_bridge_once() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn fresh_mobile_candidate_requires_independent_cache_evidence() {
+    let mixed = "Waiting for client config...OK\r\nWaiting for user info...fixture-unknown\r\nOK\r\nUnloading Steam API...OK\r\n";
+    for (cache, success) in [
+        ("Waiting for user info...OK\r\n", true),
+        (mixed, false),
+        ("Logged in OK\r\n", false),
+        (
+            "Logged in OK\r\nWaiting for user info...FAILED. Timed out.\r\nOK\r\n",
+            false,
+        ),
+        ("Password:\r\nWaiting for user info...OK\r\n", false),
+    ] {
+        let state = tempfile::tempdir().unwrap();
+        let accounts = state.path().join("steam-deployment-data/accounts.json");
+        let (mut child, mut writer, mut reader, task, account, run, nonce) = begin(&state).await;
+        data(
+            &mut writer,
+            run,
+            b"Please confirm the login in your Steam Mobile app.\r\n",
+        )
+        .await;
+        wait_phase(&mut reader, "waitingForApproval").await;
+        for bytes in mixed.as_bytes().chunks(13) {
+            data(&mut writer, run, bytes).await;
+            // 开始和挑战最多占两份信用；逐片补回一份，给退出和清理留两份。
+            loop {
+                match next(&mut reader).await {
+                    WorkerFrame::BridgePacket {
+                        stream_id,
+                        side: BridgeSide::Consumer,
+                        packet: BridgePacket::Credit,
+                    } if stream_id == run => break,
+                    WorkerFrame::BridgePacket {
+                        packet: BridgePacket::Data { .. },
+                        ..
+                    } => panic!("手机批准不应发送输入"),
+                    WorkerFrame::Error { code, .. } => {
+                        panic!("分片回执未收齐时认证提前失败：{code:?}")
+                    }
+                    _ => (),
+                }
+            }
+        }
+        event(&mut writer, run, json!({"type":"exited","code":0})).await;
+        event(&mut writer, run, json!({"type":"cleaned"})).await;
+        let mut verified = false;
+        loop {
+            match next(&mut reader).await {
+                WorkerFrame::BridgeOpen {
+                    stream_id,
+                    operation,
+                    params,
+                    ..
+                } => {
+                    assert!(!verified && !accounts.exists());
+                    assert_eq!(operation, "run");
+                    assert_eq!(params["stage"]["stage"], "verifyLogin");
+                    assert_eq!(params["taskId"], task.to_string());
+                    assert_eq!(params["accountId"], account);
+                    assert_ne!(params["nonce"], nonce);
+                    verified = true;
+                    event(&mut writer, stream_id, json!({"type":"started"})).await;
+                    data(&mut writer, stream_id, cache.as_bytes()).await;
+                    event(&mut writer, stream_id, json!({"type":"exited","code":0})).await;
+                    event(&mut writer, stream_id, json!({"type":"cleaned"})).await;
+                }
+                WorkerFrame::BridgePacket {
+                    packet: BridgePacket::Data { .. },
+                    ..
+                } => panic!("复验不应发送输入"),
+                WorkerFrame::Result {
+                    sequence: 1,
+                    output,
+                    ..
+                } => {
+                    assert!(success && verified && accounts.is_file());
+                    assert_eq!(output["cacheVerified"], true);
+                    assert_eq!(output["account"]["accountId"], account);
+                    break;
+                }
+                WorkerFrame::Error {
+                    sequence: 1,
+                    message,
+                    ..
+                } => {
+                    assert!(!success && verified && !accounts.exists());
+                    assert!(!message.contains("fixture-unknown"));
+                    break;
+                }
+                _ => (),
+            }
+        }
+        send(&mut writer, HostFrame::Shutdown).await;
+        assert!(
+            timeout(Duration::from_secs(5), child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
 }

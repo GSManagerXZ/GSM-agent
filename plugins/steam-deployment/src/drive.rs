@@ -142,22 +142,75 @@ fn rejected(reason: Rejection, cached: bool) -> CallError {
     )
 }
 
-fn authentication_result(
+fn authentication_prompt(
+    output: &mut LoginOutput,
+    bytes: &[u8],
+    cached: bool,
+) -> Result<Option<Kind>, CallError> {
+    let prompt = output.read(bytes);
+    if let Some(reason) = output.failure {
+        return Err(rejected(reason, cached));
+    }
+    // 同帧终态只能消解交互登录中已满足的手机批准，不能证明缓存免交互或已应答输入。
+    if let Some(kind) = prompt
+        && (cached || output.logged_in() && kind != Kind::DeviceApproval)
+    {
+        return Err(rejected(Rejection::Authentication, cached));
+    }
+    Ok(prompt.filter(|_| !output.logged_in()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AuthReceipt {
+    Confirmed,
+    VerifyOnly,
+}
+
+pub(crate) enum AuthMode<'a> {
+    Login { session: &'a Session, fresh: bool },
+    Cache(AuthReceipt),
+}
+
+fn finish_authentication(
     output: &mut LoginOutput,
     exit: i32,
     pending: bool,
-    cached: bool,
-) -> Result<(), CallError> {
-    if output.authenticated(exit) && !pending {
-        return Ok(());
+    cache: Option<AuthReceipt>,
+    fresh: bool,
+    previous: Option<Kind>,
+) -> Result<AuthReceipt, CallError> {
+    let cached = cache.is_some();
+    let authenticated = output.authenticated(exit);
+    if (fresh || cache == Some(AuthReceipt::VerifyOnly))
+        && output.user_timed_out()
+        && output.failure.is_none()
+    {
+        return Err(rejected(Rejection::Connection, cached));
+    }
+    if authenticated
+        && !pending
+        && (cache != Some(AuthReceipt::VerifyOnly) || output.strict_user_info())
+    {
+        return Ok(AuthReceipt::Confirmed);
     }
     if let Some(reason) = output.failure {
         return Err(rejected(reason, cached));
     }
     if exit == 0 {
+        if !cached
+            && fresh
+            && previous == Some(Kind::DeviceApproval)
+            && !pending
+            && output.mobile_candidate()
+        {
+            return Ok(AuthReceipt::VerifyOnly);
+        }
         return Err(error(
             CallCode::OutcomeUnknown,
-            "SteamCMD 正常退出但未提供可核实的登录终态；请查询原任务，不要重放认证",
+            format!(
+                "SteamCMD 正常退出但未提供可核实的登录终态；请查询原任务，不要重放认证 [STEAM_AUTH_RECEIPT_UNRECOGNIZED] {}",
+                output.receipt_diagnostic(pending, cached)
+            ),
         ));
     }
     Err(error(
@@ -316,9 +369,13 @@ fn inspect_result(output: Output, exit: i32) -> Result<(), CallError> {
 
 pub(crate) async fn authenticate(
     run: &mut Run,
-    session: Option<&Session>,
+    mode: AuthMode<'_>,
     context: &TaskContext,
-) -> Result<(), CallError> {
+) -> Result<AuthReceipt, CallError> {
+    let (session, fresh, cache) = match mode {
+        AuthMode::Login { session, fresh } => (Some(session), fresh, None),
+        AuthMode::Cache(receipt) => (None, false, Some(receipt)),
+    };
     let authentication = async {
         let mut output = LoginOutput::default();
         let mut pending: Option<oneshot::Receiver<Secret>> = None;
@@ -337,10 +394,7 @@ pub(crate) async fn authenticate(
                         Ok(None) => break,
                         Err(_) => return Err(error(CallCode::OutcomeUnknown, "SteamCMD 认证输出断开；不能确认原登录结果")),
                     };
-                    let prompt = output.read(&chunk);
-                    if let Some(reason) = output.failure {
-                        return Err(rejected(reason, session.is_none()));
-                    }
+                    let prompt = authentication_prompt(&mut output, &chunk, session.is_none())?;
                     if output.logged_in() && approval {
                         if let Some(session) = session { session.clear_prompt(); }
                         approval = false;
@@ -385,14 +439,15 @@ pub(crate) async fn authenticate(
             )
         })?;
         policy_exit(exit)?;
-        authentication_result(&mut output, exit, pending.is_some(), session.is_none())
+        // wait 已确认原进程退出，且 Windows 私有 Job 已清空或 Linux helper 已按 nonce 清理。
+        finish_authentication(&mut output, exit, pending.is_some(), cache, fresh, previous)
     };
     let result = until_cancelled(authentication, context.cancelled()).await;
     if let Some(session) = session {
         session.clear_prompt();
     }
     match result {
-        Some(Ok(())) => Ok(()),
+        Some(Ok(receipt)) => Ok(receipt),
         Some(Err(failure)) => Err(stop(run, failure).await),
         None => Err(stop(run, context.complete_cancelled()).await),
     }
@@ -530,7 +585,132 @@ async fn report(context: &TaskContext, sample: TaskProgress) {
 mod tests {
     use super::*;
 
+    fn authentication_result(
+        output: &mut LoginOutput,
+        exit: i32,
+        pending: bool,
+        cached: bool,
+    ) -> Result<AuthReceipt, CallError> {
+        finish_authentication(
+            output,
+            exit,
+            pending,
+            cached.then_some(AuthReceipt::Confirmed),
+            false,
+            None,
+        )
+    }
+
     const ANONYMOUS: &[u8] = b"Connecting anonymously to Steam Public...\x1b[0mOK\r\n\x1b[0mWaiting for client config...\x1b[0mOK\r\n\x1b[0mWaiting for user info...\x1b[0mOK\r\n\x1b[0m";
+
+    const MIXED: &str = "Please confirm the login in your Steam Mobile app.\r\nWaiting for client config...OK\r\n\x1b[0mWaiting for user info...fixture-unknown\r\n\x1b[0mOK\r\nUnloading Steam API...OK\r\n";
+
+    #[test]
+    fn fresh_mobile_sequence_only_requests_verification() {
+        let issued = Some(Kind::DeviceApproval);
+        for size in 1..=MIXED.len() {
+            let mut login = LoginOutput::default();
+            let mut approval = false;
+            for chunk in MIXED.as_bytes().chunks(size) {
+                approval |= matches!(
+                    authentication_prompt(&mut login, chunk, false),
+                    Ok(Some(Kind::DeviceApproval))
+                );
+                assert!(!login.logged_in());
+            }
+            assert!(approval);
+            assert_eq!(
+                finish_authentication(&mut login, 0, false, None, true, issued).ok(),
+                Some(AuthReceipt::VerifyOnly)
+            );
+            assert!(!login.logged_in());
+            assert!(finish_authentication(&mut login, 0, false, None, true, None).is_err());
+            for (exit, pending, fresh) in [(8, false, true), (0, true, true), (0, false, false)] {
+                let err = finish_authentication(&mut login, exit, pending, None, fresh, issued)
+                    .unwrap_err();
+                assert!(!err.message.contains("fixture-unknown"));
+            }
+        }
+        for (from, to) in [
+            ("Please confirm the login in your Steam Mobile app.", ""),
+            ("Waiting for client config...OK", "OK"),
+            ("Waiting for user info", "prefix Waiting for user info"),
+            ("fixture-unknown", "fixture-unknown OK"),
+            ("fixture-unknown", "FAILED. Timed out."),
+            ("fixture-unknown", "ERROR (Timeout)"),
+            ("fixture-unknown", "fixture-unknown\r\ninterrupted"),
+            ("\x1b[0mOK", "OK extra"),
+            ("Unloading Steam API...OK", ""),
+            (
+                "Unloading Steam API...OK",
+                "Unloading Steam API...OK\nFAILED (Invalid Password)",
+            ),
+            (
+                "Unloading Steam API...OK",
+                "Unloading Steam API...OK\nWaiting for client config...OK",
+            ),
+        ] {
+            let mut login = LoginOutput::default();
+            login.read(MIXED.replace(from, to).as_bytes());
+            assert!(finish_authentication(&mut login, 0, false, None, true, issued).is_err());
+        }
+        for noise in [b"\xff\n".as_slice(), &[b'x'; 513], b"\x1b["] {
+            let mut login = LoginOutput::default();
+            login.read(MIXED.as_bytes());
+            login.read(noise);
+            assert!(finish_authentication(&mut login, 0, false, None, true, issued).is_err());
+        }
+        let mut early = LoginOutput::default();
+        early.read(b"Logged in OK\r\nWaiting for user info...FAILED. Timed out.\r\nOK\r\n");
+        assert!(finish_authentication(&mut early, 0, false, None, true, None).is_err());
+    }
+
+    #[test]
+    fn strict_cache_requires_user_info_without_challenges_or_failures() {
+        for (frame, success) in [
+            ("Waiting for user info...OK\n", true),
+            ("Waiting for user info... OK", true),
+            ("Waiting for user info...\r\nOK", true),
+            (
+                "Waiting for user info...Waiting for compat in post-logon took: 0.050591sOK\n",
+                true,
+            ),
+            ("Logged in OK\n", false),
+            (
+                "Logged in OK\r\nWaiting for user info...FAILED. Timed out.\r\nOK\r\n",
+                false,
+            ),
+            ("Waiting for user info...fixture-unknown\r\nOK\r\n", false),
+            (
+                "Waiting for user info...OK\nFAILED (Invalid Password)\n",
+                false,
+            ),
+            ("Waiting for user info...OK\nPassword:\n", false),
+            (MIXED, false),
+        ] {
+            for size in [1, 7, frame.len()] {
+                let mut login = LoginOutput::default();
+                let clean = frame.as_bytes().chunks(size).all(|chunk| {
+                    matches!(authentication_prompt(&mut login, chunk, true), Ok(None))
+                });
+                let result = finish_authentication(
+                    &mut login,
+                    0,
+                    false,
+                    Some(AuthReceipt::VerifyOnly),
+                    false,
+                    None,
+                );
+                assert_eq!(
+                    clean && result.ok() == Some(AuthReceipt::Confirmed),
+                    success
+                );
+            }
+        }
+        let mut existing = LoginOutput::default();
+        existing.read(b"Logged in OK\n");
+        assert!(authentication_result(&mut existing, 0, false, true).is_ok());
+    }
 
     #[test]
     fn verification_waits_for_complete_login_and_does_not_invent_progress() {
@@ -722,6 +902,165 @@ mod tests {
             output.read(line.as_bytes());
             let failure = authentication_result(&mut output, 5, false, false).unwrap_err();
             assert!(failure.message.starts_with(code));
+        }
+    }
+
+    #[test]
+    fn split_receipt_does_not_hide_challenges_or_bypass_fresh_cache_verification() {
+        let receipt = "Waiting for client config...\r\nOK\r\nWaiting for user info...\r\nOK\r\nUnloading Steam API...\r\nOK\r\n";
+        let approval = "Please confirm the login in your Steam Mobile app.";
+        for prompt in [approval, "Password:", "Steam Guard code:"] {
+            let frame = format!("{prompt}\r\n{receipt}");
+            let mut login = LoginOutput::default();
+            let result = authentication_prompt(&mut login, frame.as_bytes(), false);
+            if prompt == approval {
+                assert!(matches!(result, Ok(None)));
+                assert!(authentication_result(&mut login, 0, false, false).is_ok());
+            } else {
+                assert!(result.is_err());
+            }
+            let mut verify = LoginOutput::default();
+            let err = authentication_prompt(&mut verify, frame.as_bytes(), true).unwrap_err();
+            assert!(err.message.starts_with("[STEAM_AUTH_REQUIRED]"));
+
+            let mut download = Output::new(NonZeroU32::new(123).unwrap());
+            let mut login = LoginOutput::default();
+            let err = download_progress(&mut download, &mut login, frame.as_bytes()).unwrap_err();
+            assert!(err.message.starts_with("[STEAM_AUTH_REQUIRED]"));
+        }
+        let mut verify = LoginOutput::default();
+        for bytes in receipt.as_bytes().chunks(1) {
+            assert!(matches!(
+                authentication_prompt(&mut verify, bytes, true),
+                Ok(None)
+            ));
+        }
+        assert!(authentication_result(&mut verify, 0, false, true).is_ok());
+        assert!(authentication_result(&mut verify, 0, true, true).is_err());
+        for cached in [false, true] {
+            let mut output = LoginOutput::default();
+            let frame = format!("FAILED (Invalid Password)\n{receipt}");
+            let err = authentication_prompt(&mut output, frame.as_bytes(), cached).unwrap_err();
+            assert!(err.message.starts_with(if cached {
+                "[STEAM_AUTH_REQUIRED]"
+            } else {
+                "[STEAM_LOGIN_CREDENTIALS_INVALID]"
+            }));
+        }
+    }
+
+    #[test]
+    fn unknown_receipt_exposes_only_fixed_observations_across_splits() {
+        let frame = b"Please confirm the login in your Steam Mobile app.\r\nWaiting for confirmation...OK\r\n\x1b[0mWaiting for client config...\x1b[0mOK\r\nfixture-account Waiting for user info...OK fixture-password\r\nUnloading Steam API...\r\n\x1b[32mOK\x1b[0m";
+        for size in 1..=frame.len() {
+            let mut output = LoginOutput::default();
+            for bytes in frame.chunks(size) {
+                assert!(authentication_prompt(&mut output, bytes, false).is_ok());
+            }
+            let err = authentication_result(&mut output, 0, false, false).unwrap_err();
+            assert!(matches!(err.code, CallCode::OutcomeUnknown));
+            assert_eq!(
+                err.message,
+                "SteamCMD 正常退出但未提供可核实的登录终态；请查询原任务，不要重放认证 [STEAM_AUTH_RECEIPT_UNRECOGNIZED] mode=interactive pending=false approval=true terminal=false client=SameOk user=MixedOk unload=NextOk standalone_ok=true discarded=false invalid_utf8=false open_escape=false user_shape=Prefixed compat=false"
+            );
+        }
+    }
+
+    #[test]
+    fn user_shape_never_promotes_mixed_text_to_success() {
+        for (line, expected) in [
+            ("OK", "Missing compat=false"),
+            (
+                "Waiting for user info...OK fixture-log",
+                "AfterOk compat=false",
+            ),
+            (
+                "Waiting for user info...fixture-log OK",
+                "BeforeOk compat=false",
+            ),
+            (
+                "Waiting for user info...Waiting for compat in post-logon took: fixture-log\x1b[0mOK",
+                "BeforeOk compat=true",
+            ),
+        ] {
+            for size in [1, 7, line.len()] {
+                let mut output = LoginOutput::default();
+                for chunk in line.as_bytes().chunks(size) {
+                    output.read(chunk);
+                }
+                let err = authentication_result(&mut output, 0, false, false).unwrap_err();
+                assert!(matches!(err.code, CallCode::OutcomeUnknown));
+                assert!(err.message.ends_with(&format!("user_shape={expected}")));
+                assert!(!err.message.contains("fixture-log"));
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_cache_lines_and_pending_input_remain_unknown() {
+        let frame = [
+            b"fixture-log Waiting for client config...\nWaiting for user info...\n".as_slice(),
+            &[b'x'; 513],
+            b"\n\xff\nOK\n\x1b[",
+        ]
+        .concat();
+        for size in [1, 7, frame.len()] {
+            let mut output = LoginOutput::default();
+            for bytes in frame.chunks(size) {
+                assert!(matches!(
+                    authentication_prompt(&mut output, bytes, true),
+                    Ok(None)
+                ));
+            }
+            let err = authentication_result(&mut output, 0, false, true).unwrap_err();
+            assert!(matches!(err.code, CallCode::OutcomeUnknown));
+            assert!(err.message.ends_with("mode=cache pending=false approval=false terminal=false client=Mixed user=Interrupted unload=Missing standalone_ok=true discarded=true invalid_utf8=true open_escape=true user_shape=NoOk compat=false"));
+            assert!(!err.message.contains("fixture-log"));
+        }
+        let mut output = LoginOutput::default();
+        output.read(b"Waiting for user info...");
+        let err = authentication_result(&mut output, 0, false, false).unwrap_err();
+        assert!(err.message.contains("user=Alone"));
+
+        let mut output = LoginOutput::default();
+        output.read(b"Waiting for user info...\r\nOK\r\n");
+        let err = authentication_result(&mut output, 0, true, false).unwrap_err();
+        assert!(matches!(err.code, CallCode::OutcomeUnknown));
+        assert!(
+            err.message
+                .contains("pending=true approval=false terminal=true client=Missing user=NextOk")
+        );
+    }
+
+    #[test]
+    fn anonymous_tty_receipt_and_failures_keep_their_original_results() {
+        let tty = b"\x1b[0mWaiting for client config...\x1b[0mOK\r\n\x1b[0mWaiting for user info...\x1b[0mOK\r\n\x1b[0mUnloading Steam API...\x1b[0mOK\r\n";
+        for cached in [false, true] {
+            for size in [1, 11, tty.len()] {
+                let mut output = LoginOutput::default();
+                for bytes in tty.chunks(size) {
+                    assert!(matches!(
+                        authentication_prompt(&mut output, bytes, cached),
+                        Ok(None)
+                    ));
+                }
+                assert!(authentication_result(&mut output, 0, false, cached).is_ok());
+                let pending = authentication_result(&mut output, 0, true, cached).unwrap_err();
+                assert!(pending.message.ends_with("user_shape=ExactOk compat=false"));
+                let err = authentication_result(&mut output, 8, false, cached).unwrap_err();
+                assert!(matches!(err.code, CallCode::Unavailable));
+                assert_eq!(
+                    err.message,
+                    "[STEAM_AUTH_PROCESS_FAILED] SteamCMD 认证进程以退出码 8 结束，日志未证实具体拒绝原因；请检查工具与节点后重新认证"
+                );
+                output.read(b"FAILED (Invalid Password)\n");
+                let err = authentication_result(&mut output, 0, false, cached).unwrap_err();
+                assert!(matches!(err.code, CallCode::Unavailable));
+                assert_eq!(
+                    err.message,
+                    rejected(Rejection::InvalidCredentials, cached).message
+                );
+            }
         }
     }
 

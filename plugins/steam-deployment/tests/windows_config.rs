@@ -6,21 +6,24 @@ use gsm_plugin_sdk::{
     write_frame,
 };
 use serde_json::{Value, json};
-use std::{fs, process::Stdio};
+use std::{fs, path::Path, process::Stdio};
 use tokio::{
-    process::{ChildStdout, Command},
+    process::{Child, ChildStdout, Command},
     time::{Duration, timeout},
 };
 use uuid::Uuid;
 
+async fn frame(reader: &mut ChildStdout) -> WorkerFrame {
+    timeout(Duration::from_secs(5), read_frame(reader))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+}
+
 async fn next(reader: &mut ChildStdout) -> WorkerFrame {
     loop {
-        match timeout(Duration::from_secs(5), read_frame(reader))
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-        {
+        match frame(reader).await {
             WorkerFrame::TaskProgress { .. } | WorkerFrame::BridgePacket { .. } => (),
             other => return other,
         }
@@ -38,16 +41,12 @@ fn call(sequence: u64, action: &str, input: Value, task: Option<Uuid>) -> HostFr
     }
 }
 
-#[tokio::test]
-async fn reload_while_waiting_for_provider_does_not_start_stale_install() {
-    let state = tempfile::tempdir().unwrap();
-    let game = tempfile::tempdir().unwrap();
-    let source = tempfile::tempdir().unwrap();
-    fs::write(source.path().join("steamcmd.exe"), b"MZfixture").unwrap();
-    let config = state.path().join("config.json");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gsm-plugin-steam-deployment"))
-        .env("GSM_NODE_STATE_DIRECTORY", state.path())
-        .env("GSM_PLUGIN_CONFIG_PATH", &config)
+async fn start(state: &Path) -> Child {
+    let executable = std::env::var_os("GSM_STEAM_QA_PLUGIN")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_gsm-plugin-steam-deployment").into());
+    let mut child = Command::new(executable)
+        .env("GSM_NODE_STATE_DIRECTORY", state)
+        .env("GSM_PLUGIN_CONFIG_PATH", state.join("config.json"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -77,6 +76,19 @@ async fn reload_while_waiting_for_provider_does_not_start_stale_install() {
             ..
         }
     ));
+    child
+}
+
+#[tokio::test]
+async fn reload_while_waiting_for_provider_does_not_start_stale_install() {
+    let state = tempfile::tempdir().unwrap();
+    let game = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("steamcmd.exe"), b"MZfixture").unwrap();
+    let config = state.path().join("config.json");
+    let mut child = start(state.path()).await;
+    let writer = child.stdin.as_mut().unwrap();
+    let reader = child.stdout.as_mut().unwrap();
     let legacy = json!({"steamcmdDirectory":source.path()});
     write_frame(writer, &call(1, "environment.get", legacy.clone(), None))
         .await
@@ -163,4 +175,147 @@ async fn reload_while_waiting_for_provider_does_not_start_stale_install() {
             .unwrap()
             .success()
     );
+}
+
+#[tokio::test]
+async fn mobile_approval_requires_independent_private_conpty_proof() {
+    let source = tempfile::tempdir().unwrap();
+    assert!(
+        Command::new("rustc")
+            .args(["--edition=2024", "tests/fixtures/mobile.rs", "-o"])
+            .arg(source.path().join("steamcmd.exe"))
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    fs::write(source.path().join("steam.dll"), b"MZfixture").unwrap();
+    for (case, verify, reason) in [
+        ("complete", true, ""),
+        ("challenge", true, "STEAM_AUTH_REQUIRED"),
+        ("partial", true, "STEAM_AUTH_RECEIPT_UNRECOGNIZED"),
+        ("empty", true, "STEAM_AUTH_RECEIPT_UNRECOGNIZED"),
+        ("mixed", true, "STEAM_AUTH_RECEIPT_UNRECOGNIZED"),
+        ("nonzero", true, "STEAM_AUTH_PROCESS_FAILED"),
+        ("timeout", true, "STEAM_CONNECTION_FAILED"),
+        ("cancel", true, "cancelled"),
+        ("failed", false, "STEAM_AUTH_PROCESS_FAILED"),
+        ("expired", false, "STEAM_CONNECTION_FAILED"),
+        ("existing", false, "STEAM_AUTH_RECEIPT_UNRECOGNIZED"),
+    ] {
+        let state = tempfile::tempdir().unwrap();
+        let config = json!({"steamcmdDirectory":source.path()});
+        fs::write(state.path().join("config.json"), config.to_string()).unwrap();
+        let mut child = start(state.path()).await;
+        let writer = child.stdin.as_mut().unwrap();
+        let reader = child.stdout.as_mut().unwrap();
+        let root = state.path().join("steam-deployment-data");
+        let accounts = root.join("accounts.json");
+        let mut input = json!({"environment":{},"loginName":case});
+        let existing = if case == "existing" {
+            let id = Uuid::new_v4().to_string();
+            input["accountId"] = json!(id);
+            let profile = root.join("accounts").join(&id);
+            fs::create_dir(&profile).unwrap();
+            fs::write(profile.join("old.cache"), b"old").unwrap();
+            let old = json!({"activeAccountId":id,"accounts":{(id.clone()):{
+                "accountId":id,"loginName":case,"authenticatedAtMs":1
+            }}})
+            .to_string();
+            fs::write(&accounts, &old).unwrap();
+            Some((profile, old))
+        } else {
+            None
+        };
+        let task = Uuid::new_v4();
+        write_frame(writer, &call(1, "auth.run", input, Some(task)))
+            .await
+            .unwrap();
+        let mut prompted = false;
+        let mut verifying = false;
+        loop {
+            match frame(reader).await {
+                WorkerFrame::TaskProgress { progress, .. } => match progress.phase.as_str() {
+                    "waitingForApproval" => prompted = true,
+                    "verifyingCache" => {
+                        assert!(prompted && verify, "{case}");
+                        verifying = true;
+                    }
+                    "loadingSteamAPI" if case == "cancel" => {
+                        assert!(verifying && !accounts.exists());
+                        write_frame(
+                            writer,
+                            &HostFrame::TaskCancel {
+                                sequence: 1,
+                                task_id: task.to_string(),
+                                generation: 1,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    _ => (),
+                },
+                WorkerFrame::Result {
+                    sequence: 1,
+                    output,
+                    ..
+                } => {
+                    assert_eq!(case, "complete");
+                    assert_eq!(output["cacheVerified"], true);
+                    let saved: Value =
+                        serde_json::from_slice(&fs::read(&accounts).unwrap()).unwrap();
+                    assert_eq!(saved["activeAccountId"], output["account"]["accountId"]);
+                    assert_eq!(
+                        saved["accounts"][saved["activeAccountId"].as_str().unwrap()],
+                        output["account"]
+                    );
+                    break;
+                }
+                WorkerFrame::Error {
+                    sequence: 1,
+                    code,
+                    message,
+                    ..
+                } => {
+                    assert!(
+                        case != "complete" && !message.contains("fixture-unknown"),
+                        "{case}: {message}"
+                    );
+                    match reason {
+                        "cancelled" => assert!(matches!(code, CallCode::Cancelled)),
+                        "STEAM_AUTH_RECEIPT_UNRECOGNIZED" => {
+                            let mode = if verify { "cache" } else { "interactive" };
+                            assert!(matches!(code, CallCode::OutcomeUnknown));
+                            assert!(message.contains(&format!("[{reason}] mode={mode}")));
+                        }
+                        _ => assert!(
+                            matches!(code, CallCode::Unavailable)
+                                && message.starts_with(&format!("[{reason}]")),
+                            "{case}: {message}"
+                        ),
+                    }
+                    if let Some((profile, old)) = existing {
+                        assert_eq!(fs::read_to_string(&accounts).unwrap(), old);
+                        assert_eq!(fs::read(profile.join("old.cache")).unwrap(), b"old");
+                    } else {
+                        assert!(!accounts.try_exists().unwrap());
+                    }
+                    break;
+                }
+                other => panic!("{case}: 非预期回执 {other:?}"),
+            }
+        }
+        assert!(prompted && verifying == verify, "{case}");
+        write_frame(writer, &HostFrame::Shutdown).await.unwrap();
+        assert!(
+            timeout(Duration::from_secs(5), child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        state.close().unwrap();
+    }
+    source.close().unwrap();
 }

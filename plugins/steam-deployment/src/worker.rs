@@ -15,12 +15,16 @@ use uuid::Uuid;
 
 const ID: &str = "steam.deployment";
 const PROBE: &str = "environment.probe";
+#[cfg(windows)]
+const INSTALL: &str = "environment.install";
 const AUTH: &str = "auth.run";
 const DELETE: &str = "accounts.delete";
 const DEPLOY: &str = "deployment.run";
 const BRANCHES: &str = "branches.list";
 const TASKS: &[&str] = &[
     PROBE,
+    #[cfg(windows)]
+    INSTALL,
     AUTH,
     DELETE,
     DEPLOY,
@@ -29,7 +33,14 @@ const TASKS: &[&str] = &[
     "operation.reconcile",
 ];
 // 需要中途停机的长操作；其余任务本身很短。
-const COOPERATIVE: &[&str] = &[PROBE, AUTH, DEPLOY, BRANCHES];
+const COOPERATIVE: &[&str] = &[
+    PROBE,
+    AUTH,
+    DEPLOY,
+    BRANCHES,
+    #[cfg(windows)]
+    INSTALL,
+];
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -107,6 +118,13 @@ async fn handler(service: &Service, call: Call, context: TaskContext) -> Result<
             return submit(&context, PROBE, call.request_id, &environment).await;
         }
         PROBE => service.probe(decode(input)?, &context).await?,
+        #[cfg(windows)]
+        "environment.install.submit" => {
+            let _: Environment = decode(input.clone())?;
+            return submit(&context, INSTALL, call.request_id, &input).await;
+        }
+        #[cfg(windows)]
+        INSTALL => service.install(decode(input)?, &context).await?,
         "branches.submit" => {
             return submit_branches(decode(input)?, &context, call.request_id.as_str()).await;
         }
@@ -302,6 +320,10 @@ fn actions() -> Vec<Action> {
     );
     [
         ("environment.get", environment.clone()),
+        #[cfg(windows)]
+        ("environment.install.submit", environment.clone()),
+        #[cfg(windows)]
+        (INSTALL, environment.clone()),
         ("environment.probe.submit", environment.clone()),
         (PROBE, environment),
         ("accounts.list", schema(json!({}), &[])),

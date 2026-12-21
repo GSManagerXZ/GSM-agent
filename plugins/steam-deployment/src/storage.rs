@@ -114,8 +114,45 @@ impl Storage {
     }
 
     #[cfg(windows)]
-    pub(crate) fn probe_matches(&self, key: &str) -> Result<bool> {
-        let Some(file) = open_existing(&self.root.join("windows-probe.txt"))? else {
+    pub(crate) fn lock_install(&self) -> Result<File> {
+        try_lock(&self.root.join("locks/steamcmd.lock"))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn managed_path(&self) -> PathBuf {
+        self.root.join("steamcmd")
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn published(&self) -> Result<Option<PathBuf>> {
+        let path = self.managed_path();
+        match check_directory(&path) {
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            result => result?,
+        }
+        // 未带发布回执的目录不能被当作本插件已验证的运行来源。
+        for name in ["steamcmd.exe", "steam.dll", "windows-probe.txt"] {
+            ensure!(
+                open_existing(&path.join(name))?.is_some(),
+                "受管 SteamCMD 文件缺失，请检查节点状态目录后重试"
+            );
+        }
+        Ok(Some(crate::windows::tool_path(&path)))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn probe_matches(&self, key: &str, managed: bool) -> Result<bool> {
+        let root = if managed {
+            self.managed_path()
+        } else {
+            self.root.clone()
+        };
+        let Some(file) = open_existing(&root.join("windows-probe.txt"))? else {
             return Ok(false);
         };
         let mut value = String::new();
@@ -124,8 +161,25 @@ impl Storage {
     }
 
     #[cfg(windows)]
-    pub(crate) fn probe_saved(&self, key: &str) -> Result<()> {
-        persist(&self.root.join("windows-probe.txt"), key.as_bytes())
+    pub(crate) fn probe_saved(&self, key: &str, managed: bool) -> Result<()> {
+        let root = if managed {
+            self.managed_path()
+        } else {
+            self.root.clone()
+        };
+        persist(&root.join("windows-probe.txt"), key.as_bytes())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn publish(&self, candidate: &Path, key: &str) -> Result<()> {
+        // 私有临时树与最终目录同卷；目录和已验证的探测回执一起可见。
+        check_directory(candidate)?;
+        let mut receipt = File::create_new(candidate.join("windows-probe.txt"))?;
+        receipt.write_all(key.as_bytes())?;
+        receipt.sync_all()?;
+        drop(receipt);
+        fs::rename(candidate, self.managed_path())?;
+        Ok(())
     }
 
     fn deployment_path(&self, path: &Path) -> Result<PathBuf> {
@@ -281,7 +335,7 @@ fn try_lock(path: &Path) -> Result<File> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => {
-            anyhow::bail!("此 Steam 账号或清单有未完成操作，请稍后查询")
+            anyhow::bail!("此 Steam 资源有未完成操作，请稍后查询")
         }
         Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }

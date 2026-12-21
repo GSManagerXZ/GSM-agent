@@ -259,7 +259,7 @@ async fn stop_with(
     stop_until(cleanup, Instant::now() + CLEANUP_LIMIT, prior).await
 }
 
-async fn stop(run: &mut Run, prior: CallError) -> CallError {
+pub(crate) async fn stop(run: &mut Run, prior: CallError) -> CallError {
     stop_with(run.stop(), prior).await
 }
 
@@ -274,6 +274,14 @@ fn policy_exit(exit: i32) -> Result<(), CallError> {
 }
 
 pub(crate) async fn preflight(run: &mut Run, context: &TaskContext) -> Result<(), CallError> {
+    check_probe(run, context, false).await
+}
+
+pub(crate) async fn check_probe(
+    run: &mut Run,
+    context: &TaskContext,
+    bootstrap: bool,
+) -> Result<(), CallError> {
     let mut output = Output::probe();
     let probe = async {
         let mut previous = None;
@@ -284,7 +292,9 @@ pub(crate) async fn preflight(run: &mut Run, context: &TaskContext) -> Result<()
     };
     match until_cancelled(probe, context.cancelled()).await {
         None => Err(stop(run, context.complete_cancelled()).await),
-        Some(Ok(exit)) => policy_exit(exit).and_then(|_| match output.finish(exit == 0) {
+        Some(Ok(exit)) => policy_exit(exit).and_then(|_| match output.finish(exit == 0 || (bootstrap && exit == 7)) {
+            // 首次更新可能在重启前退出；这一步只生成候选文件，不等于通过独立探测。
+            Ok(false) if bootstrap => Ok(()),
             Ok(true) => Ok(()),
             Err(Rejection::Connection) => Err(rejected(Rejection::Connection, false)),
             _ => Err(error(

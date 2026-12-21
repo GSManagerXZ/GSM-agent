@@ -1254,10 +1254,11 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-steam-deployment"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "gsm-file-access",
+ "gsm-network-sdk",
  "gsm-plugin-sdk",
  "gsm-pty-runtime",
  "gsm-steam-maintenance",
@@ -1268,6 +1269,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zeroize",
+ "zip",
 ]
 
 [[package]]

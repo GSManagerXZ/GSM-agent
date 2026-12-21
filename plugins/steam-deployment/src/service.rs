@@ -150,7 +150,7 @@ impl Service {
         environment: Environment,
         context: &TaskContext,
     ) -> Result<Value> {
-        let snapshot = Snapshot::new(&self.config, environment)?;
+        let snapshot = Snapshot::new(&self.config, environment, &self.storage)?;
         let mut report = snapshot.settings.report();
         #[cfg(target_os = "linux")]
         {
@@ -175,7 +175,10 @@ impl Service {
             report["inspectAppInfo"] = json!(true);
             report["betaBranch"] = json!(true);
             report["rootLayout"] = json!(false);
-            if let Some(path) = snapshot
+            report["steamcmdManaged"] = json!(snapshot.managed);
+            if crate::windows::missing(snapshot.settings.steamcmd_directory.as_deref()) {
+                report["steamcmdProblem"] = json!("directoryMissing");
+            } else if let Some(path) = snapshot
                 .settings
                 .steamcmd_directory
                 .as_deref()
@@ -186,7 +189,10 @@ impl Service {
                     Ok(tool) => {
                         let ready = self
                             .storage
-                            .probe_matches(&tool.probe_key().map_err(unavailable)?)
+                            .probe_matches(
+                                &tool.probe_key().map_err(unavailable)?,
+                                snapshot.managed,
+                            )
                             .map_err(unavailable)?;
                         report["ready"] = json!(ready);
                         report["probeRequired"] = json!(!ready);
@@ -213,7 +219,7 @@ impl Service {
     ) -> Result<Value> {
         let task = task_id(context)?;
         let app_id = query.app_id()?;
-        let environment = Snapshot::new(&self.config, query.environment)?;
+        let environment = Snapshot::new(&self.config, query.environment, &self.storage)?;
         // 预检、准备、启动、读取与停机确认共用这一个总预算，各阶段只使用其中的剩余时间。
         let budget = drive::BranchBudget::for_branches(tokio::time::Instant::now());
         drive::phase(context, "listingBranches").await;
@@ -413,8 +419,17 @@ impl Service {
         environment: Environment,
         context: &TaskContext,
     ) -> Result<Value> {
-        self.probe_with(&Snapshot::new(&self.config, environment)?, context)
-            .await
+        self.probe_with(
+            &Snapshot::new(&self.config, environment, &self.storage)?,
+            context,
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn install(&self, input: Environment, context: &TaskContext) -> Result<Value> {
+        task_id(context)?;
+        crate::install::run(&self.storage, &self.config, input, context).await
     }
 
     async fn probe_with(&self, environment: &Snapshot, context: &TaskContext) -> Result<Value> {
@@ -461,14 +476,16 @@ impl Service {
                     "SteamCMD 探测期间工具已改变，请重新检查",
                 ));
             }
-            self.storage.probe_saved(&original).map_err(unavailable)?;
+            self.storage
+                .probe_saved(&original, environment.managed)
+                .map_err(unavailable)?;
         }
         Ok(json!({"ready":true,"platform":std::env::consts::OS}))
     }
 
     pub(crate) async fn auth(&self, request: AuthRequest, context: &TaskContext) -> Result<Value> {
         let task = task_id(context)?;
-        let environment = Snapshot::new(&self.config, request.environment)?;
+        let environment = Snapshot::new(&self.config, request.environment, &self.storage)?;
         let accounts = self.storage.read().map_err(unavailable)?;
         let id = accounts
             .identify_login(&request.login_name, request.account_id)
@@ -611,7 +628,7 @@ impl Service {
     ) -> Result<Value> {
         let task = task_id(context)?;
         game.validate()?;
-        let environment = Snapshot::new(&self.config, environment)?;
+        let environment = Snapshot::new(&self.config, environment, &self.storage)?;
         let app = steamcmd::app_id(&game.app_id).expect("经过参数校验的 AppID");
         let account = self.resolve_login(login, context).await?;
         drive::phase(context, "checkingInstances").await;
@@ -1216,6 +1233,11 @@ pub(crate) fn imports() -> Vec<BridgeCapability> {
         protocol::MAINTENANCE,
         protocol::MAINTENANCE_OPERATIONS,
     )];
+    #[cfg(windows)]
+    imports.push(BridgeCapability {
+        operations: vec!["request".into()],
+        ..gsm_network_sdk::import()
+    });
     if cfg!(target_os = "linux") {
         imports.push(capability(
             protocol::DOCKER,
@@ -1302,7 +1324,7 @@ fn tool(environment: &Snapshot) -> Result<crate::windows::Tool> {
 }
 
 #[cfg(windows)]
-fn windows_start_error(cause: anyhow::Error) -> CallError {
+pub(crate) fn windows_start_error(cause: anyhow::Error) -> CallError {
     if cause.to_string().starts_with("[STEAM_") {
         return unavailable(cause);
     }

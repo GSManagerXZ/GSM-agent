@@ -1,4 +1,5 @@
 use crate::service::{Result, unavailable};
+use crate::storage::Storage;
 use gsm_plugin_sdk::{CallError, PluginConfig};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -74,6 +75,21 @@ impl Config {
         })
     }
 
+    #[cfg(windows)]
+    fn select_managed(&mut self, storage: &Storage) -> Result<bool> {
+        if crate::windows::missing(self.steamcmd_directory.as_deref())
+            && let Some(path) = storage.published().map_err(|e| {
+                unavailable(format!(
+                    "[STEAM_INSTALL_SOURCE] 核对受管 SteamCMD 失败：{e}；请检查状态目录后重试"
+                ))
+            })?
+        {
+            self.steamcmd_directory = Some(path);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn token(&self) -> String {
         let mut hash = Sha256::new();
         hash.update(std::env::consts::OS);
@@ -104,23 +120,57 @@ fn changed() -> CallError {
 // 每个任务独享。首次启动后，认证和缓存核实、重装探测和下载等阶段沿用同一设置。
 pub(crate) struct Snapshot {
     pub(crate) settings: Config,
+    #[cfg(windows)]
+    pub(crate) managed: bool,
+    #[cfg(windows)]
+    storage: Storage,
     source: PluginConfig<Config>,
     input: Environment,
     started: AtomicBool,
 }
 
 impl Snapshot {
-    pub(crate) fn new(source: &PluginConfig<Config>, input: Environment) -> Result<Self> {
+    pub(crate) fn new(
+        source: &PluginConfig<Config>,
+        input: Environment,
+        storage: &Storage,
+    ) -> Result<Self> {
+        Self::capture(source, input, storage, false)
+    }
+
+    pub(crate) fn capture(
+        source: &PluginConfig<Config>,
+        input: Environment,
+        _storage: &Storage,
+        _install: bool,
+    ) -> Result<Self> {
         let settings = source.current().effective(&input)?;
+        #[cfg(windows)]
+        let (settings, managed, reuse_token) = {
+            let mut resolved = settings.clone();
+            let managed = resolved.select_managed(_storage)?;
+            // 两个安装任务可持同一缺失预检令牌排队。仅安装可核对发布前令牌；
+            // 其他任务必须重新预检，不能在来源改变后沿用旧令牌启动。
+            let reuse = _install
+                && managed
+                && input.expected_steamcmd_config_token.as_ref() == Some(&settings.token());
+            (resolved, managed, reuse)
+        };
+        #[cfg(not(windows))]
+        let reuse_token = false;
         if input
             .expected_steamcmd_config_token
             .as_ref()
-            .is_some_and(|token| *token != settings.token())
+            .is_some_and(|token| !reuse_token && *token != settings.token())
         {
             return Err(changed());
         }
         Ok(Self {
             settings,
+            #[cfg(windows)]
+            managed,
+            #[cfg(windows)]
+            storage: _storage.clone(),
             source: source.clone(),
             input,
             started: AtomicBool::new(false),
@@ -129,10 +179,22 @@ impl Snapshot {
 
     pub(crate) fn begin(&self) -> Result<()> {
         if !self.started.load(Ordering::Relaxed) {
-            if self.source.current().effective(&self.input)?.token() != self.settings.token() {
-                return Err(changed());
-            }
+            self.check_current()?;
             self.started.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_current(&self) -> Result<()> {
+        let current = self.source.current().effective(&self.input)?;
+        #[cfg(windows)]
+        let current = {
+            let mut current = current;
+            current.select_managed(&self.storage)?;
+            current
+        };
+        if current.token() != self.settings.token() {
+            return Err(changed());
         }
         Ok(())
     }
@@ -156,15 +218,22 @@ mod tests {
 
     #[test]
     fn legacy_and_current_helper_require_explicit_capability_only_when_enabled() {
+        let state = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let storage = Storage::open(state.path()).unwrap();
         let cfg: Config = serde_json::from_str("{}").unwrap();
         let enabled = PluginConfig::new(cfg);
         let disabled = PluginConfig::new(
             serde_json::from_value(json!({"disableSteamcmdSelfUpdate":false})).unwrap(),
         );
-        let on = Snapshot::new(&enabled, Environment::default())
+        let on = Snapshot::new(&enabled, Environment::default(), &storage)
             .ok()
             .unwrap();
-        let off = Snapshot::new(&disabled, Environment::default())
+        let off = Snapshot::new(&disabled, Environment::default(), &storage)
             .ok()
             .unwrap();
         assert!(on.settings.disable_steamcmd_self_update);
@@ -179,9 +248,9 @@ mod tests {
         let input: Environment =
             serde_json::from_value(json!({"expectedSteamcmdConfigToken": on.settings.token()}))
                 .unwrap();
-        assert!(Snapshot::new(&enabled, input.clone()).is_ok());
+        assert!(Snapshot::new(&enabled, input.clone(), &storage).is_ok());
         assert!(
-            matches!(Snapshot::new(&disabled,input),Err(e) if matches!(e.code,CallCode::Unavailable) && e.message.starts_with("[STEAM_CONFIG_CHANGED]"))
+            matches!(Snapshot::new(&disabled,input,&storage),Err(e) if matches!(e.code,CallCode::Unavailable) && e.message.starts_with("[STEAM_CONFIG_CHANGED]"))
         );
         for invalid in [
             json!({"steamcmdDirectory":null}),

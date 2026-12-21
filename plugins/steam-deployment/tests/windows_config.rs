@@ -79,6 +79,295 @@ async fn start(state: &Path) -> Child {
     child
 }
 
+fn archive(name: &str, bytes: &[u8]) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file(name, zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(bytes).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+async fn bootstrap(broken: bool) -> Vec<u8> {
+    let source = tempfile::tempdir().unwrap();
+    let exe = source.path().join("steamcmd.exe");
+    let mut cmd = Command::new("rustc");
+    if broken {
+        cmd.args(["--cfg", "broken"]);
+    }
+    assert!(
+        cmd.args(["--edition=2024", "tests/fixtures/bootstrap.rs", "-o"])
+            .arg(&exe)
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    archive("steamcmd.exe", &fs::read(exe).unwrap())
+}
+
+async fn network(reader: &mut ChildStdout) -> u64 {
+    let packet = next(reader).await;
+    let WorkerFrame::BridgeOpen {
+        stream_id,
+        provider_id,
+        operation,
+        params,
+        ..
+    } = packet
+    else {
+        panic!("没有收到下载请求：{packet:?}")
+    };
+    assert_eq!(provider_id, "network.egress");
+    assert_eq!(operation, "request");
+    assert_eq!(params["method"], "GET");
+    assert_eq!(
+        params["url"],
+        "https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip"
+    );
+    stream_id
+}
+
+async fn respond(
+    writer: &mut tokio::process::ChildStdin,
+    reader: &mut ChildStdout,
+    stream_id: u64,
+    data: Vec<u8>,
+) {
+    let head = json!({"type":"headers", "protocol":"http1", "headers":[], "status":200, "contentLength":data.len()});
+    let event = BridgePacket::Event {
+        value: head.as_object().unwrap().clone(),
+    };
+    let packet = |packet| HostFrame::BridgePacket {
+        stream_id,
+        side: BridgeSide::Consumer,
+        packet,
+    };
+    for value in std::iter::once(event).chain(
+        data.chunks(32 * 1024)
+            .map(|chunk| BridgePacket::data(chunk.to_vec()).unwrap()),
+    ) {
+        write_frame(writer, &packet(value)).await.unwrap();
+        loop {
+            match frame(reader).await {
+                WorkerFrame::BridgePacket {
+                    packet: BridgePacket::Credit,
+                    ..
+                } => break,
+                WorkerFrame::BridgePacket {
+                    packet: BridgePacket::Eof,
+                    ..
+                } => (),
+                other => panic!("下载意外结束：{other:?}"),
+            }
+        }
+    }
+    for value in [BridgePacket::Eof, BridgePacket::Close { error: None }] {
+        write_frame(writer, &packet(value)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn install_is_persistent_and_does_not_accept_a_destination_or_url() {
+    use gsm_plugin_sdk::TaskRequest;
+    let state = tempfile::tempdir().unwrap();
+    let mut child = start(state.path()).await;
+    let writer = child.stdin.as_mut().unwrap();
+    let reader = child.stdout.as_mut().unwrap();
+    for (seq, bad) in [
+        (1, json!({"url":"https://example.invalid"})),
+        (2, json!({"destination":"any"})),
+    ] {
+        write_frame(writer, &call(seq, "environment.install.submit", bad, None))
+            .await
+            .unwrap();
+        assert!(matches!(
+            next(reader).await,
+            WorkerFrame::Error {
+                code: CallCode::InvalidArgument,
+                ..
+            }
+        ));
+    }
+    write_frame(
+        writer,
+        &call(3, "environment.install.submit", json!({}), None),
+    )
+    .await
+    .unwrap();
+    let WorkerFrame::TaskRequest {
+        sequence,
+        request:
+            TaskRequest::Submit {
+                request_id,
+                action,
+                input,
+            },
+    } = next(reader).await
+    else {
+        panic!("没有登记持久任务")
+    };
+    assert_eq!(request_id, "fixture-3");
+    assert_eq!(action, "environment.install");
+    assert!(input.is_empty());
+    let task = Uuid::new_v4();
+    let snapshot = json!({"taskId":task,"pluginId":"steam.deployment","requestId":request_id,"action":action,"state":"queued","createdAtMs":1,"updatedAtMs":1,"pluginVersion":env!("CARGO_PKG_VERSION")});
+    write_frame(
+        writer,
+        &HostFrame::TaskReply {
+            sequence,
+            result: Ok(serde_json::from_value(snapshot).unwrap()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(next(reader).await,WorkerFrame::Result{output,..} if output["task"]["taskId"] == json!(task) && output["task"]["requestId"] == "fixture-3")
+    );
+    write_frame(writer, &HostFrame::Shutdown).await.unwrap();
+    assert!(child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
+async fn install_never_publishes_partial_work_and_recovers_across_workers() {
+    let state = tempfile::tempdir().unwrap();
+    let legacy = tempfile::tempdir().unwrap();
+    let path = state.path().join("steam-deployment-data").join("steamcmd");
+    let legacy_input = json!({"steamcmdDirectory":legacy.path()});
+    let mut child = start(state.path()).await;
+    let original = fs::read(state.path().join("config.json")).unwrap();
+    let writer = child.stdin.as_mut().unwrap();
+    let reader = child.stdout.as_mut().unwrap();
+    write_frame(
+        writer,
+        &call(1, "environment.get", legacy_input.clone(), None),
+    )
+    .await
+    .unwrap();
+    let WorkerFrame::Result { output, .. } = next(reader).await else {
+        panic!("缺少预检回执")
+    };
+    assert_eq!(output["steamcmdProblem"], "directoryMissing");
+    let mut bound = legacy_input.clone();
+    bound["expectedSteamcmdConfigToken"] = output["steamcmdConfigToken"].clone();
+    let install = |seq, task| call(seq, "environment.install", bound.clone(), Some(task));
+    let first = Uuid::new_v4();
+    write_frame(writer, &install(2, first)).await.unwrap();
+    network(reader).await;
+    // 首个任务阻塞在模拟下载，另一代 Worker 不能重复下载，也不应看见候选目录。
+    let mut other = start(state.path()).await;
+    let tx = other.stdin.as_mut().unwrap();
+    let rx = other.stdout.as_mut().unwrap();
+    write_frame(tx, &install(3, Uuid::new_v4())).await.unwrap();
+    assert!(
+        matches!(next(rx).await,WorkerFrame::Error{message,..} if message.starts_with("[STEAM_INSTALL_BUSY]"))
+    );
+    write_frame(tx, &call(4, "environment.get", json!({}), None))
+        .await
+        .unwrap();
+    assert!(
+        matches!(next(rx).await,WorkerFrame::Result{output,..} if output["steamcmdProblem"] == "directoryMissing" && output["ready"] == false)
+    );
+    write_frame(
+        writer,
+        &HostFrame::TaskCancel {
+            sequence: 2,
+            task_id: first.to_string(),
+            generation: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        next(reader).await,
+        WorkerFrame::Error {
+            code: CallCode::Cancelled,
+            ..
+        }
+    ));
+    assert!(!path.exists());
+    for (seq, data, error) in [
+        (
+            5,
+            archive("../steamcmd.exe", b"MZ"),
+            "[STEAM_INSTALL_ARCHIVE]",
+        ),
+        (6, bootstrap(true).await, "[STEAM_INSTALL_VERIFY]"),
+    ] {
+        write_frame(writer, &install(seq, Uuid::new_v4()))
+            .await
+            .unwrap();
+        let stream = network(reader).await;
+        respond(writer, reader, stream, data).await;
+        let result = next(reader).await;
+        assert!(
+            matches!(&result,WorkerFrame::Error{message,..} if message.starts_with(error)),
+            "{result:?}"
+        );
+        assert!(!path.exists());
+    }
+    write_frame(writer, &install(7, Uuid::new_v4()))
+        .await
+        .unwrap();
+    let stream = network(reader).await;
+    respond(writer, reader, stream, bootstrap(false).await).await;
+    let result = next(reader).await;
+    assert!(
+        matches!(&result,WorkerFrame::Result{output,..} if output["installed"] == true && output["steamcmdDirectory"] == json!(path)),
+        "{result:?}"
+    );
+    assert!(fs::read_dir(legacy.path()).unwrap().next().is_none());
+    assert_eq!(
+        fs::read(state.path().join("config.json")).unwrap(),
+        original
+    );
+    write_frame(writer, &HostFrame::Shutdown).await.unwrap();
+    assert!(child.wait().await.unwrap().success());
+    write_frame(tx, &install(8, Uuid::new_v4())).await.unwrap();
+    let again = next(rx).await;
+    assert!(
+        matches!(&again,WorkerFrame::Result{output,..} if output["installed"] == true),
+        "{again:?}"
+    );
+    write_frame(tx, &call(9, "environment.get", legacy_input.clone(), None))
+        .await
+        .unwrap();
+    assert!(
+        matches!(next(rx).await,WorkerFrame::Result{output,..} if output["steamcmdManaged"] == true && output["ready"] == true && output["steamcmdDirectory"] == json!(path))
+    );
+    fs::write(legacy.path().join("steamcmd.exe"), b"broken").unwrap();
+    write_frame(tx, &install(13, Uuid::new_v4())).await.unwrap();
+    assert!(
+        matches!(next(rx).await,WorkerFrame::Error{message,..} if message.starts_with("[STEAM_INSTALL_SOURCE]"))
+    );
+    write_frame(tx, &call(10, "environment.get", legacy_input.clone(), None))
+        .await
+        .unwrap();
+    assert!(
+        matches!(next(rx).await,WorkerFrame::Result{output,..} if output["steamcmdProblem"] == "directoryInvalid" && output["steamcmdManaged"] == false)
+    );
+    fs::write(
+        state.path().join("config.json"),
+        br#"{"steamcmdDirectory":""}"#,
+    )
+    .unwrap();
+    write_frame(tx, &HostFrame::Reload { sequence: 11 })
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(rx).await,
+        WorkerFrame::Reloaded { error: None, .. }
+    ));
+    write_frame(tx, &call(12, "environment.get", legacy_input, None))
+        .await
+        .unwrap();
+    assert!(
+        matches!(next(rx).await,WorkerFrame::Result{output,..} if output["ready"] == true && output["steamcmdManaged"] == true)
+    );
+    write_frame(tx, &HostFrame::Shutdown).await.unwrap();
+    assert!(other.wait().await.unwrap().success());
+}
+
 #[tokio::test]
 async fn reload_while_waiting_for_provider_does_not_start_stale_install() {
     let state = tempfile::tempdir().unwrap();

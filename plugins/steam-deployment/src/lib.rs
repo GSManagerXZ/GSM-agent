@@ -5,6 +5,8 @@ mod auth_output;
 mod challenge;
 mod config;
 mod drive;
+#[cfg(windows)]
+mod install;
 mod launch;
 #[cfg(target_os = "linux")]
 mod linux;

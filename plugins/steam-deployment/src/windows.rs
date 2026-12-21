@@ -30,6 +30,27 @@ impl std::fmt::Display for NotInitialized {
 
 impl std::error::Error for NotInitialized {}
 
+// 只在系统明确报告不存在且能确认上级目录时回退；损坏链接、文件冒充目录、
+// 离线卷及权限错误都不能让任务悄悄改用另一套来源。
+pub(crate) fn missing(directory: Option<&Path>) -> bool {
+    let Some(path) = directory.filter(|p| !p.as_os_str().is_empty()) else {
+        return true;
+    };
+    if !path.is_absolute() || path.to_string_lossy().chars().any(char::is_control)
+        || path.components().any(|part| matches!(part, std::path::Component::Normal(name) if name.to_string_lossy().contains(['<','>',':','"','|','?','*']))) {
+        return false;
+    }
+    let exe = path.join("steamcmd.exe");
+    for item in exe.ancestors() {
+        match fs::symlink_metadata(item) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(_) => return item != exe && fs::metadata(item).is_ok_and(|m| m.is_dir()),
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 // SteamCMD 的工作目录、用户目录和 force_install_dir 使用 Win32 写法。
 // 只有普通路径仍指向同一规范对象时才能去掉扩展前缀。
 pub(crate) fn tool_path(path: &Path) -> PathBuf {
@@ -141,6 +162,10 @@ impl Tool {
     }
 
     pub(crate) fn probe_key(&self) -> Result<String> {
+        self.probe_key_at(self.directory())
+    }
+
+    pub(crate) fn probe_key_at(&self, destination: &Path) -> Result<String> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update([self.disabled as u8]);
@@ -157,7 +182,7 @@ impl Tool {
             };
             hash.update(format!(
                 "{:?}|{}|{:?}|{:?}",
-                path,
+                destination.join(path.file_name().expect("探测文件名")),
                 metadata.len(),
                 metadata.modified()?,
                 metadata.created()?

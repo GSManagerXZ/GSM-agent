@@ -554,6 +554,8 @@ impl Session {
                             | Request::BeginWrite { .. }
                             | Request::BeginDirectory { .. }
                             | Request::Mkdir { .. }
+                            | Request::MoveDirectory { .. }
+                            | Request::InstanceProof { .. }
                             | Request::Rename { .. }
                             | Request::InstanceMove { .. }
                             | Request::Delete { .. }
@@ -610,6 +612,12 @@ impl Session {
         }
         if let Some(dir) = &self.directory {
             return match request {
+                Request::CommitInheriting { reference } if self.instance.is_some() => self
+                    .directory
+                    .take()
+                    .unwrap()
+                    .commit_inheriting(root, &reference)
+                    .map(|()| Value::Unit(())),
                 Request::StageMkdir { path } => dir.mkdir(&path).map(|()| Value::Unit(())),
                 Request::StageBeginWrite { path } => {
                     self.writer = Some(dir.writer(&path)?);
@@ -618,6 +626,7 @@ impl Session {
                 Request::StagePublishChild { path } => {
                     dir.publish_child(&path).map(|()| Value::Unit(()))
                 }
+                Request::StageProof {} => dir.proof().map(Value::Proof),
                 Request::Commit => self
                     .directory
                     .take()
@@ -648,7 +657,14 @@ impl Session {
             };
         }
         match request {
-            Request::DirectoryBindingVersion {}
+            Request::InstanceProof { path } if self.instance.is_some() => {
+                root.directory_proof(&path).map(Value::Proof)
+            }
+            Request::MoveDirectory { from, to, expected } if self.instance.is_some() => root
+                .move_directory(&from, &to, &expected)
+                .map(|()| Value::Unit(())),
+            Request::IdentityPublishVersion {}
+            | Request::DirectoryBindingVersion {}
             | Request::InstanceVersion {}
             | Request::InstanceBatchVersion {} => Ok(Value::Text("1".into())),
             Request::DirectoryProof { path } => root.directory_proof(&path).map(Value::Proof),

@@ -366,6 +366,12 @@ async fn instance_worker_actions_scope_cursor_and_derive_archive_targets() {
     assert_eq!(caps["version"], 1);
     assert_eq!(caps["batchVersion"], 1);
     assert_eq!(caps["os"], "windows");
+    let saves = w
+        .call("file.instanceSaveCapabilities", json!({}), false)
+        .await
+        .unwrap();
+    assert_eq!(saves["version"], 1);
+    assert_eq!(saves["linuxIdentityPublish"], false);
     let resolved = w
         .call(
             "file.resolveDirectory",
@@ -377,6 +383,18 @@ async fn instance_worker_actions_scope_cursor_and_derive_archive_targets() {
     let scope = &resolved["binding"];
     assert_eq!(resolved["canonicalHostPath"], scope["hostPath"]);
     assert_eq!(caps["generation"], scope["generation"]);
+    let inspection = w
+        .call(
+            "file.instanceSave",
+            json!({"scope":scope,"operation":"inspect","edition":"java","layoutHint":"single",
+                "includeItems":true,"itemsLimit":1.0}),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(inspection["itemsScanned"], true);
+    assert_eq!(inspection["library"]["exists"], false);
+    assert!(!game.join(".gsm-mc-saves").exists());
     let list = w
         .call(
             "file.instance",

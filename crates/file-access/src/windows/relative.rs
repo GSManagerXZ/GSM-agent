@@ -736,6 +736,9 @@ impl TreeStage {
             pins,
         })
     }
+    pub(super) fn proof(&self) -> io::Result<crate::DirectoryProof> {
+        crate::windows::binding::proof(&self.tree.dir)
+    }
     pub(super) fn mkdir(&self, rel: &str) -> io::Result<()> {
         let (parent, name) = self.tree.target(rel)?;
         let file = child(&parent, &name, DELETE, true, 2, false)?;

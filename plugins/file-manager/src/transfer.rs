@@ -35,6 +35,7 @@ pub struct Transfers {
 }
 
 struct Ticket {
+    max_bytes: Option<u64>,
     secret: [u8; 32],
     path: String,
     generation: String,
@@ -52,6 +53,7 @@ struct Ticket {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ScopedPath {
+    max_bytes: Option<u64>,
     scope: DirectoryBinding,
     path: String,
     expires_at: Option<i64>,
@@ -302,34 +304,47 @@ impl Transfers {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| error(StreamCode::Internal, "系统时间无效"))?
             .as_secs() as i64;
-        tickets.insert(
-            id.clone(),
-            Arc::new(Ticket {
-                secret: Sha256::digest(secret.as_bytes()).into(),
-                path,
-                generation,
-                direction,
-                overwrite,
-                limit,
-                expires,
-                revision: scoped.as_ref().and_then(|spec| spec.revision.clone()),
-                scope: scoped.map(|spec| spec.scope),
-                deadline: business,
-                identity,
-                state: Mutex::new(Lifecycle {
-                    snapshot: wire::Snapshot {
-                        state: wire::State::Ready,
-                        bytes_transferred: 0,
-                        total_size,
-                        error: String::new(),
-                    },
-                    last: now,
-                    lease,
-                    revoked: false,
-                    publishing: false,
-                }),
+        let ticket = Arc::new(Ticket {
+            secret: Sha256::digest(secret.as_bytes()).into(),
+            path,
+            generation,
+            direction,
+            overwrite,
+            limit,
+            expires,
+            revision: scoped.as_ref().and_then(|spec| spec.revision.clone()),
+            max_bytes: scoped
+                .as_ref()
+                .and_then(|spec| upload_limit(&spec.path, spec.max_bytes)),
+            scope: scoped.map(|spec| spec.scope),
+            deadline: business,
+            identity,
+            state: Mutex::new(Lifecycle {
+                snapshot: wire::Snapshot {
+                    state: wire::State::Ready,
+                    bytes_transferred: 0,
+                    total_size,
+                    error: String::new(),
+                },
+                last: now,
+                lease,
+                revoked: false,
+                publishing: false,
             }),
-        );
+        });
+        if let Some(scope) = &ticket.scope {
+            let weak = Arc::downgrade(&ticket);
+            gsm_plugin_file_manager::track_save_transfer(scope, &ticket.path, move || {
+                weak.upgrade().is_some_and(|t| {
+                    matches!(
+                        t.snapshot().state,
+                        wire::State::Ready | wire::State::InProgress
+                    )
+                })
+            })
+            .map_err(|_| error(StreamCode::Unavailable, "存档正在发布或清理"))?;
+        }
+        tickets.insert(id.clone(), ticket);
         Ok(wire::Grant {
             id,
             ticket: secret,
@@ -465,6 +480,9 @@ impl Transfers {
     ) -> Result<(), StreamError> {
         let access = self.access.clone();
         let ticket = active.ticket.clone();
+        if let Some(n) = length {
+            ticket.check_size(n)?;
+        }
         let mut target = blocking(move || {
             ticket
                 .access(&access)?
@@ -514,6 +532,7 @@ impl Transfers {
             count = count
                 .checked_add(payload.len() as u64)
                 .ok_or_else(|| error(StreamCode::ResourceExhausted, "上传正文大小溢出"))?;
+            active.ticket.check_size(count)?;
             if length.is_some_and(|expected| count > expected) {
                 return Err(error(StreamCode::InvalidArgument, "上传正文超过声明长度"));
             }
@@ -560,6 +579,14 @@ impl Transfers {
     }
 }
 
+fn upload_limit(path: &str, limit: Option<u64>) -> Option<u64> {
+    const MAX: u64 = 8 << 30;
+    if path.to_ascii_lowercase().starts_with(".gsm-mc-saves/txn/") {
+        Some(limit.unwrap_or(MAX).min(MAX))
+    } else {
+        limit
+    }
+}
 impl Ticket {
     fn upload_error(&self, cause: io::Error) -> io::Error {
         if self.scope.is_some() {
@@ -567,6 +594,15 @@ impl Ticket {
         } else {
             cause
         }
+    }
+    fn check_size(&self, n: u64) -> Result<(), StreamError> {
+        if self.max_bytes.is_some_and(|max| n > max) {
+            return Err(error(
+                StreamCode::ResourceExhausted,
+                "上传正文超过票据字节上限",
+            ));
+        }
+        Ok(())
     }
     fn clamp(&self, time: Instant) -> Instant {
         self.deadline.map_or(time, |deadline| time.min(deadline))
@@ -840,6 +876,7 @@ mod tests {
 
     fn ticket(expires: Instant) -> Arc<Ticket> {
         Arc::new(Ticket {
+            max_bytes: None,
             secret: Sha256::digest(b"00000000000000000000000000000000").into(),
             path: "/ignored".into(),
             generation: "1".into(),
@@ -1018,6 +1055,17 @@ mod tests {
         assert!(t.snapshot().state == wire::State::Expired);
     }
 
+    #[test]
+    fn save_upload_enforces_ticket_and_hard_limit() {
+        let path = ".gsm-mc-saves/txn/id/in.zip";
+        assert_eq!(upload_limit(path, None), Some(8 << 30));
+        assert_eq!(upload_limit(path, Some(u64::MAX)), Some(8 << 30));
+        let mut t = ticket(Instant::now() + TICKET_TTL);
+        Arc::get_mut(&mut t).unwrap().max_bytes = upload_limit(path, Some(9));
+        assert!(t.check_size(9).is_ok());
+        assert!(t.check_size(10).is_err());
+        assert!(upload_limit("large.iso", None).is_none());
+    }
     #[test]
     fn rates_have_independent_clocks_and_bounded_quanta() {
         let mut a = Pacer::new(NonZeroU64::new(1));

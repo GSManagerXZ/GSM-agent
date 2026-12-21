@@ -1,9 +1,9 @@
-mod decode;
-mod expansion;
-pub(crate) use expansion::Expansion;
+pub(crate) mod decode;
 mod encode;
-mod limits;
-mod paths;
+mod expansion;
+pub(crate) mod limits;
+pub(crate) mod paths;
+pub(crate) use expansion::Expansion;
 
 use crate::{
     management::{fs_error, response},

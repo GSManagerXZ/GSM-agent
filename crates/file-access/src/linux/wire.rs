@@ -24,6 +24,18 @@ pub(super) enum Request {
         source: String,
         target: Option<String>,
     },
+    IdentityPublishVersion {},
+    InstanceProof {
+        path: String,
+    },
+    MoveDirectory {
+        from: String,
+        to: String,
+        expected: DirectoryProof,
+    },
+    CommitInheriting {
+        reference: String,
+    },
     Instance {
         root: String,
         proof: DirectoryProof,
@@ -89,6 +101,7 @@ pub(super) enum Request {
     StagePublishChild {
         path: String,
     },
+    StageProof {},
     Commit,
     CommitBefore {
         unix_ms: u64,

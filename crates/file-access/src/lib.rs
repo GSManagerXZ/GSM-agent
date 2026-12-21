@@ -159,6 +159,32 @@ impl Access {
             Ok((generation, available, batch))
         }
     }
+    pub fn identity_publish_available(&self, generation: &str) -> io::Result<bool> {
+        self.0.identity_publish_available(generation)
+    }
+    pub fn instance_proof(&self, path: &str, generation: &str) -> io::Result<DirectoryProof> {
+        if !self.is_instance() {
+            return Err(denied("需要实例目录绑定"));
+        }
+        let proof = self.0.instance_proof(path, generation)?;
+        if proof.birth.is_none() {
+            return Err(unsupported("缺少目录创建时间，无法安全恢复"));
+        }
+        Ok(proof)
+    }
+    /// 直接改名且不覆盖目标，避免产生调用方日志外的中间目录。
+    pub fn move_directory(
+        &self,
+        from: &str,
+        to: &str,
+        generation: &str,
+        expected: &DirectoryProof,
+    ) -> io::Result<()> {
+        if !self.is_instance() || expected.birth.is_none() {
+            return Err(denied("需要实例目录和有效的源目录证明"));
+        }
+        self.0.move_directory(from, to, generation, expected)
+    }
     pub fn instance_available(&self, generation: &str) -> io::Result<bool> {
         self.0.instance_available(generation)
     }
@@ -317,8 +343,27 @@ impl DirectoryStage {
             .begin_write(relative)
             .map(|inner| WriteHandle(Some(inner)))
     }
+    /// Publish a newly staged tree with the owner of an existing instance directory.
+    /// An absent or empty reference selects the instance root. Windows inherits the usual ACL.
+    pub fn commit_inheriting(mut self, reference: &str) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        return self.0.take().unwrap().commit_inheriting(reference);
+        #[cfg(windows)]
+        {
+            let _ = reference;
+            self.0.take().unwrap().commit()
+        }
+    }
     pub fn publish_child(&mut self, relative_top: &str) -> io::Result<()> {
         self.0.as_mut().unwrap().publish_child(relative_top)
+    }
+    /// Identity of the still-unpublished staged directory, captured from its handle.
+    pub fn proof(&self) -> io::Result<DirectoryProof> {
+        let proof = self.0.as_ref().unwrap().proof()?;
+        if proof.birth.is_none() {
+            return Err(unsupported("缺少目录创建时间，无法安全恢复"));
+        }
+        Ok(proof)
     }
     pub fn commit(mut self) -> io::Result<()> {
         self.0.take().unwrap().commit()

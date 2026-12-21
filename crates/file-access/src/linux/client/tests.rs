@@ -45,6 +45,31 @@ fn old_executor_disconnection_does_not_enable_batch() -> io::Result<()> {
 }
 
 #[test]
+fn save_publish_requires_its_own_executor_capability() -> io::Result<()> {
+    let (conn, mut server) = pair()?;
+    let worker = thread::spawn(move || -> io::Result<()> {
+        let _: Call = receive(&mut server)?;
+        send(&mut server, &Result::<_, Failure>::Ok("1"))?;
+        assert!(matches!(
+            receive(&mut server)?,
+            Call::Scoped(Scoped {
+                request: Request::IdentityPublishVersion {},
+                ..
+            })
+        ));
+        Ok(())
+    });
+    assert!(conn.version(Request::InstanceBatchVersion {})?);
+    assert!(!conn.version(Request::IdentityPublishVersion {})?);
+    worker.join().unwrap()?;
+    let fixture = Fixture::new()?;
+    let (conn, worker) = fixture.connect()?;
+    assert!(conn.version(Request::IdentityPublishVersion {})?);
+    drop(conn);
+    worker.join().unwrap()
+}
+
+#[test]
 fn malformed_reply_closes_shared_connection_but_business_error_does_not() -> io::Result<()> {
     let (conn, mut server) = pair()?;
     let shared = conn.clone();

@@ -141,6 +141,33 @@ fn both_framings_round_trip_full_blocks() -> io::Result<()> {
     roundtrips(true, 2)
 }
 
+/// B8：执行器的 QuotaExceeded（EDQUOT）与 FileTooLarge（EFBIG）必须按
+/// 原始错误种类往返，不得在 wire 层被降级为 Other。
+#[test]
+fn quota_and_file_size_failures_round_trip() {
+    use std::io::ErrorKind::*;
+    for kind in [QuotaExceeded, FileTooLarge] {
+        let failure = Failure::from(io::Error::from(kind));
+        assert_eq!(failure.kind, format!("{kind:?}"));
+        let restored = io::Error::from(failure);
+        assert_eq!(restored.kind(), kind, "{kind:?}");
+    }
+}
+
+/// Linux 上明确锁定 EDQUOT/EFBIG 的 std 解码映射；若上游改变行为立即暴露。
+#[cfg(target_os = "linux")]
+#[test]
+fn raw_os_errors_map_to_quota_and_file_size() {
+    assert_eq!(
+        io::Error::from_raw_os_error(libc::EDQUOT).kind(),
+        io::ErrorKind::QuotaExceeded
+    );
+    assert_eq!(
+        io::Error::from_raw_os_error(libc::EFBIG).kind(),
+        io::ErrorKind::FileTooLarge
+    );
+}
+
 #[test]
 #[ignore = "手工测量旧版 JSON 双向编码与交接"]
 fn measure_json() -> io::Result<()> {

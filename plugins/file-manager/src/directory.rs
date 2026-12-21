@@ -12,9 +12,9 @@ pub(crate) const RESOLVE: &str = "file.resolveDirectory";
 pub(crate) const CREATE: &str = "file.createBoundDirectory";
 pub(crate) const CAPABILITIES: &str = "file.directoryCapabilities";
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum View {
+pub(crate) enum View {
     #[default]
     File,
     Host,
@@ -104,8 +104,9 @@ pub(crate) fn query(
         let bound = access
             .bound_cleanup_available(&generation)
             .map_err(fs_error)?;
+        let clone = access.clone_version(&generation).map_err(fs_error)?;
         return Ok(response(
-            json!({"nodeId":node,"generation":generation,"bindingVersion":if bound {1} else {0}}),
+            json!({"nodeId":node,"generation":generation,"bindingVersion":if bound {1} else {0},"cloneVersion":if clone {1} else {0}}),
         ));
     }
     let input: PathInput = decode(input)?;
@@ -136,11 +137,15 @@ fn decode<T: serde::de::DeserializeOwned>(input: &Object) -> Result<T, CallError
         .map_err(|e| CallError::invalid(format!("目录参数无效：{e}")))
 }
 
-pub(crate) fn actions() -> Vec<Action> {
-    let binding = json!({"type":"object","additionalProperties":false,"required":["filePath","hostPath","generation","proof","canRemove"],"properties":{
+pub(crate) fn binding_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["filePath","hostPath","generation","proof","canRemove"],"properties":{
         "filePath":{"type":"string"},"hostPath":{"type":"string"},"generation":{"type":"string"},
         "canRemove":{"type":"boolean"},"proof":{"type":"object","required":["identity","birth"],"properties":{"identity":{"type":"string"},"birth":{"type":["string","null"]}}}
-    }});
+    }})
+}
+
+pub(crate) fn actions() -> Vec<Action> {
+    let binding = binding_schema();
     let remove = |name: &str, output| Action {
         name: name.into(),
         input_schema: response(
@@ -162,7 +167,7 @@ pub(crate) fn actions() -> Vec<Action> {
             CAPABILITIES,
             &[],
             &[],
-            json!({"nodeId":{"type":"string"},"generation":{"type":"string"},"bindingVersion":{"type":"integer"}}),
+            json!({"nodeId":{"type":"string"},"generation":{"type":"string"},"bindingVersion":{"type":"integer"},"cloneVersion":{"type":"integer"}}),
         ),
         path(RESOLVE),
         path(CREATE),

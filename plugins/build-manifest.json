@@ -95,7 +95,7 @@
       "id": "file.manager",
       "package": "gsm-plugin-file-manager",
       "binary": "gsm-plugin-file-manager",
-      "version": "0.2.3",
+      "version": "0.2.4",
       "name": "节点文件管理",
       "description": "管理节点文件并向其他插件提供文件能力；Linux 仅访问由安装入口授权的目录。",
       "defaultEnabled": false,

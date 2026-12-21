@@ -1,9 +1,12 @@
 use super::wire::*;
+#[path = "clone.rs"]
+mod clone;
 #[cfg(test)]
 mod tests;
 use crate::{
     DirectoryBinding, DirectoryProof, Entry, WriteMode, changed, denied, invalid, unsupported,
 };
+pub(crate) use clone::CloneStage;
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
     ffi::OsStr,
@@ -80,6 +83,20 @@ impl Connection {
     }
     fn exchange<T: DeserializeOwned>(&self, call: &Call, mutation: bool) -> io::Result<T> {
         self.transaction(mutation, |stream| request(stream, call))
+    }
+    /// B5：克隆等长耗时操作在开流前同时放宽读写超时；会话结束或连接关闭时静默返回。
+    pub(crate) fn set_timeouts(&self, timeout: std::time::Duration) -> io::Result<()> {
+        let state = self
+            .stream
+            .lock()
+            .map_err(|_| io::Error::other("IPC lock poisoned"))?;
+        match state.as_ref() {
+            Some(stream) => {
+                stream.set_read_timeout(Some(timeout))?;
+                stream.set_write_timeout(Some(timeout))
+            }
+            None => Ok(()),
+        }
     }
     // 同一把锁覆盖控制帧、正文和回执；任一帧不完整即作废所有共享句柄。
     fn transaction<T>(
@@ -518,6 +535,10 @@ impl Client {
         let mut conn = self.connect(Some(generation))?;
         conn.open::<()>(self.scoped(Request::BeginDirectory { path: path.into() }, generation)?)?;
         Ok(Directory { conn })
+    }
+    pub(crate) fn clone_version(&self, generation: &str) -> io::Result<bool> {
+        self.connect(Some(generation))?
+            .version(Request::CloneVersion {})
     }
 }
 fn connect_local(path: &str) -> io::Result<UnixStream> {

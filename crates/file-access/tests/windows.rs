@@ -331,6 +331,61 @@ fn tree_writes_direct_children_once_and_publishes_only_on_commit() -> io::Result
 }
 
 #[test]
+fn clone_directory_publishes_tree_and_refuses_bad_targets() -> io::Result<()> {
+    use gsm_file_access::CloneRequest;
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("game");
+    let target = temp.path().join("clone");
+    fs::create_dir(&source)?;
+    fs::write(source.join("a.txt"), b"one")?;
+    fs::create_dir(source.join("sub"))?;
+    fs::write(source.join("sub/b.txt"), b"two")?;
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    assert!(access.clone_version(&g)?);
+    let request = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: target.to_str().expect("utf-8"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    let mut stage = access.begin_clone(request)?;
+    let receipt = loop {
+        match stage.advance(8, 1024 * 1024)? {
+            gsm_file_access::CloneStep::Continue(_) => continue,
+            gsm_file_access::CloneStep::Done(receipt) => break receipt,
+        }
+    };
+    assert_eq!(receipt.entries, 3);
+    assert_eq!(receipt.bytes, 6);
+    assert_eq!(fs::read(target.join("a.txt"))?, b"one");
+    assert_eq!(fs::read(target.join("sub/b.txt"))?, b"two");
+    // 目标已存在、目标位于源内部时，建立事务必须直接拒绝。
+    let again = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: target.to_str().expect("utf-8"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    assert!(access.begin_clone(again).is_err());
+    let inside_target = source.join("inside");
+    let inside = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: inside_target.to_str().expect("utf-8"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    assert!(access.begin_clone(inside).is_err());
+    assert!(!source.join("inside").exists());
+    assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+    Ok(())
+}
+
+#[test]
 fn busy_user_file_is_not_moved_after_reader_releases_it() -> io::Result<()> {
     use std::{fs, os::windows::fs::OpenOptionsExt, sync::mpsc, thread, time::Duration};
     let temp = tempfile::tempdir()?;
@@ -407,5 +462,360 @@ fn competing_move_and_upload_publish_only_once() -> io::Result<()> {
         assert_eq!(fs::read(root.join("source"))?, b"changed source");
         assert_eq!(fs::read(root.join("target"))?, b"uploaded");
     }
+    Ok(())
+}
+
+/// B5：暂存树已含符号链接时取消清理也必须 100% 干净。
+/// 需要 SeCreateSymbolicLinkPrivilege；缺权限的环境按环境限制通过。
+#[test]
+fn clone_abort_cleans_staging_that_already_holds_symlinks() -> io::Result<()> {
+    use gsm_file_access::{CloneRequest, CloneStep};
+    use std::fs;
+    use std::os::windows::fs::symlink_file;
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("game");
+    let target = temp.path().join("clone");
+    fs::create_dir(&source)?;
+    fs::create_dir(source.join("lib"))?;
+    fs::write(source.join("lib/so"), b"so")?;
+    if symlink_file(r"lib\so", source.join("current")).is_err() {
+        eprintln!("环境缺少符号链接特权，跳过暂存符号链接清理验证");
+        return Ok(());
+    }
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let request = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: target.to_str().expect("utf-8"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    let mut stage = access.begin_clone(request)?;
+    // 推进到复制阶段（链接已写入暂存树）再取消。
+    loop {
+        match stage.advance(8, 1024 * 1024)? {
+            CloneStep::Continue(progress)
+                if progress.phase == gsm_file_access::ClonePhase::Copying =>
+            {
+                break;
+            }
+            CloneStep::Continue(_) => continue,
+            CloneStep::Done(_) => panic!("clone should not have published"),
+        }
+    }
+    stage.abort()?;
+    assert_eq!(
+        fs::read_dir(temp.path())?.count(),
+        1,
+        "暂存与目标都不得残留"
+    );
+    Ok(())
+}
+
+/// B10：复制完成、发布前目标被抢占时返回确定的 AlreadyExists，
+/// 暂存无残留且抢占目标保持原样，绝不升级为结果未知。
+#[test]
+fn clone_publish_conflict_is_a_definite_failure() -> io::Result<()> {
+    use gsm_file_access::{ClonePhase, CloneRequest, CloneStep};
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("game");
+    let target = temp.path().join("clone");
+    fs::create_dir(&source)?;
+    fs::write(source.join("data"), b"value")?;
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let request = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: target.to_str().expect("utf-8"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    let mut stage = access.begin_clone(request)?;
+    loop {
+        match stage.advance(8, 1024 * 1024)? {
+            CloneStep::Continue(progress) if progress.phase == ClonePhase::Committing => break,
+            CloneStep::Continue(_) => continue,
+            CloneStep::Done(_) => panic!("clone should not have published"),
+        }
+    }
+    fs::create_dir(&target)?;
+    fs::write(target.join("marker"), b"unrelated")?;
+    let error = stage.advance(8, 1024 * 1024).expect_err("conflict");
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+    stage.abort()?;
+    assert_eq!(fs::read(target.join("marker"))?, b"unrelated");
+    assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+    Ok(())
+}
+
+/// B7：SUBST 卷根别名与源目录同卷号+文件 ID 时必须拒绝克隆。
+/// 需要subst可用且存在空闲盘符；否则按环境限制跳过。
+#[test]
+fn clone_refuses_subst_volume_root_alias() -> io::Result<()> {
+    use gsm_file_access::CloneRequest;
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("game");
+    fs::create_dir(&source)?;
+    fs::write(source.join("data"), b"value")?;
+    let mut letter = None;
+    for candidate in b"VYZXW" {
+        let drive = format!("{}:", *candidate as char);
+        let status = std::process::Command::new("subst")
+            .arg(&drive)
+            .arg(&source)
+            .output()?;
+        if status.status.success() {
+            letter = Some(drive);
+            break;
+        }
+    }
+    let Some(drive) = letter else {
+        eprintln!("环境无法建立 SUBST 卷根别名，跳过卷根拦截验证");
+        return Ok(());
+    };
+    // B10：映射建立成功后立即注册 RAII 清理；任何 panic/提前返回都
+    // 必定撤销盘符映射，不向系统泄漏 X: 之类的 SUBST。
+    struct SubstGuard(String);
+    impl Drop for SubstGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("subst")
+                .arg(&self.0)
+                .arg("/D")
+                .output();
+        }
+    }
+    let _guard = SubstGuard(drive.clone());
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let request = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: &format!(r"{drive}\copy"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    let error = access
+        .begin_clone(request)
+        .err()
+        .expect("volume-root alias refused");
+    assert!(error.to_string().contains("位于源目录内部"), "{error}");
+    assert!(
+        std::process::Command::new("subst")
+            .arg(&drive)
+            .arg("/D")
+            .output()?
+            .status
+            .success(),
+        "subst 清理必须把盘符与删除标记分开传参"
+    );
+    drop(_guard);
+    assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+    Ok(())
+}
+
+/// NIT 3：大单文件分块写入后字节进度实时累加，不必等 EOF。
+#[test]
+fn clone_byte_progress_advances_per_chunk_before_eof() -> io::Result<()> {
+    use gsm_file_access::{CloneRequest, CloneStep};
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("game");
+    let target = temp.path().join("clone");
+    fs::create_dir(&source)?;
+    let payload: Vec<u8> = (0..4 * 64 * 1024).map(|i| (i % 251) as u8).collect();
+    fs::write(source.join("big.bin"), &payload)?;
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let request = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: target.to_str().expect("utf-8"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    let mut stage = access.begin_clone(request)?;
+    // B9：全程统一 64 KiB 预算推进；256 KiB 文件用例不得用大预算单步
+    // 完成扫描+复制并丢弃进度，否则中间进度值必为空。
+    let mut seen = Vec::new();
+    loop {
+        match stage.advance(8, 64 * 1024)? {
+            CloneStep::Continue(progress)
+                if progress.phase == gsm_file_access::ClonePhase::Copying =>
+            {
+                seen.push(progress.copied_bytes);
+            }
+            CloneStep::Continue(_) => continue,
+            CloneStep::Done(receipt) => {
+                assert_eq!(receipt.bytes, payload.len() as u64);
+                break;
+            }
+        }
+    }
+    assert!(seen.windows(2).all(|pair| pair[0] <= pair[1]), "{seen:?}");
+    assert!(
+        seen.iter().any(|v| *v > 0 && *v < payload.len() as u64),
+        "分块进度必须早于 EOF 上报：{seen:?}"
+    );
+    assert_eq!(fs::read(target.join("big.bin"))?, payload);
+    Ok(())
+}
+
+/// B3：SUBST 盘符映射源目录的子目录时，目标 `X:\copy` 的真实物理位置
+/// 落在源树内部，必须凭父句柄最终物理路径的祖先身份核查拒绝。
+#[test]
+fn clone_refuses_subst_target_inside_source_tree() -> io::Result<()> {
+    use gsm_file_access::CloneRequest;
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("game");
+    let sub = source.join("sub");
+    fs::create_dir_all(&sub)?;
+    fs::write(source.join("data"), b"value")?;
+    let mut letter = None;
+    for candidate in b"VYZXW" {
+        let drive = format!("{}:", *candidate as char);
+        let status = std::process::Command::new("subst")
+            .arg(&drive)
+            .arg(&sub)
+            .output()?;
+        if status.status.success() {
+            letter = Some(drive);
+            break;
+        }
+    }
+    let Some(drive) = letter else {
+        eprintln!("环境无法建立 SUBST 卷根别名，跳过源树内部拦截验证");
+        return Ok(());
+    };
+    struct SubstGuard(String);
+    impl Drop for SubstGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("subst")
+                .arg(&self.0)
+                .arg("/D")
+                .output();
+        }
+    }
+    let _guard = SubstGuard(drive.clone());
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let request = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: &format!(r"{drive}\copy"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    let error = access
+        .begin_clone(request)
+        .err()
+        .expect("SUBST 隐藏的源树内部目标必须拒绝");
+    assert!(error.to_string().contains("位于源目录内部"), "{error}");
+    assert!(!sub.join("copy").exists(), "源树内不得出现暂存或目标");
+    assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+    Ok(())
+}
+
+/// B6：发布前暂存树被塞入额外条目时，整树条目身份复核拒绝发布；
+/// 取消后暂存（含外来条目）100% 干净。
+#[test]
+fn clone_commit_rejects_extra_staged_entries() -> io::Result<()> {
+    use gsm_file_access::{ClonePhase, CloneRequest, CloneStep};
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("game");
+    let target = temp.path().join("clone");
+    fs::create_dir(&source)?;
+    fs::write(source.join("data"), b"value")?;
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let request = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: target.to_str().expect("utf-8"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    let mut stage = access.begin_clone(request)?;
+    loop {
+        match stage.advance(8, 1024 * 1024)? {
+            CloneStep::Continue(progress) if progress.phase == ClonePhase::Committing => break,
+            CloneStep::Continue(_) => continue,
+            CloneStep::Done(_) => panic!("clone should not have published"),
+        }
+    }
+    // 外部篡改：向暂存树塞入未记录的额外文件。
+    let staged = fs::read_dir(temp.path())?
+        .map(|item| item.expect("entry").path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".gsm-stage-"))
+        })
+        .expect("private staging tree visible in the target parent");
+    fs::write(staged.join("planted"), b"extra")?;
+    let error = stage.advance(8, 1024 * 1024).expect_err("tamper refused");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::InvalidData,
+        "条目身份复核失败必须按 changed 拒绝：{error}"
+    );
+    assert!(!target.exists(), "篡改后不得发布");
+    stage.abort()?;
+    assert_eq!(
+        fs::read_dir(temp.path())?.count(),
+        1,
+        "暂存树（含外来条目）必须清理干净"
+    );
+    Ok(())
+}
+
+/// B7：已复制子文件带只读属性且发布前目标被抢占时，返回确定的
+/// AlreadyExists，暂存清理成功，绝不静默吞掉清理失败或误报成功。
+#[test]
+fn clone_conflict_with_readonly_children_cleans_staging() -> io::Result<()> {
+    use gsm_file_access::{ClonePhase, CloneRequest, CloneStep};
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("game");
+    let target = temp.path().join("clone");
+    fs::create_dir(&source)?;
+    fs::write(source.join("ro.txt"), b"readonly")?;
+    let mut permissions = fs::metadata(source.join("ro.txt"))?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(source.join("ro.txt"), permissions)?;
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let request = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: target.to_str().expect("utf-8"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    let mut stage = access.begin_clone(request)?;
+    loop {
+        match stage.advance(8, 1024 * 1024)? {
+            CloneStep::Continue(progress) if progress.phase == ClonePhase::Committing => break,
+            CloneStep::Continue(_) => continue,
+            CloneStep::Done(_) => panic!("clone should not have published"),
+        }
+    }
+    fs::create_dir(&target)?;
+    fs::write(target.join("jam"), b"unrelated")?;
+    let error = stage.advance(8, 1024 * 1024).expect_err("conflict");
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+    // 冲突后显式 abort：只读子文件的剥离与清理失败必须如实上报。
+    stage.abort()?;
+    assert_eq!(fs::read(target.join("jam"))?, b"unrelated");
+    assert_eq!(
+        fs::read_dir(temp.path())?.count(),
+        2,
+        "只读暂存子项不得残留"
+    );
     Ok(())
 }

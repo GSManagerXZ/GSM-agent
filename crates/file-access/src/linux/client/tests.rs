@@ -45,6 +45,19 @@ fn old_executor_disconnection_does_not_enable_batch() -> io::Result<()> {
 }
 
 #[test]
+fn clone_probe_degrades_when_old_executor_breaks_off() -> io::Result<()> {
+    let (conn, mut server) = pair()?;
+    let worker = std::thread::spawn(move || -> io::Result<()> {
+        // 旧执行器无法解析新探针帧，等价于直接断开连接。
+        let _: Call = receive(&mut server)?;
+        drop(server);
+        Ok(())
+    });
+    assert!(!conn.version(Request::CloneVersion {})?);
+    worker.join().unwrap()
+}
+
+#[test]
 fn save_publish_requires_its_own_executor_capability() -> io::Result<()> {
     let (conn, mut server) = pair()?;
     let worker = thread::spawn(move || -> io::Result<()> {

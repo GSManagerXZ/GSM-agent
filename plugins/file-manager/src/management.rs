@@ -18,6 +18,7 @@ pub const TASKS: &[&str] = &[
     crate::directory::REMOVE,
     crate::instance::TASK,
     crate::saves::TASK,
+    crate::clone::TASK,
 ];
 const MAX_PAGE: usize = 128;
 const MAX_TEXT: usize = 256 * 1024;
@@ -30,6 +31,10 @@ pub struct Manager {
     node: uuid::Uuid,
     short: Arc<Semaphore>,
     bulk: Arc<Semaphore>,
+    /// 目录克隆的独立并发闸门；与 bulk 分离，避免大目录克隆挤占常规任务。
+    /// 宿主已按插件 ID 对任务做调度，此信号量只是插件内同时推进的克隆
+    /// 任务上限，不参与也不影响跨插件的调度决策。
+    clone_lane: Arc<Semaphore>,
     bridge_io: Arc<Semaphore>,
 }
 
@@ -40,6 +45,7 @@ impl Manager {
             node,
             short: Arc::new(Semaphore::new(8)),
             bulk: Arc::new(Semaphore::new(1)),
+            clone_lane: Arc::new(Semaphore::new(2)),
             bridge_io: Arc::new(Semaphore::new(8)),
         }
     }
@@ -77,6 +83,18 @@ impl Manager {
             .map_err(|_| unavailable("文件任务正在停止"))
     }
 
+    /// 克隆任务独占的插件内并发许可（2 路），与 bulk 信号量互不影响；
+    /// 跨插件调度由宿主按插件 ID 完成，这里仅约束本插件内的克隆并发。
+    pub(crate) async fn clone_permit(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, CallError> {
+        self.clone_lane
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| unavailable("文件任务正在停止"))
+    }
+
     pub async fn handle(&self, call: Call, context: TaskContext) -> Reply {
         use crate::{directory, instance};
         if matches!(
@@ -90,6 +108,12 @@ impl Manager {
             instance::ACTION | instance::CAPABILITIES | instance::TASK
         ) {
             return instance::handle(self, call, context).await;
+        }
+        if matches!(
+            call.action.as_str(),
+            crate::clone::SUBMIT | crate::clone::TASK
+        ) {
+            return crate::clone::handle(self, call, context).await;
         }
         let access = self.access.clone();
         let node = self.node;
@@ -511,7 +535,11 @@ fn entry(entry: &Entry, path: &str) -> Value {
     out
 }
 
-fn required<'a>(input: &'a Object, field: &str, max: usize) -> Result<&'a str, CallError> {
+pub(crate) fn required<'a>(
+    input: &'a Object,
+    field: &str,
+    max: usize,
+) -> Result<&'a str, CallError> {
     input
         .get(field)
         .and_then(Value::as_str)
@@ -607,7 +635,7 @@ pub(crate) fn submission_error(e: gsm_plugin_sdk::TaskError) -> CallError {
     }
 }
 
-fn unavailable(reason: &str) -> CallError {
+pub(crate) fn unavailable(reason: &str) -> CallError {
     CallError {
         code: CallCode::Unavailable,
         message: reason.into(),
@@ -717,6 +745,7 @@ pub fn actions() -> Vec<Action> {
         actions.push(action(name, &task_fields, &task_required, json!({})));
     }
     actions.extend(crate::directory::actions());
+    actions.extend(crate::clone::actions());
     actions.extend(crate::instance::actions());
     actions.extend(crate::saves::actions());
     actions

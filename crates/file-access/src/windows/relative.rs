@@ -9,6 +9,10 @@ pub(super) use instance::Instance;
 pub(super) fn unlinked(file: &File, kind: EntryKind) -> io::Result<bool> {
     instance::unlinked(file, kind)
 }
+#[path = "clone.rs"]
+mod clone;
+use crate::clone::{MAX_CLONE_DEPTH, normalize_link};
+pub(crate) use clone::CloneStage;
 use std::{
     ffi::{OsStr, OsString, c_void},
     os::windows::io::FromRawHandle,
@@ -571,6 +575,38 @@ fn disposition(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// B7：剥离 FILE_ATTRIBUTE_READONLY（置为 FILE_ATTRIBUTE_NORMAL）。
+/// 只读文件与目录直接设置删除位会被系统拒绝，清理前必须先剥离。
+fn clear_readonly(file: &File) -> io::Result<()> {
+    #[repr(C)]
+    struct Basic {
+        creation: i64,
+        access: i64,
+        write: i64,
+        change: i64,
+        attributes: u32,
+    }
+    let info = Basic {
+        creation: 0,
+        access: 0,
+        write: 0,
+        change: 0,
+        attributes: 0x80,
+    };
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            0,
+            (&info as *const Basic).cast(),
+            size_of::<Basic>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(crate) struct Stage {
     file: File,
     parent: File,
@@ -628,7 +664,7 @@ impl Stage {
         self.file.sync_all()?;
         if let Some((tree, path)) = &self.owner {
             let entry = entry(Path::new(&self.name), &self.file)?;
-            tree.remember(path, entry.identity.clone());
+            tree.remember(path, entry.identity.clone(), None);
             self.live = false;
             return Ok(entry);
         }
@@ -681,8 +717,12 @@ impl Write for Stage {
 
 struct Tree {
     dir: File,
-    children: Mutex<Vec<(String, String)>>,
+    /// 已记录的暂存子项：路径 → (身份, 链接类型)。`Some(is_dir)` 表示
+    /// 符号链接及其目录属性；`None` 表示普通文件或目录。
+    children: Mutex<Vec<(String, String, Option<bool>)>>,
     scoped: bool,
+    /// B6：克隆暂存树发布前同样整树复核条目与已记录符号链接身份。
+    verify_publish: bool,
 }
 pub(crate) struct TreeStage {
     tree: Arc<Tree>,
@@ -705,12 +745,13 @@ impl TreeStage {
         } else {
             (None, Some(root))
         };
-        Self::new(parent, merge, vec![])
+        Self::new(parent, merge, vec![], false)
     }
     fn new(
         parent: Option<(File, OsString)>,
         merge: Option<File>,
         pins: Vec<File>,
+        verify_publish: bool,
     ) -> io::Result<Self> {
         let base = parent.as_ref().map(|p| &p.0).or(merge.as_ref()).unwrap();
         let temp = OsString::from(format!(".gsm-stage-{}", uuid::Uuid::new_v4().simple()));
@@ -729,12 +770,24 @@ impl TreeStage {
                 dir,
                 children: Mutex::new(vec![]),
                 scoped,
+                verify_publish,
             }),
             parent,
             merge,
             live: true,
             pins,
         })
+    }
+    /// 克隆发布用：在已校验并固定的父目录句柄内直接创建暂存目录（B7），
+    /// 避免按路径二次解析产生 TOCTOU。B6：克隆暂存树独立启用条目与
+    /// 已记录符号链接身份复核，整树未经 verify 一律拒绝发布。
+    pub(crate) fn create_at(parent: File, name: OsString) -> io::Result<Self> {
+        let merge = match child(&parent, &name, 0x21, true, 1, false) {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Self::new(Some((parent, name)), merge, vec![], true)
     }
     pub(super) fn proof(&self) -> io::Result<crate::DirectoryProof> {
         crate::windows::binding::proof(&self.tree.dir)
@@ -743,7 +796,7 @@ impl TreeStage {
         let (parent, name) = self.tree.target(rel)?;
         let file = child(&parent, &name, DELETE, true, 2, false)?;
         self.tree
-            .remember(rel, entry(Path::new(""), &file)?.identity);
+            .remember(rel, entry(Path::new(""), &file)?.identity, None);
         Ok(())
     }
     pub(super) fn writer(&self, rel: &str) -> io::Result<Stage> {
@@ -791,11 +844,9 @@ impl TreeStage {
             self.tree.verify(&file, Some(rel))?;
         }
         rename_handle(&file, merge, OsStr::new(rel))?;
-        self.tree
-            .children
-            .lock()
-            .unwrap()
-            .retain(|(p, _)| p != rel && !p.strip_prefix(rel).is_some_and(|s| s.starts_with('/')));
+        self.tree.children.lock().unwrap().retain(|(p, _, _)| {
+            p != rel && !p.strip_prefix(rel).is_some_and(|s| s.starts_with('/'))
+        });
         Ok(())
     }
     fn idle(&self) -> io::Result<()> {
@@ -807,6 +858,33 @@ impl TreeStage {
     }
     pub(super) fn commit(mut self) -> io::Result<()> {
         self.idle()?;
+        self.verify_and_rename()?;
+        self.live = false;
+        Ok(())
+    }
+    /// 克隆发布：对私有暂存目录改名，并对瞬态 `os error 32` 共享冲突退避重试。
+    /// B7：借用式提交——发布失败（如 `AlreadyExists`）时保留暂存对象，
+    /// 由调用方显式 `abort()` 清理，不再依赖吞错的 `Drop`。
+    pub(crate) fn commit_with_retry(&mut self) -> io::Result<()> {
+        self.idle()?;
+        let mut attempt = 0;
+        loop {
+            match self.verify_and_rename() {
+                Ok(()) => {
+                    self.live = false;
+                    return Ok(());
+                }
+                Err(error) if error.raw_os_error() == Some(32) && attempt < 13 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        (25u64 << attempt).min(5_000),
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    fn verify_and_rename(&mut self) -> io::Result<()> {
         let _lock = PUBLISH
             .lock()
             .map_err(|_| io::Error::other("file publication lock poisoned"))?;
@@ -814,12 +892,56 @@ impl TreeStage {
             .parent
             .as_ref()
             .ok_or_else(|| invalid("cannot replace volume root"))?;
-        if self.tree.scoped {
+        if self.tree.scoped || self.tree.verify_publish {
             self.pins.iter().try_for_each(ordinary)?;
+            // B6：发布前整树复核——每个条目与重解析点 ID 必须与创建时
+            // 记录的集合严格一致，多余或被替换条目一律拒绝发布。
             self.tree.verify(&self.tree.dir, None)?;
         }
-        rename_handle(&self.tree.dir, parent, name)?;
-        self.live = false;
+        rename_handle(&self.tree.dir, parent, name)
+    }
+    /// 克隆暂存树内的相对符号链接；记录身份以支持失败清理。
+    pub(crate) fn symlink(&self, rel: &str, link: &str, directory: bool) -> io::Result<()> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateSymbolicLinkW(symlink: *const u16, target: *const u16, flags: u32) -> u8;
+        }
+        // 执行器写入前的平台词法边界校验（B4）：Windows 按 `/`、`\` 分段并拒绝盘符。
+        let parent_rel = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+        normalize_link(parent_rel, link, true).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("暂存符号链接 {rel}（目标 {link:?}）越界：{error}"),
+            )
+        })?;
+        let (parent, name) = self.tree.target(rel)?;
+        let root = crate::windows::binding::final_path(&self.tree.dir)?;
+        let staged = Path::new(&root).join(rel.replace('/', "\\"));
+        let flags = u32::from(directory);
+        if unsafe {
+            CreateSymbolicLinkW(
+                wide(&staged).as_ptr(),
+                OsStr::new(link)
+                    .encode_wide()
+                    .chain([0])
+                    .collect::<Vec<_>>()
+                    .as_ptr(),
+                flags,
+            )
+        } == 0
+        {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(1314) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("系统缺少 SeCreateSymbolicLinkPrivilege，无法重建符号链接：{rel}"),
+                ));
+            }
+            return Err(error);
+        }
+        let file = child(&parent, &name, 0, false, 1, true)?;
+        let identity = entry(Path::new(name.as_os_str()), &file)?.identity;
+        self.tree.remember(rel, identity, Some(directory));
         Ok(())
     }
     pub(super) fn abort(mut self) -> io::Result<()> {
@@ -874,28 +996,38 @@ impl Tree {
         let parts: Vec<_> = parts.into_iter().map(OsString::from).collect();
         Ok((descend(self.dir.try_clone()?, &parts)?, name.into()))
     }
-    fn remember(&self, path: &str, identity: String) {
-        self.children.lock().unwrap().push((path.into(), identity));
+    fn remember(&self, path: &str, identity: String, link: Option<bool>) {
+        self.children
+            .lock()
+            .unwrap()
+            .push((path.into(), identity, link));
     }
+    /// 打开已记录身份的暂存子项。符号链接用 FILE_FLAG_OPEN_REPARSE_POINT
+    /// 打开（目录链接另带 FILE_DIRECTORY_FILE），只拿到链接本身的句柄，
+    /// 绝不进入其目标；比对文件 ID 后才允许删除（B5）。
     fn owned(&self, path: &str) -> io::Result<File> {
-        let id = self
+        let found = self
             .children
             .lock()
             .unwrap()
             .iter()
-            .find(|(p, _)| p == path)
-            .map(|(_, id)| id.clone())
+            .find(|(p, _, _)| p == path)
+            .map(|(_, id, link)| (id.clone(), *link))
             .ok_or_else(changed)?;
+        let (id, link) = found;
         let (parent, name) = self.target(path)?;
-        let file = child_shared(
-            &parent,
-            &name,
-            DELETE | if self.scoped { 1 } else { 0 },
-            false,
-            1,
-            false,
-            if self.scoped { 3 } else { 7 },
-        )?;
+        let file = match link {
+            Some(is_dir) => child_shared(&parent, &name, DELETE, is_dir, 1, true, 3)?,
+            None => child_shared(
+                &parent,
+                &name,
+                DELETE | if self.scoped { 1 } else { 0 },
+                false,
+                1,
+                false,
+                if self.scoped { 3 } else { 7 },
+            )?,
+        };
         if entry(Path::new(""), &file)?.identity != id {
             return Err(changed());
         }
@@ -906,10 +1038,12 @@ impl Tree {
         fn visit(
             dir: &File,
             prefix: &str,
-            ids: &mut BTreeMap<&str, &str>,
+            ids: &mut BTreeMap<&str, (&str, Option<bool>)>,
+            scoped: bool,
             depth: u8,
         ) -> io::Result<()> {
-            if depth > 64 {
+            // B6：与克隆扫描一致的深度护栏；实例与克隆暂存树共用上限。
+            if depth as usize > MAX_CLONE_DEPTH {
                 return Err(invalid("暂存目录嵌套过深"));
             }
             let mut after = None;
@@ -921,7 +1055,12 @@ impl Tree {
                 after = page.last().map(|e| e.name.clone());
                 for item in page {
                     let name = OsStr::new(&item.name);
-                    if !stage_component(&item.name) || instance::staging_name(&item.name) {
+                    // 克隆源树可能合法包含 `.gsm-stage-<hex>` 样式的名字；
+                    // 内部暂存名检查只适用于实例作用域，克隆树依靠下方
+                    // 与记录集合严格一致的条目复核拦截外来条目（B6）。
+                    if !stage_component(&item.name)
+                        || (scoped && instance::staging_name(&item.name))
+                    {
                         return Err(changed());
                     }
                     let path = if prefix.is_empty() {
@@ -929,7 +1068,18 @@ impl Tree {
                     } else {
                         format!("{prefix}/{}", item.name)
                     };
+                    let Some((identity, link)) = ids.remove(path.as_str()) else {
+                        return Err(changed());
+                    };
                     let is_dir = item.kind == EntryKind::Directory;
+                    if let Some(link_dir) = link {
+                        // 已记录的符号链接：只核对链接自身身份，不跟随目标。
+                        let file = child_shared(dir, name, 0, link_dir, 1, true, 3)?;
+                        if entry(Path::new(""), &file)?.identity != identity {
+                            return Err(changed());
+                        }
+                        continue;
+                    }
                     let file = child_shared(
                         dir,
                         name,
@@ -940,13 +1090,11 @@ impl Tree {
                         3,
                     )?;
                     let current = instance::regular(&file, name)?;
-                    if current.kind != item.kind
-                        || ids.remove(path.as_str()) != Some(current.identity.as_str())
-                    {
+                    if current.kind != item.kind || current.identity.as_str() != identity {
                         return Err(changed());
                     }
                     if is_dir {
-                        visit(&file, &path, ids, depth + 1)?;
+                        visit(&file, &path, ids, scoped, depth + 1)?;
                     }
                 }
             }
@@ -954,23 +1102,23 @@ impl Tree {
         let known = self.children.lock().unwrap();
         let mut ids: BTreeMap<_, _> = known
             .iter()
-            .filter(|(path, _)| {
-                top.is_none_or(|prefix| {
+            .filter(|(path, _, _)| {
+                top.is_none_or(|prefix: &str| {
                     path == prefix
                         || path
                             .strip_prefix(prefix)
                             .is_some_and(|tail| tail.starts_with('/'))
                 })
             })
-            .map(|(path, id)| (path.as_str(), id.as_str()))
+            .map(|(path, id, link)| (path.as_str(), (id.as_str(), *link)))
             .collect();
         let name = top.unwrap_or_default();
         let entry = instance::regular(start, OsStr::new(name))?;
-        if top.is_some() && ids.remove(name) != Some(entry.identity.as_str()) {
+        if top.is_some() && ids.remove(name) != Some((entry.identity.as_str(), None)) {
             return Err(changed());
         }
         if entry.kind == EntryKind::Directory {
-            visit(start, name, &mut ids, 0)?;
+            visit(start, name, &mut ids, self.scoped, 0)?;
         }
         if !ids.is_empty() {
             return Err(changed());
@@ -984,16 +1132,66 @@ impl Tree {
             .unwrap()
             .iter()
             .rev()
-            .map(|(p, _)| p.clone())
+            .map(|(p, _, _)| p.clone())
             .collect();
         for path in paths {
             match self.owned(&path) {
-                Ok(f) => disposition(&f)?,
+                Ok(f) => {
+                    // B7：复制源文件的只读属性会原样带进暂存树；直接设置
+                    // 删除位会被拒绝，删除前先剥离只读属性。清理失败如实
+                    // 向上传播，绝不静默吞掉。
+                    if f.metadata()?.file_attributes() & 0x1 != 0 {
+                        clear_readonly(&f)?;
+                    }
+                    disposition(&f)?
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e),
             }
         }
+        // B6：发布前被外部塞入的未记录条目会阻止暂存根删除；按目录遍历
+        // 兜底清理（绝不跟随重解析点），保证拒绝发布后暂存仍然干净。
+        self.sweep(&self.dir, 0)?;
         disposition(&self.dir)
+    }
+    /// B6/B7：删除未记录的残留条目；目录递归清理，重解析点只删链接本身。
+    fn sweep(&self, dir: &File, depth: usize) -> io::Result<()> {
+        if depth > MAX_CLONE_DEPTH {
+            return Err(invalid("暂存目录嵌套过深"));
+        }
+        let mut after = None;
+        loop {
+            let page = list_dir(dir, after.as_deref(), 128)?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            after = page.last().map(|e| e.name.clone());
+            for item in page {
+                let name = OsStr::new(&item.name);
+                if item.kind == EntryKind::Other {
+                    // 重解析点或特殊对象：只删除条目本身，绝不进入目标。
+                    let file = child_shared(dir, name, DELETE, false, 1, true, 3)?;
+                    disposition(&file)?;
+                    continue;
+                }
+                let directory = item.kind == EntryKind::Directory;
+                let file = child_shared(
+                    dir,
+                    name,
+                    DELETE | if directory { 0x21 } else { 0 },
+                    directory,
+                    1,
+                    false,
+                    3,
+                )?;
+                if directory {
+                    self.sweep(&file, depth + 1)?;
+                } else if file.metadata()?.file_attributes() & 0x1 != 0 {
+                    clear_readonly(&file)?;
+                }
+                disposition(&file)?;
+            }
+        }
     }
 }
 

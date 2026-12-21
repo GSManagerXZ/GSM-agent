@@ -1,6 +1,8 @@
 mod archive;
 #[doc(hidden)]
 pub mod bridge;
+#[doc(hidden)]
+pub mod clone;
 mod directory;
 #[doc(hidden)]
 pub mod instance;

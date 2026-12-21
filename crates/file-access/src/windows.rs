@@ -1,6 +1,7 @@
 use super::*;
 mod binding;
 mod relative;
+pub(super) use relative::CloneStage;
 pub(crate) use relative::{clear_host_directory, host_directory_proof};
 use std::{
     fs::{self, File},
@@ -284,6 +285,10 @@ impl Client {
             return instance.directory(path).map(Directory);
         }
         relative::TreeStage::create(path_arg(path)?).map(Directory)
+    }
+    pub(super) fn clone_version(&self, generation: &str) -> io::Result<bool> {
+        self.check(generation)?;
+        Ok(true)
     }
 }
 

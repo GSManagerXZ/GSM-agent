@@ -24,9 +24,22 @@ pub(crate) use os::{
 #[cfg(windows)]
 #[path = "platform/windows.rs"]
 mod os;
-pub(crate) use os::panel;
+pub(crate) use os::{autostart, panel};
 #[cfg(windows)]
-pub(crate) use os::{firewall, write_policy_lock};
+pub(crate) use os::{boot, firewall, write_policy_lock};
+
+// 仅由本机安装入口在持锁、确认运行状态后调用。更新过程的临时停机不改变自启。
+pub(crate) fn sync_boot_after_install(target: crate::plugin_policy::Target, running: bool) {
+    if running && let Err(error) = autostart(target, true) {
+        let name = match target {
+            crate::plugin_policy::Target::Agent => "Agent",
+            crate::plugin_policy::Target::Panel => "面板",
+        };
+        eprintln!(
+            "{name}已安装，但未确认开机自启：{error:#}。请核对权限后从管理菜单再次选择启动。"
+        );
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg(target_os = "linux")]

@@ -11,7 +11,8 @@ pub(crate) use updater::*;
 
 const ROOT: &str = "/opt/GSManager-panel";
 const UNIT: &str = "/etc/systemd/system/gsm-panel.service";
-const NAME: &str = "gsm-panel.service";
+pub(super) const NAME: &str = "gsm-panel.service";
+const INSTALL: &str = "\n[Install]\nWantedBy=multi-user.target\n";
 const USER: &str = "_gsm_panel";
 const HOME: &str = "/nonexistent/gsm-panel";
 
@@ -117,7 +118,7 @@ pub fn command(executable: &Path) -> Result<Command> {
 
 fn unit() -> String {
     format!(
-        "# GSManager Panel setup registration\n[Unit]\nDescription=GSManager Panel\nAfter=network.target\n\n[Service]\nType=exec\nUser={USER}\nGroup={USER}\nNoNewPrivileges=yes\nUMask=0077\nWorkingDirectory={ROOT}\nEnvironment={}\nEnvironment={}\nEnvironment={}\nEnvironment={}\nExecStart=:{}\nTimeoutStopSec=30s\n",
+        "# GSManager Panel setup registration\n[Unit]\nDescription=GSManager Panel\nAfter=network.target\n\n[Service]\nType=exec\nUser={USER}\nGroup={USER}\nNoNewPrivileges=yes\nUMask=0077\nWorkingDirectory={ROOT}\nEnvironment={}\nEnvironment={}\nEnvironment={}\nEnvironment={}\nExecStart=:{}\nTimeoutStopSec=30s\n{INSTALL}",
         quote_systemd(std::ffi::OsStr::new(&format!(
             "GSM_PANEL_DATA_DIR={}",
             data().display()
@@ -137,6 +138,7 @@ enum Registration {
     Legacy,
     Previous,
     WithoutSigningPolicy,
+    WithoutInstall,
     Current,
 }
 
@@ -200,10 +202,14 @@ fn registration_content(content: &str) -> Result<Registration> {
     if content == current {
         return Ok(Registration::Current);
     }
-    if content == without_signing_unit(&current) {
+    let current = current.strip_suffix(INSTALL).unwrap();
+    if content == current {
+        return Ok(Registration::WithoutInstall);
+    }
+    if content == without_signing_unit(current) {
         return Ok(Registration::WithoutSigningPolicy);
     }
-    let old = previous_unit(&current);
+    let old = previous_unit(current);
     if content == old {
         return Ok(Registration::Previous);
     }
@@ -242,19 +248,9 @@ fn needs_reload(disk: Registration, values: &BTreeMap<String, String>) -> Result
     let reload = property("NeedDaemonReload");
     let stopped = matches!(active, "inactive" | "failed") && pid == "0";
     match (disk, load, fragment, reload) {
-        (
-            Registration::Current | Registration::Previous | Registration::WithoutSigningPolicy,
-            "loaded",
-            UNIT,
-            "no",
-        ) => Ok(false),
-        (Registration::Legacy, "loaded", UNIT, "no" | "yes")
-        | (
-            Registration::Current | Registration::Previous | Registration::WithoutSigningPolicy,
-            "loaded",
-            UNIT,
-            "yes",
-        ) => Ok(true),
+        (disk, "loaded", UNIT, "no" | "yes") if disk != Registration::Absent => {
+            Ok(disk == Registration::Legacy || reload == "yes")
+        }
         // 旧单元导致 bad-setting；写入修正版后中断也会留下相同缓存。
         (disk, "bad-setting", UNIT, _) if disk != Registration::Absent && stopped => Ok(true),
         (disk, "not-found", "", _) if active == "inactive" && pid == "0" => {
@@ -269,10 +265,7 @@ fn needs_reload(disk: Registration, values: &BTreeMap<String, String>) -> Result
 fn properties(allow_reload: bool) -> Result<BTreeMap<String, String>> {
     let on_disk = registration()?;
     let mut values = query()?;
-    let migration = matches!(
-        on_disk,
-        Registration::Legacy | Registration::Previous | Registration::WithoutSigningPolicy
-    );
+    let migration = !matches!(on_disk, Registration::Absent | Registration::Current);
     if needs_reload(on_disk, &values)? || (allow_reload && migration) {
         ensure!(
             allow_reload,
@@ -302,9 +295,9 @@ fn publish_unit(replace_legacy: bool) -> Result<()> {
     file.as_file().sync_all()?;
     if replace_legacy {
         ensure!(
-            matches!(
+            !matches!(
                 registration()?,
-                Registration::Legacy | Registration::Previous | Registration::WithoutSigningPolicy
+                Registration::Absent | Registration::Current
             ),
             "面板旧单元已变化，未覆盖；请重新核对"
         );
@@ -321,6 +314,10 @@ pub fn register() -> Result<()> {
     if registration()? == Registration::Absent {
         properties(false)?;
         ensure!(
+            !wants_link(NAME)?,
+            "已有同名面板开机链接，未接管，请核对后重试"
+        );
+        ensure!(
             owned()? && controlled_file(&binary())?,
             "未找到已核对归属的面板程序"
         );
@@ -328,6 +325,15 @@ pub fn register() -> Result<()> {
         systemctl(&["daemon-reload"])?;
     }
     properties(true)?;
+    Ok(())
+}
+
+pub(super) fn verify_boot_unit() -> Result<()> {
+    properties(true)?;
+    ensure!(
+        registration()? == Registration::Current,
+        "未确认面板系统服务归属"
+    );
     Ok(())
 }
 
@@ -376,6 +382,7 @@ pub fn stop() -> Result<()> {
 pub fn unregister() -> Result<()> {
     stop()?;
     if registration()? == Registration::Current {
+        remove_wants(NAME)?;
         state::remove_file(Path::new(UNIT))?;
         systemctl(&["daemon-reload"])?;
     }
@@ -418,7 +425,17 @@ mod tests {
                 .any(|line| line == format!("WorkingDirectory={ROOT}"))
         );
         assert_eq!(registration_content(&current)?, Registration::Current);
-        let previous = previous_unit(&current);
+        let old = current.strip_suffix(INSTALL).unwrap();
+        assert_eq!(registration_content(old)?, Registration::WithoutInstall);
+        assert_eq!(
+            registration_content(&without_signing_unit(old))?,
+            Registration::WithoutSigningPolicy
+        );
+        assert!(
+            registration_content(&current.replace("multi-user.target", "graphical.target"))
+                .is_err()
+        );
+        let previous = previous_unit(old);
         assert_eq!(registration_content(&previous)?, Registration::Previous);
         let legacy = legacy_unit(&previous);
         assert_eq!(registration_content(&legacy)?, Registration::Legacy);

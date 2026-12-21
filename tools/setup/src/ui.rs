@@ -678,7 +678,11 @@ impl Menu {
         if self.deployment.standard {
             self.theme.warn("将为所选面板启用持久的标准部署；运行中的面板会重启，已停止的面板保持停止。以后只允许可信完整离线覆盖。");
         }
-        if !confirm(&self.theme, "确认应用所选面板运行环境和部署策略？", false)? {
+        if !confirm(
+            &self.theme,
+            "确认应用所选面板运行环境和部署策略？运行中的面板会同步开机自启。",
+            false,
+        )? {
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -947,9 +951,13 @@ impl Menu {
             }
         }
         let actions = [
-            ("start", "启动面板", "启动受管面板并验证就绪"),
-            ("stop", "停止面板", "停止受管面板后台进程"),
-            ("restart", "重启面板", "重新启动受管面板并验证就绪"),
+            ("start", "启动面板", "启动受管面板，验证就绪并开启开机自启"),
+            ("stop", "停止面板", "停止受管面板并关闭面板开机自启"),
+            (
+                "restart",
+                "重启面板",
+                "重启受管面板，验证就绪并开启开机自启",
+            ),
         ];
         let mut items: Vec<SelectItem> = actions
             .iter()
@@ -1031,7 +1039,7 @@ impl Menu {
     fn update_package_updater(&self) -> Result<()> {
         if !confirm(
             &self.theme,
-            "确认部署或更新本机远程更新执行器？（不会立即重启 Agent）",
+            "确认部署或更新本机远程更新执行器？运行中的 Agent 会同步开机自启，不会立即重启。",
             false,
         )? {
             return Ok(());
@@ -1281,16 +1289,17 @@ impl Menu {
 
     fn power(&self) -> Result<()> {
         let items = vec![
-            SelectItem::new("启动 Agent").with_summary("启动后台 Agent 并验证健康回执"),
+            SelectItem::new("启动 Agent")
+                .with_summary("启动后台 Agent，验证健康回执并开启开机自启"),
             SelectItem::new("仅重启 Agent")
-                .with_summary("仅重启 Agent 管理进程，不影响独立运行中的游戏、终端或容器"),
+                .with_summary("重启 Agent 并开启开机自启，不影响独立运行中的游戏、终端或容器"),
             SelectItem::new("停止所有 GSM 进程")
-                .with_summary("停止本安装的 Agent、Worker 及空闲 Runner（不停止游戏或容器）"),
+                .with_summary("停止本安装的 Agent、Worker 及空闲 Runner，关闭 Agent 开机自启"),
             SelectItem::new("返回"),
         ];
         match select(&self.theme, "选择 Agent 运行状态操作", &items, 0, true)? {
             Some(0) => {
-                let h = self.installation.start()?;
+                let h = self.installation.start(false)?;
                 self.theme.success(format!(
                     "Agent 已就绪：{}（启动标识 {}）",
                     visible(&h.agent_version),
@@ -1299,8 +1308,7 @@ impl Menu {
             }
             Some(1) => {
                 if confirm(&self.theme, "确认仅重启 Agent？", false)? {
-                    self.installation.stop()?;
-                    let h = self.installation.start()?;
+                    let h = self.installation.start(true)?;
                     self.theme.success(format!(
                         "Agent 已重启并就绪（启动标识 {}）。",
                         visible(&h.boot_id)
@@ -1310,7 +1318,7 @@ impl Menu {
             Some(2) => {
                 if confirm(
                     &self.theme,
-                    "确认停止本安装的所有 GSM 进程？（不会停止游戏、Docker 或容器）",
+                    "确认停止本安装的 Agent 并关闭其开机自启？（不会停止面板、游戏、Docker 或容器）",
                     false,
                 )? {
                     self.installation.stop_all()?;

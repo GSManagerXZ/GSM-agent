@@ -33,8 +33,7 @@ const HOME: &str = "/nonexistent/gsm-agent";
 const NOLOGIN: &str = "/usr/sbin/nologin";
 const ANCHOR: &str = "/etc/gsm-agent-setup/registration.json";
 const UNIT: &str = "/etc/systemd/system/gsm-agent.service";
-const WANTS: &str = "/etc/systemd/system/multi-user.target.wants/gsm-agent.service";
-const WANT_TARGET: &str = "../gsm-agent.service";
+const WANTS: &str = "/etc/systemd/system/multi-user.target.wants";
 const MARKER: &str = "# GSM setup registration: ";
 const FILE_BUNDLE_HOLD: &str = "/etc/gsm-agent-setup/file-bundle-hold.json";
 const FILE_BUNDLE_CONDITION: &str =
@@ -233,7 +232,7 @@ pub(super) fn prepare_root(service: &Service) -> Result<()> {
     );
     if previous.is_none() {
         ensure!(
-            !wants_link()?,
+            !wants_link(NAME)?,
             "存在先前并非本安装器登记的同名开机启动链接，拒绝接管"
         );
     }
@@ -731,14 +730,13 @@ fn verify_agent(service: &Service) -> Result<(u32, u32)> {
     verify_program(service, &service.agent())
 }
 
-fn wants_link() -> Result<bool> {
-    let path = Path::new(WANTS);
-    let parent = path.parent().unwrap();
-    if !parent.exists() {
+fn wants_link(name: &str) -> Result<bool> {
+    let parent = Path::new(WANTS);
+    if !parent.try_exists()? {
         return Ok(false);
     }
     verify_dir(parent)?;
-    checked_wants_link(path, 0)
+    checked_wants_link(&parent.join(name), 0)
 }
 
 fn checked_wants_link(path: &Path, owner: u32) -> Result<bool> {
@@ -748,19 +746,71 @@ fn checked_wants_link(path: &Path, owner: u32) -> Result<bool> {
         Err(error) => return Err(error).context("不能核对同名开机启动链接"),
     };
     ensure!(
-        meta.is_symlink() && meta.uid() == owner && fs::read_link(path)? == Path::new(WANT_TARGET),
+        meta.is_symlink()
+            && meta.uid() == owner
+            && fs::read_link(path)? == Path::new("..").join(path.file_name().unwrap()),
         "同名开机启动项的类型、所有者或目标不符，拒绝接管"
     );
     Ok(true)
 }
 
-fn remove_wants() -> Result<bool> {
-    if !wants_link()? {
+fn set_wants_link(path: &Path, owner: u32, enabled: bool) -> Result<bool> {
+    if checked_wants_link(path, owner)? == enabled {
         return Ok(false);
     }
-    fs::remove_file(WANTS)?;
-    fs::File::open(Path::new(WANTS).parent().unwrap())?.sync_all()?;
+    if enabled {
+        std::os::unix::fs::symlink(Path::new("..").join(path.file_name().unwrap()), path)
+            .context("无法登记开机启动链接")?;
+    } else {
+        fs::remove_file(path).context("无法移除开机启动链接")?;
+    }
+    fs::File::open(path.parent().unwrap())?.sync_all()?;
     Ok(true)
+}
+
+fn remove_wants(name: &str) -> Result<bool> {
+    let parent = Path::new(WANTS);
+    if !parent.try_exists()? {
+        return Ok(false);
+    }
+    verify_dir(parent)?;
+    set_wants_link(&parent.join(name), 0, false)
+}
+
+pub(crate) fn autostart(target: crate::plugin_policy::Target, enabled: bool) -> Result<()> {
+    use crate::plugin_policy::Target;
+    require_admin()?;
+    let name = match target {
+        Target::Agent => {
+            let service = discover()?.context("没有本机 Agent 登记")?;
+            if owned(&service)?.is_none() {
+                ensure!(!enabled, "未确认 Agent 系统服务归属");
+                return remove_dangling_wants(&service);
+            }
+            NAME
+        }
+        Target::Panel => {
+            panel::verify_boot_unit()?;
+            panel::NAME
+        }
+    };
+    if enabled {
+        create_dir(Path::new(WANTS), 0o755)?;
+        set_wants_link(&Path::new(WANTS).join(name), 0, true)?;
+    } else {
+        remove_wants(name)?;
+    }
+    // 重试也重载：上次可能已落盘，但在通知 systemd 前中断。
+    systemctl(&["daemon-reload"])?;
+    let reply = systemctl(&["show", "--property=UnitFileState", "--value", "--", name])?;
+    let actual = String::from_utf8(reply.stdout)?;
+    let expected = if enabled { "enabled" } else { "disabled" };
+    ensure!(
+        wants_link(name)? == enabled && actual.trim() == expected,
+        "{name} 开机启动状态应为 {expected}，实际为 {}，请核对其他启动链接后重试",
+        actual.trim()
+    );
+    Ok(())
 }
 
 fn remove_dangling_wants(service: &Service) -> Result<()> {
@@ -774,7 +824,7 @@ fn remove_dangling_wants(service: &Service) -> Result<()> {
         owned(service)?.is_none(),
         "仍有同名 systemd 单元，拒绝清理残留链接"
     );
-    if remove_wants()? {
+    if remove_wants(NAME)? {
         systemctl(&["daemon-reload"])?;
     }
     Ok(())
@@ -824,13 +874,6 @@ pub(super) fn register(service: &Service) -> Result<()> {
         systemctl(&["daemon-reload"])?;
         ensure!(owned(service)?.is_some(), "systemd 未加载刚登记的服务");
     }
-    let wants = Path::new(WANTS);
-    create_dir(wants.parent().unwrap(), 0o755)?;
-    if !wants_link()? {
-        std::os::unix::fs::symlink(WANT_TARGET, wants).context("无法登记开机启动链接")?;
-        fs::File::open(wants.parent().unwrap())?.sync_all()?;
-        systemctl(&["daemon-reload"])?;
-    }
     Ok(())
 }
 
@@ -870,7 +913,7 @@ pub(super) fn unregister(service: &Service) -> Result<()> {
     }
     stop(service)?;
     ensure!(owned(service)?.is_some(), "服务登记已被其他操作更改");
-    remove_wants()?;
+    remove_wants(NAME)?;
     ensure!(
         unit_registration(anchor()?.as_ref())?.as_ref() == Some(service),
         "解除开机启动后服务文件已更改，拒绝删除"
@@ -964,14 +1007,41 @@ pub(super) fn installed_command(service: &Service, executable: &Path) -> Result<
 mod tests {
     use super::*;
     #[test]
+    fn manual_power_changes_only_the_selected_boot_link() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let uid = fs::symlink_metadata(temp.path())?.uid();
+        let agent = temp.path().join(NAME);
+        let panel = temp.path().join(panel::NAME);
+        for path in [&agent, &panel] {
+            assert!(set_wants_link(path, uid, true)?);
+            assert!(!set_wants_link(path, uid, true)?);
+        }
+        for (stop, other) in [(&panel, &agent), (&agent, &panel)] {
+            assert!(set_wants_link(stop, uid, false)?);
+            assert!(!set_wants_link(stop, uid, false)?);
+            assert!(!checked_wants_link(stop, uid)?);
+            assert!(checked_wants_link(other, uid)?);
+            assert!(set_wants_link(stop, uid, true)?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn validates_dangling_link_identity_without_touching_systemd() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let nominal = temp.path().join("gsm-agent.service");
         let uid = fs::symlink_metadata(temp.path())?.uid();
         assert!(!checked_wants_link(&nominal, uid)?);
-        std::os::unix::fs::symlink(WANT_TARGET, &nominal)?;
+        std::os::unix::fs::symlink("../gsm-agent.service", &nominal)?;
         assert!(checked_wants_link(&nominal, uid)?);
         assert!(checked_wants_link(&nominal, uid ^ 1).is_err());
+        let panel = temp.path().join("gsm-panel.service");
+        std::os::unix::fs::symlink("../gsm-panel.service", &panel)?;
+        assert!(checked_wants_link(&panel, uid)?);
+        fs::remove_file(&panel)?;
+        std::os::unix::fs::symlink("../gsm-agent.service", &panel)?;
+        assert!(set_wants_link(&panel, uid, false).is_err());
+        assert!(set_wants_link(&panel, uid, true).is_err());
         fs::remove_file(&nominal)?;
         std::os::unix::fs::symlink("../foreign-unit.service", &nominal)?;
         assert!(checked_wants_link(&nominal, uid).is_err());

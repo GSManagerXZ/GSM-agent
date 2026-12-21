@@ -869,7 +869,7 @@ impl Menu {
             self.theme
                 .kv("Agent 目录", visible(&service.root().display().to_string()));
             self.theme.info(if new_agent {
-                "安装后自动启动 Agent 并检查就绪。"
+                "安装后自动启动 Agent，检查就绪并开启开机自启。"
             } else if standard_agent {
                 "标准部署：插件或本体变更需重启运行中的 Agent；已停止则保持停止。"
             } else {
@@ -907,7 +907,7 @@ impl Menu {
                 );
             }
             self.theme.info(if new_panel {
-                "安装后启动面板并检查就绪；仅在数据库尚未初始化时创建首个管理员，不覆盖已有账号。"
+                "安装后启动面板，检查就绪并开启开机自启；仅在数据库尚未初始化时创建首个管理员，不覆盖已有账号。"
             } else {
                 "保留管理员、数据库与监听；切换构建或启用标准部署时重启运行中的面板，已停止则保持停止。"
             });
@@ -947,7 +947,7 @@ impl Menu {
             );
         }
         #[cfg(windows)]
-        self.theme.info("只用本地包，不联网下载；以当前用户身份后台运行，不注册系统服务。部署策略锁可能请求 UAC。");
+        self.theme.info("只用本地包，不联网下载。开机自启使用当前账户的 Windows 计划任务，不保存密码；登记任务及部署策略锁可能请求 UAC。");
         #[cfg(windows)]
         if new_panel || new_agent {
             self.theme.info("Windows 防火墙：仅对已开启且允许本地入站的配置文件按程序和监听地址放通 TCP，不开关防火墙，不开放游戏端口。规则变更可能逐组件请求 UAC，取消不影响安装。");

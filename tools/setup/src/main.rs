@@ -99,6 +99,18 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
     #[cfg(windows)]
+    if let Some(mode @ (platform::boot::HELPER | platform::boot::LAUNCH)) =
+        command.as_deref().and_then(OsStr::to_str)
+    {
+        return match platform::boot::run(mode, args.collect()) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("Windows 开机启动操作未完成：{error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(windows)]
     if command.as_deref().and_then(OsStr::to_str) == Some(platform::firewall::HELPER) {
         return match platform::firewall::elevated(args) {
             Ok(code) => ExitCode::from(code),

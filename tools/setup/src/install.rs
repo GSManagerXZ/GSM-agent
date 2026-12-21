@@ -524,11 +524,21 @@ impl Installation {
         Ok(())
     }
 
-    pub fn start(&self) -> Result<Health> {
+    pub fn start(&self, restart: bool) -> Result<Health> {
         let _lock = self.lock()?;
         self.no_pending()?;
         let record = self.need_record()?;
         self.files.verify_build(AGENT, &record.agent)?;
+        if restart {
+            self.stop_checked()?;
+        }
+        let health = self.start_locked(&record)?;
+        crate::platform::autostart(Target::Agent, true)
+            .context("Agent 已就绪，但开机自启未确认；请核对权限后重试启动")?;
+        Ok(health)
+    }
+
+    pub(super) fn start_locked(&self, record: &Record) -> Result<Health> {
         if matches!(self.service.status()?, Status::Missing) {
             self.service.register()?;
         }
@@ -579,12 +589,6 @@ impl Installation {
         }
     }
 
-    pub fn stop(&self) -> Result<()> {
-        let _lock = self.lock()?;
-        self.no_pending()?;
-        self.stop_checked()
-    }
-
     pub fn stop_all(&self) -> Result<()> {
         let _lock = self.lock()?;
         self.no_pending()?;
@@ -598,6 +602,8 @@ impl Installation {
             self.stop_owners(&record.agent, true)?;
         }
         self.stop_checked()?;
+        crate::platform::autostart(Target::Agent, false)
+            .context("Agent 已停止，但开机自启撤销未确认；请核对权限后重试停止")?;
         if check_owners {
             self.stop_owners(&record.agent, false)?;
         }
@@ -1067,7 +1073,14 @@ impl Installation {
             ids,
             (host, deployment, unsigned_generation),
             None,
-        )
+        )?;
+        if ids.contains(AGENT) {
+            crate::platform::sync_boot_after_install(
+                Target::Agent,
+                running(&self.service.status()?),
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn apply_agent_update_locked(
@@ -1943,7 +1956,11 @@ impl Installation {
         self.no_pending()?;
         let record = self.need_record()?;
         self.files.verify_build(AGENT, &record.agent)?;
-        crate::package_updater::deploy(&self.service)
+        crate::package_updater::deploy(&self.service)?;
+        if running(&self.service.status()?) {
+            crate::platform::autostart(Target::Agent, true)?;
+        }
+        Ok(())
     }
 
     pub fn recover(&self) -> Result<()> {
@@ -1982,6 +1999,9 @@ impl Installation {
         };
         let record = self.files.record()?;
         if record.as_ref() == Some(&tx.next) {
+            if tx.old.is_none() {
+                crate::platform::sync_boot_after_install(Target::Agent, true);
+            }
             return self.finish_committed(&tx);
         }
         if !tx.applying {
@@ -2233,6 +2253,8 @@ impl Installation {
             .context("Agent 尚未卸载，防火墙清理未确认；请核对受管规则及管理员权限后重试卸载")?;
         self.stop_checked()?;
         self.ensure_no_foreign_agent()?;
+        #[cfg(windows)]
+        crate::platform::boot::uninstall(Target::Agent)?;
         if let Some(record) = &record {
             if state::regular(&self.files.binary(AGENT))? {
                 let protected = !matches!(
@@ -2268,9 +2290,7 @@ impl Installation {
         if state::regular(&self.service.state().join("node-identity.json"))? {
             file_manager::uninstall(&file_manager::node(&self.service.state())?)?;
         }
-        if !matches!(self.service.status()?, Status::Missing) {
-            self.service.unregister()?;
-        }
+        self.service.unregister()?;
         if let Some(record) = &record {
             self.remove_binary(AGENT, Some(&record.agent))?;
         }

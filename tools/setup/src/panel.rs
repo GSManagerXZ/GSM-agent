@@ -608,7 +608,9 @@ pub fn apply_locked(
             }
             Ok(())
         },
-    )
+    )?;
+    platform::sync_boot_after_install(Target::Panel, os::pid()?.is_some());
+    Ok(())
 }
 
 pub(super) fn apply_locked_with(
@@ -792,6 +794,9 @@ pub(super) fn recover_locked() -> Result<()> {
         if tx.running || tx.old.is_none() {
             restore_running(&tx.next)?;
         }
+        if tx.old.is_none() {
+            platform::sync_boot_after_install(Target::Panel, true);
+        }
         return finish_committed(&tx);
     }
     verify_known_binary(&tx)?;
@@ -919,6 +924,11 @@ pub fn power(action: &str) -> Result<()> {
         }
         _ => anyhow::bail!("未知面板电源操作"),
     }
+    platform::autostart(Target::Panel, action != "stop").context(if action == "stop" {
+        "面板已停止，但开机自启撤销未确认；请核对权限后重试停止"
+    } else {
+        "面板已就绪，但开机自启未确认；请核对权限后重试启动"
+    })?;
     status()
 }
 
@@ -1013,6 +1023,9 @@ pub fn refresh_runtime(deployment: plugin_policy::Options, restart_running: bool
             "已写入部署锁，但未核实当前面板加载了受管策略路径"
         );
     }
+    if pid.is_some() {
+        platform::autostart(Target::Panel, true)?;
+    }
     println!("已核对面板网页更新运行环境；只接受此安装器的受信所有者签名。");
     status()
 }
@@ -1030,6 +1043,8 @@ pub fn remove(erase: bool) -> Result<()> {
     platform::firewall::reconcile(Target::Panel, &os::root()?, None, false)
         .context("面板尚未卸载，防火墙清理未确认；请核对受管规则及管理员权限后重试卸载")?;
     os::stop()?;
+    #[cfg(windows)]
+    platform::boot::uninstall(Target::Panel)?;
     os::unregister()?;
     panel_updater::remove_locked()?;
     state::remove_file(&path)?;
@@ -1066,7 +1081,7 @@ pub(super) fn restore_running(build: &Record) -> Result<()> {
     verify_running(build)
 }
 
-fn start_build(build: &Record) -> Result<()> {
+pub(super) fn start_build(build: &Record) -> Result<()> {
     state::verify_digest(&binary()?, &build.build.digest)?;
     os::register()?;
     os::start()?;

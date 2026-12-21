@@ -1,5 +1,8 @@
 use super::*;
 use anyhow::bail;
+#[path = "windows/boot.rs"]
+pub(crate) mod boot;
+pub(crate) use boot::autostart;
 #[path = "windows/clients.rs"]
 mod clients;
 #[path = "windows/firewall.rs"]

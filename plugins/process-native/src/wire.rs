@@ -28,6 +28,8 @@ pub struct Hello {
     #[serde(default, skip_serializing_if = "is_false")]
     pub native_interrupt: bool,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub native_console_input: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub java_home: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub jdk_guard: bool,
@@ -153,10 +155,12 @@ mod tests {
         assert!(!hello.create_id);
         assert!(!hello.cpu_cores);
         assert!(!hello.native_interrupt);
+        assert!(!hello.native_console_input);
         assert!(!hello.java_home);
         assert!(!hello.resolve_save);
         assert_eq!(serde_json::to_value(&hello).unwrap(), legacy);
         hello.native_interrupt = true;
+        hello.native_console_input = true;
         assert_eq!(
             serde_json::to_value(&hello).unwrap()["nativeInterrupt"],
             true
@@ -166,6 +170,7 @@ mod tests {
         let encoded = serde_json::to_value(hello).unwrap();
         assert_eq!(encoded["resourceProtocol"], 1);
         assert_eq!(encoded["createId"], true);
+        assert_eq!(encoded["nativeConsoleInput"], true);
     }
 
     #[test]

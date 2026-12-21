@@ -3,14 +3,14 @@ mod resources;
 pub use interrupt::interrupt_helper;
 pub use resources::Resources;
 
-use super::{Exit, Spawned, candidates, cwd};
+use super::{Exit, Spawned, StdinWrite, candidates, cwd};
 use crate::model::Config;
 use anyhow::{Context, Result, bail, ensure};
 use gsm_plugin_sdk::resource::ResourceSample;
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io,
+    io::{self, Read, Seek, SeekFrom},
     mem::size_of,
     os::windows::{
         ffi::OsStrExt,
@@ -45,6 +45,7 @@ pub struct Process {
     process: OwnedHandle,
     job: OwnedHandle,
     stop_input: Option<OwnedHandle>,
+    console_input: bool,
     stop_on_stdin_eof: bool,
     notified: bool,
     force: bool,
@@ -126,40 +127,50 @@ fn spawn_isolated(
         lpSecurityDescriptor: null_mut(),
         bInheritHandle: 1,
     };
-    let (input, stop_input) = if config.managed_stdin == Some(true) {
+    let console_input = !config.stop_on_stdin_eof && uses_console_input(&program, &config.args)?;
+    let (input, stop_input) = if console_input {
+        // GUI 程序自行 AllocConsole 时只替换空 stdin，两个输出管道仍按原样继承。
+        (None, None)
+    } else if config.managed_stdin == Some(true) {
         let (reader, writer) = managed_pipe(&access, run)?;
-        (reader, Some(writer))
+        (Some(reader), Some(writer))
     } else if config.stop_on_stdin_eof {
         let (reader, writer) = pipe(&access, true)?;
-        (reader, Some(writer))
+        (Some(reader), Some(writer))
     } else {
         (
-            owned(unsafe {
-                CreateFileW(
-                    wide(OsStr::new("NUL")).as_ptr(),
-                    GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    &access,
-                    OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
-                    null_mut(),
-                )
-            })
-            .context("无法打开空标准输入")?,
+            Some(
+                owned(unsafe {
+                    CreateFileW(
+                        wide(OsStr::new("NUL")).as_ptr(),
+                        GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        &access,
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL,
+                        null_mut(),
+                    )
+                })
+                .context("无法打开空标准输入")?,
+            ),
             None,
         )
     };
     let (output, stdout) = pipe(&access, false)?;
     let (errors, stderr) = pipe(&access, false)?;
-    let mut handles = [raw(&input), raw(&stdout), raw(&stderr)];
-    let attributes = Attributes::new(&mut handles)?;
+    let handles = [
+        input.as_ref().map_or(null_mut(), raw),
+        raw(&stdout),
+        raw(&stderr),
+    ];
+    let attributes = Attributes::new(&handles[usize::from(console_input)..])?;
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     let console = if config.stop_on_stdin_eof {
         CREATE_NO_WINDOW
     } else {
-        // CTRL_C_EVENT 不能按进程组定向。每次运行独占隐藏控制台，仍由原管道收发。
+        // CTRL_C_EVENT 不能按进程组定向。每次运行独占隐藏控制台。
         startup.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
         startup.StartupInfo.wShowWindow = 0; // SW_HIDE
         CREATE_NEW_CONSOLE
@@ -224,6 +235,7 @@ fn spawn_isolated(
                 process,
                 job,
                 stop_input,
+                console_input: console_input && config.managed_stdin == Some(true),
                 stop_on_stdin_eof: config.stop_on_stdin_eof,
                 notified: false,
                 force: false,
@@ -258,12 +270,19 @@ impl Process {
         Ok(result)
     }
 
-    pub fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    pub fn write_stdin(
+        &mut self,
+        bytes: &[u8],
+        deadline: std::time::Instant,
+    ) -> io::Result<StdinWrite> {
+        if self.console_input {
+            return interrupt::write_input(&self.process, &self.job, bytes, deadline);
+        }
         let handle = self
             .stop_input
             .as_ref()
             .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        write_pipe(handle, bytes)
+        write_pipe(handle, bytes).map(StdinWrite::Bytes)
     }
 
     pub fn force_stop(&mut self) {
@@ -307,9 +326,37 @@ impl Process {
     }
 }
 
+fn uses_console_input(program: &Path, args: &[String]) -> Result<bool> {
+    if !program
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("srcds.exe"))
+        && !args.iter().any(|arg| arg.eq_ignore_ascii_case("-console"))
+    {
+        return Ok(false);
+    }
+    // PE32 和 PE32+ 的 Subsystem 均在可选头偏移 68；普通 CUI 程序继续使用管道。
+    let mut file =
+        File::open(program).context("无法读取程序的 Windows 子系统，请检查读取权限后重试")?;
+    let mut dos = [0; 64];
+    file.read_exact(&mut dos)
+        .context("无法读取 Windows 程序头")?;
+    if &dos[..2] != b"MZ" {
+        return Ok(false);
+    }
+    let offset = u32::from_le_bytes(dos[60..].try_into().unwrap());
+    file.seek(SeekFrom::Start(offset.into()))?;
+    let mut pe = [0; 24 + 70];
+    file.read_exact(&mut pe)
+        .context("无法读取 Windows PE 子系统")?;
+    Ok(&pe[..4] == b"PE\0\0"
+        && u16::from_le_bytes([pe[20], pe[21]]) >= 70
+        && matches!(u16::from_le_bytes([pe[24], pe[25]]), 0x10b | 0x20b)
+        && u16::from_le_bytes([pe[92], pe[93]]) == 2)
+}
+
 struct Attributes(Vec<usize>);
 impl Attributes {
-    fn new(handles: &mut [HANDLE; 3]) -> Result<Self> {
+    fn new(handles: &[HANDLE]) -> Result<Self> {
         let mut bytes = 0;
         unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes) };
         ensure!(
@@ -332,7 +379,7 @@ impl Attributes {
                     0,
                     PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
                     handles.as_ptr().cast(),
-                    size_of::<[HANDLE; 3]>(),
+                    size_of_val(handles),
                     null_mut(),
                     null(),
                 )

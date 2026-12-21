@@ -35,6 +35,16 @@ pub enum Notification {
     Unavailable(String),
 }
 
+#[derive(Debug)]
+pub enum StdinWrite {
+    Bytes(usize),
+    // 控制台一次投递整行，不能像字节管道那样续写剩余部分。
+    #[cfg(windows)]
+    Partial(usize),
+    #[cfg(windows)]
+    Unknown(String),
+}
+
 pub struct Process {
     backend: backend::Process,
     limits: ResourceLimits,
@@ -81,11 +91,19 @@ impl Process {
         { self.backend.contained() }
     }
 
-    pub fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    pub fn write_stdin(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<StdinWrite> {
         if self.ended || self.stopping() {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         }
-        self.backend.write_stdin(bytes)
+        #[cfg(windows)]
+        {
+            self.backend.write_stdin(bytes, deadline)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = deadline;
+            self.backend.write_stdin(bytes).map(StdinWrite::Bytes)
+        }
     }
 
     pub fn poll(&mut self) -> Result<Option<Exit>> {

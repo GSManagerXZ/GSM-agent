@@ -317,6 +317,7 @@ pub async fn start(state: &Path) -> Result<Link> {
             || !hello.create_id
             || !hello.cpu_cores
             || !hello.native_interrupt
+            || (cfg!(windows) && !hello.native_console_input)
             || !hello.java_home
             || !hello.jdk_guard
             || !hello.resolve_save

@@ -1,5 +1,6 @@
 use super::*;
 use crate::model::SendCommandInput;
+use crate::platform::StdinWrite;
 use std::{
     io,
     sync::atomic::{AtomicBool, Ordering},
@@ -64,15 +65,21 @@ impl Service {
             inner.busy.insert(id);
             process
         };
-        let (written, reason) = write_line(&bytes, cancel, WRITE_LIMIT, |remaining| match process
-            .try_lock()
-        {
-            Ok(mut process) => process.write_stdin(remaining),
-            Err(std::sync::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                Err(io::Error::other("原运行句柄锁不可用"))
-            }
-        });
+        let (written, reason) =
+            write_line(
+                &bytes,
+                cancel,
+                WRITE_LIMIT,
+                |remaining, deadline| match process.try_lock() {
+                    Ok(mut process) => process.write_stdin(remaining, deadline),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        Err(io::ErrorKind::WouldBlock.into())
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        Err(io::Error::other("原运行句柄锁不可用"))
+                    }
+                },
+            );
         let partial = written != 0 && written < bytes.len();
         let lost_pipe = matches!(&reason, Some(WriteEnd::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe);
         let delivery = if written == bytes.len() {
@@ -87,15 +94,27 @@ impl Service {
         if written == 0 && matches!(reason, Some(WriteEnd::Cancelled)) {
             receipt["cancelled"] = json!(true);
         }
-        if let Some(reason) = reason {
-            receipt["reason"] = json!(reason.message());
-        }
-        let answer = Ok(receipt);
+        let answer = match reason {
+            #[cfg(windows)]
+            Some(WriteEnd::Unknown(reason)) => Err(Fault::unknown(format!(
+                "无法确认控制台输入结果：{reason}；已停用本代输入，请核对原运行，不要重发"
+            ))),
+            other => {
+                if let Some(reason) = other {
+                    receipt["reason"] = json!(reason.message());
+                }
+                Ok(receipt)
+            }
+        };
         let mut inner = self.inner.lock().unwrap();
         let poisoned = find(&inner.data, id)?
             .run
             .clone()
-            .filter(|run| (partial || lost_pipe) && run.run_id == run_id && run.managed_stdin)
+            .filter(|run| {
+                (partial || lost_pipe || answer.is_err())
+                    && run.run_id == run_id
+                    && run.managed_stdin
+            })
             .map(|mut run| {
                 // 不关闭管道以免触发 EOF；后续命令不得接到未完成的一行上。
                 run.managed_stdin = false;
@@ -128,6 +147,8 @@ enum WriteEnd {
     Cancelled,
     TimedOut,
     Io(io::Error),
+    #[cfg(windows)]
+    Unknown(String),
 }
 impl WriteEnd {
     fn message(self) -> String {
@@ -135,6 +156,8 @@ impl WriteEnd {
             Self::Cancelled => "等待输入管道时已取消".into(),
             Self::TimedOut => "在时限内无法完成标准输入写入".into(),
             Self::Io(error) => format!("标准输入写入失败：{error}"),
+            #[cfg(windows)]
+            Self::Unknown(reason) => reason,
         }
     }
 }
@@ -143,7 +166,7 @@ fn write_line(
     bytes: &[u8],
     cancel: &AtomicBool,
     limit: Duration,
-    mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+    mut write: impl FnMut(&[u8], Instant) -> io::Result<StdinWrite>,
 ) -> (usize, Option<WriteEnd>) {
     let deadline = Instant::now() + limit;
     let mut written = 0;
@@ -154,12 +177,23 @@ fn write_line(
         if Instant::now() >= deadline {
             return (written, Some(WriteEnd::TimedOut));
         }
-        match write(&bytes[written..]) {
-            Ok(n) if n != 0 => {
+        match write(&bytes[written..], deadline) {
+            #[cfg(windows)]
+            Ok(StdinWrite::Unknown(reason)) => return (written, Some(WriteEnd::Unknown(reason))),
+            #[cfg(windows)]
+            Ok(StdinWrite::Partial(n)) => {
+                return (
+                    written + n,
+                    Some(WriteEnd::Io(io::Error::other(
+                        "控制台只接受了部分按键，已停用本代输入，请核对原运行，不要重发",
+                    ))),
+                );
+            }
+            Ok(StdinWrite::Bytes(n)) if n != 0 => {
                 written += n;
                 continue;
             }
-            Ok(_) => (),
+            Ok(StdinWrite::Bytes(_)) => (),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -202,21 +236,47 @@ mod tests {
     #[test]
     fn backpressure_is_bounded_and_cancellation_keeps_known_partial_bytes() {
         let cancel = AtomicBool::new(false);
-        let (n, end) = write_line(b"text\n", &cancel, Duration::from_millis(15), |_| Ok(0));
+        let (n, end) = write_line(b"text\n", &cancel, Duration::from_millis(15), |_, _| {
+            Ok(StdinWrite::Bytes(0))
+        });
         assert_eq!(n, 0);
         assert!(matches!(end, Some(WriteEnd::TimedOut)));
-        let (n, end) = write_line(b"text\n", &cancel, WRITE_LIMIT, |line| {
+        let (n, end) = write_line(b"text\n", &cancel, WRITE_LIMIT, |line, _| {
             assert_eq!(line, b"text\n");
             cancel.store(true, Ordering::Release);
-            Ok(2)
+            Ok(StdinWrite::Bytes(2))
         });
         assert_eq!(n, 2);
         assert!(matches!(end, Some(WriteEnd::Cancelled)));
-        let (n, end) = write_line(b"text\n", &cancel, WRITE_LIMIT, |_| {
+        let (n, end) = write_line(b"text\n", &cancel, WRITE_LIMIT, |_, _| {
             panic!("已取消，不写入")
         });
         assert_eq!(n, 0);
         assert!(matches!(end, Some(WriteEnd::Cancelled)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn incomplete_console_delivery_never_resumes_or_replays() {
+        for uncertain in [false, true] {
+            let mut calls = 0;
+            let (written, end) =
+                write_line(b"text\n", &AtomicBool::new(false), WRITE_LIMIT, |_, _| {
+                    calls += 1;
+                    assert_eq!(calls, 1);
+                    Ok(if uncertain {
+                        StdinWrite::Unknown("未收到回执".into())
+                    } else {
+                        StdinWrite::Partial(3)
+                    })
+                });
+            if uncertain {
+                assert!(matches!(end, Some(WriteEnd::Unknown(_))));
+            } else {
+                assert_eq!(written, 3);
+                assert!(matches!(end, Some(WriteEnd::Io(_))));
+            }
+        }
     }
 
     #[test]
@@ -317,7 +377,11 @@ mod tests {
         let process = runner.inner.lock().unwrap().active[&id].clone();
         let mut blocked = false;
         for _ in 0..512 {
-            if let Err(error) = process.lock().unwrap().write_stdin(&[b'x'; 4096]) {
+            if let Err(error) = process
+                .lock()
+                .unwrap()
+                .write_stdin(&[b'x'; 4096], Instant::now() + WRITE_LIMIT)
+            {
                 assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
                 blocked = true;
                 break;

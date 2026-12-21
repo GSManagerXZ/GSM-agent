@@ -352,8 +352,8 @@ impl Batch {
                     &item.path,
                     &queued.revision,
                     Format::select(item.format.as_ref(), Some(&item.path))?,
-                    &mut scan.bytes,
-                    &mut scan.remaining,
+                    self.preview,
+                    (&mut scan.bytes, &mut scan.remaining),
                 )?;
                 let mut merged = HashSet::new();
                 for (name, dir) in expansion.entries() {

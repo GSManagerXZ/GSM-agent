@@ -255,7 +255,42 @@ fn list_inner(
     limit: usize,
     scoped: bool,
 ) -> io::Result<Vec<Entry>> {
-    let mut page = std::collections::BTreeMap::new();
+    crate::list_page(
+        after,
+        limit,
+        scoped,
+        |_, visit| list_names(dir, scoped, visit),
+        |name| {
+            let file = match child(dir, OsStr::new(name), 0, false, 1, true) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let mut item = entry(Path::new(name), &file)?;
+            if scoped {
+                if !stage_component(name)
+                    || item.kind == EntryKind::Other
+                    || !instance::unlinked(&file, item.kind)?
+                {
+                    item.kind = EntryKind::Other;
+                    item.identity.clear();
+                    item.revision.clear();
+                    item.size = 0;
+                    item.modified_ms = None;
+                } else {
+                    instance::change_revision(&file, &mut item)?;
+                }
+            }
+            Ok(Some(item))
+        },
+    )
+}
+
+fn list_names(
+    dir: &File,
+    scoped: bool,
+    visit: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
     let mut buffer = [0u64; 512];
     let mut restart = 1;
     loop {
@@ -273,7 +308,7 @@ fn list_inner(
                 buffer.as_mut_ptr().cast(),
                 size_of_val(&buffer) as u32,
                 12,
-                1,
+                u8::from(!scoped),
                 std::ptr::null(),
                 restart,
             )
@@ -289,53 +324,38 @@ fn list_inner(
         if !(12..=bytes.len()).contains(&status.bytes) {
             return Err(invalid("invalid directory record"));
         }
-        let len = u32::from_ne_bytes(bytes[8..12].try_into().unwrap()) as usize;
-        if len % 2 != 0 || len > status.bytes - 12 {
-            return Err(invalid("invalid directory name length"));
-        }
-        let name = String::from_utf16(
-            &bytes[12..12 + len]
-                .chunks_exact(2)
-                .map(|v| u16::from_ne_bytes([v[0], v[1]]))
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|_| invalid("directory entry is not valid Unicode"))?;
-        if name == "."
-            || name == ".."
-            || after.is_some_and(|v| name.as_str() <= v)
-            || (scoped && instance::staging_name(&name))
-        {
-            continue;
-        }
-        if page.len() == limit && page.last_key_value().is_some_and(|(last, _)| &name >= last) {
-            continue;
-        }
-        let file = match child(&dir, OsStr::new(&name), 0, false, 1, true) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        let mut item = entry(Path::new(&name), &file)?;
-        if scoped {
-            if !stage_component(&name)
-                || item.kind == EntryKind::Other
-                || !instance::unlinked(&file, item.kind)?
-            {
-                item.kind = EntryKind::Other;
-                item.identity.clear();
-                item.revision.clear();
-                item.size = 0;
-                item.modified_ms = None;
-            } else {
-                instance::change_revision(&file, &mut item)?;
+        // FileNamesInformation 一次可能返回多条，逐条校验系统给出的范围。
+        let mut rest = &bytes[..status.bytes];
+        loop {
+            let next = u32::from_ne_bytes(rest[..4].try_into().unwrap()) as usize;
+            let len = u32::from_ne_bytes(rest[8..12].try_into().unwrap()) as usize;
+            if len == 0 || len % 2 != 0 || len > rest.len() - 12 {
+                return Err(invalid(
+                    "读取目录失败：系统返回的文件名长度无效，请刷新后重试",
+                ));
             }
-        }
-        page.insert(name, item);
-        if page.len() > limit {
-            page.pop_last();
+            if next != 0 && (next < 12 + len || next > rest.len() - 12) {
+                return Err(invalid(
+                    "读取目录失败：系统返回的下一条偏移无效，请刷新后重试",
+                ));
+            }
+            let name = String::from_utf16(
+                &rest[12..12 + len]
+                    .chunks_exact(2)
+                    .map(|v| u16::from_ne_bytes([v[0], v[1]]))
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|_| invalid("directory entry is not valid Unicode"))?;
+            if name != "." && name != ".." && !(scoped && instance::staging_name(&name)) {
+                visit(&name)?;
+            }
+            if next == 0 {
+                break;
+            }
+            rest = &rest[next..];
         }
     }
-    Ok(page.into_values().collect())
+    Ok(())
 }
 pub(super) fn mkdir(path: &Path) -> io::Result<()> {
     let (parent, name) = target(path)?;

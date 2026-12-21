@@ -609,6 +609,14 @@ async fn extract_merges_nested_files_and_upload_creates_only_directories() {
         assert_eq!(fs::read(game.join(file)).unwrap(), b"keep");
     }
     assert!(game.join("pkg.zip").exists());
+    let stale = w
+        .batch(
+            scope,
+            json!({"action":"extract","items":items,"decisions":decisions}),
+        )
+        .await;
+    assert_eq!(stale["results"][0]["status"], "failed", "{stale}");
+    assert_eq!(fs::read(game.join("dir/a")).unwrap(), b"fresh");
     let items = json!([{"path":"folder/child","kind":"directory"},{"path":"folder","kind":"directory"},{"path":"dir","kind":"directory"}]);
     let upload = w.batch(scope, json!({"action":"upload","preview":true,"items":[items[0],items[2],{"path":"blocked/d","kind":"file"},{"path":"dir/a","kind":"file"}]})).await;
     assert_eq!(upload["conflicts"][0]["path"], "blocked");
@@ -662,6 +670,24 @@ async fn batch_rejects_archive_aliases_and_excess_conflicts_before_any_publicati
     assert_eq!(bad["conflicts"], json!([]));
     assert_eq!(fs::read(game.join("dest/pack.zip")).unwrap(), before);
     assert!(!game.join("dest/new.txt").exists());
+    // 模拟正文传输损坏：清单可读，但正式校验不能将正常的前一条发布到已有目录。
+    zip("damaged.zip", &["one".into(), "two".into()]);
+    let source = game.join("damaged.zip");
+    let mut data = fs::read(&source).unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&data)).unwrap();
+    let offset = archive.by_index(1).unwrap().data_start().unwrap();
+    drop(archive);
+    data[offset as usize] ^= 1;
+    fs::write(&source, data).unwrap();
+    for preview in [true, false] {
+        let result = w.batch(scope, json!({"action":"extract","preview":preview,"items":[{"path":"damaged.zip","target":"dest"}]})).await;
+        if preview {
+            assert_eq!(result["results"], json!([]), "{result}");
+        } else {
+            assert_eq!(result["results"][0]["status"], "failed", "{result}");
+        }
+        assert!(!game.join("dest/one").exists() && !game.join("dest/two").exists());
+    }
     let names: Vec<_> = (0..129).map(|i| format!("file-{i}")).collect();
     for path in &names {
         fs::write(game.join("dest").join(path), "keep").unwrap();

@@ -4,6 +4,32 @@ use gsm_file_access::{Access, EntryKind, WriteMode};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 #[test]
+#[ignore = "手工测量本地一万项实例目录的热缓存首页"]
+fn measure_instance_page() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("game");
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let scoped =
+        access.instance(&access.bind_directory(root.to_str().unwrap(), &g, true, false)?)?;
+    for i in 0..10_000 {
+        std::fs::write(root.join(format!("entry-{i:04}")), [])?;
+    }
+    let mut samples = Vec::new();
+    for _ in 0..21 {
+        let start = std::time::Instant::now();
+        let page = scoped.list("", &g, None, 100)?;
+        samples.push(start.elapsed());
+        assert_eq!(page.len(), 100);
+        assert_eq!(page[99].name, "entry-0099");
+    }
+    let warm = &mut samples[1..];
+    warm.sort();
+    eprintln!("一万项取一百项，20 次 p50={:?} p95={:?}", warm[9], warm[18]);
+    Ok(())
+}
+
+#[test]
 fn access_outside_install_and_atomic_staging() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let p = dir.path().join("中文 name.txt");

@@ -6,7 +6,6 @@ use crate::{
     Entry, EntryKind, WriteMode, changed, denied, invalid, relative_components, unsupported,
 };
 use std::{
-    collections::BTreeMap,
     ffi::{CStr, CString},
     fs::{File, Metadata},
     io::{self, Write},
@@ -447,40 +446,35 @@ impl Root {
         }
         let path = self.path(path)?;
         let dir = open(&self.dir, path, DIR)?;
-        let mut page = BTreeMap::new();
-        list_names(&dir, |name| {
-            if (path == "." && (name == self.hidden || name.starts_with(".gsm-file-staging-")))
-                || after.is_some_and(|after| name <= after)
-            {
-                return Ok(());
-            }
-            if page.len() == limit
-                && page
-                    .last_key_value()
-                    .is_some_and(|(last, _): (&String, &Entry)| name >= last.as_str())
-            {
-                return Ok(());
-            }
-            let item = match raw_entry(&dir, name) {
-                Ok(item) => item,
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Entry {
+        crate::list_page(
+            after,
+            limit,
+            self.instance.is_some(),
+            |again, visit| {
+                // fdopendir 使用 dup，共享目录偏移；补页要从已固定目录重新打开。
+                let reset = again.then(|| open(&dir, ".", DIR)).transpose()?;
+                list_names(reset.as_ref().unwrap_or(&dir), |name| {
+                    if path == "."
+                        && (name == self.hidden || name.starts_with(".gsm-file-staging-"))
+                    {
+                        return Ok(());
+                    }
+                    visit(name)
+                })
+            },
+            |name| match raw_entry(&dir, name) {
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(Some(Entry {
                     name: name.into(),
                     kind: EntryKind::Other,
                     size: 0,
                     modified_ms: None,
                     revision: String::new(),
                     identity: String::new(),
-                },
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            page.insert(name.into(), item);
-            if page.len() > limit {
-                page.pop_last();
-            }
-            Ok(())
-        })?;
-        Ok(page.into_values().collect())
+                })),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                result => result.map(Some),
+            },
+        )
     }
     fn target(&self, path: &str) -> io::Result<Target> {
         let mut target = Target::new(&self.dir, self.path(path)?)?;

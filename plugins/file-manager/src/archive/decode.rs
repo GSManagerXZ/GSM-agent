@@ -46,7 +46,7 @@ pub struct Decoder {
     _job: limits::Job,
 }
 impl Decoder {
-    pub fn start(input: File, format: Format) -> Result<Self, CallError> {
+    pub fn start(input: File, format: Format, zip_manifest: bool) -> Result<Self, CallError> {
         let mut child = Command::new(std::env::current_exe().map_err(fs_error)?)
             .arg("--decode-archive")
             .arg(format.name())
@@ -66,7 +66,8 @@ impl Decoder {
                 return Err(fs_error(error));
             }
         };
-        let signal = child.stdin.take().expect("piped stdin").write_all(&[1]);
+        let start = if zip_manifest { 2 } else { 1 };
+        let signal = child.stdin.take().expect("piped stdin").write_all(&[start]);
         if let Err(error) = signal {
             let _ = child.kill();
             let _ = child.wait();
@@ -148,10 +149,14 @@ pub fn run_decoder(format: &str, parent: u32) -> anyhow::Result<()> {
     let input = limits::decoder_input(parent)?;
     let mut start = [0];
     io::stdin().read_exact(&mut start)?;
-    anyhow::ensure!(start == [1], "解码子进程启动确认无效");
     let format = Format::parse(format).ok_or_else(|| anyhow::anyhow!("未知解码格式"))?;
     let mut out = BufWriter::new(io::stdout().lock());
-    match decode(input, format, &mut out) {
+    let result = match start {
+        [1] => decode(input, format, &mut out),
+        [2] if format == Format::Zip => zip(input, Records::new(&mut out), true),
+        _ => anyhow::bail!("解码子进程启动确认无效"),
+    };
+    match result {
         Ok(()) => block(&mut out, &[])?,
         Err(error) => {
             let error: String = error.to_string().chars().take(1024).collect();
@@ -202,6 +207,13 @@ struct Records<W> {
     count: usize,
 }
 impl<W: Write> Records<W> {
+    fn new(out: W) -> Self {
+        Self {
+            out,
+            total: 0,
+            count: 0,
+        }
+    }
     fn entry(
         &mut self,
         path: &str,
@@ -254,11 +266,7 @@ impl<W: Write> Records<W> {
 }
 
 fn decode(input: impl Read + Seek, format: Format, output: &mut impl Write) -> anyhow::Result<()> {
-    let records = Records {
-        out: output,
-        total: 0,
-        count: 0,
-    };
+    let records = Records::new(output);
     match format {
         Format::Tar => tar(input, records),
         Format::TarGz => tar(flate2::read::MultiGzDecoder::new(input), records),
@@ -276,7 +284,7 @@ fn decode(input: impl Read + Seek, format: Format, output: &mut impl Write) -> a
             );
             Ok(())
         }
-        Format::Zip => zip(input, records),
+        Format::Zip => zip(input, records, false),
         Format::Seven => seven(input, records),
         Format::Rar => rar(input, records),
     }
@@ -328,7 +336,11 @@ fn tar(input: impl Read, mut records: Records<impl Write>) -> anyhow::Result<()>
     Ok(())
 }
 
-fn zip(mut input: impl Read + Seek, mut records: Records<impl Write>) -> anyhow::Result<()> {
+fn zip(
+    mut input: impl Read + Seek,
+    mut records: Records<impl Write>,
+    manifest: bool,
+) -> anyhow::Result<()> {
     {
         let mut archive = zip::ZipArchive::new(&mut input)?;
         archive.validate_header_consistency()?;
@@ -378,7 +390,14 @@ fn zip(mut input: impl Read + Seek, mut records: Records<impl Write>) -> anyhow:
             "ZIP 条目名称不能无损解码"
         );
         let size = file.size();
-        records.send(&name, directory, Some(size), &mut file)?;
+        if manifest {
+            // 仍通过 by_index 打开并核对头、类型和预算；正文长度与 CRC 只在执行时验证。
+            anyhow::ensure!(!directory || size == 0, "目录条目不应携带文件正文");
+            records.entry(&name, directory, Some(size))?;
+            records.total += size;
+        } else {
+            records.send(&name, directory, Some(size), &mut file)?;
+        }
     }
     Ok(())
 }

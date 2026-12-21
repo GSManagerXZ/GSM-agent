@@ -25,8 +25,16 @@ pub(in crate::linux) struct Connection {
     stream: Arc<Mutex<Option<UnixStream>>>,
     generation: String,
     root: Option<String>,
+    binary: bool,
 }
 impl Connection {
+    fn verified_generation(&self) -> io::Result<String> {
+        let result: String = self.exchange(&Call::Probe(Request::Generation {}), false)?;
+        if result != self.generation {
+            return Err(changed());
+        }
+        Ok(result)
+    }
     fn binding_version(&self) -> io::Result<bool> {
         self.version(Request::DirectoryBindingVersion {})
     }
@@ -47,15 +55,38 @@ impl Connection {
         }
     }
     fn call<T: DeserializeOwned>(&self, req: Request, mutation: bool) -> io::Result<T> {
-        self.exchange(
-            &Call::Scoped(Scoped {
-                generation: self.generation.clone(),
-                request: req,
-            }),
-            mutation,
-        )
+        self.exchange(&Call::scoped(&self.generation, req), mutation)
+    }
+    fn open<T: DeserializeOwned>(&mut self, req: Request) -> io::Result<T> {
+        let call = Call::Scoped(Scoped {
+            generation: self.generation.clone(),
+            request: req,
+            body_version: Some(BODY_VERSION),
+        });
+        let (value, binary) = self.transaction(false, |stream| {
+            Ok(match request::<Opened<T>>(stream, &call)? {
+                Ok(Opened::Negotiated(BODY_VERSION, value)) => Ok((value, true)),
+                Ok(Opened::Legacy(value)) => Ok((value, false)),
+                Ok(Opened::Negotiated(_, _)) => {
+                    return Err(invalid(
+                        "文件执行器正文版本不兼容，已停止传输，请更新文件组件",
+                    ));
+                }
+                Err(error) => Err(error),
+            })
+        })?;
+        self.binary = binary;
+        Ok(value)
     }
     fn exchange<T: DeserializeOwned>(&self, call: &Call, mutation: bool) -> io::Result<T> {
+        self.transaction(mutation, |stream| request(stream, call))
+    }
+    // 同一把锁覆盖控制帧、正文和回执；任一帧不完整即作废所有共享句柄。
+    fn transaction<T>(
+        &self,
+        mutation: bool,
+        run: impl FnOnce(&mut UnixStream) -> io::Result<Result<T, Failure>>,
+    ) -> io::Result<T> {
         let mut state = self
             .stream
             .lock()
@@ -66,7 +97,7 @@ impl Connection {
                 "file executor connection no longer usable",
             )
         })?;
-        match request(stream, call) {
+        match run(stream) {
             Ok(reply) => reply.map_err(io::Error::from),
             Err(error) => {
                 *state = None;
@@ -111,7 +142,7 @@ impl Client {
     pub(crate) fn recursive(&self) -> Self {
         self.clone()
     }
-    fn connect(&self, expected: Option<&str>) -> io::Result<Connection> {
+    fn registration(&self, expected: Option<&str>) -> io::Result<Registration> {
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -135,6 +166,10 @@ impl Client {
         if expected.is_some_and(|expected| expected != reg.generation) {
             return Err(changed());
         }
+        Ok(reg)
+    }
+    fn connect(&self, expected: Option<&str>) -> io::Result<Connection> {
+        let reg = self.registration(expected)?;
         let stream = connect_local(&reg.socket)?;
         options(&stream)?;
         if peer_uid(&stream)? != reg.executor_uid {
@@ -144,15 +179,19 @@ impl Client {
             stream: Arc::new(Mutex::new(Some(stream))),
             generation: reg.generation,
             root: reg.root,
+            binary: false,
         })
     }
     pub(crate) fn generation(&self) -> io::Result<String> {
+        self.connect(None)?.verified_generation()
+    }
+    pub(crate) fn instance_capabilities(&self) -> io::Result<(String, bool, bool)> {
         let conn = self.connect(None)?;
-        let result: String = conn.exchange(&Call::Probe(Request::Generation {}), false)?;
-        if result != conn.generation {
-            return Err(changed());
-        }
-        Ok(result)
+        let generation = conn.verified_generation()?;
+        let available = conn.version(Request::InstanceVersion {})?;
+        let batch = available && conn.version(Request::InstanceBatchVersion {})?;
+        self.registration(Some(&generation))?;
+        Ok((generation, available, batch))
     }
     pub(crate) fn instance_available(&self, generation: &str) -> io::Result<bool> {
         self.connect(Some(generation))?
@@ -337,11 +376,9 @@ impl Client {
         )
     }
     pub(crate) fn open_read(&self, path: &str, generation: &str) -> io::Result<Reader> {
-        let conn = self.connect(Some(generation))?;
-        let metadata = conn.call(
-            self.scoped(Request::OpenRead { path: path.into() }, generation)?,
-            false,
-        )?;
+        let mut conn = self.connect(Some(generation))?;
+        let metadata =
+            conn.open(self.scoped(Request::OpenRead { path: path.into() }, generation)?)?;
         Ok(Reader {
             conn,
             metadata,
@@ -354,17 +391,14 @@ impl Client {
         generation: &str,
         mode: WriteMode,
     ) -> io::Result<Writer> {
-        let conn = self.connect(Some(generation))?;
-        conn.call::<()>(
-            self.scoped(
-                Request::BeginWrite {
-                    path: path.into(),
-                    mode,
-                },
-                generation,
-            )?,
-            false,
-        )?;
+        let mut conn = self.connect(Some(generation))?;
+        conn.open::<()>(self.scoped(
+            Request::BeginWrite {
+                path: path.into(),
+                mode,
+            },
+            generation,
+        )?)?;
         Ok(Writer { conn, done: false })
     }
     pub(crate) fn mkdir(&self, path: &str, generation: &str) -> io::Result<()> {
@@ -417,11 +451,8 @@ impl Client {
         )
     }
     pub(crate) fn begin_directory(&self, path: &str, generation: &str) -> io::Result<Directory> {
-        let conn = self.connect(Some(generation))?;
-        conn.call::<()>(
-            self.scoped(Request::BeginDirectory { path: path.into() }, generation)?,
-            false,
-        )?;
+        let mut conn = self.connect(Some(generation))?;
+        conn.open::<()>(self.scoped(Request::BeginDirectory { path: path.into() }, generation)?)?;
         Ok(Directory { conn })
     }
 }
@@ -479,27 +510,22 @@ impl Read for Reader {
             return Ok(0);
         }
         let size = chunk(buf.len());
-        let bytes: Vec<u8> = self.conn.call(
+        let call = Call::scoped(
+            &self.conn.generation,
             Request::Read {
                 offset: self.pos,
                 size,
             },
-            false,
-        )?;
-        if bytes.len() > size {
-            *self
-                .conn
-                .stream
-                .lock()
-                .map_err(|_| io::Error::other("IPC lock poisoned"))? = None;
-            return Err(invalid("invalid IPC read size"));
-        }
-        buf[..bytes.len()].copy_from_slice(&bytes);
+        );
+        let n = self.conn.transaction(false, |stream| {
+            send(stream, &call)?;
+            receive_read(stream, self.conn.binary, buf)
+        })?;
         self.pos = self
             .pos
-            .checked_add(bytes.len() as u64)
+            .checked_add(n as u64)
             .ok_or_else(|| invalid("read offset overflow"))?;
-        Ok(bytes.len())
+        Ok(n)
     }
 }
 impl Seek for Reader {
@@ -545,12 +571,10 @@ impl Write for Writer {
         if n == 0 {
             return Ok(0);
         }
-        self.conn.call::<()>(
-            Request::Write {
-                data: buf[..n].to_vec(),
-            },
-            false,
-        )?;
+        self.conn.transaction::<()>(false, |stream| {
+            write_chunk(stream, &self.conn.generation, self.conn.binary, &buf[..n])?;
+            receive(stream)
+        })?;
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {

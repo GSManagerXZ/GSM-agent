@@ -1,4 +1,4 @@
-//! 合并解压时先在 Worker 私有临时文件内验证全部正文；暂存偏移只由实际解码字节决定。
+//! 预检不暂存展开正文；仅执行阶段可发布，偏移由实际解码字节决定。
 use super::{Format, decode_source, limits::Scratch, paths};
 use crate::{management::fs_error, tree};
 use gsm_file_access::{Access, WriteHandle, WriteMode};
@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(crate) struct Expansion {
-    data: Scratch,
+    data: Option<Scratch>,
     // 包括隐式目录和目标根。按前缀排序使父项总先于后代。
     entries: BTreeMap<String, Option<Range<u64>>>,
 }
@@ -22,13 +22,24 @@ impl Expansion {
         source: &str,
         revision: &str,
         format: Format,
-        total: &mut u64,
-        remaining: &mut usize,
+        preview: bool,
+        (total, remaining): (&mut u64, &mut usize),
     ) -> Result<Self, CallError> {
-        let (mut decoder, gz_name) =
-            decode_source(access, generation, source, format, Some(revision))?;
+        let zip_manifest = preview && format == Format::Zip;
+        let (mut decoder, gz_name) = decode_source(
+            access,
+            generation,
+            source,
+            format,
+            Some(revision),
+            zip_manifest,
+        )?;
         let mut names = paths::Paths::default();
-        let mut data = Scratch::new().map_err(fs_error)?;
+        let mut data = (!preview)
+            .then(Scratch::new)
+            .transpose()
+            .map_err(fs_error)?;
+        let base = *total;
         let mut entries = BTreeMap::from([(String::new(), None)]);
         while let Some(record) = decoder.record()? {
             let path =
@@ -41,9 +52,21 @@ impl Expansion {
                 entries.insert(dir, None);
             }
             if !record.directory {
-                let start = data.len();
-                decoder.body(&mut data, total, record.len)?;
-                entries.insert(path, Some(start..data.len()));
+                let start = *total - base;
+                if zip_manifest {
+                    let len = record
+                        .len
+                        .ok_or_else(|| CallError::invalid("ZIP 清单缺少条目长度"))?;
+                    if len > tree::MAX_BYTES - *total {
+                        return Err(tree::budget("解压输出超过 8 GiB"));
+                    }
+                    *total += len;
+                } else if let Some(file) = &mut data {
+                    decoder.body(file, total, record.len)?;
+                } else {
+                    decoder.body(&mut std::io::sink(), total, record.len)?;
+                }
+                entries.insert(path, Some(start..*total - base));
             }
         }
         decoder.finish()?;
@@ -65,11 +88,15 @@ impl Expansion {
         name: &str,
         mode: WriteMode,
     ) -> Result<(), CallError> {
+        let data = self
+            .data
+            .as_mut()
+            .ok_or_else(|| CallError::invalid("不能发布预检清单，请提交解压执行任务"))?;
         if let Some(range) = &self.entries[name] {
             let writer = access
                 .begin_write(target, generation, mode)
                 .map_err(fs_error)?;
-            return write(&mut self.data, range, writer);
+            return write(data, range, writer);
         }
         let stage = access
             .begin_directory(target, generation)
@@ -88,11 +115,7 @@ impl Expansion {
                     continue;
                 }
                 if let Some(range) = range {
-                    write(
-                        &mut self.data,
-                        range,
-                        stage.begin_write(path).map_err(fs_error)?,
-                    )?;
+                    write(data, range, stage.begin_write(path).map_err(fs_error)?)?;
                 } else {
                     stage.mkdir(path).map_err(fs_error)?;
                 }

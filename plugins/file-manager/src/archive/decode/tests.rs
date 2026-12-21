@@ -111,6 +111,7 @@ fn single_volume_rar_verifies_stored_payload() {
 fn malformed_footer_and_duplicate_zip_are_rejected() {
     let mut cloaked = zip(&["aaa"]);
     cloaked[30..33].copy_from_slice(b"bbb");
+    assert!(super::zip(Cursor::new(&cloaked), Records::new(io::sink()), true).is_err());
     assert!(decode(Cursor::new(cloaked), Format::Zip, &mut Vec::new()).is_err());
 
     let mut bytes = zip(&["aaa", "bbb"]);
@@ -121,6 +122,7 @@ fn malformed_footer_and_duplicate_zip_are_rejected() {
         .collect();
     assert_eq!(entries.len(), 2);
     bytes[entries[1] + 46..entries[1] + 49].copy_from_slice(b"aaa");
+    assert!(super::zip(Cursor::new(&bytes), Records::new(io::sink()), true).is_err());
     assert!(decode(Cursor::new(bytes), Format::Zip, &mut Vec::new()).is_err());
     let mut tar = archive_tar();
     tar.truncate(tar.len() - 512);
@@ -130,4 +132,25 @@ fn malformed_footer_and_duplicate_zip_are_rejected() {
     assert!(decode(Cursor::new(gz), Format::Gz, &mut Vec::new()).is_err());
     let concatenate = [gzip(DATA), gzip(DATA)].concat();
     assert!(decode(Cursor::new(concatenate), Format::Gz, &mut Vec::new()).is_err());
+}
+
+#[test]
+fn zip_preview_keeps_the_entry_budget_without_body_frames() {
+    let bytes = zip(&[NAME, "empty.txt"]);
+    let mut out = Vec::new();
+    super::zip(Cursor::new(&bytes), Records::new(&mut out), true).unwrap();
+    let mut rest = out.as_slice();
+    for name in [NAME, "empty.txt"] {
+        let len = len_read(&mut rest).unwrap();
+        let Event::Entry(record) = serde_json::from_slice(&rest[..len]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(record.path, name);
+        assert_eq!(record.len, Some(DATA.len() as u64));
+        rest = &rest[len..];
+    }
+    assert!(rest.is_empty());
+    let mut records = Records::new(io::sink());
+    records.total = MAX_BYTES - DATA.len() as u64;
+    assert!(super::zip(Cursor::new(&bytes), records, true).is_err());
 }

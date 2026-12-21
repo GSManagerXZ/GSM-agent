@@ -3,6 +3,10 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 #[cfg(target_os = "linux")]
 mod linux;
+// 在 Windows 也可用内存流回归同一份 Linux 帧编解码，不模拟宿主授权。
+#[cfg(all(windows, test))]
+#[path = "linux/wire.rs"]
+mod wire;
 #[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(windows)]
@@ -34,6 +38,55 @@ pub struct Entry {
     pub modified_ms: Option<i64>,
     pub revision: String,
     pub identity: String,
+}
+
+// 只为最终入页的名称取属性。若满页中有对象并发消失，在同一目录句柄上
+// 按原先边遍历边核实的方式再扫一次，不能把缺项短页误报成末页。
+fn list_page(
+    after: Option<&str>,
+    limit: usize,
+    defer_metadata: bool,
+    scan: impl Fn(bool, &mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<()>,
+    inspect: impl Fn(&str) -> io::Result<Option<Entry>>,
+) -> io::Result<Vec<Entry>> {
+    let mut page = std::collections::BTreeMap::new();
+    for again in [false, true] {
+        let eager = again || !defer_metadata;
+        page.clear();
+        scan(again, &mut |name| {
+            if after.is_some_and(|v| name <= v)
+                || (page.len() == limit
+                    && page
+                        .last_key_value()
+                        .is_some_and(|(last, _): (&String, _)| name >= last.as_str()))
+            {
+                return Ok(());
+            }
+            let entry = if eager {
+                let Some(item) = inspect(name)? else {
+                    return Ok(());
+                };
+                Some(item)
+            } else {
+                None
+            };
+            page.insert(name.to_owned(), entry);
+            if page.len() > limit {
+                page.pop_last();
+            }
+            Ok(())
+        })?;
+        if eager {
+            break;
+        }
+        for (name, slot) in &mut page {
+            *slot = inspect(name)?;
+        }
+        if page.len() < limit || page.values().all(Option::is_some) {
+            break;
+        }
+    }
+    Ok(page.into_values().flatten().collect())
 }
 
 /// 目录对象的文件系统身份；缺少创建时间时不能签发长期删除凭据。
@@ -91,6 +144,20 @@ impl Access {
     }
     pub fn generation(&self) -> io::Result<String> {
         self.0.generation()
+    }
+    /// 只在本次能力查询内复用同一授权连接，不跨请求缓存能力或授权。
+    pub fn instance_capabilities(&self) -> io::Result<(String, bool, bool)> {
+        #[cfg(target_os = "linux")]
+        {
+            self.0.instance_capabilities()
+        }
+        #[cfg(windows)]
+        {
+            let generation = self.generation()?;
+            let available = self.instance_available(&generation)?;
+            let batch = available && self.instance_batch_available(&generation)?;
+            Ok((generation, available, batch))
+        }
     }
     pub fn instance_available(&self, generation: &str) -> io::Result<bool> {
         self.0.instance_available(generation)
@@ -304,6 +371,47 @@ fn relative_components(path: &str) -> io::Result<Vec<&str>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn page_inspects_only_final_names_and_refills_after_removal() -> std::io::Result<()> {
+        use super::*;
+        let names: Vec<_> = (0..10_000).rev().map(|i| format!("{i:04}")).collect();
+        for remove in [false, true] {
+            let calls = std::cell::Cell::new(0);
+            let page = list_page(
+                Some("0010"),
+                100,
+                true,
+                |_, visit| {
+                    for name in &names {
+                        visit(name)?;
+                    }
+                    Ok(())
+                },
+                |name| {
+                    calls.set(calls.get() + 1);
+                    if remove && name == "0011" {
+                        return Ok(None);
+                    }
+                    Ok(Some(Entry {
+                        name: name.into(),
+                        kind: EntryKind::File,
+                        size: 0,
+                        modified_ms: None,
+                        identity: name.into(),
+                        revision: name.into(),
+                    }))
+                },
+            )?;
+            assert_eq!(page.len(), 100);
+            assert_eq!(page[0].name, if remove { "0012" } else { "0011" });
+            assert_eq!(page[99].name, if remove { "0111" } else { "0110" });
+            if !remove {
+                assert_eq!(calls.get(), 100);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn relative_paths_preserve_names_and_reject_escapes() {
         assert_eq!(

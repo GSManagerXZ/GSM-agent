@@ -126,6 +126,7 @@ fn decode_source(
     source: &str,
     format: Format,
     expected: Option<&str>,
+    zip_manifest: bool,
 ) -> Result<(decode::Decoder, Option<String>), CallError> {
     let mut input = access.open_read(source, generation).map_err(fs_error)?;
     let source_meta = input.metadata().clone();
@@ -155,7 +156,7 @@ fn decode_source(
     scratch.flush().map_err(fs_error)?;
     scratch.rewind().map_err(fs_error)?;
     Ok((
-        decode::Decoder::start(scratch.into_file(), format)?,
+        decode::Decoder::start(scratch.into_file(), format, zip_manifest)?,
         gz_name,
     ))
 }
@@ -167,7 +168,7 @@ pub fn extract(
     target: &str,
     format: Format,
 ) -> Result<Object, CallError> {
-    let (mut decoder, gz_name) = decode_source(access, generation, source, format, None)?;
+    let (mut decoder, gz_name) = decode_source(access, generation, source, format, None, false)?;
     let existing = match access.stat(target, generation) {
         Ok(entry) if entry.kind == EntryKind::Directory => true,
         Ok(_) => return Err(CallError::invalid("解压目标已存在但不是目录")),

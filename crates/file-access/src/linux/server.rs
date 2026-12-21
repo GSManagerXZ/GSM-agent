@@ -19,7 +19,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
 };
 
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -408,7 +407,18 @@ fn serve(listener: UnixListener, root: Arc<Root>, generation: String, peer: u32)
                 workers.push((tracked, worker));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10))
+                // 有连接立即接收；仍至多每 10 ms 复核退出信号并回收会话。
+                let mut fd = libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut fd, 1, 10) } < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
             Err(e) => return Err(e),
@@ -435,7 +445,7 @@ struct Session {
     directory: Option<StagedDirectory>,
     instance: Option<Arc<Root>>,
 }
-fn session(
+pub(super) fn session(
     mut stream: UnixStream,
     root: &Root,
     generation: &str,
@@ -443,15 +453,55 @@ fn session(
     peer_uid: u32,
 ) -> io::Result<()> {
     let mut state = Session::default();
+    let mut first = true;
+    let mut binary = false;
     while !STOPPING.load(Ordering::Relaxed) {
         let frame = receive(&mut stream)?;
+        let mut negotiate = false;
         let reply = match frame {
             Call::Probe(Request::Generation {}) => Ok(Value::Text(generation.into())),
             Call::Scoped(Scoped {
                 generation: supplied,
                 request,
+                body_version,
             }) if supplied == generation => {
+                if let Some(version) = body_version {
+                    let inner = match &request {
+                        Request::Instance { request, .. } => request.as_ref(),
+                        other => other,
+                    };
+                    if !first
+                        || version != BODY_VERSION
+                        || !matches!(
+                            inner,
+                            Request::OpenRead { .. }
+                                | Request::BeginWrite { .. }
+                                | Request::BeginDirectory { .. }
+                        )
+                    {
+                        return Err(invalid(
+                            "文件正文只能在首次开流时协商支持的版本，已关闭连接",
+                        ));
+                    }
+                    negotiate = true;
+                }
+                let request = match request {
+                    Request::WriteBinary { size } if binary && state.writer.is_some() => {
+                        // 等待正文时不持有操作锁，收齐后仍经 apply 复核作用域和写入状态。
+                        receive_write(&mut stream, size)?
+                    }
+                    Request::WriteBinary { .. } => {
+                        return Err(invalid("没有已协商的写入会话，已关闭连接"));
+                    }
+                    Request::Write { .. } if binary => {
+                        return Err(invalid("文件正文格式发生变化，已关闭连接"));
+                    }
+                    request => request,
+                };
                 if matches!(request, Request::Read { .. } | Request::Write { .. }) {
+                    if STOPPING.load(Ordering::Relaxed) {
+                        return Err(denied("文件授权正在撤销，已停止传输"));
+                    }
                     state.apply(root, request, peer_uid)
                 } else {
                     // 串行裁决执行器内操作；宿主进程仍可能移动已经打开的 inode。
@@ -465,10 +515,22 @@ fn session(
                     }
                 }
             }
-            _ => Err(denied("invalid or stale authorization generation")),
+            _ => {
+                let reply: Reply = Err(denied("invalid or stale authorization generation").into());
+                return send(&mut stream, &reply);
+            }
         };
+        first = false;
         let reply: Reply = reply.map_err(Failure::from);
-        send(&mut stream, &reply)?;
+        if negotiate {
+            binary = reply.is_ok();
+            send(
+                &mut stream,
+                &reply.map(|value| Opened::Negotiated(BODY_VERSION, value)),
+            )?;
+        } else {
+            send_reply(&mut stream, binary, reply)?;
+        }
     }
     Ok(())
 }

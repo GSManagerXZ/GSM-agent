@@ -204,10 +204,9 @@ pub(crate) async fn handle(
         }
         let node = manager.node();
         return manager.bridge_short(move || {
-            let generation = access.generation().map_err(fs_error)?;
-            let available = access.instance_available(&generation).map_err(fs_error)?;
+            let (generation, available, batch) = access.instance_capabilities().map_err(fs_error)?;
             let mut result = response(json!({"version": if available { 1 } else { 0 }, "nodeId":node, "os":std::env::consts::OS, "generation":generation}));
-            if available && access.instance_batch_available(&generation).map_err(fs_error)? {
+            if batch {
                 result.insert("batchVersion".into(), json!(1));
             }
             Ok(result)

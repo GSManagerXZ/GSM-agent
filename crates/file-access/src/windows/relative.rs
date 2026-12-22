@@ -528,6 +528,47 @@ mod staged_open_tests {
         assert_eq!(waited.get(), Duration::from_millis(31_375));
     }
 }
+
+/// B1：子树内不再持有任何句柄时的真实换父——`PublishGuard::pin` 每次
+/// 发布前按共享模式 3 逐级重开目标父路径并比对开始时固定的卷号+文件
+/// ID 身份，原址重建的新目录身份必然不符，必须返回 `changed` 拒绝发布；
+/// 换父前的同路径复核则必须放行。集成测试拿不到 `pub(crate)` 的
+/// `PublishGuard`，且集成测试内暂存句柄导致换父在 NTFS 层就报 error 5
+/// （见 tests/windows.rs 的 `clone_commit_refuses_swapped_target_parent`），
+/// 因此直接构造守卫在本模块验证。
+#[cfg(test)]
+mod publish_guard_tests {
+    use super::{PublishGuard, descend, entry, split};
+    use std::{fs, io, path::Path};
+
+    #[test]
+    fn pin_refuses_swapped_target_parent_identity() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("game");
+        let parent = temp.path().join("outer");
+        fs::create_dir(&source)?;
+        fs::create_dir(&parent)?;
+        let (root, parts) = split(&source)?;
+        let proof = crate::windows::binding::proof(&descend(root, &parts)?)?;
+        let (root, parts) = split(&parent)?;
+        let parent_file = descend(root, &parts)?;
+        let guard = PublishGuard {
+            source_path: source.clone(),
+            source_proof: proof,
+            parent_path: parent.clone(),
+            parent_identity: entry(Path::new(""), &parent_file)?.identity,
+        };
+        guard.pin().expect("换父前复核必须放行");
+        // 关闭自己持有的父句柄后换父：改名走并在原址重建空新目录，
+        // MFT 记录不复用，重开比对的卷号+文件 ID 必然不符。
+        drop(parent_file);
+        fs::rename(&parent, temp.path().join("outer-moved"))?;
+        fs::create_dir(&parent)?;
+        let error = guard.pin().err().expect("换父后必须拒绝发布");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        Ok(())
+    }
+}
 fn replace_handle(
     file: &File,
     parent: &File,

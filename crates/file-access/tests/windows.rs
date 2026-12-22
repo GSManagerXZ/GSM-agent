@@ -607,8 +607,14 @@ fn clone_commit_refuses_swapped_source_directory() -> io::Result<()> {
     Ok(())
 }
 
-/// 目标父目录只在开始时解析同样存在缺口：进入提交阶段后父目录被改名
-/// 并在原址重建时，每次改名发布前必须重开比对父身份，拒绝发布。
+/// 目标父目录只在开始时解析同样存在缺口：进入提交阶段后，暂存树根
+/// 句柄仍以 DELETE 访问权（共享 7）打开在目标父目录的子树内。NTFS 对
+/// 子树内仍有任何打开句柄的目录执行 FileRenameInformation 确定返回
+/// os error 5（FILE_SHARE_DELETE 只放行句柄自身，不放行祖先目录改名），
+/// 换父在源头即被阻断，PublishGuard::pin 根本轮不到执行。此处直接
+/// 验证这道屏障，并确认改名未发生、旧树未发布；关闭子树句柄后的
+/// 真实换父与 PublishGuard 拒绝发布见 relative.rs 的
+/// publish_guard_tests。
 #[test]
 fn clone_commit_refuses_swapped_target_parent() -> io::Result<()> {
     use gsm_file_access::{ClonePhase, CloneRequest, CloneStep};
@@ -637,27 +643,27 @@ fn clone_commit_refuses_swapped_target_parent() -> io::Result<()> {
             CloneStep::Done(_) => panic!("clone should not have published"),
         }
     }
-    // 换父：目标父目录被改名走，原址建一个空新目录。
-    fs::rename(&outer, temp.path().join("outer-moved"))?;
-    fs::create_dir(&outer)?;
-    let error = stage.advance(8, 1024 * 1024).expect_err("swapped parent");
-    assert_eq!(
-        error.kind(),
-        io::ErrorKind::InvalidData,
-        "换父后必须按身份变化拒绝发布：{error}"
+    // 换父：目标父目录子树内仍有暂存句柄时，改名必须被 NTFS 以
+    // os error 5 拒绝，原父目录与暂存都原位未动。
+    let rename_error = fs::rename(&outer, temp.path().join("outer-moved"))
+        .expect_err("持暂存子树句柄时换父必须被 NTFS 拒绝");
+    assert_eq!(rename_error.raw_os_error(), Some(5), "{rename_error}");
+    assert!(
+        !temp.path().join("outer-moved").exists(),
+        "换父改名不得部分成功"
     );
     assert!(!target.exists(), "不得发布到原址新父目录");
     stage
         .abort()
         .map_err(|e| io::Error::other(format!("abort: {e}")))?;
     assert_eq!(
-        fs::read_dir(temp.path().join("outer-moved"))?.count(),
+        fs::read_dir(&outer)?.count(),
         0,
-        "旧父目录内的暂存必须清理干净"
+        "原父目录内的暂存必须清理干净"
     );
     assert_eq!(
         fs::read_dir(temp.path())?.count(),
-        3,
+        2,
         "暂存与目标都不得残留"
     );
     Ok(())
@@ -1029,6 +1035,16 @@ fn clone_abort_preserves_external_readonly_hardlink_of_recorded_child() -> io::R
 /// B3：未记录残项若是同卷目录外的只读硬链接（身份比较必然相等），
 /// 兜底清理剥离只读同样会篡改外部原件；sweep 路径必须保留只读并
 /// 明确报清理失败。
+///
+/// 注入方向：暂存根句柄在提交阶段以 DELETE 访问权保持打开，而
+/// CreateHardLinkW 与 FileLinkInformation 的内核路径（WDK
+/// IopOpenLinkOrRenameTarget）重开目标父目录时申请
+/// FILE_WRITE_DATA | SYNCHRONIZE 且共享模式不含 FILE_SHARE_DELETE，
+/// 与已授予的 DELETE 位确定冲突（os error 32），外部原件无法直接
+/// 链接进暂存树。因此反向注入：先在暂存树内新建只读残项（新名字
+/// 创建不做父目录重开，不受 DELETE 持有影响；已记录项同理可按路径
+/// 重开属性），再对暂存树外的外部原件补硬链接——未记录只读多硬
+/// 链接残项的最终状态与原意图完全一致。
 #[test]
 fn clone_abort_preserves_external_readonly_hardlink_of_planted_entry() -> io::Result<()> {
     use gsm_file_access::{ClonePhase, CloneRequest, CloneStep};
@@ -1063,15 +1079,17 @@ fn clone_abort_preserves_external_readonly_hardlink_of_planted_entry() -> io::Re
                 .is_some_and(|name| name.starts_with(".gsm-stage-"))
         })
         .expect("private staging tree visible in the target parent");
-    // 外部只读原件硬链接进暂存树：未记录残项阻断发布，兜底清理时
-    // 绝不能剥离外部原件的只读属性。
-    let outside = temp.path().join("outside.bin");
-    fs::write(&outside, b"original")?;
-    let mut permissions = fs::metadata(&outside)?.permissions();
-    permissions.set_readonly(true);
-    fs::set_permissions(&outside, permissions)?;
+    // 反向注入：先在暂存树内新建未记录只读残项，再硬链接到暂存树外
+    // 的外部原件（链接目标父目录为不含 DELETE 持有的临时根，与通过
+    // 的已记录项孪生测试同一内核路径）。未记录残项阻断发布，兜底清理
+    // 时绝不能剥离外部原件的只读属性。
     let planted = staged.join("planted");
-    hard_link(&outside, &planted)?;
+    fs::write(&planted, b"original")?;
+    let mut permissions = fs::metadata(&planted)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&planted, permissions)?;
+    let outside = temp.path().join("outside.bin");
+    hard_link(&planted, &outside)?;
     let error = stage.advance(8, 1024 * 1024).expect_err("tamper refused");
     assert_eq!(
         error.kind(),

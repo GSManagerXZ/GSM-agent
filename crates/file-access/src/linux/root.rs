@@ -336,6 +336,59 @@ mod recovery_tests {
         Ok(())
     }
 
+    /// B5：两个 IfRevision 写入同一旧版本可以在锁外交错通过慢速复核，
+    /// 但持锁发布必须只成功一份：第二份在锁内改名前被复核拒绝，首份
+    /// 更新不丢失；父目录在复核与发布之间被改名时发布同样拒绝。
+    #[test]
+    fn concurrent_if_revision_publish_rechecks_revision_and_parent() -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let base = tempfile::tempdir()?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(base.path().join(".staging"))?;
+        std::fs::write(base.path().join("data"), b"old")?;
+        let root = File::open(base.path())?;
+        let staging = File::open(base.path().join(".staging"))?;
+        let revision = raw_entry(&root, "data")?.revision;
+        let mut first = StagedFile::new(
+            &staging,
+            Target::new(&root, "data")?,
+            WriteMode::IfRevision(revision.clone()),
+        )?;
+        let mut second = StagedFile::new(
+            &staging,
+            Target::new(&root, "data")?,
+            WriteMode::IfRevision(revision),
+        )?;
+        first.write(b"first")?;
+        second.write(b"second")?;
+        // 交错：两份都在“锁外”慢速阶段通过复核，再依次进入持锁临界区。
+        let prepared_first = first.prepare_publish(None)?;
+        let prepared_second = second.prepare_publish(None)?;
+        prepared_first.finish_publish()?;
+        assert!(matches!(
+            prepared_second.finish_publish(),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert_eq!(std::fs::read(base.path().join("data"))?, b"first");
+        // 父目录在慢速复核之后、持锁发布之前被改名：发布必须拒绝。
+        std::fs::create_dir(base.path().join("sub"))?;
+        std::fs::write(base.path().join("sub/nested"), b"old")?;
+        let nested = raw_entry(&root, "sub/nested")?.revision;
+        let mut writer = StagedFile::new(
+            &staging,
+            Target::new(&root, "sub/nested")?,
+            WriteMode::IfRevision(nested),
+        )?;
+        writer.write(b"new")?;
+        let prepared = writer.prepare_publish(None)?;
+        std::fs::rename(base.path().join("sub"), base.path().join("sub-moved"))?;
+        assert!(prepared.finish_publish().is_err());
+        assert_eq!(std::fs::read(base.path().join("sub-moved/nested"))?, b"old");
+        Ok(())
+    }
+
     #[test]
     fn recovery_keeps_unconfirmed_trees() -> io::Result<()> {
         let base = std::env::temp_dir().join(uuid::Uuid::new_v4().simple().to_string());
@@ -818,6 +871,27 @@ impl PreparedFile {
             staged.live = false;
             bound::finish_publish(&staged.dir, &staged.target, backup, None)?;
         } else {
+            // B5：慢速阶段在锁外完成复核后，锁内改名前必须再复核：目标
+            // 父目录未被改名换身（dirname 重解析与句柄同身份），且目标
+            // 条目仍处于开写时核对的版本（IfRevision/Replace）或仍不存在
+            // （CreateNew）。两个 IfRevision 写入同一旧版本在锁外交错通过
+            // 复核后，后发布者在此被拒，首份更新不再丢失。
+            staged.target.check()?;
+            // 用与慢速复核一致的 replacement 语义重读目标（允许既有硬链接），
+            // 版本或存在性不符即拒绝，不透传特殊对象。
+            match &staged.original {
+                Some(original) => {
+                    let current = raw_replace_entry(&staged.target.parent, &staged.target.name)?;
+                    if current.revision != original.revision {
+                        return Err(changed());
+                    }
+                }
+                None => {
+                    if raw_replace_entry(&staged.target.parent, &staged.target.name).is_ok() {
+                        return Err(io::ErrorKind::AlreadyExists.into());
+                    }
+                }
+            }
             move_at(
                 &staged.dir,
                 &staged.name,

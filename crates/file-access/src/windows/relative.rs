@@ -24,6 +24,9 @@ const ATTR: u32 = 0x80;
 const SYNC: u32 = 0x100000;
 const DELETE: u32 = 0x10000;
 const NO_REPARSE: u32 = 0x1000;
+const DIRECTORY_ATTRIBUTE: u32 = 0x10;
+/// FILE_WRITE_ATTRIBUTES：剥离只读属性所需的附加访问权。
+const WRITE_ATTRIBUTES: u32 = 0x100;
 
 #[repr(C)]
 struct Unicode {
@@ -215,6 +218,21 @@ fn descend(mut file: File, parts: &[OsString]) -> io::Result<File> {
         file = child(&file, part, 0x21, true, 1, false)?;
     }
     Ok(file)
+}
+/// B1：与 `descend` 相同的逐级打开，但每一级目录以共享模式 3
+/// （`FILE_SHARE_READ | FILE_SHARE_WRITE`，不含 `FILE_SHARE_DELETE`，
+/// 见 `instance::pin`）打开：仿照 `instance::pin` 返回含卷根与逐级
+/// 祖先的完整路径链——若中途释放祖先句柄，在允许改名已打开子目录
+/// 的文件系统上祖先仍可被换名，整条链存续期间任何进程都无法把这
+/// 条路径的任何一级改名或删除，发布守卫用它把源与目标父目录固定
+/// 到 `rename_handle` 返回。
+fn descend_shared(file: File, parts: &[OsString]) -> io::Result<Vec<File>> {
+    let mut pins = vec![file];
+    for part in parts {
+        let file = child_shared(pins.last().unwrap(), part, 0x21, true, 1, false, 3)?;
+        pins.push(file);
+    }
+    Ok(pins)
 }
 fn target(path: &Path) -> io::Result<(File, OsString)> {
     let (root, mut parts) = split(path)?;
@@ -607,6 +625,34 @@ fn clear_readonly(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// 只读暂存项以 FILE_WRITE_ATTRIBUTES 附加权限重开并核对身份未被替换。
+/// 删除句柄只有 DELETE 访问权，直接设置 FileBasicInformation 会被系统
+/// 拒绝，只读暂存项因此残留且取消升级为结果未知。重开句柄只申请属性
+/// 写入，不申请 DELETE，与仍持有的删除句柄互不冲突；绝不跟随重解析点。
+fn reopen_writable(parent: &File, name: &OsStr, expected: &str) -> io::Result<File> {
+    let file = child_shared(parent, name, WRITE_ATTRIBUTES, false, 1, false, 7)?;
+    if entry(Path::new(""), &file)?.identity != expected {
+        return Err(changed());
+    }
+    Ok(file)
+}
+
+/// B3：剥离只读属性前核查重开句柄的链接数。只读属性属于文件本体而非
+/// 单个目录项：暂存残项若还是同卷目录外外部原件的硬链接（或已记录项
+/// 在暂存期间被外部追加硬链接），剥离会同时篡改暂存树之外的文件。多
+/// 链接时保留只读属性并明确返回清理失败，绝不静默波及外部原件。
+fn clear_readonly_unlinked(writable: &File, kind: EntryKind, path: &str) -> io::Result<()> {
+    if !unlinked(writable, kind)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "暂存项 {path} 是多硬链接文件，剥离只读属性会波及暂存树之外的原件，已保留只读并中止清理"
+            ),
+        ));
+    }
+    clear_readonly(writable)
+}
+
 pub(crate) struct Stage {
     file: File,
     parent: File,
@@ -730,6 +776,61 @@ pub(crate) struct TreeStage {
     merge: Option<File>,
     live: bool,
     pins: Vec<File>,
+    /// 克隆发布守卫：保存源路径/证明与目标父路径/身份，每次改名发布前
+    /// 重开比对；换源或换父后拒绝把旧树发布出去。
+    guard: Option<PublishGuard>,
+}
+
+/// 克隆发布的源/目标父复核与固定数据。源句柄允许共享删除：进入提交
+/// 阶段后源目录可被改名并在原址重建，目标父目录也可能在重试间被换。
+/// 每次 `rename_handle` 前按共享模式 3 逐级重开两条路径并比对开始时
+/// 固定的证明/身份，不符按身份变化拒绝发布；比对通过后的两条完整
+/// 路径链（含卷根与逐级祖先）一直保持到 `rename_handle` 返回，期间
+/// 任何进程都无法把这两条路径的任何一级改名换身，复核与发布之间
+/// 不再有窗口。每次重试都必须重新获取并重新比对（句柄随本次发布
+/// 结束而释放）。
+pub(crate) struct PublishGuard {
+    source_path: PathBuf,
+    source_proof: crate::DirectoryProof,
+    parent_path: PathBuf,
+    parent_identity: String,
+}
+/// B1：一次发布固定住的源与目标父完整路径链；保持到 `rename_handle`
+/// 返回。
+struct PinnedPublishPaths {
+    /// 源路径链（卷根与逐级祖先）：仅用于固定源身份，防止复核后源
+    /// 路径任何一级被改名换身。
+    _source: Vec<File>,
+    /// 目标父路径链：固定目标父整条路径身份，发布改名在其存续期内执行。
+    _parent: Vec<File>,
+}
+impl PublishGuard {
+    fn pin(&self) -> io::Result<PinnedPublishPaths> {
+        // 源路径已不存在同样说明源目录被移走，与 Linux 执行器一致按
+        // 身份变化拒绝发布。
+        let (root, parts) = split(&self.source_path)?;
+        let source = match descend_shared(root, &parts) {
+            Ok(chain) => chain,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(changed()),
+            Err(e) => return Err(e),
+        };
+        if crate::windows::binding::proof(source.last().unwrap())? != self.source_proof {
+            return Err(changed());
+        }
+        let (root, parts) = split(&self.parent_path)?;
+        let parent = match descend_shared(root, &parts) {
+            Ok(chain) => chain,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(changed()),
+            Err(e) => return Err(e),
+        };
+        if entry(Path::new(""), parent.last().unwrap())?.identity != self.parent_identity {
+            return Err(changed());
+        }
+        Ok(PinnedPublishPaths {
+            _source: source,
+            _parent: parent,
+        })
+    }
 }
 impl TreeStage {
     pub(super) fn create(path: &Path) -> io::Result<Self> {
@@ -776,6 +877,7 @@ impl TreeStage {
             merge,
             live: true,
             pins,
+            guard: None,
         })
     }
     /// 克隆发布用：在已校验并固定的父目录句柄内直接创建暂存目录（B7），
@@ -788,6 +890,11 @@ impl TreeStage {
             Err(e) => return Err(e),
         };
         Self::new(Some((parent, name)), merge, vec![], true)
+    }
+    /// 克隆发布用：保存发布守卫，`verify_and_rename` 在每次改名前重开
+    /// 比对源与目标父的身份，换源或换父后拒绝发布。
+    pub(crate) fn set_publish_guard(&mut self, guard: PublishGuard) {
+        self.guard = Some(guard);
     }
     pub(super) fn proof(&self) -> io::Result<crate::DirectoryProof> {
         crate::windows::binding::proof(&self.tree.dir)
@@ -898,7 +1005,19 @@ impl TreeStage {
             // 记录的集合严格一致，多余或被替换条目一律拒绝发布。
             self.tree.verify(&self.tree.dir, None)?;
         }
-        rename_handle(&self.tree.dir, parent, name)
+        // B1：每次改名发布前按共享模式 3 逐级重开源与目标父路径并比对
+        // 证明/身份，两条完整路径链（含逐级祖先）保持到 `rename_handle`
+        // 返回；期间源与目标父整条路径都无法被改名换身，复核与发布
+        // 之间不再有窗口。每次重试重新获取，重试间隔内发生的一切换身
+        // 都会被新一次比对拒绝。
+        let pinned = match &self.guard {
+            Some(guard) => Some(guard.pin()?),
+            None => None,
+        };
+        let result = rename_handle(&self.tree.dir, parent, name);
+        // 两条固定句柄随本次发布结束而释放；下次重试重新获取并比对。
+        drop(pinned);
+        result
     }
     /// 克隆暂存树内的相对符号链接；记录身份以支持失败清理。
     pub(crate) fn symlink(&self, rel: &str, link: &str, directory: bool) -> io::Result<()> {
@@ -1140,10 +1259,35 @@ impl Tree {
                     // B7：复制源文件的只读属性会原样带进暂存树；直接设置
                     // 删除位会被拒绝，删除前先剥离只读属性。清理失败如实
                     // 向上传播，绝不静默吞掉。
-                    if f.metadata()?.file_attributes() & 0x1 != 0 {
-                        clear_readonly(&f)?;
+                    let attributes = f.metadata()?.file_attributes();
+                    let reparse = attributes & REPARSE != 0;
+                    let directory = !reparse && attributes & DIRECTORY_ATTRIBUTE != 0;
+                    if attributes & 0x1 != 0 && !reparse {
+                        // 删除句柄只有 DELETE 访问权，剥离只读必须以
+                        // FILE_WRITE_ATTRIBUTES 附加权限重开并复核身份。
+                        let current = entry(Path::new(""), &f)?;
+                        let (parent, name) = self.target(&path)?;
+                        let writable = reopen_writable(&parent, &name, &current.identity)?;
+                        // B3：多链接残项可能是目录外的外部原件，剥离会
+                        // 篡改外部只读属性；保留只读并明确报清理失败。
+                        clear_readonly_unlinked(&writable, current.kind, &path)?;
                     }
-                    disposition(&f)?
+                    // 已核实目录因未记录残项而非空时，置删除位会被系统以
+                    // DirectoryNotEmpty 拒绝；提前返回会让整棵暂存树残留，
+                    // 先安全清空残项（绝不跟随重解析点）再删除本项。
+                    if let Err(error) = disposition(&f) {
+                        if !directory || error.kind() != io::ErrorKind::DirectoryNotEmpty {
+                            return Err(error);
+                        }
+                        let identity = entry(Path::new(""), &f)?.identity;
+                        let (parent, name) = self.target(&path)?;
+                        let dir = child(&parent, &name, 0x21, true, 1, false)?;
+                        if entry(Path::new(""), &dir)?.identity != identity {
+                            return Err(changed());
+                        }
+                        self.sweep(&dir, 0)?;
+                        disposition(&f)?;
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e),
@@ -1187,7 +1331,13 @@ impl Tree {
                 if directory {
                     self.sweep(&file, depth + 1)?;
                 } else if file.metadata()?.file_attributes() & 0x1 != 0 {
-                    clear_readonly(&file)?;
+                    // 清理句柄缺 FILE_WRITE_ATTRIBUTES 时剥离只读会被拒绝；
+                    // 以附加权限重开并复核身份一致后再剥离，照常设置删除位。
+                    let current = entry(Path::new(""), &file)?;
+                    let writable = reopen_writable(dir, name, &current.identity)?;
+                    // B3：未记录残项若是同卷目录外的只读硬链接，剥离会
+                    // 篡改外部原件；保留只读并明确报清理失败。
+                    clear_readonly_unlinked(&writable, current.kind, &item.name)?;
                 }
                 disposition(&file)?;
             }

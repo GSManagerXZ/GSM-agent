@@ -551,6 +551,118 @@ fn clone_publish_conflict_is_a_definite_failure() -> io::Result<()> {
     Ok(())
 }
 
+/// 源句柄允许共享删除：进入提交阶段后源目录被改名并在原址重建时，
+/// 每次改名发布前必须重开比对源身份，拒绝把旧树发布出去。
+#[test]
+fn clone_commit_refuses_swapped_source_directory() -> io::Result<()> {
+    use gsm_file_access::{ClonePhase, CloneRequest, CloneStep};
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("game");
+    let target = temp.path().join("clone");
+    fs::create_dir(&source)?;
+    fs::write(source.join("a.txt"), b"original")?;
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let request = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: target.to_str().expect("utf-8"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    let mut stage = access.begin_clone(request)?;
+    loop {
+        match stage.advance(8, 1024 * 1024)? {
+            CloneStep::Continue(progress) if progress.phase == ClonePhase::Committing => break,
+            CloneStep::Continue(_) => continue,
+            CloneStep::Done(_) => panic!("clone should not have published"),
+        }
+    }
+    // 换源：源目录被改名走，原址建一个内容不同的新目录。
+    fs::rename(&source, temp.path().join("moved"))?;
+    fs::create_dir(&source)?;
+    fs::write(source.join("a.txt"), b"replacement")?;
+    let error = stage.advance(8, 1024 * 1024).expect_err("swapped source");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::InvalidData,
+        "换源后必须按身份变化拒绝发布：{error}"
+    );
+    assert!(!target.exists(), "旧树不得发布到原址新目录");
+    stage
+        .abort()
+        .map_err(|e| io::Error::other(format!("abort: {e}")))?;
+    assert_eq!(
+        fs::read(temp.path().join("moved/a.txt"))?,
+        b"original",
+        "改名走的源目录必须原样保留"
+    );
+    assert_eq!(
+        fs::read(source.join("a.txt"))?,
+        b"replacement",
+        "原址新目录不得被覆盖"
+    );
+    assert_eq!(fs::read_dir(temp.path())?.count(), 2, "暂存不得残留");
+    Ok(())
+}
+
+/// 目标父目录只在开始时解析同样存在缺口：进入提交阶段后父目录被改名
+/// 并在原址重建时，每次改名发布前必须重开比对父身份，拒绝发布。
+#[test]
+fn clone_commit_refuses_swapped_target_parent() -> io::Result<()> {
+    use gsm_file_access::{ClonePhase, CloneRequest, CloneStep};
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let outer = temp.path().join("outer");
+    let source = temp.path().join("game");
+    let target = outer.join("clone");
+    fs::create_dir(&source)?;
+    fs::create_dir(&outer)?;
+    fs::write(source.join("a.txt"), b"original")?;
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let request = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: target.to_str().expect("utf-8"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    let mut stage = access.begin_clone(request)?;
+    loop {
+        match stage.advance(8, 1024 * 1024)? {
+            CloneStep::Continue(progress) if progress.phase == ClonePhase::Committing => break,
+            CloneStep::Continue(_) => continue,
+            CloneStep::Done(_) => panic!("clone should not have published"),
+        }
+    }
+    // 换父：目标父目录被改名走，原址建一个空新目录。
+    fs::rename(&outer, temp.path().join("outer-moved"))?;
+    fs::create_dir(&outer)?;
+    let error = stage.advance(8, 1024 * 1024).expect_err("swapped parent");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::InvalidData,
+        "换父后必须按身份变化拒绝发布：{error}"
+    );
+    assert!(!target.exists(), "不得发布到原址新父目录");
+    stage
+        .abort()
+        .map_err(|e| io::Error::other(format!("abort: {e}")))?;
+    assert_eq!(
+        fs::read_dir(temp.path().join("outer-moved"))?.count(),
+        0,
+        "旧父目录内的暂存必须清理干净"
+    );
+    assert_eq!(
+        fs::read_dir(temp.path())?.count(),
+        3,
+        "暂存与目标都不得残留"
+    );
+    Ok(())
+}
+
 /// B7：SUBST 卷根别名与源目录同卷号+文件 ID 时必须拒绝克隆。
 /// 需要subst可用且存在空闲盘符；否则按环境限制跳过。
 #[test]
@@ -721,11 +833,206 @@ fn clone_refuses_subst_target_inside_source_tree() -> io::Result<()> {
 }
 
 /// B6：发布前暂存树被塞入额外条目时，整树条目身份复核拒绝发布；
-/// 取消后暂存（含外来条目）100% 干净。
+/// 取消后暂存（含外来条目）100% 干净。嵌套场景：未记录条目位于已
+/// 记录的暂存子目录内部且带只读属性，已核实目录遇 DirectoryNotEmpty
+/// 必须先安全清空残项再删，绝不让清理提前失败留下暂存树。
 #[test]
 fn clone_commit_rejects_extra_staged_entries() -> io::Result<()> {
     use gsm_file_access::{ClonePhase, CloneRequest, CloneStep};
     use std::fs;
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("game");
+    let target = temp.path().join("clone");
+    fs::create_dir(&source)?;
+    fs::write(source.join("data"), b"value")?;
+    fs::create_dir(source.join("sub"))?;
+    fs::write(source.join("sub/data"), b"nested")?;
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let request = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: target.to_str().expect("utf-8"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    let mut stage = access.begin_clone(request)?;
+    loop {
+        match stage.advance(8, 1024 * 1024)? {
+            CloneStep::Continue(progress) if progress.phase == ClonePhase::Committing => break,
+            CloneStep::Continue(_) => continue,
+            CloneStep::Done(_) => panic!("clone should not have published"),
+        }
+    }
+    // 外部篡改：向暂存根与已记录的暂存子目录各塞入未记录文件，
+    // 子目录内的残项带只读属性。
+    let staged = fs::read_dir(temp.path())?
+        .map(|item| item.expect("entry").path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".gsm-stage-"))
+        })
+        .expect("private staging tree visible in the target parent");
+    fs::write(staged.join("planted"), b"extra")?;
+    fs::write(staged.join("sub/planted"), b"readonly extra")?;
+    let mut permissions = fs::metadata(staged.join("sub/planted"))?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(staged.join("sub/planted"), permissions)?;
+    let error = stage.advance(8, 1024 * 1024).expect_err("tamper refused");
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::InvalidData,
+        "条目身份复核失败必须按 changed 拒绝：{error}"
+    );
+    assert!(!target.exists(), "篡改后不得发布");
+    stage
+        .abort()
+        .map_err(|e| io::Error::other(format!("abort: {e}")))?;
+    assert_eq!(
+        fs::read_dir(temp.path())?.count(),
+        1,
+        "暂存树（含外来条目）必须清理干净"
+    );
+    Ok(())
+}
+
+/// B7：暂存子文件带只读属性且发布前目标被抢占时，返回确定的
+/// AlreadyExists，暂存清理成功，绝不静默吞掉清理失败或误报成功。
+#[test]
+fn clone_conflict_with_readonly_children_cleans_staging() -> io::Result<()> {
+    use gsm_file_access::{ClonePhase, CloneRequest, CloneStep};
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("game");
+    let target = temp.path().join("clone");
+    fs::create_dir(&source)?;
+    fs::write(source.join("ro.txt"), b"readonly")?;
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let request = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: target.to_str().expect("utf-8"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    let mut stage = access.begin_clone(request)?;
+    loop {
+        match stage.advance(8, 1024 * 1024)? {
+            CloneStep::Continue(progress) if progress.phase == ClonePhase::Committing => break,
+            CloneStep::Continue(_) => continue,
+            CloneStep::Done(_) => panic!("clone should not have published"),
+        }
+    }
+    // B10：writer 只复制字节，源只读属性不会带进暂存树；直接把已记录的
+    // 暂存子文件设为只读，删除句柄缺 FILE_WRITE_ATTRIBUTES 也必须能剥离。
+    let staged = fs::read_dir(temp.path())?
+        .map(|item| item.expect("entry").path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".gsm-stage-"))
+        })
+        .expect("private staging tree visible in the target parent");
+    let staged_file = staged.join("ro.txt");
+    let mut permissions = fs::metadata(&staged_file)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&staged_file, permissions)?;
+    fs::create_dir(&target)?;
+    fs::write(target.join("jam"), b"unrelated")?;
+    let error = stage.advance(8, 1024 * 1024).expect_err("conflict");
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+    // 冲突后显式 abort：只读子文件的剥离与清理失败必须如实上报。
+    stage
+        .abort()
+        .map_err(|e| io::Error::other(format!("abort: {e}")))?;
+    assert_eq!(fs::read(target.join("jam"))?, b"unrelated");
+    assert_eq!(
+        fs::read_dir(temp.path())?.count(),
+        2,
+        "只读暂存子项不得残留"
+    );
+    Ok(())
+}
+
+/// B3：已记录的只读暂存子项若是同卷目录外外部原件的硬链接，取消清理
+/// 时剥离只读会同时篡改暂存树之外的外部原件。清理必须保留只读属性并
+/// 明确报清理失败，绝不静默波及外部文件。
+#[test]
+fn clone_abort_preserves_external_readonly_hardlink_of_recorded_child() -> io::Result<()> {
+    use gsm_file_access::{ClonePhase, CloneRequest, CloneStep};
+    use std::fs::{self, hard_link};
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("game");
+    let target = temp.path().join("clone");
+    fs::create_dir(&source)?;
+    fs::write(source.join("ro.txt"), b"readonly")?;
+    let access = Access::for_node("test")?;
+    let g = access.generation()?;
+    let request = CloneRequest {
+        source: source.to_str().expect("utf-8"),
+        target: target.to_str().expect("utf-8"),
+        generation: &g,
+        expected_source: None,
+        exclude_top_level: &[],
+    };
+    let mut stage = access.begin_clone(request)?;
+    loop {
+        match stage.advance(8, 1024 * 1024)? {
+            CloneStep::Continue(progress) if progress.phase == ClonePhase::Committing => break,
+            CloneStep::Continue(_) => continue,
+            CloneStep::Done(_) => panic!("clone should not have published"),
+        }
+    }
+    let staged = fs::read_dir(temp.path())?
+        .map(|item| item.expect("entry").path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".gsm-stage-"))
+        })
+        .expect("private staging tree visible in the target parent");
+    let staged_file = staged.join("ro.txt");
+    let mut permissions = fs::metadata(&staged_file)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&staged_file, permissions)?;
+    // 外部对已记录暂存子项新增硬链接：两次身份比较必然相等，剥离只读
+    // 会去掉暂存树之外外部原件的只读属性。发布前整树复核先于改名执行，
+    // 多硬链接的已记录项被按 PermissionDenied 拒绝，走不到目标冲突，
+    // 因此直接断言提交失败并在此路径上触发 abort。
+    let outside = temp.path().join("outside.txt");
+    hard_link(&staged_file, &outside)?;
+    let error = stage.advance(8, 1024 * 1024).expect_err("conflict");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    // 取消清理必须失败：多硬链接只读项保留只读属性，外部原件不受影响。
+    let abort_error = stage
+        .abort()
+        .expect_err("multi-link readonly child must fail cleanup");
+    assert_eq!(
+        abort_error.kind(),
+        io::ErrorKind::PermissionDenied,
+        "{abort_error}"
+    );
+    assert_eq!(fs::read(&outside)?, b"readonly", "外部原件内容不变");
+    assert!(
+        fs::metadata(&outside)?.permissions().readonly(),
+        "外部原件只读属性必须保留"
+    );
+    assert!(
+        staged_file.exists(),
+        "多硬链接只读暂存项在清理被拒后不得消失"
+    );
+    Ok(())
+}
+
+/// B3：未记录残项若是同卷目录外的只读硬链接（身份比较必然相等），
+/// 兜底清理剥离只读同样会篡改外部原件；sweep 路径必须保留只读并
+/// 明确报清理失败。
+#[test]
+fn clone_abort_preserves_external_readonly_hardlink_of_planted_entry() -> io::Result<()> {
+    use gsm_file_access::{ClonePhase, CloneRequest, CloneStep};
+    use std::fs::{self, hard_link};
     let temp = tempfile::tempdir()?;
     let source = temp.path().join("game");
     let target = temp.path().join("clone");
@@ -748,7 +1055,6 @@ fn clone_commit_rejects_extra_staged_entries() -> io::Result<()> {
             CloneStep::Done(_) => panic!("clone should not have published"),
         }
     }
-    // 外部篡改：向暂存树塞入未记录的额外文件。
     let staged = fs::read_dir(temp.path())?
         .map(|item| item.expect("entry").path())
         .find(|path| {
@@ -757,65 +1063,34 @@ fn clone_commit_rejects_extra_staged_entries() -> io::Result<()> {
                 .is_some_and(|name| name.starts_with(".gsm-stage-"))
         })
         .expect("private staging tree visible in the target parent");
-    fs::write(staged.join("planted"), b"extra")?;
+    // 外部只读原件硬链接进暂存树：未记录残项阻断发布，兜底清理时
+    // 绝不能剥离外部原件的只读属性。
+    let outside = temp.path().join("outside.bin");
+    fs::write(&outside, b"original")?;
+    let mut permissions = fs::metadata(&outside)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&outside, permissions)?;
+    let planted = staged.join("planted");
+    hard_link(&outside, &planted)?;
     let error = stage.advance(8, 1024 * 1024).expect_err("tamper refused");
     assert_eq!(
         error.kind(),
         io::ErrorKind::InvalidData,
-        "条目身份复核失败必须按 changed 拒绝：{error}"
+        "未记录残项必须按 changed 拒绝发布：{error}"
     );
-    assert!(!target.exists(), "篡改后不得发布");
-    stage.abort()?;
+    let abort_error = stage
+        .abort()
+        .expect_err("multi-link readonly planted entry must fail cleanup");
     assert_eq!(
-        fs::read_dir(temp.path())?.count(),
-        1,
-        "暂存树（含外来条目）必须清理干净"
+        abort_error.kind(),
+        io::ErrorKind::PermissionDenied,
+        "{abort_error}"
     );
-    Ok(())
-}
-
-/// B7：已复制子文件带只读属性且发布前目标被抢占时，返回确定的
-/// AlreadyExists，暂存清理成功，绝不静默吞掉清理失败或误报成功。
-#[test]
-fn clone_conflict_with_readonly_children_cleans_staging() -> io::Result<()> {
-    use gsm_file_access::{ClonePhase, CloneRequest, CloneStep};
-    use std::fs;
-    let temp = tempfile::tempdir()?;
-    let source = temp.path().join("game");
-    let target = temp.path().join("clone");
-    fs::create_dir(&source)?;
-    fs::write(source.join("ro.txt"), b"readonly")?;
-    let mut permissions = fs::metadata(source.join("ro.txt"))?.permissions();
-    permissions.set_readonly(true);
-    fs::set_permissions(source.join("ro.txt"), permissions)?;
-    let access = Access::for_node("test")?;
-    let g = access.generation()?;
-    let request = CloneRequest {
-        source: source.to_str().expect("utf-8"),
-        target: target.to_str().expect("utf-8"),
-        generation: &g,
-        expected_source: None,
-        exclude_top_level: &[],
-    };
-    let mut stage = access.begin_clone(request)?;
-    loop {
-        match stage.advance(8, 1024 * 1024)? {
-            CloneStep::Continue(progress) if progress.phase == ClonePhase::Committing => break,
-            CloneStep::Continue(_) => continue,
-            CloneStep::Done(_) => panic!("clone should not have published"),
-        }
-    }
-    fs::create_dir(&target)?;
-    fs::write(target.join("jam"), b"unrelated")?;
-    let error = stage.advance(8, 1024 * 1024).expect_err("conflict");
-    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
-    // 冲突后显式 abort：只读子文件的剥离与清理失败必须如实上报。
-    stage.abort()?;
-    assert_eq!(fs::read(target.join("jam"))?, b"unrelated");
-    assert_eq!(
-        fs::read_dir(temp.path())?.count(),
-        2,
-        "只读暂存子项不得残留"
+    assert_eq!(fs::read(&outside)?, b"original", "外部原件内容不变");
+    assert!(
+        fs::metadata(&outside)?.permissions().readonly(),
+        "外部原件只读属性必须保留"
     );
+    assert!(planted.exists(), "多硬链接只读残项在清理被拒后不得消失");
     Ok(())
 }

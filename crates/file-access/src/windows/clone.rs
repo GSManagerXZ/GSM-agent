@@ -126,9 +126,24 @@ impl CloneStage {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
+        // 保存发布守卫：源句柄允许共享删除，提交阶段源目录可能被改名并
+        // 在原址重建，目标父目录也可能在重试间被换；每次改名发布前按
+        // 共享模式 3 逐级重开两条路径，比对开始时固定的源证明与目标父
+        // 身份，不符即拒绝发布旧树，并把句柄保持到改名返回。
+        let guard = PublishGuard {
+            source_path: source.to_path_buf(),
+            source_proof: proof.clone(),
+            parent_path: target
+                .parent()
+                .ok_or_else(|| invalid("目标目录不能是驱动器或共享根目录"))?
+                .to_path_buf(),
+            parent_identity: entry(Path::new(""), &parent)?.identity,
+        };
         // B7：用校验通过并固定的父目录句柄直接创建暂存目录，
         // 避免按路径重解析产生 TOCTOU。
-        let stage = Some(TreeStage::create_at(parent.try_clone()?, name.clone())?);
+        let mut staged_tree = TreeStage::create_at(parent.try_clone()?, name.clone())?;
+        staged_tree.set_publish_guard(guard);
+        let stage = Some(staged_tree);
         Ok(Self {
             exclude,
             source_dir,

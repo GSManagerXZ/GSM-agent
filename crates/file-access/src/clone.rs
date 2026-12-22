@@ -170,13 +170,35 @@ fn link_parts<'a>(link: &'a str, windows: bool) -> Vec<&'a str> {
 
 /// Windows NTFS 卷默认大小写不敏感：符号链接表键与路径段查找统一折叠为
 /// 同一规范键，防止 `Loop -> loop` 这类混合大小写自引用绕过循环检测（B2）。
-/// Linux 保持字节精确匹配，大小写敏感语义不受影响。
+/// 折叠必须按 UTF-16 码元一对一映射（与 NTFS `RtlUpcaseUnicodeString` /
+/// `LCMapStringEx` 的大写表等价）：每个码元只映射到单个大写码元，`ß`、
+/// `ﬁ` 这类多字符展开在表里不存在，`SS` 与 `ß` 折叠后仍是两个不同的键。
+/// Rust 的 `to_uppercase` 会把 `ß` 展开为 `SS`，两键合并会让 `BTreeMap`
+/// 建表时后者覆盖前者，检查 `SS` 自环时错误展开到 `ß` 的目标并放行真实
+/// 自环；`to_lowercase` 另带词尾 σ 特殊规则（`ΟΣ` 折叠为 `ος`，与目标
+/// 文本 `οσ` 折叠出的 `οσ` 按字节不同），同样不能用。这里只接受单码元
+/// 大写映射（保留 `ΟΣ`/`οσ`/`Ος` 折叠一致），多字符展开与代理对保持
+/// 原样。Linux 保持字节精确匹配，大小写敏感语义不受影响。
 fn lookup_key(key: &str, windows: bool) -> String {
-    if windows {
-        key.to_lowercase()
-    } else {
-        key.to_string()
+    if !windows {
+        return key.to_string();
     }
+    let mut units = Vec::with_capacity(key.len());
+    for c in key.chars() {
+        let mut upper = c.to_uppercase();
+        let first = upper.next();
+        if let (Some(one), None) = (first, upper.next())
+            && (one as u32) < 0x10000
+        {
+            units.push(one as u16);
+        } else {
+            // 多字符展开（`ß`→`SS`）或星层平面字符（代理对）：NTFS 码元
+            // 表中无此映射，逐码元保持原样。
+            let mut buffer = [0u16; 2];
+            units.extend_from_slice(c.encode_utf16(&mut buffer));
+        }
+    }
+    String::from_utf16(&units).unwrap_or_else(|_| key.to_string())
 }
 
 /// 扫描完成后对待发布符号链接表做完整链式展开：每条链接在虚拟源树内
@@ -418,6 +440,54 @@ mod tests {
         chain.insert("A".into(), "dir/LINK".into());
         chain.insert("DIR/LINK".into(), r"..\a".into());
         assert!(verify_link_chains(&chain, true).is_err());
+    }
+
+    /// NTFS 词尾 σ 大小写折叠：Rust 小写折叠把词尾 `Σ` 映射为 `ς`，
+    /// 名为 `ΟΣ` 的链接折叠成 `ος`，而目标文本 `οσ` 折叠成 `οσ`，按字节
+    /// 查表漏掉自环并照常发布；NTFS 上两个名字是同一对象。大写键没有
+    /// 词尾特殊规则，两个名字折叠到同一键后被跳数上限拦截。
+    #[test]
+    fn windows_word_final_sigma_self_loop_is_rejected() {
+        let mut sigma = std::collections::BTreeMap::new();
+        sigma.insert("ΟΣ".into(), "οσ".into());
+        assert!(verify_link_chains(&sigma, true).is_err());
+        // Linux 字节精确匹配：两个名字确实是不同对象，不构成循环。
+        assert!(verify_link_chains(&sigma, false).is_ok());
+    }
+
+    /// B4：NTFS 码元大写表不做多字符展开，`SS` 与 `ß` 是两个不同名字、
+    /// 折叠后仍是两个不同的键。旧实现用 `to_uppercase` 把两键合并，
+    /// 建表时 `ß` 的条目覆盖 `SS` 的条目，检查 `SS` 自环时错误展开到
+    /// `data` 并放行真实自环；单独 `ß -> SS`（普通文件）也会被误拒。
+    #[test]
+    fn windows_sharp_s_and_ss_stay_distinct_keys() {
+        // `SS` 链接自环 + `ß` 指向普通文件 `data`：自环必须被拒，
+        // 且不能把 `SS` 展开到 `ß` 的目标。
+        let mut merged = std::collections::BTreeMap::new();
+        merged.insert("SS".into(), "SS".into());
+        merged.insert("ß".into(), "data".into());
+        assert!(verify_link_chains(&merged, true).is_err());
+        // Linux 字节精确：`SS -> SS` 本身就是自环，同样必须被拒。
+        assert!(verify_link_chains(&merged, false).is_err());
+        // 单独 `ß -> data`：两个平台都不构成循环，必须放行。
+        let mut plain = std::collections::BTreeMap::new();
+        plain.insert("ß".into(), "data".into());
+        assert!(verify_link_chains(&plain, true).is_ok());
+        assert!(verify_link_chains(&plain, false).is_ok());
+        // 单独 `ß -> SS`：目标是普通文件 `SS`，NTFS 上两个名字不同，
+        // 不构成循环，必须放行（旧行为把 `SS` 折叠进 `ß` 的键而误拒）。
+        let mut sharp = std::collections::BTreeMap::new();
+        sharp.insert("ß".into(), "SS".into());
+        assert!(verify_link_chains(&sharp, true).is_ok());
+        assert!(verify_link_chains(&sharp, false).is_ok());
+        // 希腊文词尾 σ 仍是单码元折叠：`ΟΣ -> οσ` 与 `ΟΣ -> Ος` 都是
+        // 同名自引用，必须被拒（与既有用例互补）。
+        let mut sigma = std::collections::BTreeMap::new();
+        sigma.insert("ΟΣ".into(), "οσ".into());
+        assert!(verify_link_chains(&sigma, true).is_err());
+        let mut final_sigma = std::collections::BTreeMap::new();
+        final_sigma.insert("ΟΣ".into(), "Ος".into());
+        assert!(verify_link_chains(&final_sigma, true).is_err());
     }
 
     #[test]

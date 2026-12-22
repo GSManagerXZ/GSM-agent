@@ -245,10 +245,57 @@ impl PreparedCloneCommit {
         // staged.dir 直指目标 inode，无路径 TOCTOU；root 进程 chown 后仍可
         // fchmod，非 root 进程属主即自身。live 已置 false，此处失败绝不误删
         // 已发布目录；先恢复权限再刷盘，保证崩溃后权限位不回退。
-        os(unsafe { libc::fchmod(staged.dir.as_raw_fd(), self.root_mode) })?;
+        // 目标已发布后的任何失败都必须按断链上报：恢复权限的 fchmod 若
+        // 因 EPERM/EROFS 失败，直接透传会按确定失败映射，Panel 将释放
+        // 预留资源而目标其实已存在。与 `sync` 一致包装为 ConnectionAborted，
+        // 让插件把结果升级为 OutcomeUnknown 而非确定失败。
+        restore_root_mode(&staged.dir, self.root_mode)?;
         sync(&staged.dir)?;
         sync(&staged.target.parent)?;
         sync(&staged.staging)
+    }
+}
+
+/// 原子发布成功后的源根权限位恢复；此时目标必然已存在，任何失败都与
+/// `sync` 的发布后错误一样按断链（结果未知）包装上报。
+fn restore_root_mode(dir: &File, mode: u32) -> io::Result<()> {
+    os(unsafe { libc::fchmod(dir.as_raw_fd(), mode) })
+        .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))
+}
+
+#[cfg(test)]
+mod restore_root_mode_tests {
+    use super::*;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    /// 故障注入：目标已发布后恢复权限的 fchmod 失败（真实场景为 EPERM
+    /// 或 EROFS）必须包装为 ConnectionAborted 向上映射为未知结果，绝不
+    /// 透传 PermissionDenied/ReadOnlyFilesystem 被插件判成确定失败。
+    #[test]
+    fn post_publish_fchmod_failure_is_reported_as_connection_aborted() {
+        // 注入手段：以 O_PATH 打开真实的临时目录。O_PATH 描述符上的
+        // fchmod 稳定返回 EBADF，与 EPERM/EROFS 走同一条包装路径；句柄
+        // 是真实打开的文件描述符，可以正常析构，不违反 FromRawFd 的
+        // IO 安全前提，析构时的 close 也不会因 EBADF 中止测试进程。
+        let dir = tempfile::tempdir().expect("tempdir");
+        let broken = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(dir.path())
+            .expect("open O_PATH handle");
+        let injected = restore_root_mode(&broken, 0o755);
+        assert_eq!(
+            injected.expect_err("O_PATH fd must fail").kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        drop(broken);
+        // 正常权限位在发布后照常恢复成功。
+        let handle = File::open(dir.path()).expect("open");
+        restore_root_mode(&handle, 0o700).expect("restore");
+        assert_eq!(
+            handle.metadata().expect("meta").permissions().mode() & 0o777,
+            0o700
+        );
     }
 }
 

@@ -19,6 +19,13 @@ const PLUGIN_ID: &str = "process.native";
 const PROTOCOL_VERSION: u32 = 1;
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "container-runner")
+    {
+        gsm_pty_runtime::container::verify_runner()?;
+    }
     #[cfg(windows)]
     if std::env::args_os()
         .nth(1)
@@ -34,7 +41,12 @@ async fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
         None | Some("worker") => worker::run().await,
-        Some("runner") => {
+        Some("runner" | "container-runner") => {
+            let container = std::env::args_os()
+                .nth(1)
+                .is_some_and(|arg| arg == "container-runner");
+            #[cfg(not(target_os = "linux"))]
+            ensure!(!container, "容器 Runner 仅支持 Linux");
             let mut state = None;
             let mut node = None;
             let mut activate = false;
@@ -63,6 +75,10 @@ async fn run() -> Result<()> {
             ensure!(
                 !activate || (node.is_none() && dev_request.is_none()),
                 "正式激活必须从持久节点身份取 UUID"
+            );
+            ensure!(
+                !container || activate,
+                "容器 Runner 必须通过正式激活请求启动"
             );
             activation::run(&state.context("缺少 --state")?, node, activate, dev_request).await
         }

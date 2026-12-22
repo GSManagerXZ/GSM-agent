@@ -98,6 +98,13 @@ impl PluginAdmin {
     }
 
     fn candidate(&self, manifest: &Manifest) -> Option<p::PluginProblem> {
+        if self.runtime.container_managed
+            && manifest.plugin_id == archive::maintenance::FILE_BUNDLE[0]
+        {
+            return Some(lifecycle_problem(anyhow::anyhow!(
+                crate::plugin_release::FILE_PAIR_REQUIRED
+            )));
+        }
         compatibility(manifest)
             .err()
             .map(|error| compatibility_problem(manifest, error))
@@ -163,7 +170,9 @@ impl PluginManagement for PluginAdmin {
                 vec![make_problem(p::PluginProblemCode::LifecycleFailure, reason)],
             )
         } else {
-            self.scan(move |path| load_candidates(path, &state)).await?
+            let container = self.runtime.container_managed;
+            self.scan(move |path| load_candidates(path, &state, container))
+                .await?
         };
         Ok(p::PluginInventory {
             boot_id: self.boot_id.clone(),
@@ -374,7 +383,11 @@ struct Candidate {
     signing_problem: Option<p::PluginProblem>,
 }
 
-fn load_candidates(path: &Path, state: &Path) -> (Vec<Candidate>, Vec<p::PluginProblem>) {
+fn load_candidates(
+    path: &Path,
+    state: &Path,
+    container: bool,
+) -> (Vec<Candidate>, Vec<p::PluginProblem>) {
     let discovery = match archive::discover_all(path) {
         Ok(value) => value,
         Err(error) => return (vec![], vec![catalog_error(error)]),
@@ -405,8 +418,9 @@ fn load_candidates(path: &Path, state: &Path) -> (Vec<Candidate>, Vec<p::PluginP
                 pinned.fingerprint() == package.fingerprint(),
                 "候选扫描期间归档改变"
             );
-            let allowed =
-                signature.key_id().is_none() && PluginPolicy::for_state(state)?.allow_unsigned();
+            let allowed = !container
+                && signature.key_id().is_none()
+                && PluginPolicy::for_state(state)?.allow_unsigned();
             Ok((signature, allowed))
         })();
         for item in package

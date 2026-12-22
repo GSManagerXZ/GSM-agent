@@ -1,6 +1,8 @@
 mod bridge_routing;
 mod config_file;
 mod dependencies;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod image;
 mod owners;
 mod plan;
 pub(crate) mod plugin_config;
@@ -130,6 +132,7 @@ pub struct Runtime {
     store: Store,
     log: Log,
     boot_id: String,
+    pub(crate) container_managed: bool,
     root: rutis::Ctx,
 }
 
@@ -151,8 +154,17 @@ impl Runtime {
     }
 
     pub async fn open_with_boot_id(state: &Path, boot_id: String, log: Log) -> Result<Arc<Self>> {
+        Self::open_snapshot(state, boot_id, log, Store::new(state).load()?, false).await
+    }
+
+    async fn open_snapshot(
+        state: &Path,
+        boot_id: String,
+        log: Log,
+        snapshot: Snapshot,
+        container_managed: bool,
+    ) -> Result<Arc<Self>> {
         let store = Store::new(state);
-        let snapshot = store.load()?;
         let task_store = TaskStore::open(state.join("tasks.sqlite3"))
             .await
             .map_err(|error| anyhow::anyhow!("打开任务数据库失败：{}", error.message))?;
@@ -176,6 +188,7 @@ impl Runtime {
             store,
             log,
             boot_id,
+            container_managed,
             root,
         });
         let recovery_store = runtime.store.clone();
@@ -449,6 +462,9 @@ impl Runtime {
     }
 
     async fn apply_staged(self: &Arc<Self>, staged: &StagedPlugins) -> Result<Status> {
+        if self.container_managed {
+            staged.require_container_update()?;
+        }
         self.apply_checked(
             Change::ApplyAuthorized {
                 packages: staged.sources(),
@@ -515,6 +531,21 @@ impl Runtime {
         let removed = uninstall_target(&change);
         let plan = plan::plan(&self.store, &old, change)?;
         let next = plan.next;
+        // 回滚和恢复也不能让镜像固定的执行器配上另一份文件插件。
+        if self.container_managed {
+            let id = gsm_release_package::maintenance::FILE_BUNDLE[0];
+            ensure!(
+                old.plugins
+                    .get(id)
+                    .map(|item| (&item.active, item.uninstall_pending))
+                    == next
+                        .plugins
+                        .get(id)
+                        .map(|item| (&item.active, item.uninstall_pending)),
+                "{}",
+                crate::plugin_release::FILE_PAIR_REQUIRED
+            );
+        }
         prepare_owner_removal(&self.store, &old, &next, removed.as_deref()).await?;
         let graph = dependencies::graph(&next);
         let (order, _) = dependencies::topology(&graph);

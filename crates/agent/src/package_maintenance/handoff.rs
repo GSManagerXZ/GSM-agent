@@ -36,6 +36,23 @@ impl Handoff {
         boot_id: String,
         agent_sha256: String,
     ) -> Result<Option<Self>> {
+        #[cfg(target_os = "linux")]
+        if std::env::var("GSM_TERMINAL_ACTIVATION").as_deref() == Ok("container") {
+            let results = state
+                .parent()
+                .context("缺少节点卷")?
+                .join("container-files");
+            let program = std::env::current_exe()?;
+            protected(&results)?;
+            protected(&program)?;
+            return Ok(Some(Self {
+                request_dir: crate::privacy::open(&state.join(REQUEST_DIRECTORY))?,
+                program,
+                results,
+                boot_id,
+                agent_sha256,
+            }));
+        }
         let executable = std::env::current_exe()?.canonicalize()?;
         let state = state.canonicalize()?;
         let Some(root) = state.parent() else {

@@ -16,7 +16,7 @@ use tokio_stream::StreamExt;
 use tonic::Status;
 use uuid::Uuid;
 
-pub(super) const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
 const MAX_STAGED_BYTES: u64 = 4 * MAX_ARCHIVE_BYTES;
 const MAX_PENDING: usize = 8;
 const MAX_RECEIVERS: usize = 3;

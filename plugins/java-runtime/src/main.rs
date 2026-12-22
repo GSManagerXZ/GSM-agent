@@ -36,6 +36,14 @@ fn failure(e: anyhow::Error) -> CallError {
 }
 async fn handle(s: &Service, call: Call, ctx: TaskContext) -> Result<Object, CallError> {
     let result = match call.action.as_str() {
+        "java.catalog" if gsm_java_home::image_managed() => {
+            let target = if call.input.is_empty() {
+                None
+            } else {
+                Some(decode(call.input)?)
+            };
+            catalog::image_catalog(target)
+        }
         "java.catalog" if call.input.is_empty() => catalog::presets(),
         "java.catalog" => {
             let target: catalog::Target = decode(call.input)?;
@@ -49,9 +57,20 @@ async fn handle(s: &Service, call: Call, ctx: TaskContext) -> Result<Object, Cal
         }
         "java.list" if call.input.is_empty() => install::list(&s.state).map_err(failure)?,
         "java.list" => return Err(CallError::invalid("java.list 不接受参数")),
-        "java.uninstallProbe" if call.input.is_empty() => json!({"ready":uninstall::ready(&ctx).await}),
+        "java.uninstallProbe" if call.input.is_empty() => {
+            json!({"ready":!gsm_java_home::image_managed() && uninstall::ready(&ctx).await})
+        }
         "java.uninstallProbe" => return Err(CallError::invalid("卸载守卫探测不接受参数")),
-        "java.uninstall" if ctx.is_running_task() => uninstall::run(&ctx, decode(call.input)?).await?,
+        "java.install" | "java.uninstall"
+            if ctx.is_running_task() && gsm_java_home::image_managed() =>
+        {
+            return Err(failure(anyhow::anyhow!(
+                "容器游戏不能访问节点私有 JDK，未更改环境；请选择镜像内置 JDK 或更换镜像"
+            )));
+        }
+        "java.uninstall" if ctx.is_running_task() => {
+            uninstall::run(&ctx, decode(call.input)?).await?
+        }
         "java.install" if ctx.is_running_task() => {
             install::run(&s.state, &s.broker, &ctx, decode(call.input)?)
                 .await

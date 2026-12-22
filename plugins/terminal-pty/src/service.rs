@@ -72,7 +72,12 @@ impl RunnerService {
                 .filter(|session| session.info().state == crate::model::RunState::Running)
                 .map(|session| {
                     scope.spawn(move || {
-                        session.stop().err().map(|error| {
+                        let result = if std::env::var_os("GSM_GAME_UID").is_some() {
+                            session.begin_graceful_stop(Some(b"\x03"))
+                        } else {
+                            session.stop()
+                        };
+                        result.err().map(|error| {
                             format!("停止会话 {} 失败：{error:#}", session.info().run.run_id)
                         })
                     })

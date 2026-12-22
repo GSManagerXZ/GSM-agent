@@ -31,7 +31,8 @@ use std::{
     sync::{Arc, OnceLock},
 };
 use tonic::Status;
-use uploads::{MAX_ARCHIVE_BYTES, Received, Uploads};
+pub(crate) use uploads::MAX_ARCHIVE_BYTES;
+use uploads::{Received, Uploads};
 use uuid::Uuid;
 
 // 不可能成为安装插件的 ID；维护任务从独立的版本化分派入口领取。
@@ -40,6 +41,7 @@ const PREPARE: &str = "package.prepare";
 pub(crate) const APPLY: &str = "package.apply";
 const TASK_CONTRACT: &str = "gsm-package-maintenance-v1";
 const MAX_SELECTION: usize = 64;
+const IMAGE_CORE_ONLY: &str = "容器 Agent 本体仅随镜像更新，请更换镜像后核对节点版本";
 
 pub(crate) fn pending_handoff(state: &Path) -> Option<String> {
     // 无法读取的交接不能证明该任务已移交。
@@ -285,6 +287,7 @@ impl Packages {
             .iter()
             .any(|c| c.kind == "fileExecutor");
         let supports_agent_update = self.core_update_supported();
+        let container = self.runtime.container_managed;
         let exact_file_bundle = file_bundle(package.manifest());
         let file_bundle = if exact_file_bundle {
             self.trusted_file_policy()
@@ -335,7 +338,9 @@ impl Packages {
                         Ok(())
                     })
             });
-            let file_problem = if exact_file_bundle && file_bundle.is_none() {
+            let file_problem = if exact_file_bundle && file_bundle.is_none() && container {
+                Some(crate::plugin_release::FILE_PAIR_REQUIRED.to_owned())
+            } else if exact_file_bundle && file_bundle.is_none() {
                 Some(
                     "原包未获本机更新器信任，或已装文件组件/授权未就绪；请从本机入口检查"
                         .to_owned(),
@@ -378,6 +383,7 @@ impl Packages {
                             has_file_executor,
                             prior.is_some(),
                             supports_agent_update,
+                            container,
                         )
                         .map(str::to_owned)
                         .or_else(|| {
@@ -510,6 +516,7 @@ impl Packages {
                     && policy.executor_sha256 == preview.baseline.executor_sha256,
                 "文件组合包不受信或执行器/授权已改变，请重新预览"
             );
+            let _payload = payload_write(&self.handoff.state)?;
             let old = self
                 .runtime
                 .status()
@@ -524,8 +531,33 @@ impl Packages {
                     && old.enabled == preview.baseline.plugin_enabled,
                 "已装文件插件与原预览不符，请重新预览"
             );
+            if self.runtime.container_managed {
+                let components = &package.manifest().components;
+                if components.iter().any(|c| {
+                    c.id == FILE_BUNDLE[0] && c.package_digest.as_ref() == Some(&old.digest)
+                }) && components.iter().any(|c| {
+                    c.id == FILE_BUNDLE[1]
+                        && c.files
+                            .first()
+                            .is_some_and(|file| file.sha256 == policy.executor_sha256)
+                }) {
+                    tokio::task::spawn_blocking(move || package.verify_payloads()).await??;
+                    #[cfg(target_os = "linux")]
+                    ensure!(
+                        gsm_file_access::Access::for_node(&self.handoff.node_id)?
+                            .instance_capabilities()?
+                            == (policy.generation, true, true),
+                        "当前授权代次或文件能力已变化，请重新预览"
+                    );
+                    return file_bundle_output(
+                        &apply.archive_sha256,
+                        FileBundleOutcome::AlreadyCurrent,
+                        false,
+                    )
+                    .map(Some);
+                }
+            }
             let handoff = self.handoff.registered()?.context("未配置独立更新器")?;
-            let _payload = payload_write(&self.handoff.state)?;
             handoff.publish(
                 task_id.into(),
                 prepared.upload_id,
@@ -537,6 +569,7 @@ impl Packages {
         }
         if selected.iter().any(|id| id == "gsm-agent") {
             signature.require(false, false)?;
+            ensure!(!self.runtime.container_managed, "{IMAGE_CORE_ONLY}");
             ensure!(
                 self.core_update_supported(),
                 "节点尚未配备强制验签的独立更新器；请从本机安装入口更新运行环境"
@@ -606,9 +639,14 @@ impl Packages {
                 .find(|c| &c.id == id)
                 .context("包中没有所选组件")?;
             let installed = previous.iter().any(|plugin| plugin.plugin_id == *id);
-            if let Some(problem) =
-                selection_problem(id, &item.kind, has_file_executor, installed, false)
-            {
+            if let Some(problem) = selection_problem(
+                id,
+                &item.kind,
+                has_file_executor,
+                installed,
+                false,
+                self.runtime.container_managed,
+            ) {
                 anyhow::bail!("{id}：{problem}");
             }
             let preview = prepared
@@ -639,11 +677,13 @@ impl Packages {
     }
 
     fn core_update_supported(&self) -> bool {
-        self.handoff
-            .registered()
-            .ok()
-            .flatten()
-            .is_some_and(|handoff| handoff.require_signing_updater().is_ok())
+        !self.runtime.container_managed
+            && self
+                .handoff
+                .registered()
+                .ok()
+                .flatten()
+                .is_some_and(|handoff| handoff.require_signing_updater().is_ok())
     }
 
     fn trusted_file_policy(&self) -> Option<FileBundlePolicy> {
@@ -669,6 +709,7 @@ impl Packages {
         expected: Option<String>,
     ) -> Result<(PinnedPackage, SignatureStatus, Received)> {
         let uploads = self.uploads()?.clone();
+        let container = self.runtime.container_managed;
         tokio::task::spawn_blocking(move || {
             let received = uploads
                 .ready(&id)
@@ -682,6 +723,9 @@ impl Packages {
             );
             let (package, signature) =
                 Package::open_classified_for(&received.path, OS, ARCH, &build_public_key()?)?;
+            if container {
+                signature.require(false, false)?;
+            }
             ensure!(
                 package.fingerprint() == received.sha256,
                 "封存包与上传摘要不一致"
@@ -716,8 +760,13 @@ fn selection_problem(
     has_file_executor: bool,
     installed: bool,
     agent_update: bool,
+    container: bool,
 ) -> Option<&'static str> {
     match kind {
+        "agent" if container => Some(IMAGE_CORE_ONLY),
+        "plugin" if container && id == FILE_BUNDLE[0] => {
+            Some(crate::plugin_release::FILE_PAIR_REQUIRED)
+        }
         "agent" => (!agent_update).then_some("未配置独立的 Agent 更新执行器"),
         "plugin"
             if cfg!(target_os = "linux")
@@ -744,14 +793,15 @@ impl PackageMaintenance for Packages {
     #[allow(deprecated)]
     fn policy(&self) -> Result<proto::PackagePolicy, Status> {
         let offline_only = agent_offline_only(&self.handoff.state).map_err(policy_status)?;
+        let container_managed = self.runtime.container_managed;
         let signing = build_public_key()
             .ok()
             .zip(PluginPolicy::for_state(&self.handoff.state).ok())
             .map(|(key, policy)| proto::PluginSigningPolicy {
                 version: 1,
                 trusted_key_id: release_key_id(&key),
-                allow_unsigned: policy.allow_unsigned(),
-                unsigned_locked: policy.locked,
+                allow_unsigned: !container_managed && policy.allow_unsigned(),
+                unsigned_locked: container_managed || policy.locked,
                 core_update_supported: !offline_only && self.core_update_supported(),
             });
         Ok(proto::PackagePolicy {
@@ -776,6 +826,7 @@ impl PackageMaintenance for Packages {
                 .unwrap_or_default(),
             plugin_signing: signing,
             offline_only,
+            container_managed,
         })
     }
 
@@ -888,11 +939,24 @@ mod tests {
         );
         assert!(!valid_identifier(OWNER));
         assert_eq!(
-            selection_problem("file.manager", "plugin", false, true, false),
+            selection_problem("file.manager", "plugin", false, true, false, false),
             None
         );
         assert_eq!(
-            selection_problem("demo.echo", "plugin", false, true, false),
+            selection_problem("demo.echo", "plugin", false, true, false, true),
+            None
+        );
+        for executor in [true, false] {
+            assert!(
+                selection_problem("file.manager", "plugin", executor, true, false, true).is_some()
+            );
+        }
+        assert_eq!(
+            selection_problem("gsm-agent", "agent", false, true, true, true),
+            Some(IMAGE_CORE_ONLY)
+        );
+        assert_eq!(
+            selection_problem("gsm-agent", "agent", false, true, true, false),
             None
         );
     }

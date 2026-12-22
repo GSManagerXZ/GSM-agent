@@ -91,7 +91,11 @@ impl Config {
             steamcmd_directory: if input.runtime.docker() {
                 None
             } else if cfg!(target_os = "linux") {
-                Some(self.steamcmd_directory.clone().unwrap_or_default())
+                // 仅缺键时使用镜像来源。显式空目录仍按原规则选择受管安装。
+                Some(self.native_directory(
+                    std::env::var("GSM_CONTAINER_ACTIVATION").as_deref() == Ok("1"),
+                    std::env::var_os("GSM_CONTAINER_STEAMCMD_DIRECTORY").map(PathBuf::from),
+                ))
             } else {
                 self.steamcmd_directory
                     .clone()
@@ -99,6 +103,13 @@ impl Config {
             },
             disable_steamcmd_self_update: self.disable_steamcmd_self_update,
         })
+    }
+
+    fn native_directory(&self, container: bool, image: Option<PathBuf>) -> PathBuf {
+        self.steamcmd_directory
+            .clone()
+            .or(image.filter(|_| container))
+            .unwrap_or_default()
     }
 
     fn select_managed(&mut self, storage: &Storage) -> Result<bool> {
@@ -234,6 +245,24 @@ impl Snapshot {
 mod tests {
     use super::*;
     use gsm_plugin_sdk::{CallCode, Object};
+
+    #[test]
+    fn container_seed_is_only_the_unconfigured_native_default() {
+        let mut config = Config::default();
+        let image = Some(PathBuf::from("image"));
+        assert_eq!(
+            config.native_directory(true, image.clone()),
+            PathBuf::from("image")
+        );
+        assert_eq!(
+            config.native_directory(false, image.clone()),
+            PathBuf::new()
+        );
+        for selected in [PathBuf::new(), PathBuf::from("manual")] {
+            config.steamcmd_directory = Some(selected.clone());
+            assert_eq!(config.native_directory(true, image.clone()), selected);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

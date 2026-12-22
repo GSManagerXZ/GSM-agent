@@ -367,6 +367,10 @@ async fn apply_checked(link: &Link, config: LogConfig) -> Result<()> {
 
 /// Agent 每次启动上报自己的 boot_id，由 Runner 对同一标识只触发一轮自启动。
 async fn announce_boot(link: &Link) {
+    // 容器由独立入口在整批就绪后通知一次，Agent/Worker 换代不能重复触发自启。
+    if std::env::var("GSM_CONTAINER_ACTIVATION").as_deref() == Ok("1") {
+        return;
+    }
     let Some(boot_id) = std::env::var("GSM_AGENT_BOOT_ID")
         .ok()
         .filter(|boot_id| !boot_id.is_empty())

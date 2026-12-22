@@ -115,6 +115,7 @@ impl PackageMaintenance for Probe {
                 core_update_supported: true,
             }),
             offline_only: false,
+            container_managed: false,
         })
     }
     async fn begin_upload(

@@ -224,6 +224,7 @@ pub(crate) struct Output {
     app: Option<NonZeroU32>,
     pub(crate) verification_pass: bool,
     loaded: bool,
+    compat_load_separator: Option<u8>,
     escape: Escape,
     completed: bool,
     error: Option<Rejection>,
@@ -247,6 +248,7 @@ impl Output {
             app: None,
             verification_pass: false,
             loaded: false,
+            compat_load_separator: None,
             escape: Escape::Text,
             completed: false,
             error: None,
@@ -267,8 +269,12 @@ impl Output {
             if matches!(byte, b'\r' | b'\n') {
                 if self.discarding {
                     self.metadata_quote = MetadataQuote::Outside;
+                    self.compat_load_separator = None;
                 } else if !self.partial.is_empty() {
-                    progress = self.line_end().or(progress);
+                    progress = self.line_end(byte).or(progress);
+                } else if self.compat_load_separator.take() == Some(b'\r') && byte == b'\n' {
+                    // CRLF 只结束一行；真正的空行会取消等待。
+                    self.compat_load_separator = Some(byte);
                 }
                 self.discarding = false;
             } else if !self.discarding {
@@ -297,15 +303,16 @@ impl Output {
         startup_phase(line).map(sample)
     }
 
-    fn line_end(&mut self) -> Option<TaskProgress> {
+    fn line_end(&mut self, separator: u8) -> Option<TaskProgress> {
         let mut line = std::mem::take(&mut self.partial);
+        let after_compat = self.compat_load_separator.take().is_some();
         // app_info_print 的双引号值及其被终端折行的续行不是进程信号。
         let event = if self.app.is_some() && self.metadata_line(&line) {
             None
         } else {
             std::str::from_utf8(&line)
                 .ok()
-                .and_then(|line| self.observe(line.trim()))
+                .and_then(|line| self.observe(line.trim(), after_compat, separator))
         };
         line.zeroize();
         self.partial = line;
@@ -377,7 +384,7 @@ impl Output {
         scan_vdf_quotes(line, MetadataQuote::Outside) == Some(MetadataQuote::Outside)
     }
 
-    fn observe(&mut self, line: &str) -> Option<TaskProgress> {
+    fn observe(&mut self, line: &str, after_compat: bool, separator: u8) -> Option<TaskProgress> {
         if let Some(error) = install_rejection(line, self.app).or_else(|| rejection(line)) {
             if self.error.is_none_or(|error| error == Rejection::Install) {
                 self.error = Some(error);
@@ -385,6 +392,11 @@ impl Output {
         } else if self.app.is_none() {
             match line {
                 "Loading Steam API...OK" => self.loaded = true,
+                "Loading Steam API...CCompatManager::UpdateInvalidPlatformTracking: ignoring k_nAppIdAll, use YldRebuildInvalidPlatformTracking instead" =>
+                {
+                    self.compat_load_separator = Some(separator);
+                }
+                "OK" if after_compat => self.loaded = true,
                 "Unloading Steam API...OK" if self.loaded => self.completed = true,
                 _ => (),
             }
@@ -402,7 +414,7 @@ impl Output {
 
     pub(crate) fn finish(mut self, exited_successfully: bool) -> Result<bool, Rejection> {
         if !self.discarding && !self.partial.is_empty() {
-            self.line_end();
+            self.line_end(b'\n');
         }
         if let Some(error) = self.error {
             return Err(error);
@@ -554,6 +566,38 @@ mod tests {
             }
             assert_eq!(output.finish(exit) == Ok(true), expected);
         }
+    }
+
+    #[test]
+    fn probe_accepts_only_the_known_compat_notice_then_immediate_ok() {
+        let load = "Loading Steam API...\x1b[0mCCompatManager::UpdateInvalidPlatformTracking: ignoring k_nAppIdAll, use YldRebuildInvalidPlatformTracking instead";
+        let unload = "\x1b[0mUnloading Steam API...\x1b[0mOK";
+        let probe = |body: &str, success| {
+            let mut output = Output::probe();
+            for byte in body.as_bytes().chunks(1) {
+                output.read(byte);
+            }
+            output.finish(success) == Ok(true)
+        };
+        let valid = format!("{load}\nOK\n{unload}");
+        assert!(probe(&valid, true));
+        assert!(probe(&valid.replace('\n', "\r\n"), true));
+        assert!(!probe(&valid, false));
+        for body in [
+            format!("{load}\n{unload}"),
+            format!("{load}\nOK"),
+            format!("{unload}\n{load}\nOK"),
+            format!("{load}\nnot OK\n{unload}"),
+            format!("{load}\n\nOK\n{unload}"),
+            format!("{load}\nother\nOK\n{unload}"),
+            format!("{load}\nOK\nERROR!\n{unload}"),
+            valid.replace("instead", "other"),
+        ] {
+            assert!(!probe(&body, true), "{body:?}");
+        }
+        let mut download = Output::new(app_id("380870").unwrap());
+        download.read(valid.as_bytes());
+        assert_eq!(download.finish(true), Ok(false));
     }
 
     #[test]

@@ -43,11 +43,31 @@ fn parse_runner_args(args: impl IntoIterator<Item = String>) -> Result<RunnerArg
     })
 }
 
+fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "container-runner")
+    {
+        gsm_pty_runtime::container::verify_runner()?;
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("runner") => run_runner(parse_runner_args(args)?).await,
+        #[cfg(target_os = "linux")]
+        Some("container-runner") => {
+            let config = parse_runner_args(args)?;
+            anyhow::ensure!(
+                config.activate && config.node_id.is_none(),
+                "容器 PTY 必须从正式激活请求读取身份"
+            );
+            run_runner(config).await
+        }
         Some("worker") => worker::run().await,
         Some("owner") => {
             let mode = args.next().context("owner 需要 check 或 retire")?;

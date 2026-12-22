@@ -151,8 +151,7 @@ pub fn spawn(
             Ok(())
         });
     }
-    let mut child = command
-        .spawn()
+    let mut child = gsm_pty_runtime::container::spawn_as_game(|| Ok(command.spawn()?))
         .context("原生程序启动失败（含 exec 前入组与 CPU 绑定核验）")?;
     drop(command);
     let pid = child.id();

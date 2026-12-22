@@ -29,6 +29,24 @@ pub struct Installation {
 pub fn root(state: &Path) -> PathBuf {
     state.join("java-v1")
 }
+
+pub fn image_managed() -> bool {
+    cfg!(target_os = "linux")
+        && (env::var("GSM_CONTAINER_ACTIVATION").as_deref() == Ok("1")
+            || (env::var_os("GSM_CONTAINER_BOOT").is_some()
+                && env::var_os("GSM_GAME_UID").is_some()))
+}
+
+// 私有状态仍保存维护锁。游戏 UID 不能遍历 state，不能回退到其中的 JDK。
+pub fn installations(state: &Path) -> Result<PathBuf> {
+    if !image_managed() {
+        return Ok(root(state));
+    }
+    env::var_os("GSM_CONTAINER_JDK_ROOT")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .context("镜像未配置内置 JDK 目录，请核对 GSM_CONTAINER_JDK_ROOT 后重建容器")
+}
 pub fn tool(home: &Path, name: &str) -> PathBuf {
     home.join("bin")
         .join(format!("{name}{}", env::consts::EXE_SUFFIX))
@@ -62,8 +80,12 @@ pub fn fingerprint(home: &Path) -> Result<String> {
 }
 
 pub fn read(state: &Path, id: Uuid) -> Result<Installation> {
-    let home = root(state).join(id.to_string());
-    for dir in [home.clone(), home.join("bin")] {
+    let home = installations(state)?.join(id.to_string());
+    read_home(&home, id, image_managed())
+}
+
+fn read_home(home: &Path, id: Uuid, image: bool) -> Result<Installation> {
+    for dir in [home.to_owned(), home.join("bin")] {
         ensure!(
             fs::symlink_metadata(dir)
                 .context("找不到已绑定的 JDK，请检查节点或重新选择环境")?
@@ -83,10 +105,55 @@ pub fn read(state: &Path, id: Uuid) -> Result<Installation> {
             && item.environment_id == id
             && item.os == env::consts::OS
             && item.arch == env::consts::ARCH
-            && fingerprint(&home)? == item.fingerprint,
+            && fingerprint(home)? == item.fingerprint,
         "JDK 清单、版本文件或可执行文件不匹配，请重新选择环境"
     );
+    if image {
+        let release = fs::read_to_string(home.join("release"))?;
+        check_image_version(&item, &release)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // 两个身份共享数据组，可读性由各自实际读取验证，不要求全局可读。
+            for file in [
+                home.to_owned(),
+                home.join("bin"),
+                tool(home, "java"),
+                tool(home, "javac"),
+                home.join("release"),
+                home.join(MANIFEST),
+            ] {
+                let meta = fs::symlink_metadata(file)?;
+                ensure!(
+                    meta.uid() == 0 && meta.mode() & 0o022 == 0,
+                    "镜像 JDK 启动文件或清单必须由 root 保护，请核对镜像后重试"
+                );
+            }
+        }
+    }
     Ok(item)
+}
+
+fn check_image_version(item: &Installation, release: &str) -> Result<()> {
+    let version = release
+        .lines()
+        .find_map(|line| line.strip_prefix("JAVA_VERSION="))
+        .context("镜像 JDK 缺少 JAVA_VERSION，请核对镜像后重试")?
+        .trim_matches('"');
+    let major = version
+        .strip_prefix("1.")
+        .unwrap_or(version)
+        .split(['.', '-', '_', '+'])
+        .next()
+        .and_then(|value| value.parse::<u16>().ok());
+    ensure!(
+        item.major > 0
+            && major == Some(item.major)
+            && matches!(item.provider.as_str(), "sponsor" | "adoptium" | "azul")
+            && matches!(item.channel.as_str(), "ga" | "ea"),
+        "镜像 JDK 主版本或来源与受管清单不符，请核对镜像后重试"
+    );
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -96,8 +163,8 @@ pub struct Java {
 }
 impl Java {
     pub fn resolve(state: &Path, id: Uuid) -> Result<Self> {
-        read(state, id)?;
-        let home = root(state).join(id.to_string());
+        let home = installations(state)?.join(id.to_string());
+        read_home(&home, id, image_managed())?;
         #[cfg(windows)]
         let home = match home.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
             Some(s) if s.as_bytes().get(1) == Some(&b':') && s.encode_utf16().count() < 260 => {
@@ -167,6 +234,9 @@ mod tests {
                 archive_sha256: String::new(),
                 fingerprint: fingerprint(&dir)?,
             };
+            check_image_version(&meta, &format!("JAVA_VERSION=\"{major}.0.1\""))?;
+            assert!(check_image_version(&meta, "JAVA_VERSION=\"1.8.0_422\"").is_err());
+            assert!(check_image_version(&meta, "").is_err());
             fs::write(dir.join(MANIFEST), serde_json::to_vec(&meta)?)?;
         }
         let java = Java::resolve(state.path(), ids[0])?;

@@ -58,6 +58,15 @@ fn star(major: u16, win: bool) -> Option<&'static str> {
         _ => return None,
     })
 }
+pub fn image_catalog(target: Option<Target>) -> Value {
+    match target {
+        Some(target) => json!({"target":target,"available":false,"archive":null}),
+        None => {
+            json!({"os":OS,"arch":std::env::consts::ARCH,"imageManaged":true,"providers":[],"presets":[]})
+        }
+    }
+}
+
 pub fn presets() -> Value {
     let star_versions: Vec<_> = PRESETS
         .into_iter()
@@ -183,6 +192,21 @@ pub async fn resolve(net: &NetworkClient, target: &Target) -> Result<Option<Asse
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_catalog_never_offers_downloads() {
+        assert_eq!(
+            image_catalog(None),
+            json!({"os":OS,"arch":std::env::consts::ARCH,"imageManaged":true,"providers":[],"presets":[]})
+        );
+        let input = json!({"provider":"adoptium","channel":"ga","major":21});
+        let target = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(
+            image_catalog(Some(target)),
+            json!({"target":input,"available":false,"archive":null})
+        );
+        assert!(presets().get("imageManaged").is_none());
+    }
+
     #[test]
     fn platform_and_input() {
         assert!(star(8, true).is_none());

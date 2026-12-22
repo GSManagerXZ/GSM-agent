@@ -309,6 +309,35 @@ mod recovery_tests {
     }
 
     #[test]
+    fn only_container_publication_shares_new_files_with_the_verified_group() -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        let base = tempfile::tempdir()?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(base.path().join(".stage"))?;
+        let mut root = Root::new(File::open(base.path())?, ".stage".into(), unsafe {
+            libc::geteuid()
+        })?;
+        let host = root.writer("host", WriteMode::CreateNew)?;
+        let group = host.file.metadata()?.gid();
+        host.commit()?;
+        assert_eq!(base.path().join("host").metadata()?.mode() & 0o777, 0o600);
+        root.shared_gid = Some(group ^ 1);
+        assert!(
+            root.writer("foreign", WriteMode::CreateNew)?
+                .commit()
+                .is_err()
+        );
+        assert!(!base.path().join("foreign").exists());
+        root.shared_gid = Some(group);
+        let staged = root.writer("shared", WriteMode::CreateNew)?;
+        assert_eq!(staged.file.metadata()?.mode() & 0o777, 0o600);
+        staged.commit()?;
+        assert_eq!(base.path().join("shared").metadata()?.mode() & 0o777, 0o660);
+        Ok(())
+    }
+
+    #[test]
     fn recovery_keeps_unconfirmed_trees() -> io::Result<()> {
         let base = std::env::temp_dir().join(uuid::Uuid::new_v4().simple().to_string());
         std::fs::create_dir(&base)?;
@@ -338,6 +367,7 @@ mod recovery_tests {
 pub(super) struct Root {
     pub dir: File,
     pub staging: File,
+    pub(super) shared_gid: Option<u32>,
     hidden: String,
     instance: Option<std::sync::Arc<Scope>>,
 }
@@ -374,6 +404,7 @@ impl Root {
         Ok(Self {
             dir,
             staging,
+            shared_gid: None,
             hidden,
             instance: None,
         })
@@ -395,6 +426,7 @@ impl Root {
         Ok(Self {
             dir,
             staging: self.staging.try_clone()?,
+            shared_gid: self.shared_gid,
             hidden: self.hidden.clone(),
             instance: Some(std::sync::Arc::new(Scope {
                 parent: self.dir.try_clone()?,
@@ -479,6 +511,7 @@ impl Root {
     fn target(&self, path: &str) -> io::Result<Target> {
         let mut target = Target::new(&self.dir, self.path(path)?)?;
         target.instance = self.instance.clone();
+        target.shared_gid = self.shared_gid;
         Ok(target)
     }
     pub(super) fn mkdir(&self, path: &str) -> io::Result<()> {
@@ -590,6 +623,7 @@ impl Root {
                 dirname: ".".into(),
                 name: ".".into(),
                 instance: self.instance.clone(),
+                shared_gid: self.shared_gid,
             }
         } else {
             self.target(path)?
@@ -604,6 +638,7 @@ struct Target {
     dirname: String,
     name: String,
     instance: Option<std::sync::Arc<Scope>>,
+    shared_gid: Option<u32>,
 }
 impl Target {
     fn new(root: &File, path: &str) -> io::Result<Self> {
@@ -616,6 +651,7 @@ impl Target {
             dirname: dirname.into(),
             name: name.into(),
             instance: None,
+            shared_gid: None,
         })
     }
     fn check(&self) -> io::Result<()> {
@@ -724,11 +760,20 @@ impl StagedFile {
             if actual.revision != original.revision {
                 return Err(changed());
             }
-        }
-        if self.original.is_none()
-            && let Some(scope) = &self.target.instance
-        {
-            change_owner(&self.file, scope.owner)?;
+        } else {
+            if let Some(scope) = &self.target.instance {
+                change_owner(&self.file, scope.owner)?;
+            }
+            if let Some(gid) = self.target.shared_gid {
+                if self.file.metadata()?.gid() != gid {
+                    return Err(denied(
+                        "暂存文件组与容器数据组不符，未发布；请核对挂载后重试",
+                    ));
+                }
+                // 只调整尚未发布的新文件，避免 chmod 同时激活暂存目录继承的具名 ACL。
+                clear_acl(&self.file)?;
+                os(unsafe { libc::fchmod(self.file.as_raw_fd(), 0o660) })?;
+            }
         }
         self.file.sync_all()?;
         let mut result = entry(&self.file.metadata()?, self.target.name.clone())?;
@@ -789,6 +834,16 @@ fn change_owner(file: &File, owner: u32) -> io::Result<()> {
     Ok(())
 }
 
+fn clear_acl(file: &File) -> io::Result<()> {
+    if unsafe { libc::fremovexattr(file.as_raw_fd(), c"system.posix_acl_access".as_ptr()) } != 0 {
+        let error = io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 fn preserve(source: &File, dest: &File) -> io::Result<()> {
     let m = source.metadata()?;
     if m.mode() & 0o7000 != 0 {
@@ -817,19 +872,7 @@ fn preserve(source: &File, dest: &File) -> io::Result<()> {
     if n < 0 {
         let error = io::Error::last_os_error();
         return match error.raw_os_error() {
-            Some(libc::ENODATA | libc::EOPNOTSUPP) => {
-                let result = unsafe { libc::fremovexattr(dest.as_raw_fd(), acl.as_ptr()) };
-                if result == 0
-                    || matches!(
-                        io::Error::last_os_error().raw_os_error(),
-                        Some(libc::ENODATA | libc::EOPNOTSUPP)
-                    )
-                {
-                    Ok(())
-                } else {
-                    Err(io::Error::last_os_error())
-                }
-            }
+            Some(libc::ENODATA | libc::EOPNOTSUPP) => clear_acl(dest),
             _ => Err(error),
         };
     }
@@ -984,6 +1027,7 @@ impl StagedDirectory {
     pub(super) fn writer(&self, path: &str) -> io::Result<StagedFile> {
         let mut target = Target::new(&self.dir, path)?;
         target.instance = self.target.instance.clone();
+        target.shared_gid = self.target.shared_gid;
         StagedFile::new(&self.staging, target, WriteMode::CreateNew)
     }
     pub(super) fn publish_child(&self, path: &str) -> io::Result<()> {

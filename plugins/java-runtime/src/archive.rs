@@ -259,7 +259,7 @@ mod tests {
                 path.join("README"),
             )?;
             Ok(())
-        });
+        })?;
         assert!(home.join("man/ja").is_dir());
         assert_eq!(fs::read(home.join("man/ja/README"))?, b"x");
 

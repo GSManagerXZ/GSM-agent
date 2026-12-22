@@ -26,6 +26,9 @@ pub(crate) struct StagedPlugins {
     unsigned_generation: Option<String>,
 }
 
+pub(crate) const FILE_PAIR_REQUIRED: &str =
+    "容器文件插件与执行器必须成对更新，请核对本机授权的签名组合整包摘要、插件状态和执行器代次后重新预览";
+
 pub(crate) fn ordinary_plugin(component: &Component) -> bool {
     component.kind == "plugin"
 }
@@ -99,6 +102,21 @@ impl StagedPlugins {
         };
         result.authorize(state)?;
         Ok(result)
+    }
+
+    // 仅用于在线载荷切换，镜像协调直接走整批预检和发布。
+    pub fn require_container_update(&self) -> Result<()> {
+        ensure!(
+            self.unsigned_generation.is_none(),
+            "容器插件必须使用受信所有者签名，请更换归档后重试"
+        );
+        ensure!(
+            !self
+                .digests
+                .contains_key(gsm_release_package::maintenance::FILE_BUNDLE[0]),
+            "{FILE_PAIR_REQUIRED}"
+        );
+        Ok(())
     }
 
     pub fn authorize(&self, state: &Path) -> Result<()> {

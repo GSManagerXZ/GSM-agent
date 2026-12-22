@@ -48,7 +48,7 @@ fn ready(item: &Installation) -> Value {
 }
 fn installed(state: &Path) -> Result<Vec<(Uuid, Result<Installation>)>> {
     let mut items = Vec::new();
-    for entry in fs::read_dir(home::root(state))? {
+    for entry in fs::read_dir(home::installations(state)?)? {
         let entry = entry?;
         if let Ok(id) = Uuid::parse_str(&entry.file_name().to_string_lossy()) {
             items.push((id, home::read(state, id)))

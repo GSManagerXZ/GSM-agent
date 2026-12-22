@@ -874,6 +874,7 @@ dependencies = [
  "chrono",
  "clap",
  "fs2",
+ "gsm-file-access",
  "gsm-node-api",
  "gsm-plugin-manifest",
  "gsm-plugin-sdk",

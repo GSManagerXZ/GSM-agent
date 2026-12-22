@@ -1,4 +1,6 @@
 mod admin;
+#[cfg(target_os = "linux")]
+mod container;
 mod lifecycle;
 mod node;
 mod package_maintenance;
@@ -37,6 +39,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 运行 Linux 容器节点，负责独立执行器与整容器停机。
+    #[cfg(target_os = "linux")]
+    Container(container::Options),
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    ContainerProbe {
+        #[arg(long)]
+        initialize: bool,
+    },
     Serve {
         #[arg(long, default_value = "127.0.0.1:4941")]
         listen: SocketAddr,
@@ -208,6 +219,16 @@ async fn run(cli: Cli) -> Result<()> {
             json!({"handoffVersion":1,"pluginSigningProtocol":1,"pluginSigningKeyId":gsm_release_package::release_key_id(&key),"standardDeploymentProtocol":standard_protocol}),
         );
     }
+    #[cfg(target_os = "linux")]
+    match cli.command {
+        Command::Container(options) => {
+            return container::run(cli.state.context("容器入口必须指定 --state")?, options).await;
+        }
+        Command::ContainerProbe { initialize } => {
+            return container::probe(cli.state.as_deref(), initialize);
+        }
+        _ => (),
+    }
     let state_path = cli.state.map(Ok).unwrap_or_else(default_state)?;
     match &cli.command {
         Command::RotateToken | Command::ResignTls => {
@@ -289,6 +310,8 @@ async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Command::ConnectionInfo => print_json(AccessInfo::from_state(&state)?),
+        #[cfg(target_os = "linux")]
+        Command::Container(_) | Command::ContainerProbe { .. } => unreachable!(),
         Command::Health => health(&state).await,
         Command::Stop { boot_id } => {
             let active = online(&state)?;
@@ -368,10 +391,6 @@ async fn serve(
             path
         }
     };
-    let boot_id = Uuid::new_v4().to_string();
-    log.info(format!(
-        "starting Agent version={VERSION} boot_id={boot_id}"
-    ));
     let listener = tokio::net::TcpListener::from_std(
         gsm_node_api::bind_tcp_listener(listen)
             .with_context(|| format!("bind Agent at {listen}"))?,
@@ -396,6 +415,16 @@ async fn serve(
     };
     let local_endpoint = (can_probe_direct && endpoint != local).then_some(local);
     log.set_redactor(identity.log_redactor())?;
+    #[cfg(target_os = "linux")]
+    let bootstrap = container::Bootstrap::receive(identity.node_id())?;
+    let boot_id = Uuid::new_v4().to_string();
+    #[cfg(target_os = "linux")]
+    let boot_id = bootstrap
+        .as_ref()
+        .map_or(boot_id, |boot| boot.boot_id.clone());
+    log.info(format!(
+        "starting Agent version={VERSION} boot_id={boot_id}"
+    ));
     let info = proto::NodeInfo {
         node_id: identity.node_id().into(),
         boot_id: boot_id.clone(),
@@ -404,6 +433,15 @@ async fn serve(
         api_minor: 8,
     };
     let build = store::sha256_file(&std::env::current_exe()?)?;
+    #[cfg(target_os = "linux")]
+    let runtime = match &bootstrap {
+        Some(boot) => boot
+            .open(state, boot_id.clone(), log.clone())
+            .await
+            .context("容器启动批次未通过，节点未就绪；请保留原卷并使用上一个兼容镜像恢复")?,
+        None => lifecycle::Runtime::open_with_boot_id(state, boot_id.clone(), log.clone()).await?,
+    };
+    #[cfg(not(target_os = "linux"))]
     let runtime =
         lifecycle::Runtime::open_with_boot_id(state, boot_id.clone(), log.clone()).await?;
     identity.publish_access(state, &endpoint)?;
@@ -481,6 +519,10 @@ async fn serve(
         log.warn("管理 gRPC 已启用明文：令牌和数据未加密，无法验证节点身份。仅建议用于可信内网或加密隧道。");
     }
     log.info(format!("gRPC listening at {bound} boot_id={boot_id}"));
+    #[cfg(target_os = "linux")]
+    if bootstrap.is_some() {
+        container::notify(b'R')?;
+    }
     let (api_done, initial_result) = tokio::select! {
         result = &mut api => (true, result.map_err(anyhow::Error::from)),
         result = &mut control => (false, match result {

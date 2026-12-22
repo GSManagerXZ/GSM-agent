@@ -27,7 +27,10 @@ extern "C" fn stop(_: libc::c_int) {
 }
 
 pub fn executor_main() -> io::Result<()> {
-    let mut args = std::env::args().skip(1);
+    run(std::env::args().skip(1))
+}
+
+fn run(mut args: impl Iterator<Item = String>) -> io::Result<()> {
     let mut options = BTreeMap::new();
     while let Some(key) = args.next() {
         let value = args
@@ -53,7 +56,8 @@ pub fn executor_main() -> io::Result<()> {
             .try_into()
             .map_err(|_| invalid("invalid account identity"))
     };
-    if options.len() != 8 || arg("--root")? != "/data" {
+    let container = options.get("--container-node");
+    if options.len() != 8 + usize::from(container.is_some()) || arg("--root")? != "/data" {
         return Err(invalid("executor requires the dedicated /data mount"));
     }
     let generation = arg("--generation")?.to_string();
@@ -68,19 +72,57 @@ pub fn executor_main() -> io::Result<()> {
     if uid == 0 || gid == 0 || peer == uid {
         return Err(denied("invalid executor and caller account separation"));
     }
-    let listener = inherited_listener()?;
-    privatize_mounts()?;
-    let root = configure_mount(number("--root-dev")?, number("--root-ino")?)?;
-    seal_system_views()?;
+    let dev = number("--root-dev")?;
+    let ino = number("--root-ino")?;
+    let (listener, root) = if let Some(node) = container {
+        container_root(node, peer, dev, ino)?
+    } else {
+        let listener = inherited_listener()?;
+        privatize_mounts()?;
+        let root = configure_mount(dev, ino)?;
+        seal_system_views()?;
+        (listener, root)
+    };
     drop_privileges(uid, gid)?;
     super::root::open(&root, ".", libc::O_PATH)?;
-    let root = Arc::new(Root::new(root, staging, uid)?);
+    if container.is_some() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // 已切换到授权卷和执行器 UID。存量目录的所有者和模式由 Root::new 核验，绝不修权。
+        match std::fs::DirBuilder::new().mode(0o700).create(&staging) {
+            Ok(()) => {
+                // 共享卷的 SGID 会传给新目录和后续暂存项；仅对刚创建且仍私有的目录句柄去除此位。
+                let dir = super::root::open(&root, &staging, libc::O_RDONLY | libc::O_DIRECTORY)?;
+                let meta = dir.metadata()?;
+                if meta.mode() & 0o7777 == 0o2700 {
+                    if meta.uid() != uid || meta.gid() != gid {
+                        return Err(denied(
+                            "新建文件暂存目录的属主或继承组与执行身份不符，未改权限",
+                        ));
+                    }
+                    dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("创建文件授权暂存目录失败：{e}"),
+                ));
+            }
+        }
+    }
+    let mut root = Root::new(root, staging, uid)?;
+    root.shared_gid = container.map(|_| gid);
+    let root = Arc::new(root);
     let status = unsafe { libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t) };
     if status == libc::SIG_ERR {
         return Err(io::Error::last_os_error());
     }
     serve(listener, root, generation, peer)
 }
+
+#[cfg(test)]
+mod container_tests;
 
 fn privatize_mounts() -> io::Result<()> {
     rc(unsafe { libc::unshare(libc::CLONE_NEWNS) }).map_err(|e| {
@@ -180,7 +222,31 @@ fn inherited_listener() -> io::Result<UnixListener> {
     Ok(fd)
 }
 
-fn configure_mount(dev: u64, ino: u64) -> io::Result<File> {
+fn container_root(node: &str, peer: u32, dev: u64, ino: u64) -> io::Result<(UnixListener, File)> {
+    use std::os::unix::fs::{PermissionsExt, chown};
+    let id = uuid::Uuid::parse_str(node).map_err(|_| invalid("容器文件执行器节点编号无效"))?;
+    if peer == 0 || id.is_nil() || unsafe { libc::geteuid() } != 0 {
+        return Err(denied(
+            "容器文件执行器必须由受管入口启动，并指定非 root 调用方",
+        ));
+    }
+    let socket = format!("/run/gsm-file-manager/{}.sock", id.simple());
+    let root = open_mount(dev, ino)?;
+    let listener = UnixListener::bind(&socket)?;
+    listener.set_nonblocking(true)?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    chown(&socket, Some(peer), None)?;
+    // 不重新挂载游戏卷。只进入已核验的卷根，随后永久撤销 chroot 能力；
+    // 原有 openat2 继续逐段拒绝链接、子挂载和越界路径。
+    rc(unsafe { libc::fchdir(root.as_raw_fd()) })?;
+    rc(unsafe { libc::chroot(c".".as_ptr()) })?;
+    rc(unsafe { libc::chdir(c"/".as_ptr()) })?;
+    // 新建的受管实例目录供管理、游戏两个身份共用数据组；不修改已有目录。
+    unsafe { libc::umask(0o007) };
+    Ok((listener, root))
+}
+
+fn open_mount(dev: u64, ino: u64) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let root = std::fs::OpenOptions::new()
         .read(true)
@@ -190,6 +256,11 @@ fn configure_mount(dev: u64, ino: u64) -> io::Result<File> {
     if meta.dev() != dev || meta.ino() != ino {
         return Err(changed());
     }
+    Ok(root)
+}
+
+fn configure_mount(dev: u64, ino: u64) -> io::Result<File> {
+    let root = open_mount(dev, ino)?;
     // Bind remount only restricts the already pinned service mount; it never mounts a caller path.
     let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
     rc(unsafe { libc::fstatvfs(root.as_raw_fd(), &mut v) })?;

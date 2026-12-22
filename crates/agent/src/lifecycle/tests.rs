@@ -9,6 +9,173 @@ async fn offline_change(store: &Store, change: Change) -> Result<Status> {
 }
 
 #[tokio::test]
+async fn container_pair_guard_does_not_change_host_or_legacy_policy() -> Result<()> {
+    use crate::package_maintenance::Packages;
+    use gsm_node_api::{PackageMaintenance, proto};
+    use prost::Message;
+
+    assert!(!proto::PackagePolicy::decode(&[][..])?.container_managed);
+    let mut file = manifest("file.manager", "1.0.0", &[]);
+    file.default_enabled = Some(false);
+    let fixture = package(&file)?;
+    for container in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let state = crate::privacy::open(&tmp.path().join("state"))?;
+        let log = Log::open(tmp.path(), "agent", gsm_runtime_log::Level::Error, 1)?;
+        let boot = uuid::Uuid::new_v4().to_string();
+        let runtime = if container {
+            Runtime::open_snapshot(&state, boot.clone(), log, Snapshot::default(), true).await?
+        } else {
+            // 卷中即使有镜像记录，也不能替代正式入口握手。
+            write_json(&state.join("container-image.json"), &serde_json::json!({}))?;
+            Runtime::open_with_boot_id(&state, boot.clone(), log).await?
+        };
+        let packages = Packages::open(
+            &state,
+            runtime.clone(),
+            String::new(),
+            uuid::Uuid::new_v4().simple().to_string(),
+            boot,
+            "11".repeat(32),
+        )?;
+        assert_eq!(packages.policy()?.container_managed, container);
+        let result = runtime
+            .change(Change::Apply {
+                packages: vec![fixture.path().into()],
+            })
+            .await;
+        if container {
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(crate::plugin_release::FILE_PAIR_REQUIRED)
+            );
+        } else {
+            result?;
+        }
+        assert_eq!(
+            Store::new(&state)
+                .load()?
+                .plugins
+                .contains_key("file.manager"),
+            !container
+        );
+        runtime.shutdown().await?;
+        runtime.task_store().clone().close().await.unwrap();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要本平台受信签名的 demo.echo 单包及编译时公钥"]
+async fn container_signed_plugin_upload_prepare_apply() -> Result<()> {
+    use crate::package_maintenance::{OWNER, Packages};
+    use gsm_node_api::{PackageMaintenance, TransferBody, proto};
+    use gsm_plugin_sdk::TaskState;
+
+    async fn receipt(runtime: &Runtime, id: String) -> Result<Object> {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let task = runtime
+                    .task_store()
+                    .get(id.clone(), Some(OWNER.into()))
+                    .await
+                    .unwrap();
+                match task.state {
+                    TaskState::Queued | TaskState::Running => {
+                        tokio::time::sleep(Duration::from_millis(25)).await
+                    }
+                    TaskState::Succeeded => return task.output.context("缺少回执"),
+                    _ => bail!("维护失败：{:?}", task.error),
+                }
+            }
+        })
+        .await?
+    }
+
+    let data = std::fs::read(std::env::var_os("GSM_TEST_SIGNED_ECHO").context("缺少签名测试包")?)?;
+    let tmp = tempfile::tempdir()?;
+    let state = crate::privacy::open(&tmp.path().join("state"))?;
+    let node = uuid::Uuid::new_v4().simple().to_string();
+    write_json(
+        &state.join("node-identity.json"),
+        &serde_json::json!({"nodeId": node}),
+    )?;
+    let log = Log::open(tmp.path(), "agent", gsm_runtime_log::Level::Error, 1)?;
+    let boot = uuid::Uuid::new_v4().to_string();
+    let runtime =
+        Runtime::open_snapshot(&state, boot.clone(), log, Snapshot::default(), true).await?;
+    let packages = Packages::open(
+        &state,
+        runtime.clone(),
+        String::new(),
+        node,
+        boot,
+        "11".repeat(32),
+    )?;
+    let policy = packages.policy()?;
+    assert!(policy.container_managed && !policy.offline_only && !policy.supports_agent_update);
+    assert!(policy.trusted_file_bundle_sha256.is_empty());
+    let signing = policy.plugin_signing.unwrap();
+    assert!(!signing.allow_unsigned && signing.unsigned_locked && !signing.core_update_supported);
+    let dispatcher = crate::tasks::Dispatcher::start(runtime.clone(), Some(packages.clone()));
+    let size = data.len() as u64;
+    let upload = packages
+        .begin_upload(proto::BeginPackageUploadRequest {
+            request_id: "upload".into(),
+            size,
+            archive_sha256: None,
+        })
+        .await?;
+    packages
+        .upload(
+            upload.id.clone(),
+            upload.ticket,
+            Some(size),
+            TransferBody::from(data),
+        )
+        .await?;
+    let preview = packages
+        .prepare(proto::PreparePackageRequest {
+            request_id: "prepare".into(),
+            upload_id: upload.id,
+        })
+        .await?;
+    let prepared = receipt(&runtime, preview.task_id.clone()).await?;
+    assert_eq!(prepared["components"][0]["id"], "demo.echo");
+    assert_eq!(prepared["components"][0]["selectable"], true);
+    let apply = packages
+        .apply(proto::ApplyPackageRequest {
+            request_id: "apply".into(),
+            preparation_task_id: preview.task_id,
+            archive_sha256: prepared["archiveSha256"].as_str().unwrap().into(),
+            component_ids: vec!["demo.echo".into()],
+        })
+        .await?;
+    let result = receipt(&runtime, apply.task_id).await?;
+    assert_eq!(result["applied"], serde_json::json!(["demo.echo"]));
+    // demo.echo 默认停用；核对活动构建与落盘载荷，而非要求它自行启动。
+    let store = Store::new(&state);
+    let installed = store.load()?;
+    let item = &installed.plugins["demo.echo"];
+    assert!(!item.enabled && store.verify(&item.active)?.is_file());
+    assert!(
+        runtime
+            .status()
+            .plugins
+            .iter()
+            .any(|p| p.plugin_id == "demo.echo" && !p.enabled && p.digest == item.active.digest)
+    );
+    dispatcher.stop_claiming();
+    dispatcher.join().await?;
+    runtime.shutdown().await?;
+    runtime.task_store().clone().close().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test]
 async fn force_stop_preempts_pending_uninstall_without_touching_unrelated_worker() -> Result<()> {
     let state = tempfile::tempdir()?;
     let logs = tempfile::tempdir()?;
@@ -361,7 +528,7 @@ async fn default_reload_waits_for_exit_and_can_recover_after_invalid_config() ->
     Ok(())
 }
 
-fn manifest(id: &str, version: &str, dependencies: &[(&str, Option<&str>)]) -> Manifest {
+pub(super) fn manifest(id: &str, version: &str, dependencies: &[(&str, Option<&str>)]) -> Manifest {
     Manifest {
         plugin_id: id.into(),
         version: version.into(),
@@ -458,7 +625,7 @@ fn cycle_reports_actual_member_and_leaves_independent_recovery_order() {
     assert!(matches!(err.plugin_id.as_str(), "b" | "c"));
 }
 
-fn package(manifest: &Manifest) -> Result<tempfile::TempDir> {
+pub(super) fn package(manifest: &Manifest) -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_json(&dir.path().join("plugin.json"), manifest)?;
     std::fs::write(

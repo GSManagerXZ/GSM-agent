@@ -156,6 +156,12 @@ pub struct Exit {
 }
 
 pub(crate) fn cwd(config: &Config, default_dir: &Path) -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let default_dir = if std::env::var_os("GSM_GAME_UID").is_some() {
+        Path::new("/data")
+    } else {
+        default_dir
+    };
     let path = match &config.cwd {
         Some(cwd) => std::path::absolute(default_dir.join(cwd))?,
         None => default_dir.to_path_buf(),

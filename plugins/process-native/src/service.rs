@@ -1,6 +1,8 @@
 mod save_resolution;
 mod stdin;
 mod steam;
+#[cfg(target_os = "linux")]
+mod container;
 
 pub(crate) use save_resolution::ResolveSave;
 
@@ -1353,12 +1355,19 @@ impl Service {
                 if !instance.events.auto_start.enabled {
                     continue;
                 }
+                let manually_stopped = std::env::var_os("GSM_GAME_UID").is_some()
+                    && instance.run.as_ref().is_some_and(|run| {
+                        instance.manual_stop_run_id == Some(run.run_id)
+                    });
                 if matches!(instance.state, State::Stopped | State::Exited)
+                    && !manually_stopped
                     && !inner.busy.contains(&instance.instance_id)
                 {
                     candidates.push(instance.instance_id);
                 } else {
-                    let reason = if instance.state == State::Unknown {
+                    let reason = if manually_stopped {
+                        "原运行已手动停止，容器启动时未重开"
+                    } else if instance.state == State::Unknown {
                         "实例当前状态未知，未自动启动"
                     } else {
                         "实例已在运行或有在途操作，未重复启动"

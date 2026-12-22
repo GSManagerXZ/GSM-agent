@@ -125,6 +125,9 @@ impl Service {
                 && inner.data.jdk_usage.as_ref().is_some_and(|usage| !usage.unavailable)
                 && mount_id(&self.path).is_ok()}));
         };
+        if gsm_java_home::image_managed() {
+            return Err(Fault::unavailable(NOT_MANAGED));
+        }
         if id.is_nil() {
             return Err(Fault::invalid(NOT_MANAGED));
         }

@@ -190,6 +190,179 @@ fn boot(service: &Arc<Service>, boot_id: &str) -> Answer {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn container_game_identity_cannot_read_runner_state() -> Result<()> {
+    use std::fs::{self, File};
+    use std::os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, process::CommandExt},
+    };
+    if unsafe { libc::geteuid() } == 0 {
+        let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770))?;
+        std::os::unix::fs::chown(dir.path(), Some(30124), Some(30123))?;
+        let binary = File::open(std::env::current_exe()?)?;
+        let mut child = std::process::Command::new(format!("/proc/self/fd/{}", binary.as_raw_fd()));
+        child
+            .current_dir(dir.path())
+            .env("GSM_GAME_UID", "30125")
+            .env("GSM_IDENTITY_TEST", "1")
+            .args([
+                "--exact",
+                "service::event_tests::container_game_identity_cannot_read_runner_state",
+            ]);
+        unsafe {
+            child.pre_exec(|| {
+                if libc::setgroups(0, std::ptr::null()) != 0
+                    || libc::setgid(30123) != 0
+                    || libc::setresuid(30125, 30124, 30124) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        assert!(child.status()?.success());
+        for name in ["native", "pty"] {
+            assert_eq!(fs::read_to_string(dir.path().join(name))?.trim(), "30125");
+        }
+    } else if std::env::var_os("GSM_IDENTITY_TEST").is_some() {
+        gsm_pty_runtime::container::verify_runner()?;
+        fs::create_dir("state")?;
+        fs::set_permissions("state", fs::Permissions::from_mode(0o700))?;
+        fs::write("state/identity", "private")?;
+        let service = Arc::new(Service::open(Path::new("state"), Uuid::new_v4(), false)?);
+        let mut stopped = sleeper(Mode::Native);
+        stopped.cwd = Some("/proc/self/cwd".into());
+        let stopped = create(&service, stopped, auto_start(0));
+        let run = run_of(&start(&service, "start-before-stop", stopped));
+        stop(
+            &service,
+            "manual-stop",
+            Lifecycle::StopGracefully,
+            stopped,
+            run,
+            None,
+        );
+        let mut running = sleeper(Mode::Native);
+        running.cwd = Some("/proc/self/cwd".into());
+        let running = create(&service, running, auto_start(0));
+        let first = run_of(&start(&service, "start-before-rebuild", running));
+        service.container_stop()?;
+        drop(service);
+        let service = Arc::new(Service::open(Path::new("state"), Uuid::new_v4(), false)?);
+        assert_eq!(boot(&service, "new-container").unwrap()["scheduled"], 1);
+        assert_eq!(boot(&service, "new-container").unwrap()["triggered"], false);
+        eventually(
+            Duration::from_secs(4),
+            "重建只恢复此前运行的自启实例",
+            || current(&service, running).state == State::Running,
+        );
+        let second = current(&service, running).run.unwrap().run_id;
+        assert_ne!(first, second);
+        stop(
+            &service,
+            "stop-after-rebuild",
+            Lifecycle::StopGracefully,
+            running,
+            second,
+            None,
+        );
+        assert_eq!(current(&service, stopped).run.unwrap().run_id, run);
+        for (mode, name) in [(Mode::Native, "native"), (Mode::Pty, "pty")] {
+            let mut config = shell(
+                mode,
+                &format!("test ! -r state/identity && test ! -w state && id -u > {name}"),
+            );
+            config.cwd = Some("/proc/self/cwd".into());
+            let id = create(&service, config, EventPolicy::default());
+            start(&service, name, id);
+            eventually(
+                Duration::from_secs(4),
+                "核实实际游戏进程退出",
+                || !current(&service, id).state.busy(),
+            );
+            assert_eq!(current(&service, id).run.unwrap().exit_code, Some(0));
+        }
+        assert_eq!(unsafe { libc::geteuid() }, 30124);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn container_stop_never_claims_a_timeout_as_success() {
+    let (root, service) = open();
+    let id = create(
+        &service,
+        shell(
+            Mode::Native,
+            "trap '' INT; echo ready > ready; exec sleep 30",
+        ),
+        EventPolicy::default(),
+    );
+    let run = run_of(&start(&service, "ignore-interrupt", id));
+    eventually(
+        Duration::from_secs(3),
+        "安装忽略信号的夹具",
+        || root.path().join("ready").exists(),
+    );
+    let result = service.container_stop();
+    let instance = current(&service, id);
+    // 只在断言前清理测试夹具；生产停机路径不能偷偷改为强停。
+    if let Some(process) = service.inner.lock().unwrap().active.get(&id) {
+        process.lock().unwrap().force_stop();
+    }
+    eventually(Duration::from_secs(3), "清理超时夹具", || {
+        !current(&service, id).state.busy()
+    });
+    assert!(result.unwrap_err().to_string().contains(&run.to_string()));
+    assert_eq!(instance.state, State::Unknown);
+    assert_eq!(instance.run.unwrap().run_id, run);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn container_stop_drains_native_and_pty_and_blocks_delayed_launch() {
+    let (root, service) = open();
+    let delayed = create(&service, sleeper(Mode::Native), auto_start(1));
+    boot(&service, "container-one").unwrap();
+    let mut targets = vec![];
+    for (mode, name) in [(Mode::Native, "native"), (Mode::Pty, "pty")] {
+        let script = format!(
+            "trap 'echo saved > {name}.save; exit 0' INT; echo ready > {name}.ready; while :; do sleep 0.05; done"
+        );
+        let id = create(&service, shell(mode, &script), EventPolicy::default());
+        let run = run_of(&start(&service, name, id));
+        targets.push((id, run, name));
+    }
+    eventually(
+        Duration::from_secs(3),
+        "游戏已安装退出处理器",
+        || {
+            targets
+                .iter()
+                .all(|(_, _, name)| root.path().join(format!("{name}.ready")).exists())
+        },
+    );
+    service.container_stop().unwrap();
+    let data = store::read_data(root.path()).unwrap();
+    for (id, run, name) in targets {
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(format!("{name}.save"))).unwrap(),
+            "saved\n"
+        );
+        let item = &data.instances[&id];
+        assert_eq!(item.run.as_ref().unwrap().run_id, run);
+        assert_eq!(item.state, State::Stopped);
+        assert!(item.manual_stop_run_id.is_none());
+    }
+    std::thread::sleep(WINDOW);
+    assert!(runs(&service, delayed).is_empty());
+    assert!(boot(&service, "container-two").is_err());
+}
+
+#[cfg(target_os = "linux")]
 fn pending_restart(service: &Service, id: Uuid) -> bool {
     current(service, id)
         .event_state

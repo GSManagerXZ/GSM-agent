@@ -299,7 +299,10 @@ pub async fn start(state: &Path) -> Result<Link> {
     let dir = transient(&state);
     private_directory(&dir)?;
     files::mark_managed(&state)?;
-    let systemd = systemd(&state)?;
+    let container = cfg!(target_os = "linux")
+        && std::env::var("GSM_CONTAINER_ACTIVATION").as_deref() == Ok("1");
+    let systemd = !container && systemd(&state)?;
+    let managed = systemd || container;
     let mut old = claim(&state, node)?;
     if let Some(owner) = &old
         && owner.state == Phase::Running
@@ -371,7 +374,7 @@ pub async fn start(state: &Path) -> Result<Link> {
         recover_slot(&state, &dir, node, old.as_ref()).await?;
     }
     let mut pending = files::activation_pending(&dir)?;
-    if systemd
+    if managed
         && pending
         && claim(&state, node)?
             .is_none_or(|owner| matches!(owner.state, Phase::Stopped | Phase::Lost))
@@ -388,7 +391,7 @@ pub async fn start(state: &Path) -> Result<Link> {
         let copy_dir = dir.clone();
         let (path, binary_sha256) =
             tokio::task::spawn_blocking(move || files::version_copy(&source, &copy_dir)).await??;
-        if systemd {
+        if managed {
             files::publish_activation(
                 &dir,
                 &path,
@@ -524,14 +527,56 @@ pub async fn run(
     owner.state = Phase::Running;
     store::atomic_json(&record, &owner)?;
     drop(activation);
-    // 只有明确授予退役的 IPC 请求才能让监听器正常结束；异常退出不给干净证明。
-    listener.run(service, node, owner.owner_id).await?;
+    #[cfg(target_os = "linux")]
+    let result = if std::env::var_os("GSM_GAME_UID").is_some() {
+        tokio::select! {
+            result = listener.run(service.clone(), node, owner.owner_id) => result.map_err(anyhow::Error::from),
+            result = container_control(service.clone()) => result,
+        }
+    } else {
+        listener
+            .run(service, node, owner.owner_id)
+            .await
+            .map_err(anyhow::Error::from)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let result = listener.run(service, node, owner.owner_id).await;
+    result?;
     owner.state = Phase::Retiring;
     store::atomic_json(&record, &owner)?;
     owner.state = Phase::Stopped;
     store::atomic_json(&record, &owner)?;
     lifetime.unlock()?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn container_control(service: Arc<Service>) -> Result<()> {
+    use std::os::fd::AsFd;
+    use tokio::io::AsyncReadExt;
+    let socket =
+        std::os::unix::net::UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    socket.set_nonblocking(true)?;
+    let mut socket = tokio::net::UnixStream::from_std(socket)?;
+    let mut ready = false;
+    loop {
+        match socket
+            .read_u8()
+            .await
+            .context("容器运行入口断开，不能确认整体停机")?
+        {
+            b'R' if !ready => {
+                let boot_id = std::env::var("GSM_CONTAINER_BOOT")?;
+                service
+                    .dispatch(Command::AgentBoot { boot_id }, false)
+                    .map_err(|fault| anyhow!("容器自启策略处理失败：{}", fault.message))?;
+                ready = true;
+            }
+            b'D' => service.container_drain(),
+            b'S' => return tokio::task::spawn_blocking(move || service.container_stop()).await?,
+            _ => anyhow::bail!("容器运行入口发出无效或重复的生命周期通知"),
+        }
+    }
 }
 
 // 调用方持有激活锁，退出证明须同时核对所有者、端点与生命周期锁。
@@ -679,6 +724,83 @@ fn spawn(binary: &Path, state: &Path, node: Uuid, request: Uuid) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn container_worker_reconnects_to_the_same_live_run() -> Result<()> {
+        use serde_json::json;
+        if std::env::var_os("GSM_RECONNECT_FIXTURE").is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .env("GSM_RECONNECT_FIXTURE", "1")
+                .env("GSM_CONTAINER_ACTIVATION", "1")
+                .env("GSM_TERMINAL_ACTIVATION", "systemd")
+                .args([
+                    "--exact",
+                    "activation::tests::container_worker_reconnects_to_the_same_live_run",
+                ])
+                .status()?;
+            ensure!(status.success(), "容器 Runner 接回测试失败");
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let state = temp.path();
+        let node = Uuid::new_v4();
+        store::atomic_json(&state.join("node-identity.json"), &json!({"nodeId":node}))?;
+        let activate = transient(state).join("activate");
+        let runner = async {
+            while !activate.exists() {
+                sleep(STEP).await;
+            }
+            run(state, None, true, None).await
+        };
+        async fn call(link: &Link, command: Command) -> Result<serde_json::Value> {
+            link.request(command, CONTROL)
+                .await
+                .map_err(|e| e.source)?
+                .map_err(|e| anyhow!(e.message))
+        }
+        let worker = async {
+            let link = start(state).await?;
+            let owner = link.owner;
+            let request = |action: &str, input, key| Command::Invoke {
+                action: action.to_owned(),
+                input,
+                task_id: key,
+            };
+            let input = json!({"name":"fixture", "config":{"mode":"native","program":"/bin/sleep","args":["20"]}});
+            let created = call(&link, request("instance.save", input, None)).await?;
+            let target = json!({"instanceId":created["instanceId"]});
+            let started = call(
+                &link,
+                request("instance.start", target.clone(), Some("start".into())),
+            )
+            .await?;
+            drop(link);
+            let (a, b) = tokio::try_join!(start(state), start(state))?;
+            assert_eq!((a.owner, b.owner), (owner, owner));
+            for link in [&a, &b] {
+                let current = call(link, request("instance.get", target.clone(), None)).await?;
+                assert_eq!(current["run"]["runId"], started["run"]["runId"]);
+                assert_eq!(current["run"]["pid"], started["run"]["pid"]);
+                assert_eq!(current["state"], "running");
+            }
+            assert!(!activate.exists() && !transient(state).join("activate.dev").exists());
+            let stop = json!({"instanceId":created["instanceId"], "runId":started["run"]["runId"]});
+            call(
+                &a,
+                request("instance.stopGracefully", stop, Some("stop".into())),
+            )
+            .await?;
+            call(&b, Command::Retire).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::try_join!(runner, worker)
+        })
+        .await??;
+        assert!(claim(state, node)?.is_some_and(|o| o.state == Phase::Stopped));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn released_owner_is_archived_but_held_lock_is_not_bypassed() {

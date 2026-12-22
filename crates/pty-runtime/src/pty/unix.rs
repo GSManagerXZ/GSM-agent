@@ -376,11 +376,16 @@ fn spawn_with_environment(
             .context("Linux 无法使用 pidfd 管理 PTY 会话")?;
         send_pidfd_signal(&probe, 0).context("Linux 无法通过 pidfd 向 PTY 进程发送信号")?;
     }
-    let mut child = pair
-        .slave
+    let slave = pair.slave;
+    #[cfg(target_os = "linux")]
+    let mut child = crate::container::spawn_as_game(move || slave.spawn_command(command))
+        .with_context(|| format!("以运行身份启动 PTY 程序 {:?} 失败", spec.program))?;
+    #[cfg(not(target_os = "linux"))]
+    let mut child = slave
         .spawn_command(command)
-        .with_context(|| format!("failed to start PTY program {:?}", spec.program))?;
-    drop(pair.slave);
+        .with_context(|| format!("启动 PTY 程序 {:?} 失败", spec.program))?;
+    #[cfg(not(target_os = "linux"))]
+    drop(slave);
     let pid = child
         .process_id()
         .context("PTY child has no process identity")?;

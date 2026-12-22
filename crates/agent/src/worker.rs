@@ -178,6 +178,19 @@ impl Worker {
                     command.env(key, value);
                 }
             }
+            #[cfg(target_os = "linux")]
+            if std::env::var("GSM_TERMINAL_ACTIVATION").as_deref() == Ok("container") {
+                // 旧原生 Worker 会把陌生值当成开发模式。让它要求正式登记而非直起；
+                // 新 Worker 单独识别受管容器激活，不使用 systemd。
+                command
+                    .env("GSM_TERMINAL_ACTIVATION", "systemd")
+                    .env("GSM_CONTAINER_ACTIVATION", "1");
+                for key in ["GSM_CONTAINER_JDK_ROOT", "GSM_CONTAINER_STEAMCMD_DIRECTORY"] {
+                    if let Some(dir) = std::env::var_os(key) {
+                        command.env(key, dir);
+                    }
+                }
+            }
             command
         };
         let guard = store.guard_worker(&manifest.plugin_id, generation)?;

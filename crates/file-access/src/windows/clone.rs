@@ -4,7 +4,7 @@
 use super::*;
 use crate::clone::{
     CloneNode, ClonePhase, CloneProgress, CloneReceipt, CloneStep, MAX_CLONE_DEPTH, MAX_CLONE_PATH,
-    normalize_link, parse_symlink_reparse, reject_same_identity, verify_link_chains,
+    lookup_key, normalize_link, parse_symlink_reparse, reject_same_identity, verify_link_chains,
 };
 use crate::windows::binding::proof;
 use std::collections::{BTreeMap, VecDeque};
@@ -277,6 +277,16 @@ impl CloneStage {
             frame.after = page.last().map(|item| item.name.clone());
             frame.exhausted = page.len() < SCAN_PAGE;
             for item in page {
+                if frame.rel.is_empty() && !self.exclude.is_empty() {
+                    let key = lookup_key(&item.name, true);
+                    if self
+                        .exclude
+                        .iter()
+                        .any(|name| lookup_key(name, true) == key)
+                    {
+                        continue;
+                    }
+                }
                 frame.pending.push_back(classify(&frame.dir, item)?);
             }
             pages -= 1;
@@ -285,9 +295,6 @@ impl CloneStage {
     }
 
     fn absorb(&mut self, node: CloneNode, parent: &File, parent_rel: &str) -> io::Result<()> {
-        if parent_rel.is_empty() && self.exclude.iter().any(|name| name == &node.name) {
-            return Ok(());
-        }
         let rel = if parent_rel.is_empty() {
             node.name.clone()
         } else {

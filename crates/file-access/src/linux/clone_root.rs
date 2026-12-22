@@ -18,6 +18,7 @@ impl super::Root {
         rel: &str,
         after: Option<&str>,
         limit: usize,
+        exclude_top_level: &[String],
     ) -> io::Result<Vec<CloneNode>> {
         if !(1..=crate::MAX_PAGE_SIZE).contains(&limit) {
             return Err(invalid("invalid page size"));
@@ -29,7 +30,12 @@ impl super::Root {
             limit,
             false,
             |_, visit| list_names(&dir, visit),
-            |name| clone_inspect(&dir, name, root_dev).map(Some),
+            |name| {
+                if rel == "." && exclude_top_level.iter().any(|item| item == name) {
+                    return Ok(None);
+                }
+                clone_inspect(&dir, name, root_dev).map(Some)
+            },
         )
     }
 

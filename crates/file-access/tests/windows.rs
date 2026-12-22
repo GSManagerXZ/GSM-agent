@@ -331,6 +331,62 @@ fn tree_writes_direct_children_once_and_publishes_only_on_commit() -> io::Result
 }
 
 #[test]
+fn clone_excludes_only_top_level_junction_before_classification() -> io::Result<()> {
+    use gsm_file_access::{CloneRequest, CloneStep};
+    use std::fs;
+
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("game");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&source)?;
+    fs::create_dir(&outside)?;
+    fs::write(source.join("keep.txt"), b"ok")?;
+    let junction = source.join("Runtime");
+    let make_junction = |path: &std::path::Path| -> io::Result<()> {
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(path)
+            .arg(&outside)
+            .output()?;
+        assert!(output.status.success(), "junction: {:?}", output.stderr);
+        Ok(())
+    };
+    make_junction(&junction)?;
+    let access = Access::for_node("test")?;
+    let generation = access.generation()?;
+    let run = |name: &str, exclude: &[String]| -> io::Result<()> {
+        let target = temp.path().join(name);
+        let mut stage = access.begin_clone(CloneRequest {
+            source: source.to_str().unwrap(),
+            target: target.to_str().unwrap(),
+            generation: &generation,
+            expected_source: None,
+            exclude_top_level: exclude,
+        })?;
+        while let CloneStep::Continue(_) = stage.advance(1, 64 * 1024)? {}
+        Ok(())
+    };
+    let exclude = &["runtime".to_string()];
+    run("copy", exclude)?;
+    assert_eq!(fs::read(temp.path().join("copy/keep.txt"))?, b"ok");
+    assert_eq!(fs::read_dir(temp.path().join("copy"))?.count(), 1);
+    assert_eq!(
+        run("rejected", &[]).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    fs::remove_dir(junction)?;
+    fs::create_dir(source.join("sub"))?;
+    let nested = source.join("sub/Runtime");
+    make_junction(&nested)?;
+    assert_eq!(
+        run("nested", exclude).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    fs::remove_dir(nested)?;
+    Ok(())
+}
+
+#[test]
 fn clone_directory_publishes_tree_and_refuses_bad_targets() -> io::Result<()> {
     use gsm_file_access::CloneRequest;
     use std::fs;

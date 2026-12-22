@@ -179,7 +179,7 @@ fn link_parts<'a>(link: &'a str, windows: bool) -> Vec<&'a str> {
 /// 文本 `οσ` 折叠出的 `οσ` 按字节不同），同样不能用。这里只接受单码元
 /// 大写映射（保留 `ΟΣ`/`οσ`/`Ος` 折叠一致），多字符展开与代理对保持
 /// 原样。Linux 保持字节精确匹配，大小写敏感语义不受影响。
-fn lookup_key(key: &str, windows: bool) -> String {
+pub(crate) fn lookup_key(key: &str, windows: bool) -> String {
     if !windows {
         return key.to_string();
     }

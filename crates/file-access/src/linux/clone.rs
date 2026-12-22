@@ -239,6 +239,11 @@ impl CloneStage {
             let after = frame.after.clone();
             let page: Vec<CloneNode> = self.conn.call(
                 Request::CloneList {
+                    exclude_top_level: if frame.rel.is_empty() {
+                        self.exclude.clone()
+                    } else {
+                        Vec::new()
+                    },
                     path,
                     after,
                     limit: SCAN_PAGE,
@@ -258,6 +263,7 @@ impl CloneStage {
     }
 
     fn absorb(&mut self, node: CloneNode, parent_path: &str, parent_rel: &str) -> io::Result<()> {
+        // 兼容忽略 CloneList 新字段的旧执行器。
         if parent_rel.is_empty() && self.exclude.iter().any(|name| name == &node.name) {
             return Ok(());
         }
@@ -722,6 +728,37 @@ mod tests {
         for path in [game.join("sub"), target.join("sub")] {
             fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn clone_excludes_only_top_level_socket_before_inspection() -> io::Result<()> {
+        let f = Fixture::new()?;
+        let game = seed(&f, "game")?;
+        let _socket = std::os::unix::net::UnixListener::bind(game.join("runtime.sock"))?;
+        let run = |target: &str, exclude: &[&str]| -> io::Result<()> {
+            let mut stage = f.begin("/game", target, None, exclude)?;
+            while let CloneStep::Continue(_) = stage.advance(1, 64 * 1024)? {}
+            Ok(())
+        };
+        assert_eq!(
+            run("/rejected", &[]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        for i in 0..SCAN_PAGE {
+            fs::write(game.join(format!("z{i}")), b"ok")?;
+        }
+        let exclude = &["runtime.sock"];
+        run("/copy", exclude)?;
+        assert!(!f.base.join("copy/runtime.sock").try_exists()?);
+        assert_eq!(fs::read_dir(f.base.join("copy"))?.count(), SCAN_PAGE);
+
+        fs::create_dir(game.join("sub"))?;
+        let _nested = std::os::unix::net::UnixListener::bind(game.join("sub/runtime.sock"))?;
+        assert_eq!(
+            run("/nested", exclude).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
         Ok(())
     }
 

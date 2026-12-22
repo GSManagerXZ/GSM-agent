@@ -109,6 +109,8 @@ pub(super) enum Request {
         expected: Option<DirectoryProof>,
     },
     CloneList {
+        #[serde(default)]
+        exclude_top_level: Vec<String>,
         path: String,
         after: Option<String>,
         limit: usize,

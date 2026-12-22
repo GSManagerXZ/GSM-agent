@@ -707,14 +707,25 @@ impl Session {
     fn apply_at(&mut self, root: &Root, request: Request, peer_uid: u32) -> io::Result<Value> {
         // 克隆的源端读取相对会话内固定的源目录句柄解析，且必须存在克隆事务。
         match request {
-            Request::CloneList { path, after, limit } => {
+            Request::CloneList {
+                path,
+                after,
+                limit,
+                exclude_top_level,
+            } => {
                 let context = self
                     .clone
                     .as_ref()
                     .ok_or_else(|| invalid("没有进行中的目录克隆事务"))?;
                 let rel = clone_rel(context, &path)?;
                 return root
-                    .clone_list(&context.source, &rel, after.as_deref(), limit)
+                    .clone_list(
+                        &context.source,
+                        &rel,
+                        after.as_deref(),
+                        limit,
+                        &exclude_top_level,
+                    )
                     .map(Value::CloneNodes);
             }
             Request::OpenReadClone { path } => {

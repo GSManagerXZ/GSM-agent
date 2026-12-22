@@ -1078,16 +1078,10 @@ mod tests {
                     let json = serde_json::to_vec(&plugin.manifest(os, "x86_64"))?;
                     let manifest: Manifest = serde_json::from_slice(&json)?;
                     manifest.validate_metadata()?;
-                    let mut expected = vec![PluginDependency {
+                    let expected = vec![PluginDependency {
                         id: "process.native".into(),
                         version_requirement: Some(">=0.3.3".into()),
                     }];
-                    if os == "linux" {
-                        expected.push(PluginDependency {
-                            id: "process.docker".into(),
-                            version_requirement: Some(">=0.2.13".into()),
-                        });
-                    }
                     assert_eq!(manifest.dependencies, expected);
                 }
             }
@@ -1245,7 +1239,7 @@ mod tests {
             assert_eq!(steam.default_enabled, Some(true));
             assert!(steam.compatibility(OS, ARCH, "0.7.0", 1).is_err());
             steam.compatibility(OS, ARCH, "0.8.0", 1)?;
-            assert_eq!(steam.dependencies.len(), if OS == "linux" { 2 } else { 1 });
+            assert_eq!(steam.dependencies.len(), 1);
             let component = package
                 .manifest()
                 .components
@@ -1255,13 +1249,6 @@ mod tests {
             assert_eq!(component.dependencies.len(), 1);
             assert_eq!(component.dependencies[0].id, "gsm-agent");
             assert_eq!(component.dependencies[0].ipc_major, Some(steam.ipc_major));
-            if OS == "linux" {
-                assert_eq!(steam.dependencies[1].id, "process.docker");
-                assert_eq!(
-                    steam.dependencies[1].version_requirement.as_deref(),
-                    Some(">=0.2.13")
-                );
-            }
             assert_eq!(steam.dependencies[0].id, "process.native");
             let requirement = steam.dependencies[0]
                 .version_requirement

@@ -1,4 +1,5 @@
 use crate::accounts::{Account, Accounts, BoundLogin};
+use crate::config::Runtime;
 use anyhow::{Context, Result, ensure};
 use gsm_file_access::DirectoryProof;
 use gsm_steam_maintenance::protocol::DirectoryLayout;
@@ -12,6 +13,12 @@ use std::{
 use uuid::Uuid;
 
 const MAX_ACCOUNTS_FILE: u64 = 1024 * 1024;
+const CONFLICT: &str =
+    "[STEAM_RUNTIME_MISMATCH] 目标与已有 Steam 部署目录重叠，不能作原生首次安装；请另选独立目录";
+#[cfg(windows)]
+const PROBE: &str = "windows-probe.txt";
+#[cfg(target_os = "linux")]
+const PROBE: &str = "linux-probe.txt";
 
 #[derive(Clone)]
 pub(crate) struct Storage {
@@ -22,6 +29,8 @@ pub(crate) struct Storage {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct DeploymentReceipt {
     pub(crate) directory: PathBuf,
+    #[serde(default, skip_serializing_if = "Runtime::is_default")]
+    pub(crate) runtime: Runtime,
     #[serde(default, skip_serializing_if = "DirectoryLayout::is_legacy")]
     pub(crate) directory_layout: DirectoryLayout,
     pub(crate) proof: DirectoryProof,
@@ -42,6 +51,8 @@ impl Storage {
         let root = state.join("steam-deployment-data");
         private_dir(&root)?;
         private_dir(&root.join("accounts"))?;
+        #[cfg(target_os = "linux")]
+        private_dir(&root.join("native-accounts"))?;
         private_dir(&root.join("locks"))?;
         private_dir(&root.join("transient"))?;
         private_dir(&root.join("deployments"))?;
@@ -81,12 +92,42 @@ impl Storage {
     }
 
     pub(crate) fn lock_account(&self, id: Uuid) -> Result<AccountLease> {
+        self.lock_profile(id, Runtime::default())
+    }
+
+    // 同一账号共享锁和清单，但不能把宿主私有工具、登录凭据挂入 Docker helper。
+    pub(crate) fn lock_profile(&self, id: Uuid, runtime: Runtime) -> Result<AccountLease> {
         ensure!(!id.is_nil(), "Steam 账号 ID 无效");
         Ok(AccountLease {
             id,
-            runtime: self.root.join("accounts").join(id.to_string()),
+            runtime: self
+                .root
+                .join(if runtime.is_default() {
+                    "accounts"
+                } else {
+                    "native-accounts"
+                })
+                .join(id.to_string()),
             _lock: try_lock(&self.root.join("locks").join(format!("{id}.lock")))?,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clear_native_account(&self, lease: &AccountLease) -> Result<()> {
+        remove_profile(&self.root.join("native-accounts").join(lease.id.to_string()))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn native_marker(&self, task: Uuid) -> PathBuf {
+        self.root.join("locks").join(format!("native-{task}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mark_native(&self, task: Uuid) -> Result<()> {
+        let path = self.native_marker(task);
+        File::create_new(&path)?.sync_all()?;
+        sync_directory(path.parent().expect("任务标记有父目录"))?;
+        Ok(())
     }
 
     pub(crate) fn cached(&self, lease: &AccountLease) -> Result<Account> {
@@ -113,17 +154,14 @@ impl Storage {
         remove_profile(&self.root.join("transient").join(nonce.to_string()))
     }
 
-    #[cfg(windows)]
     pub(crate) fn lock_install(&self) -> Result<File> {
         try_lock(&self.root.join("locks/steamcmd.lock"))
     }
 
-    #[cfg(windows)]
     pub(crate) fn managed_path(&self) -> PathBuf {
         self.root.join("steamcmd")
     }
 
-    #[cfg(windows)]
     pub(crate) fn published(&self) -> Result<Option<PathBuf>> {
         let path = self.managed_path();
         match check_directory(&path) {
@@ -136,23 +174,22 @@ impl Storage {
             result => result?,
         }
         // 未带发布回执的目录不能被当作本插件已验证的运行来源。
-        for name in ["steamcmd.exe", "steam.dll", "windows-probe.txt"] {
+        for name in [crate::host::ENTRY, crate::host::LIBRARY, PROBE] {
             ensure!(
                 open_existing(&path.join(name))?.is_some(),
                 "受管 SteamCMD 文件缺失，请检查节点状态目录后重试"
             );
         }
-        Ok(Some(crate::windows::tool_path(&path)))
+        Ok(Some(crate::host::tool_path(&path)))
     }
 
-    #[cfg(windows)]
     pub(crate) fn probe_matches(&self, key: &str, managed: bool) -> Result<bool> {
         let root = if managed {
             self.managed_path()
         } else {
             self.root.clone()
         };
-        let Some(file) = open_existing(&root.join("windows-probe.txt"))? else {
+        let Some(file) = open_existing(&root.join(PROBE))? else {
             return Ok(false);
         };
         let mut value = String::new();
@@ -160,25 +197,24 @@ impl Storage {
         Ok(value == key)
     }
 
-    #[cfg(windows)]
     pub(crate) fn probe_saved(&self, key: &str, managed: bool) -> Result<()> {
         let root = if managed {
             self.managed_path()
         } else {
             self.root.clone()
         };
-        persist(&root.join("windows-probe.txt"), key.as_bytes())
+        persist(&root.join(PROBE), key.as_bytes())
     }
 
-    #[cfg(windows)]
     pub(crate) fn publish(&self, candidate: &Path, key: &str) -> Result<()> {
         // 私有临时树与最终目录同卷；目录和已验证的探测回执一起可见。
         check_directory(candidate)?;
-        let mut receipt = File::create_new(candidate.join("windows-probe.txt"))?;
+        let mut receipt = File::create_new(candidate.join(PROBE))?;
         receipt.write_all(key.as_bytes())?;
         receipt.sync_all()?;
         drop(receipt);
         fs::rename(candidate, self.managed_path())?;
+        sync_directory(&self.root)?;
         Ok(())
     }
 
@@ -194,16 +230,37 @@ impl Storage {
         let Some(file) = open_existing(&self.deployment_path(path)?)? else {
             return Ok(None);
         };
-        let mut bytes = Vec::new();
-        file.take(32_769).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 32_768, "Steam 目录归属记录超过大小上限");
-        let record: DeploymentReceipt =
-            serde_json::from_slice(&bytes).context("Steam 部署目录归属记录损坏")?;
+        let record = read_receipt(file)?;
         ensure!(
             record.directory == path,
             "Steam 部署目录归属记录不对应当前路径"
         );
         Ok(Some(record))
+    }
+
+    pub(crate) fn check_native_target(&self, directory: &Path) -> Result<()> {
+        // 旧 Docker 的回执在挂载根，而实际服务端位于其 server 子目录；不能借子目录绕过。
+        for parent in directory.ancestors().skip(1) {
+            ensure!(self.deployment(parent)?.is_none(), CONFLICT);
+        }
+        Ok(())
+    }
+
+    // 反向重叠只可能发生在非空目录，只查插件已发布的回执，不遍历用户目录。
+    pub(crate) fn check_native_descendants(&self, directory: &Path) -> Result<()> {
+        for entry in fs::read_dir(self.root.join("deployments"))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "json")
+                && let Some(file) = open_existing(&path)?
+            {
+                let record = read_receipt(file)?;
+                ensure!(
+                    !record.directory.starts_with(directory) || !record.directory.try_exists()?,
+                    CONFLICT
+                );
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn record_deployment(&self, record: &DeploymentReceipt) -> Result<()> {
@@ -212,6 +269,13 @@ impl Storage {
             &serde_json::to_vec(record)?,
         )
     }
+}
+
+fn read_receipt(file: File) -> Result<DeploymentReceipt> {
+    let mut bytes = Vec::new();
+    file.take(32_769).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 32_768, "Steam 目录归属记录超过大小上限");
+    serde_json::from_slice(&bytes).context("Steam 部署目录归属记录损坏")
 }
 
 impl AccountLease {
@@ -253,7 +317,7 @@ fn persist(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 // 只以持锁期间原子创建目录的结果区分新缓存与旧缓存。
-fn private_dir(path: &Path) -> Result<bool> {
+pub(crate) fn private_dir(path: &Path) -> Result<bool> {
     let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     let builder = {
@@ -355,6 +419,57 @@ fn sync_directory(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::accounts::{BoundLogin, LoginChoice};
+
+    #[test]
+    fn install_lock_is_exclusive_during_concurrent_publish() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let state = temp.path().join("state");
+        private_dir(&state)?;
+        let storage = Storage::open(&state)?;
+        let lock = storage.lock_install()?;
+        let candidate = storage.root.join("candidate");
+        private_dir(&candidate)?;
+        for name in [crate::host::ENTRY, crate::host::LIBRARY] {
+            let path = candidate.join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, b"fixture")?;
+        }
+        let second = std::thread::spawn(move || {
+            let second = Storage::open(&state).unwrap();
+            assert!(second.lock_install().is_err());
+            assert!(second.published().unwrap().is_none());
+            second
+        })
+        .join()
+        .unwrap();
+        storage.publish(&candidate, "verified")?;
+        drop(lock);
+        assert!(second.lock_install().is_ok());
+        assert!(second.published()?.is_some());
+        assert!(second.probe_matches("verified", true)?);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_profiles_share_an_account_lock_but_not_tool_or_login_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let state = temp.path().join("state");
+        private_dir(&state)?;
+        let storage = Storage::open(&state)?;
+        let id = Uuid::new_v4();
+        let native = storage.lock_profile(id, Runtime::Native)?;
+        assert!(native.prepare()?);
+        assert!(storage.lock_account(id).is_err());
+        let profile = native.runtime.clone();
+        drop(native);
+        let docker = storage.lock_account(id)?;
+        assert!(docker.prepare()?);
+        assert_ne!(docker.runtime, profile);
+        storage.clear_native_account(&docker)?;
+        assert!(!profile.exists() && docker.runtime.is_dir());
+        Ok(())
+    }
 
     #[test]
     fn cache_binding_survives_worker_reopen_and_delete_only_removes_its_own_cache() {

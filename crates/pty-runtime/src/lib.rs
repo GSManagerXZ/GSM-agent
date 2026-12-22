@@ -6,6 +6,6 @@ pub use model::{
     OUTPUT_CHUNK_BYTES, OutputBuffer, OutputChunk, RunInfo, RunRef, RunState,
     SUBSCRIPTION_TTL_SECS,
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use pty::PrivateSession;
 pub use pty::Session;

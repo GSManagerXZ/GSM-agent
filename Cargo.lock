@@ -1254,9 +1254,10 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-steam-deployment"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "anyhow",
+ "flate2",
  "gsm-file-access",
  "gsm-network-sdk",
  "gsm-plugin-sdk",
@@ -1265,6 +1266,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "tokio",
  "uuid",

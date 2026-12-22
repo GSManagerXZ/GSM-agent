@@ -1,8 +1,9 @@
 use crate::{
     accounts::{Account, BoundLogin, LoginChoice},
     challenge::Broker,
-    config::{Config, Environment, Snapshot},
-    drive::{self, AuthMode, AuthReceipt, error},
+    config::{Config, Environment, Runtime, Snapshot},
+    drive::{self, AuthMode, AuthReceipt, Run, error},
+    host,
     launch::TransientDisposition,
     steamcmd::{self, Action},
     storage::{AccountLease, DeploymentReceipt, Storage},
@@ -25,11 +26,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
-
-#[cfg(target_os = "linux")]
-use crate::linux::Run;
-#[cfg(windows)]
-use crate::windows::Run;
 
 pub(crate) type Result<T> = std::result::Result<T, CallError>;
 
@@ -86,12 +82,16 @@ pub(crate) struct Game {
 }
 
 impl Game {
-    pub(crate) fn validate(&self) -> Result<()> {
-        if !cfg!(target_os = "linux") && !self.directory_layout.is_legacy() {
+    pub(crate) fn validate_for(&self, runtime: Runtime) -> Result<()> {
+        if !runtime.docker() && !self.directory_layout.is_legacy() {
             return Err(CallError::invalid(
                 "仅 Linux Docker 部署可指定 Steam 根目录布局",
             ));
         }
+        self.validate()
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
         let create = self.action == Action::Install;
         let instance = self.instance_id.is_some_and(|id| !id.is_nil());
         let revision = self.revision.as_deref().is_some_and(|value| {
@@ -118,10 +118,16 @@ impl Game {
         &self,
         stored: Option<&DeploymentReceipt>,
         proof: &DirectoryProof,
+        runtime: Runtime,
     ) -> Result<bool> {
         let expected = stored
             .filter(|record| record.app_id == self.app_id && record.proof == *proof)
             .ok_or_else(|| unavailable("部署目录的来源、AppID 或原对象身份无法确认，未执行维护"))?;
+        if expected.runtime != runtime {
+            return Err(unavailable(
+                "[STEAM_RUNTIME_MISMATCH] 运行方式与原 Steam 部署记录不符；未清理或写入，请按原实例的运行方式维护",
+            ));
+        }
         if expected.directory_layout != self.directory_layout {
             return Err(unavailable(
                 "[STEAM_LAYOUT_MISMATCH] 请求布局与原 Steam 部署记录不符；未清理或写入，请核对面板版本和原实例",
@@ -153,7 +159,7 @@ impl Service {
         let snapshot = Snapshot::new(&self.config, environment, &self.storage)?;
         let mut report = snapshot.settings.report();
         #[cfg(target_os = "linux")]
-        {
+        if snapshot.runtime().docker() {
             let image = crate::linux::preflight(&context.bridge)
                 .await
                 .map_err(unavailable)?;
@@ -169,14 +175,13 @@ impl Service {
                 report["ready"] = json!(report["imageId"].is_string());
             }
         }
-        #[cfg(windows)]
-        {
+        if !snapshot.runtime().docker() {
             let _ = context;
             report["inspectAppInfo"] = json!(true);
             report["betaBranch"] = json!(true);
             report["rootLayout"] = json!(false);
             report["steamcmdManaged"] = json!(snapshot.managed);
-            if crate::windows::missing(snapshot.settings.steamcmd_directory.as_deref()) {
+            if host::missing(snapshot.settings.steamcmd_directory.as_deref()) {
                 report["steamcmdProblem"] = json!("directoryMissing");
             } else if let Some(path) = snapshot
                 .settings
@@ -185,7 +190,7 @@ impl Service {
                 .filter(|p| !p.as_os_str().is_empty())
             {
                 let disabled = snapshot.settings.disable_steamcmd_self_update;
-                match crate::windows::Tool::locate(path, disabled) {
+                match host::Tool::locate(path, disabled) {
                     Ok(tool) => {
                         let ready = self
                             .storage
@@ -198,12 +203,11 @@ impl Service {
                         report["probeRequired"] = json!(!ready);
                     }
                     Err(e) => {
-                        report["steamcmdProblem"] =
-                            json!(if e.is::<crate::windows::NotInitialized>() {
-                                "notInitialized"
-                            } else {
-                                "directoryInvalid"
-                            })
+                        report["steamcmdProblem"] = json!(if e.is::<host::NotInitialized>() {
+                            "notInitialized"
+                        } else {
+                            "directoryInvalid"
+                        })
                     }
                 }
             }
@@ -227,7 +231,7 @@ impl Service {
             return Err(context.complete_cancelled());
         }
         #[cfg(target_os = "linux")]
-        {
+        if environment.runtime().docker() {
             let image = run_branch_preflight(
                 crate::linux::preflight(&context.bridge),
                 context.cancelled(),
@@ -325,7 +329,6 @@ impl Service {
         )
     }
 
-    #[cfg(target_os = "linux")]
     async fn start_branch_inspect(
         &self,
         context: &TaskContext,
@@ -346,21 +349,11 @@ impl Service {
                 TransientDisposition::ClearNow,
             );
         }
-        let run = start(context, environment, request, work_dir, None).await;
-        (run, TransientDisposition::ClearNow)
-    }
-
-    /// Windows 的同步准备（定位工具、复制私有副本、刷盘、建用户目录）放在阻塞线程；
-    /// 取消或到达执行截止点立即返回，迟到的准备不会启动进程。
-    #[cfg(windows)]
-    async fn start_branch_inspect(
-        &self,
-        context: &TaskContext,
-        environment: &Snapshot,
-        request: RunRequest,
-        work_dir: &Path,
-        budget: drive::BranchBudget,
-    ) -> (Result<Run>, TransientDisposition) {
+        if environment.runtime().docker() {
+            let run = start(context, environment, request, work_dir, None).await;
+            return (run, TransientDisposition::ClearNow);
+        }
+        // 宿主的同步准备放在阻塞线程，取消或超时后迟到的准备不会启动进程。
         if !request.validate() {
             return (
                 Err(CallError::invalid("SteamCMD 运行阶段和账号参数不匹配")),
@@ -376,12 +369,12 @@ impl Service {
             return (
                 Err(error(
                     CallCode::Unavailable,
-                    "节点尚未配置 Windows SteamCMD 安装目录",
+                    "节点尚未配置宿主 SteamCMD 安装目录",
                 )),
                 TransientDisposition::ClearNow,
             );
         };
-        let args = match crate::windows::launch_args(&request, work_dir, None) {
+        let args = match host::launch_args(&request, work_dir, None) {
             Ok(args) => args,
             Err(failure) => return (Err(failure), TransientDisposition::ClearNow),
         };
@@ -390,13 +383,10 @@ impl Service {
         let storage = self.storage.clone();
         crate::launch::prepare_and_spawn(
             move |handle: &crate::launch::PrepareHandle| {
-                let tool = crate::windows::Tool::locate(
-                    &steamcmd_dir,
-                    request.disable_steamcmd_self_update,
-                )
-                .map_err(unavailable)?;
+                let tool = host::Tool::locate(&steamcmd_dir, request.disable_steamcmd_self_update)
+                    .map_err(unavailable)?;
                 tool.prepare_run(nonce, &profile, args, || handle.is_abandoned())
-                    .map_err(windows_start_error)
+                    .map_err(host_start_error)
             },
             // 迟到的准备不再启动进程，只丢弃副本并清理自己占用的临时目录。
             move || {
@@ -404,7 +394,7 @@ impl Service {
             },
             |prepared| {
                 environment.begin()?;
-                prepared.spawn().map_err(windows_start_error)
+                prepared.spawn().map(Run::Host).map_err(host_start_error)
             },
             || context.is_cancellation_requested(),
             context.cancelled(),
@@ -426,7 +416,6 @@ impl Service {
         .await
     }
 
-    #[cfg(windows)]
     pub(crate) async fn install(&self, input: Environment, context: &TaskContext) -> Result<Value> {
         task_id(context)?;
         crate::install::run(&self.storage, &self.config, input, context).await
@@ -436,13 +425,18 @@ impl Service {
         let task = task_id(context)?;
         drive::phase(context, "probing").await;
         #[cfg(target_os = "linux")]
-        environment.require_helper(
-            &crate::linux::preflight(&context.bridge)
-                .await
-                .map_err(unavailable)?,
-        )?;
-        #[cfg(windows)]
-        let original = tool(environment)?.probe_key().map_err(unavailable)?;
+        if environment.runtime().docker() {
+            environment.require_helper(
+                &crate::linux::preflight(&context.bridge)
+                    .await
+                    .map_err(unavailable)?,
+            )?;
+        }
+        let original = if environment.runtime().docker() {
+            None
+        } else {
+            Some(tool(environment)?.probe_key().map_err(unavailable)?)
+        };
         let nonce = Uuid::new_v4();
         let work_dir = self.storage.transient(nonce).map_err(unavailable)?;
         let run = start(
@@ -468,8 +462,7 @@ impl Service {
             self.storage.clear_transient(nonce).map_err(unavailable)?;
         }
         result?;
-        #[cfg(windows)]
-        {
+        if let Some(original) = original {
             if tool(environment)?.probe_key().map_err(unavailable)? != original {
                 return Err(error(
                     CallCode::Unavailable,
@@ -492,8 +485,25 @@ impl Service {
             .map_err(|_| {
                 CallError::invalid("Steam 登录名或原账号标识不符；已存在的账号请用原标识重新认证")
             })?;
-        let account = self.storage.lock_account(id).map_err(unavailable)?;
-        account_idle(context, id, Some(&environment)).await?;
+        let account = self
+            .storage
+            .lock_profile(id, environment.runtime())
+            .map_err(unavailable)?;
+        if request.account_id.is_some()
+            && self.storage.read().map_err(unavailable)?.get(id).is_none()
+        {
+            return Err(error(
+                CallCode::NotFound,
+                "原 Steam 账号已删除；请刷新节点账号列表后重新选择",
+            ));
+        }
+        if environment.runtime().docker() {
+            account_idle(context, id, Some(&environment)).await?;
+        }
+        let session = self
+            .broker
+            .begin(&task.to_string(), id)
+            .map_err(|_| error(CallCode::Unavailable, "已经有正在进行的 Steam 认证"))?;
         let created = account.prepare().map_err(unavailable)?;
         let fresh = request.account_id.is_none() && created;
         if request.account_id.is_none() && !created {
@@ -504,17 +514,13 @@ impl Service {
         }
         let check_cancelled = || {
             if context.is_cancellation_requested() {
-                if fresh {
+                if created {
                     account.clear().map_err(unavailable)?;
                 }
                 return Err(context.complete_cancelled());
             }
             Ok(())
         };
-        let session = self
-            .broker
-            .begin(&task.to_string(), id)
-            .map_err(|_| error(CallCode::Unavailable, "已经有正在进行的 Steam 认证"))?;
         let mut mode = AuthMode::Login {
             session: &session,
             fresh,
@@ -547,7 +553,7 @@ impl Service {
             mode = match login {
                 Ok(receipt) => AuthMode::Cache(receipt),
                 Err(failure) => {
-                    if fresh && !matches!(failure.code, CallCode::OutcomeUnknown) {
+                    if created && !matches!(failure.code, CallCode::OutcomeUnknown) {
                         account.clear().map_err(unavailable)?;
                     }
                     return Err(failure);
@@ -584,7 +590,13 @@ impl Service {
             .map_err(unavailable)?
             .get(id)
             .ok_or_else(|| error(CallCode::NotFound, "节点上没有此 Steam 账号"))?;
-        account_idle(context, id, None).await?;
+        if lease.runtime.try_exists().map_err(unavailable)? {
+            account_idle(context, id, None).await?;
+        }
+        #[cfg(target_os = "linux")]
+        self.storage
+            .clear_native_account(&lease)
+            .map_err(unavailable)?;
         lease.clear().map_err(unavailable)?;
         self.storage
             .update(|accounts| {
@@ -627,10 +639,12 @@ impl Service {
         context: &TaskContext,
     ) -> Result<Value> {
         let task = task_id(context)?;
-        game.validate()?;
+        game.validate_for(environment.runtime)?;
         let environment = Snapshot::new(&self.config, environment, &self.storage)?;
         let app = steamcmd::app_id(&game.app_id).expect("经过参数校验的 AppID");
-        let account = self.resolve_login(login, context).await?;
+        let account = self
+            .resolve_login(login, context, environment.runtime())
+            .await?;
         drive::phase(context, "checkingInstances").await;
         let mut scope = Scope::capture(&game.directory).map_err(|e| directory_error("解析", e))?;
         let private = Scope::capture(&self.state).map_err(unavailable)?;
@@ -639,8 +653,10 @@ impl Service {
                 "游戏目录与节点私有状态重叠，或目标是卷根；不会启动部署",
             ));
         }
-        #[cfg(windows)]
-        if scope.overlaps(&Scope::capture(tool(&environment)?.directory()).map_err(unavailable)?) {
+        if !environment.runtime().docker()
+            && scope
+                .overlaps(&Scope::capture(tool(&environment)?.directory()).map_err(unavailable)?)
+        {
             return Err(CallError::invalid(
                 "游戏目录与 SteamCMD 工具目录重叠；选择其他目录",
             ));
@@ -675,6 +691,11 @@ impl Service {
                     "该目录已有 Steam 部署回执；请核对原实例，不能再次首次部署",
                 ));
             }
+            if game.action == Action::Install && !environment.runtime().is_default() {
+                self.storage
+                    .check_native_target(scope.path())
+                    .map_err(unavailable)?;
+            }
             if !had_directory {
                 std::fs::create_dir_all(scope.path()).map_err(|e| directory_error("创建", e))?;
                 let created =
@@ -695,8 +716,30 @@ impl Service {
                     .map_err(|e| directory_error("读取", e))?
                     .is_none()
             } else {
-                game.maintenance_ownership(stored.as_ref(), &proof)?
+                game.maintenance_ownership(stored.as_ref(), &proof, environment.runtime())?
             };
+            if !environment.runtime().is_default() {
+                if game.action == Action::Install && !owns_all {
+                    self.storage
+                        .check_native_descendants(scope.path())
+                        .map_err(unavailable)?;
+                }
+                // 重装前就验证宿主路径可传给 SteamCMD，且节点身份能创建并移除文件。
+                if game
+                    .action
+                    .downloads(app, game.branch.clone(), game.directory_layout)
+                    .args(Some(scope.path()), None)
+                    .is_none()
+                {
+                    return Err(CallError::invalid(
+                        "原生 SteamCMD 无法表示该目录；请检查双引号和控制字符后重试",
+                    ));
+                }
+                tempfile::NamedTempFile::new_in(scope.path())
+                    .map_err(|e| directory_error("试写", e))?
+                    .close()
+                    .map_err(|e| directory_error("清理试写文件", e))?;
+            }
             if game.action == Action::Reinstall {
                 if !owns_all || proof.birth.is_none() {
                     return Err(error(
@@ -734,8 +777,9 @@ impl Service {
                 }
                 // 探测期间可能发生 helper 换代；旧 helper 即使通过探测也不能为新布局清空目录。
                 if game.directory_layout == DirectoryLayout::Root
-                    || (cfg!(target_os = "linux")
+                    || (environment.runtime().docker()
                         && environment.settings.disable_steamcmd_self_update)
+                    || !environment.runtime().is_default()
                 {
                     check_providers(context, task, &game, &environment).await?;
                 }
@@ -772,7 +816,10 @@ impl Service {
             account.as_ref(),
             game.action,
             app,
-            cfg!(target_os = "linux").then_some(game.directory_layout),
+            environment
+                .runtime()
+                .docker()
+                .then_some(game.directory_layout),
             game.branch.clone(),
             |mut launch, profile, verifying| {
                 launch.disable_steamcmd_self_update =
@@ -794,7 +841,7 @@ impl Service {
                 }
             },
             // 下载进程确认结束后才核验安装清单；核验结果只决定任务结论，不再左右匿名 transient 的去留。
-            || verify_install(&scope, &game, &proof),
+            || verify_install_for(&scope, &game, &proof, environment.runtime()),
         )
         .await;
         let receipt = result.and_then(|branch| {
@@ -804,6 +851,7 @@ impl Service {
             self.storage
                 .record_deployment(&DeploymentReceipt {
                     directory: scope.path().to_owned(),
+                    runtime: environment.runtime(),
                     directory_layout: game.directory_layout,
                     proof,
                     app_id: game.app_id.clone(),
@@ -843,6 +891,16 @@ impl Service {
             )
         {
             return Err(CallError::invalid("只能核对本插件结果未知的原 Steam 任务"));
+        }
+        if self
+            .storage
+            .native_marker(original)
+            .try_exists()
+            .map_err(unavailable)?
+        {
+            return Err(unavailable(
+                "原任务使用宿主 SteamCMD，Docker 无法核实私有进程状态；已保留占用，请按原任务核对，不要重发",
+            ));
         }
         let mut stream = context
             .bridge
@@ -905,16 +963,22 @@ impl Service {
         &self,
         login: BoundLogin,
         context: &TaskContext,
+        runtime: Runtime,
     ) -> Result<Option<(AccountLease, Account)>> {
         let BoundLogin::Account { account_id } = login else {
             return Ok(None);
         };
-        let lease = self.storage.lock_account(account_id).map_err(unavailable)?;
-        account_idle(context, account_id, None).await?;
+        let lease = self
+            .storage
+            .lock_profile(account_id, runtime)
+            .map_err(unavailable)?;
+        if runtime.docker() {
+            account_idle(context, account_id, None).await?;
+        }
         let account = self.storage.cached(&lease).map_err(|_| {
             error(
                 CallCode::Unavailable,
-                "[STEAM_AUTH_REQUIRED] 原账号缓存不可用；请重新认证，不会自动改用其他账号",
+                "[STEAM_AUTH_REQUIRED] 当前运行方式下原账号缓存不可用；请重新认证，不会自动改用其他账号",
             )
         })?;
         Ok(Some((lease, account)))
@@ -1085,7 +1149,12 @@ fn installed_branch(game_dir: &Path, app_id: &str) -> Result<String> {
 }
 
 /// 核对目标目录和安装清单；只有显式指定分支时才要求清单与请求一致。
-fn verify_install(scope: &Scope, game: &Game, proof: &DirectoryProof) -> Result<String> {
+fn verify_install_for(
+    scope: &Scope,
+    game: &Game,
+    proof: &DirectoryProof,
+    runtime: Runtime,
+) -> Result<String> {
     let current = Scope::capture(scope.path()).map_err(unknown_error)?;
     if !scope.matches_directory(&current)
         || host_directory_proof(scope.path()).map_err(unknown_error)? != *proof
@@ -1095,7 +1164,7 @@ fn verify_install(scope: &Scope, game: &Game, proof: &DirectoryProof) -> Result<
             "SteamCMD 完成后目标目录身份已改变；请核对原任务",
         ));
     }
-    let game_dir = if cfg!(target_os = "linux") && game.directory_layout.is_legacy() {
+    let game_dir = if runtime.docker() && game.directory_layout.is_legacy() {
         scope.path().join("server")
     } else {
         scope.path().to_owned()
@@ -1153,12 +1222,12 @@ async fn check_providers(
     game: &Game,
     environment: &Snapshot,
 ) -> Result<()> {
-    let owner = if cfg!(target_os = "linux") {
+    let owner = if environment.runtime().docker() {
         protocol::DOCKER
     } else {
         protocol::NATIVE
     };
-    let providers: &[&str] = if cfg!(target_os = "linux") {
+    let providers: &[&str] = if environment.runtime().docker() {
         &[protocol::DOCKER, protocol::NATIVE]
     } else {
         &[protocol::NATIVE]
@@ -1233,7 +1302,6 @@ pub(crate) fn imports() -> Vec<BridgeCapability> {
         protocol::MAINTENANCE,
         protocol::MAINTENANCE_OPERATIONS,
     )];
-    #[cfg(windows)]
     imports.push(BridgeCapability {
         operations: vec!["request".into()],
         ..gsm_network_sdk::import()
@@ -1306,25 +1374,17 @@ async fn account_idle(_: &TaskContext, _: Uuid, _: Option<&Snapshot>) -> Result<
     Ok(())
 }
 
-#[cfg(windows)]
-fn tool(environment: &Snapshot) -> Result<crate::windows::Tool> {
+fn tool(environment: &Snapshot) -> Result<host::Tool> {
     let path = environment
         .settings
         .steamcmd_directory
         .as_deref()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| {
-            error(
-                CallCode::Unavailable,
-                "节点尚未配置 Windows SteamCMD 安装目录",
-            )
-        })?;
-    crate::windows::Tool::locate(path, environment.settings.disable_steamcmd_self_update)
-        .map_err(unavailable)
+        .ok_or_else(|| error(CallCode::Unavailable, "节点尚未配置宿主 SteamCMD 安装目录"))?;
+    host::Tool::locate(path, environment.settings.disable_steamcmd_self_update).map_err(unavailable)
 }
 
-#[cfg(windows)]
-pub(crate) fn windows_start_error(cause: anyhow::Error) -> CallError {
+pub(crate) fn host_start_error(cause: anyhow::Error) -> CallError {
     if cause.to_string().starts_with("[STEAM_") {
         return unavailable(cause);
     }
@@ -1334,6 +1394,8 @@ pub(crate) fn windows_start_error(cause: anyhow::Error) -> CallError {
     let reason = code
         .map(|code| format!("（系统错误 {code}）"))
         .unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    let reason = format!("{reason}；请核对脚本解释器、32 位运行库与 pidfd 支持");
     unavailable(format!(
         "[STEAM_START_FAILED] 无法启动节点私有 SteamCMD 会话{reason}；请检查工具、运行目录与控制台权限后重试"
     ))
@@ -1349,36 +1411,33 @@ async fn start(
     if !request.validate() {
         return Err(CallError::invalid("SteamCMD 运行阶段和账号参数不匹配"));
     }
-    #[cfg(windows)]
-    {
-        let args = crate::windows::launch_args(&request, profile, target)?;
-        let prepared = tokio::task::block_in_place(|| {
-            tool(environment)?
-                .prepare_run(request.nonce, profile, args, || {
-                    context.is_cancellation_requested()
-                })
-                .map_err(windows_start_error)
-        });
-        if context.is_cancellation_requested() {
-            return Err(context.complete_cancelled());
-        }
-        let prepared = prepared?;
-        environment.begin()?;
-        prepared.spawn().map_err(windows_start_error)
-    }
     #[cfg(target_os = "linux")]
-    {
-        let _ = target;
+    if environment.runtime().docker() {
         environment.begin()?;
         crate::policy::existing(profile, request.disable_steamcmd_self_update)
             .map_err(unavailable)?;
-        Run::start(&context.bridge, &request)
+        return crate::linux::Run::start(&context.bridge, &request)
             .await
-            .map_err(unknown_error)
+            .map(Run::Docker)
+            .map_err(unknown_error);
     }
+    let args = host::launch_args(&request, profile, target)?;
+    let prepared = tokio::task::block_in_place(|| {
+        tool(environment)?
+            .prepare_run(request.nonce, profile, args, || {
+                context.is_cancellation_requested()
+            })
+            .map_err(host_start_error)
+    });
+    if context.is_cancellation_requested() {
+        return Err(context.complete_cancelled());
+    }
+    let prepared = prepared?;
+    environment.begin()?;
+    prepared.spawn().map(Run::Host).map_err(host_start_error)
 }
 
-fn task_id(context: &TaskContext) -> Result<Uuid> {
+pub(crate) fn task_id(context: &TaskContext) -> Result<Uuid> {
     context
         .task_id
         .as_deref()
@@ -1409,6 +1468,10 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    fn verify_install(scope: &Scope, game: &Game, proof: &DirectoryProof) -> Result<String> {
+        verify_install_for(scope, game, proof, Runtime::default())
+    }
+
     fn private_state() -> (tempfile::TempDir, Storage) {
         let temp = tempfile::tempdir().unwrap();
         #[cfg(unix)]
@@ -1418,6 +1481,34 @@ mod tests {
         }
         let storage = Storage::open(temp.path()).unwrap();
         (temp, storage)
+    }
+
+    #[test]
+    fn native_target_cannot_overlap_legacy_game_in_either_direction() {
+        let (_state, storage) = private_state();
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().canonicalize().unwrap();
+        let old = path.join("game");
+        std::fs::create_dir_all(old.join("server")).unwrap();
+        let receipt = DeploymentReceipt {
+            directory: old.clone(),
+            runtime: Runtime::default(),
+            directory_layout: DirectoryLayout::Legacy,
+            proof: host_directory_proof(&old).unwrap(),
+            app_id: "896660".into(),
+            login: BoundLogin::Anonymous,
+            owns_all: true,
+        };
+        assert!(json!(receipt).get("runtime").is_none());
+        storage.record_deployment(&receipt).unwrap();
+        assert!(storage.check_native_target(&old.join("server")).is_err());
+        assert!(storage.check_native_descendants(&path).is_err());
+        assert!(storage.check_native_target(&path.join("game2")).is_ok());
+        assert!(
+            storage
+                .check_native_descendants(&path.join("game2"))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1432,6 +1523,7 @@ mod tests {
         for layout in [DirectoryLayout::Root, DirectoryLayout::Legacy] {
             let record = DeploymentReceipt {
                 directory: path.to_owned(),
+                runtime: Runtime::default(),
                 directory_layout: layout,
                 app_id: game.app_id.clone(),
                 proof: proof.clone(),
@@ -1451,14 +1543,47 @@ mod tests {
             for requested in [DirectoryLayout::Legacy, DirectoryLayout::Root] {
                 game.directory_layout = requested;
                 assert_eq!(
-                    game.validate().is_ok(),
+                    game.validate_for(Runtime::default()).is_ok(),
                     cfg!(target_os = "linux") || requested.is_legacy()
                 );
                 assert_eq!(
-                    game.maintenance_ownership(Some(&saved), &proof).is_ok(),
+                    game.maintenance_ownership(Some(&saved), &proof, Runtime::default())
+                        .is_ok(),
                     requested == layout
                 );
-                assert!(game.maintenance_ownership(None, &proof).is_err());
+                assert!(
+                    game.maintenance_ownership(None, &proof, Runtime::default())
+                        .is_err()
+                );
+                #[cfg(target_os = "linux")]
+                {
+                    assert_eq!(
+                        game.validate_for(Runtime::Native).is_ok(),
+                        requested.is_legacy()
+                    );
+                    assert!(
+                        game.maintenance_ownership(Some(&saved), &proof, Runtime::Native)
+                            .is_err()
+                    );
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if layout.is_legacy() {
+                game.directory_layout = DirectoryLayout::Legacy;
+                let native = DeploymentReceipt {
+                    runtime: Runtime::Native,
+                    ..saved
+                };
+                storage.record_deployment(&native).unwrap();
+                let saved = storage.deployment(path).unwrap().unwrap();
+                assert!(
+                    game.maintenance_ownership(Some(&saved), &proof, Runtime::Native)
+                        .is_ok()
+                );
+                assert!(
+                    game.maintenance_ownership(Some(&saved), &proof, Runtime::default())
+                        .is_err()
+                );
             }
         }
     }
@@ -1491,6 +1616,13 @@ mod tests {
             Some("new")
         );
         game.directory_layout = DirectoryLayout::Legacy;
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            verify_install_for(&scope, &game, &proof, Runtime::Native)
+                .ok()
+                .as_deref(),
+            Some("new")
+        );
         assert_eq!(
             verify_install(&scope, &game, &proof).ok().as_deref(),
             Some(if cfg!(target_os = "linux") {

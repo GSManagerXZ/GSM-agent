@@ -15,7 +15,6 @@ use uuid::Uuid;
 
 const ID: &str = "steam.deployment";
 const PROBE: &str = "environment.probe";
-#[cfg(windows)]
 const INSTALL: &str = "environment.install";
 const AUTH: &str = "auth.run";
 const DELETE: &str = "accounts.delete";
@@ -23,7 +22,6 @@ const DEPLOY: &str = "deployment.run";
 const BRANCHES: &str = "branches.list";
 const TASKS: &[&str] = &[
     PROBE,
-    #[cfg(windows)]
     INSTALL,
     AUTH,
     DELETE,
@@ -33,14 +31,7 @@ const TASKS: &[&str] = &[
     "operation.reconcile",
 ];
 // 需要中途停机的长操作；其余任务本身很短。
-const COOPERATIVE: &[&str] = &[
-    PROBE,
-    AUTH,
-    DEPLOY,
-    BRANCHES,
-    #[cfg(windows)]
-    INSTALL,
-];
+const COOPERATIVE: &[&str] = &[PROBE, AUTH, DEPLOY, BRANCHES, INSTALL];
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -110,6 +101,35 @@ async fn handler(service: &Service, call: Call, context: TaskContext) -> Result<
     if context.is_running_task() != TASKS.contains(&call.action.as_str()) {
         return Err(CallError::invalid("Steam 长操作只能通过任务执行"));
     }
+    // 任务快照不含输入。先落盘再启动；崩溃或结果未知时不能凭 Docker 无容器释放宿主占用。
+    #[cfg(target_os = "linux")]
+    if matches!(call.action.as_str(), PROBE | AUTH | DEPLOY | BRANCHES)
+        && call
+            .input
+            .get("environment")
+            .and_then(Value::as_object)
+            .unwrap_or(&call.input)
+            .get("runtime")
+            .and_then(Value::as_str)
+            == Some("native")
+    {
+        let task = service::task_id(&context)?;
+        service.storage.mark_native(task).map_err(unavailable)?;
+        let result = execute(service, call, context).await;
+        if !matches!(&result, Err(e) if matches!(e.code, CallCode::OutcomeUnknown)) {
+            std::fs::remove_file(service.storage.native_marker(task)).map_err(|e| {
+                error(
+                    CallCode::OutcomeUnknown,
+                    format!("原生 Steam 任务已结束但移除占用标记失败：{e}；请核对原任务，不要重发"),
+                )
+            })?;
+        }
+        return result;
+    }
+    execute(service, call, context).await
+}
+
+async fn execute(service: &Service, call: Call, context: TaskContext) -> Result<Object> {
     let mut input = call.input;
     let result = match call.action.as_str() {
         "environment.get" => service.preflight(decode(input)?, &context).await?,
@@ -118,12 +138,14 @@ async fn handler(service: &Service, call: Call, context: TaskContext) -> Result<
             return submit(&context, PROBE, call.request_id, &environment).await;
         }
         PROBE => service.probe(decode(input)?, &context).await?,
-        #[cfg(windows)]
         "environment.install.submit" => {
-            let _: Environment = decode(input.clone())?;
+            if decode::<Environment>(input.clone())?.runtime.docker() {
+                return Err(CallError::invalid(
+                    "Linux 安装宿主 SteamCMD 需要 runtime: native",
+                ));
+            }
             return submit(&context, INSTALL, call.request_id, &input).await;
         }
-        #[cfg(windows)]
         INSTALL => service.install(decode(input)?, &context).await?,
         "branches.submit" => {
             return submit_branches(decode(input)?, &context, call.request_id.as_str()).await;
@@ -204,7 +226,7 @@ async fn handler(service: &Service, call: Call, context: TaskContext) -> Result<
         }
         "deployment.submit" => {
             let request: PublicDeployment = decode(input)?;
-            request.game.validate()?;
+            request.game.validate_for(request.environment.runtime)?;
             let login = service.deployment_login(&request.game, request.login)?;
             let bound = BoundDeployment {
                 environment: request.environment,
@@ -290,7 +312,12 @@ async fn submit(
 
 fn actions() -> Vec<Action> {
     let id = json!({"type":"string","format":"uuid"});
-    let environment = json!({"type":"object","properties":{"steamcmdDirectory":{"type":"string"},"expectedSteamcmdConfigToken":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"additionalProperties":false});
+    let mut environment = json!({"type":"object","properties":{"expectedSteamcmdConfigToken":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"additionalProperties":false});
+    if cfg!(target_os = "linux") {
+        environment["properties"]["runtime"] = json!({"type":"string","enum":["native"]});
+    } else {
+        environment["properties"]["steamcmdDirectory"] = json!({"type":"string"});
+    }
     let mut game = json!({"type":"object","properties":{
         "action":{"enum":["install","update","validate","reinstall"]},"appId":{"type":"string","pattern":"^[1-9][0-9]*$"},
         "directory":{"type":"string"},"instanceId":id,"revision":{"type":"string"},"confirmReinstall":{"type":"boolean"},
@@ -320,9 +347,7 @@ fn actions() -> Vec<Action> {
     );
     [
         ("environment.get", environment.clone()),
-        #[cfg(windows)]
         ("environment.install.submit", environment.clone()),
-        #[cfg(windows)]
         (INSTALL, environment.clone()),
         ("environment.probe.submit", environment.clone()),
         (PROBE, environment),
@@ -367,6 +392,31 @@ mod tests {
             .into_iter()
             .find(|action| action.name == name)
             .expect(name)
+    }
+
+    #[test]
+    fn native_runtime_is_explicit_only_on_linux() {
+        let environment = action("environment.get").input_schema;
+        assert_eq!(
+            action("environment.install.submit").input_schema,
+            environment
+        );
+        assert!(TASKS.contains(&INSTALL) && COOPERATIVE.contains(&INSTALL));
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                environment["properties"]["runtime"],
+                json!({"type":"string","enum":["native"]})
+            );
+        } else {
+            assert!(environment["properties"].get("runtime").is_none());
+        }
+        for value in [json!(null), json!(false), json!("docker"), json!("native")] {
+            assert_eq!(
+                decode::<Environment>(object(json!({"runtime":value}))).is_ok(),
+                cfg!(target_os = "linux") && value == "native"
+            );
+        }
+        assert!(json!(Environment::default()).get("runtime").is_none());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "gsm-plugin-steam-deployment"
-version = "0.1.16"
+version = "0.1.17"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -8,7 +8,9 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 gsm-file-access = { path = "../../crates/file-access" }
+gsm-network-sdk = { path = "../../crates/network-sdk" }
 gsm-plugin-sdk = { path = "../../crates/plugin-sdk" }
+gsm-pty-runtime = { path = "../../crates/pty-runtime" }
 gsm-steam-maintenance = { path = "../../crates/steam-maintenance" }
 serde.workspace = true
 serde_json.workspace = true
@@ -19,9 +21,13 @@ uuid = { workspace = true, features = ["serde"] }
 zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
-gsm-network-sdk = { path = "../../crates/network-sdk" }
-gsm-pty-runtime = { path = "../../crates/pty-runtime" }
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+
 [dev-dependencies]
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }

@@ -296,6 +296,27 @@ pub(super) fn spawn(
     spec: &CreateSpec,
     overrides: &[(&str, &std::ffi::OsStr)],
 ) -> Result<PlatformSession> {
+    spawn_with_environment(spec, overrides, true)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn spawn_private(
+    spec: &CreateSpec,
+    environment: &std::collections::BTreeMap<String, std::ffi::OsString>,
+) -> Result<PlatformSession> {
+    spec.validate()?;
+    let vars: Vec<_> = environment
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_os_str()))
+        .collect();
+    spawn_with_environment(spec, &vars, false)
+}
+
+fn spawn_with_environment(
+    spec: &CreateSpec,
+    overrides: &[(&str, &std::ffi::OsStr)],
+    inherit: bool,
+) -> Result<PlatformSession> {
     let pty = native_pty_system();
     let pair = pty.openpty(PtySize {
         rows: spec.rows,
@@ -339,6 +360,9 @@ pub(super) fn spawn(
         anyhow::bail!("PTY 程序不是普通文件: {:?}", spec.program);
     }
     let mut command = CommandBuilder::new(program);
+    if !inherit {
+        command.env_clear();
+    }
     for &(name, value) in overrides {
         command.env(name, value);
     }

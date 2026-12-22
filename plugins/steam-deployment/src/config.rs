@@ -16,9 +16,31 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(d).map(Some)
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Runtime {
+    #[default]
+    #[serde(skip)]
+    Default,
+    #[cfg(target_os = "linux")]
+    Native,
+}
+
+impl Runtime {
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
+
+    pub(crate) fn docker(self) -> bool {
+        cfg!(target_os = "linux") && self.is_default()
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Environment {
+    #[serde(default, skip_serializing_if = "Runtime::is_default")]
+    pub(crate) runtime: Runtime,
     pub(crate) steamcmd_directory: Option<PathBuf>,
     #[serde(
         default,
@@ -49,14 +71,10 @@ impl Config {
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         if let Some(path) = &self.steamcmd_directory {
             anyhow::ensure!(
-                cfg!(windows),
-                "Linux 的 SteamCMD 来自 Docker 镜像，请移除 steamcmdDirectory"
-            );
-            anyhow::ensure!(
                 path.as_os_str().is_empty()
                     || (path.is_absolute()
                         && !path.to_string_lossy().chars().any(char::is_control)),
-                "steamcmdDirectory 必须是 Windows 绝对目录或空字符串"
+                "steamcmdDirectory 必须是节点上的绝对目录或空字符串"
             );
         }
         Ok(())
@@ -64,20 +82,27 @@ impl Config {
 
     fn effective(&self, input: &Environment) -> Result<Self> {
         if cfg!(target_os = "linux") && input.steamcmd_directory.is_some() {
-            return Err(CallError::invalid("Linux 节点不使用 Windows SteamCMD 目录"));
+            return Err(CallError::invalid(
+                "Linux 原生 SteamCMD 路径请在节点插件配置中设置，不能随请求覆盖",
+            ));
         }
         Ok(Self {
-            steamcmd_directory: self
-                .steamcmd_directory
-                .clone()
-                .or_else(|| input.steamcmd_directory.clone()),
+            // Docker 保持原目录缺省值与令牌；Linux 原生即使没有来源也与 Docker 区分。
+            steamcmd_directory: if input.runtime.docker() {
+                None
+            } else if cfg!(target_os = "linux") {
+                Some(self.steamcmd_directory.clone().unwrap_or_default())
+            } else {
+                self.steamcmd_directory
+                    .clone()
+                    .or_else(|| input.steamcmd_directory.clone())
+            },
             disable_steamcmd_self_update: self.disable_steamcmd_self_update,
         })
     }
 
-    #[cfg(windows)]
     fn select_managed(&mut self, storage: &Storage) -> Result<bool> {
-        if crate::windows::missing(self.steamcmd_directory.as_deref())
+        if crate::host::missing(self.steamcmd_directory.as_deref())
             && let Some(path) = storage.published().map_err(|e| {
                 unavailable(format!(
                     "[STEAM_INSTALL_SOURCE] 核对受管 SteamCMD 失败：{e}；请检查状态目录后重试"
@@ -120,9 +145,7 @@ fn changed() -> CallError {
 // 每个任务独享。首次启动后，认证和缓存核实、重装探测和下载等阶段沿用同一设置。
 pub(crate) struct Snapshot {
     pub(crate) settings: Config,
-    #[cfg(windows)]
     pub(crate) managed: bool,
-    #[cfg(windows)]
     storage: Storage,
     source: PluginConfig<Config>,
     input: Environment,
@@ -130,6 +153,10 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn runtime(&self) -> Runtime {
+        self.input.runtime
+    }
+
     pub(crate) fn new(
         source: &PluginConfig<Config>,
         input: Environment,
@@ -141,23 +168,20 @@ impl Snapshot {
     pub(crate) fn capture(
         source: &PluginConfig<Config>,
         input: Environment,
-        _storage: &Storage,
-        _install: bool,
+        storage: &Storage,
+        install: bool,
     ) -> Result<Self> {
         let settings = source.current().effective(&input)?;
-        #[cfg(windows)]
         let (settings, managed, reuse_token) = {
             let mut resolved = settings.clone();
-            let managed = resolved.select_managed(_storage)?;
+            let managed = !input.runtime.docker() && resolved.select_managed(storage)?;
             // 两个安装任务可持同一缺失预检令牌排队。仅安装可核对发布前令牌；
             // 其他任务必须重新预检，不能在来源改变后沿用旧令牌启动。
-            let reuse = _install
+            let reuse = install
                 && managed
                 && input.expected_steamcmd_config_token.as_ref() == Some(&settings.token());
             (resolved, managed, reuse)
         };
-        #[cfg(not(windows))]
-        let reuse_token = false;
         if input
             .expected_steamcmd_config_token
             .as_ref()
@@ -167,10 +191,8 @@ impl Snapshot {
         }
         Ok(Self {
             settings,
-            #[cfg(windows)]
             managed,
-            #[cfg(windows)]
-            storage: _storage.clone(),
+            storage: storage.clone(),
             source: source.clone(),
             input,
             started: AtomicBool::new(false),
@@ -186,13 +208,10 @@ impl Snapshot {
     }
 
     pub(crate) fn check_current(&self) -> Result<()> {
-        let current = self.source.current().effective(&self.input)?;
-        #[cfg(windows)]
-        let current = {
-            let mut current = current;
+        let mut current = self.source.current().effective(&self.input)?;
+        if !self.runtime().docker() {
             current.select_managed(&self.storage)?;
-            current
-        };
+        }
         if current.token() != self.settings.token() {
             return Err(changed());
         }
@@ -215,6 +234,64 @@ impl Snapshot {
 mod tests {
     use super::*;
     use gsm_plugin_sdk::{CallCode, Object};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_and_docker_never_share_tool_or_token() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        crate::storage::private_dir(&state).unwrap();
+        let storage = Storage::open(&state).unwrap();
+        let native: Environment = serde_json::from_value(json!({"runtime":"native"})).unwrap();
+        let manual = root.path().join("manual");
+        let config = Config {
+            steamcmd_directory: Some(manual.clone()),
+            ..Default::default()
+        };
+        config.validate().unwrap();
+        assert!(
+            Config {
+                steamcmd_directory: Some("relative".into()),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        let source = PluginConfig::new(config);
+        let before = Snapshot::new(&source, native.clone(), &storage)
+            .ok()
+            .unwrap();
+        assert!(!before.managed);
+        let docker = Snapshot::new(&source, Environment::default(), &storage)
+            .ok()
+            .unwrap();
+        assert!(docker.settings.steamcmd_directory.is_none());
+        assert_ne!(before.settings.token(), docker.settings.token());
+        let path = storage.managed_path();
+        crate::storage::private_dir(&path).unwrap();
+        std::fs::create_dir(path.join("linux32")).unwrap();
+        for file in [
+            crate::host::ENTRY,
+            crate::host::LIBRARY,
+            "linux32/steamcmd",
+            "linux-probe.txt",
+        ] {
+            std::fs::write(path.join(file), b"fixture").unwrap();
+        }
+        let managed = Snapshot::new(&source, native.clone(), &storage)
+            .ok()
+            .unwrap();
+        assert!(managed.managed && managed.settings.steamcmd_directory == Some(path));
+        assert!(before.begin().is_err());
+        assert!(docker.begin().is_ok());
+        std::fs::create_dir(&manual).unwrap();
+        std::fs::write(manual.join(crate::host::ENTRY), b"bad").unwrap();
+        assert!(managed.begin().is_err());
+        let manual_source = Snapshot::new(&source, native, &storage).ok().unwrap();
+        assert!(
+            !manual_source.managed && manual_source.settings.steamcmd_directory == Some(manual)
+        );
+    }
 
     #[test]
     fn legacy_and_current_helper_require_explicit_capability_only_when_enabled() {

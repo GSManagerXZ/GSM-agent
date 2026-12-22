@@ -422,6 +422,169 @@ fn ready() -> Value {
 }
 
 #[tokio::test]
+async fn native_steam_uses_private_pty_and_only_the_native_maintenance_bridge() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let mut host = start().await;
+    let native = json!({"runtime":"native"});
+    host.call(1, "environment.get", native.clone(), None).await;
+    let missing = host.settled(1).await.unwrap();
+    assert_eq!(missing["steamcmdProblem"], "directoryMissing");
+    assert_eq!(missing["ready"], false);
+    assert_eq!(missing["steamcmdManaged"], false);
+    assert!(missing.get("imageId").is_none());
+    host.call(2, "environment.install.submit", json!({}), None)
+        .await;
+    assert!(matches!(
+        host.settled(2).await.unwrap_err().0,
+        CallCode::InvalidArgument
+    ));
+
+    let source = tempfile::tempdir().unwrap();
+    let dir = source.path();
+    fs::create_dir(dir.join("linux32")).unwrap();
+    fs::write(dir.join("linux32/steamcmd"), b"\x7fELF").unwrap();
+    fs::write(dir.join("linux32/steamclient.so"), b"\x7fELF").unwrap();
+    fs::write(dir.join("loginusers.vdf"), "source").unwrap();
+    // 夹具不联网：要求私有 HOME、无宿主配置环境变量，下载目标由独立参数给出。
+    fs::write(
+        dir.join("steamcmd.sh"),
+        r#"#!/bin/sh
+set -eu
+test -t 0 && test "$HOME" = "$PWD" && test -z "${GSM_NODE_STATE_DIRECTORY:-}" || exit 90
+test -f steam.cfg && test ! -e loginusers.vdf && test -x linux32/steamcmd || exit 91
+echo 'Loading Steam API...OK'
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    +force_install_dir) target=$2; shift ;;
+    +login) echo 'Waiting for user info...OK'; shift ;;
+    +app_update) mkdir -p "$target/steamapps"
+      echo '"AppState" { "appid" "896660" }' > "$target/steamapps/appmanifest_896660.acf"
+      echo "Success! App '896660' fully installed." ;;
+  esac
+  shift
+done
+echo 'Unloading Steam API...OK'
+"#,
+    )
+    .unwrap();
+    for file in ["steamcmd.sh", "linux32/steamcmd"] {
+        fs::set_permissions(dir.join(file), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(
+        host.state.path().join("steam.json"),
+        json!({"steamcmdDirectory":dir}).to_string(),
+    )
+    .unwrap();
+    host.write(&HostFrame::Reload { sequence: 3 }).await;
+    assert!(matches!(
+        host.significant().await,
+        WorkerFrame::Reloaded { error: None, .. }
+    ));
+    host.call(4, "environment.get", native.clone(), None).await;
+    let report = host.settled(4).await.unwrap();
+    assert_eq!(report["steamcmdDirectory"], json!(dir));
+    assert_eq!(report["probeRequired"], true);
+    let env =
+        json!({"runtime":"native","expectedSteamcmdConfigToken":report["steamcmdConfigToken"]});
+    host.call(5, "environment.probe", env.clone(), Some(Uuid::new_v4()))
+        .await;
+    assert_eq!(host.settled(5).await.unwrap()["ready"], true);
+    host.call(6, "environment.get", native, None).await;
+    assert_eq!(host.settled(6).await.unwrap()["ready"], true);
+    host.call(
+        7,
+        "auth.run",
+        json!({"environment":env,"loginName":"fixture"}),
+        Some(Uuid::new_v4()),
+    )
+    .await;
+    let account = host.settled(7).await.unwrap();
+    assert_eq!(account["cacheVerified"], true);
+
+    let game = tempfile::Builder::new()
+        .prefix("game directory ")
+        .tempdir()
+        .unwrap();
+    let id = Uuid::new_v4();
+    for (seq, action, safe) in [
+        (8, "install", true),
+        (9, "update", false),
+        (10, "update", true),
+    ] {
+        let task = Uuid::new_v4();
+        let mut request = json!({"action":action,"appId":"896660","directory":game.path()});
+        if action != "install" {
+            request["instanceId"] = json!(id);
+            request["revision"] = json!("2");
+        }
+        host.call(seq,"deployment.run",json!({"game":request,"environment":env,"login":{"mode":"account","accountId":account["account"]["accountId"]}}),Some(task)).await;
+        let WorkerFrame::BridgeOpen {
+            provider_id,
+            stream_id,
+            operation,
+            params,
+            ..
+        } = host.significant().await
+        else {
+            panic!("未核验原生实例")
+        };
+        assert_eq!(provider_id, "process.native");
+        assert_eq!(operation, "check");
+        assert_eq!(params["taskId"], json!(task));
+        assert!(!params.contains_key("directoryLayout"));
+        if action != "install" {
+            assert_eq!(params["instanceId"], json!(id));
+            assert_eq!(params["revision"], "2");
+        }
+        host.event(stream_id, json!({"safe":safe})).await;
+        let result = host.settled(seq).await;
+        if safe {
+            let reply = result.unwrap();
+            assert_eq!(reply["completed"], true);
+            assert!(reply.get("directoryLayout").is_none());
+        } else {
+            assert!(result.unwrap_err().1.contains("STEAM_NATIVE_CHECK_FAILED"));
+        }
+    }
+    assert!(
+        game.path()
+            .join("steamapps/appmanifest_896660.acf")
+            .is_file()
+    );
+    assert!(host.transients().is_empty());
+    assert!(!dir.join("steam.cfg").exists());
+    fs::write(dir.join("steamcmd.sh"), b"#!/bin/sh\nexit 127\n").unwrap();
+    host.call(11, "environment.probe", env, Some(Uuid::new_v4()))
+        .await;
+    assert!(
+        host.settled(11)
+            .await
+            .unwrap_err()
+            .1
+            .starts_with("[STEAM_LINUX_RUNTIME]")
+    );
+    host.finish().await;
+}
+
+#[tokio::test]
+async fn docker_reconcile_cannot_release_unknown_native_task() {
+    let mut host = start().await;
+    let task = Uuid::new_v4();
+    let marker = host
+        .state
+        .path()
+        .join(format!("steam-deployment-data/locks/native-{task}"));
+    std::fs::write(&marker, []).unwrap();
+    host.reconcile(1, task).await;
+    let (code, message) = host
+        .settled_after_snapshot(1, task, TaskState::OutcomeUnknown, "deployment.run")
+        .await;
+    assert!(matches!(code, CallCode::Unavailable) && message.contains("保留占用"));
+    assert!(marker.is_file());
+    host.finish().await;
+}
+
+#[tokio::test]
 async fn reload_during_preflight_does_not_start_or_replay_a_stale_task() {
     let mut host = start().await;
     let mut legacy = ready();

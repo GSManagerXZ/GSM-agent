@@ -109,16 +109,13 @@
       "id": "steam.deployment",
       "package": "gsm-plugin-steam-deployment",
       "binary": "gsm-plugin-steam-deployment",
-      "version": "0.1.16",
+      "version": "0.1.17",
       "name": "Steam 游戏部署",
       "description": "在目标节点管理 Steam 登录缓存并持久执行安装、更新、校验与重装。",
       "defaultSelected": false,
       "defaultEnabled": true,
       "agentVersionRequirement": ">=0.8.0",
       "dependencies": [{"id":"process.native", "versionRequirement":">=0.3.3"}],
-      "platformDependencies": {
-        "linux": [{"id":"process.docker", "versionRequirement":">=0.2.13"}]
-      },
       "supportedTargets": [
         {"os": "windows", "arch": "x86_64"},
         {"os": "linux", "arch": "x86_64"}

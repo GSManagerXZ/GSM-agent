@@ -14,6 +14,17 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[cfg(windows)]
+pub(crate) const ENTRY: &str = "steamcmd.exe";
+#[cfg(windows)]
+pub(crate) const LIBRARY: &str = "steam.dll";
+#[cfg(target_os = "linux")]
+pub(crate) const ENTRY: &str = "steamcmd.sh";
+#[cfg(target_os = "linux")]
+pub(crate) const LIBRARY: &str = "linux32/steamclient.so";
+#[cfg(target_os = "linux")]
+const BINARY: &str = "linux32/steamcmd";
+
 pub(crate) struct Tool {
     executable: PathBuf,
     disabled: bool,
@@ -24,7 +35,10 @@ pub(crate) struct NotInitialized;
 
 impl std::fmt::Display for NotInitialized {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("[STEAM_NOT_INITIALIZED] 禁更需要已初始化的 Windows SteamCMD（含 steam.dll）；请先初始化来源或明确关闭禁更，再重新探测")
+        write!(
+            f,
+            "[STEAM_NOT_INITIALIZED] 禁更需要已初始化的 SteamCMD（含 {LIBRARY}）；请先初始化来源或明确关闭禁更，再重新探测"
+        )
     }
 }
 
@@ -37,10 +51,10 @@ pub(crate) fn missing(directory: Option<&Path>) -> bool {
         return true;
     };
     if !path.is_absolute() || path.to_string_lossy().chars().any(char::is_control)
-        || path.components().any(|part| matches!(part, std::path::Component::Normal(name) if name.to_string_lossy().contains(['<','>',':','"','|','?','*']))) {
+        || cfg!(windows) && path.components().any(|part| matches!(part, std::path::Component::Normal(name) if name.to_string_lossy().contains(['<','>',':','"','|','?','*']))) {
         return false;
     }
-    let exe = path.join("steamcmd.exe");
+    let exe = path.join(ENTRY);
     for item in exe.ancestors() {
         match fs::symlink_metadata(item) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -53,6 +67,7 @@ pub(crate) fn missing(directory: Option<&Path>) -> bool {
 
 // SteamCMD 的工作目录、用户目录和 force_install_dir 使用 Win32 写法。
 // 只有普通路径仍指向同一规范对象时才能去掉扩展前缀。
+#[cfg(windows)]
 pub(crate) fn tool_path(path: &Path) -> PathBuf {
     let Some(value) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
         return path.to_owned();
@@ -66,6 +81,23 @@ pub(crate) fn tool_path(path: &Path) -> PathBuf {
     } else {
         path.to_owned()
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn tool_path(path: &Path) -> PathBuf {
+    path.to_owned()
+}
+
+fn header_matches(path: &Path, expected: &[u8]) -> Result<bool> {
+    ensure!(
+        fs::symlink_metadata(path)?.is_file(),
+        "SteamCMD 来源不是普通文件"
+    );
+    let mut file = File::open(path).context("无法读取节点 SteamCMD 程序")?;
+    let mut header = [0u8; 4];
+    file.read_exact(&mut header[..expected.len()])
+        .context("无法读取节点 SteamCMD 可执行文件头")?;
+    Ok(&header[..expected.len()] == expected)
 }
 
 /// 准备阶段被调用方撤离中止时的哨兵错误；不向外暴露为用户启动失败。
@@ -126,33 +158,39 @@ impl Tool {
             "SteamCMD 安装目录必须为宿主绝对路径"
         );
         let executable = directory
-            .join("steamcmd.exe")
+            .join(ENTRY)
             .canonicalize()
-            .context("未在节点插件指定的目录找到 steamcmd.exe；请检查来源后重试")?;
-        let mut file = File::open(&executable).context("无法读取节点 SteamCMD 程序")?;
-        ensure!(file.metadata()?.is_file(), "节点 SteamCMD 不是普通文件");
-        let mut header = [0; 2];
-        file.read_exact(&mut header)
-            .context("无法读取节点 SteamCMD 可执行文件头")?;
-        ensure!(
-            &header == b"MZ",
-            "节点 steamcmd.exe 不是有效的 Windows 程序"
-        );
+            .with_context(|| format!("未在节点插件指定的目录找到 {ENTRY}；请检查来源后重试"))?;
         let tool = Self {
             executable,
             disabled,
         };
-        if disabled {
-            let dll = tool.directory().join("steam.dll");
-            let mut header = [0; 2];
-            if !fs::symlink_metadata(&dll).is_ok_and(|m| m.is_file())
-                || File::open(dll)
-                    .and_then(|mut f| f.read_exact(&mut header))
-                    .is_err()
-                || &header != b"MZ"
-            {
-                return Err(NotInitialized.into());
+        #[cfg(windows)]
+        ensure!(
+            header_matches(&tool.executable, b"MZ")?,
+            "节点 steamcmd.exe 不是有效的 Windows 程序"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let binary = tool.directory().join(BINARY);
+            ensure!(
+                fs::symlink_metadata(tool.directory().join("linux32"))?.is_dir()
+                    && header_matches(&tool.executable, b"#!")?
+                    && header_matches(&binary, b"\x7fELF")?,
+                "SteamCMD 缺少有效的 steamcmd.sh 或 linux32/steamcmd；请检查来源后重试"
+            );
+            for program in [&tool.executable, &binary] {
+                ensure!(
+                    fs::metadata(program)?.permissions().mode() & 0o111 != 0,
+                    "SteamCMD 脚本或程序不可执行；请核对安装来源后重试"
+                );
             }
+        }
+        let signature: &[u8] = if cfg!(windows) { b"MZ" } else { b"\x7fELF" };
+        if disabled && !header_matches(&tool.directory().join(LIBRARY), signature).unwrap_or(false)
+        {
+            return Err(NotInitialized.into());
         }
         Ok(tool)
     }
@@ -169,17 +207,23 @@ impl Tool {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update([self.disabled as u8]);
-        for path in [self.executable.clone(), self.directory().join("steam.dll")] {
+        for path in [
+            self.executable.clone(),
+            #[cfg(target_os = "linux")]
+            self.directory().join(BINARY),
+            self.directory().join(LIBRARY),
+        ] {
             let metadata = match fs::metadata(&path) {
                 Err(e)
                     if !self.disabled
-                        && path != self.executable
+                        && path == self.directory().join(LIBRARY)
                         && e.kind() == std::io::ErrorKind::NotFound =>
                 {
                     continue;
                 }
                 meta => meta?,
             };
+            #[cfg(windows)]
             hash.update(format!(
                 "{:?}|{}|{:?}|{:?}",
                 destination.join(path.file_name().expect("探测文件名")),
@@ -187,6 +231,19 @@ impl Tool {
                 metadata.modified()?,
                 metadata.created()?
             ));
+            #[cfg(target_os = "linux")]
+            {
+                // 并非所有 Linux 文件系统都提供创建时间；同卷发布不改变 inode。
+                use std::os::unix::fs::MetadataExt;
+                hash.update(format!(
+                    "{:?}|{}|{:?}|{}:{}",
+                    destination.join(path.strip_prefix(self.directory())?),
+                    metadata.len(),
+                    metadata.modified()?,
+                    metadata.dev(),
+                    metadata.ino()
+                ));
+            }
         }
         Ok(format!("{:x}", hash.finalize()))
     }
@@ -201,7 +258,7 @@ impl Tool {
         let key = self.probe_key()?;
         // 关闭禁更时复用同一来源的已自更副本；切换来源或策略则重新播种。
         if !self.disabled
-            && profile.join("steamcmd.exe").is_file()
+            && fs::symlink_metadata(profile.join(ENTRY)).is_ok_and(|m| m.is_file())
             && fs::symlink_metadata(&stamp).is_ok_and(|m| m.is_file() && m.len() == 64)
             && fs::read(&stamp)? == key.as_bytes()
         {
@@ -209,44 +266,49 @@ impl Tool {
         }
         let mut copies = Vec::new();
         let stage = tempfile::tempdir_in(profile)?;
-        for entry in fs::read_dir(self.directory())? {
+        for name in binaries(self.directory())? {
             check_active(aborted)?;
-            let entry = entry?;
-            let path = entry.path();
-            if !binary(&path) || !entry.file_type()?.is_file() {
-                continue;
-            }
-            let mut source = File::open(path).context("读取 SteamCMD 来源文件失败")?;
+            let mut source =
+                File::open(self.directory().join(&name)).context("读取 SteamCMD 来源文件失败")?;
             let current = source.metadata()?;
-            let mut copy = File::create_new(stage.path().join(entry.file_name()))?;
+            let destination = stage.path().join(&name);
+            #[cfg(target_os = "linux")]
+            fs::create_dir_all(destination.parent().expect("运行文件有父目录"))?;
+            let mut copy = File::create_new(destination)?;
             copy_interruptible(&mut source, &mut copy, aborted)
                 .context("准备账号私有 SteamCMD 程序失败")?;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if current.permissions().mode() & 0o111 != 0 {
+                    0o700
+                } else {
+                    0o600
+                };
+                copy.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
             copy.sync_all()?;
             let after = source.metadata()?;
             ensure!(
                 current.len() == after.len() && current.modified()? == after.modified()?,
                 "[STEAM_CONFIG_CHANGED] SteamCMD 来源在复制时已改变，请重新探测后重试"
             );
-            copies.push(entry.file_name());
+            copies.push(name);
         }
         check_active(aborted)?;
         ensure!(
-            stage.path().join("steamcmd.exe").is_file()
-                && (!self.disabled || stage.path().join("steam.dll").is_file())
+            stage.path().join(ENTRY).is_file()
+                && (!self.disabled || stage.path().join(LIBRARY).is_file())
                 && self.probe_key()? == key,
             "[STEAM_CONFIG_CHANGED] SteamCMD 来源在复制时已改变，请重新探测后重试"
         );
-        // 移开旧来源独有的根级运行库，防止继续加载；不清理登录、缓存及子目录。
+        // 移开旧来源独有的运行库，防止继续加载；不清理登录和缓存。
         let mut previous = None;
         if stamp.try_exists()? {
             fs::remove_file(&stamp)?;
         }
-        for old in fs::read_dir(profile)? {
-            let old = old?;
-            if binary(&old.path())
-                && old.file_type()?.is_file()
-                && !stage.path().join(old.file_name()).try_exists()?
-            {
+        for old in binaries(profile)? {
+            if !stage.path().join(&old).try_exists()? {
                 let destination = match &previous {
                     Some(path) => path,
                     None => previous.insert(
@@ -256,10 +318,15 @@ impl Tool {
                             .keep(),
                     ),
                 };
-                fs::rename(old.path(), destination.join(old.file_name()))?;
+                let moved = destination.join(&old);
+                #[cfg(target_os = "linux")]
+                fs::create_dir_all(moved.parent().expect("运行文件有父目录"))?;
+                fs::rename(profile.join(old), moved)?;
             }
         }
         for name in copies {
+            #[cfg(target_os = "linux")]
+            fs::create_dir_all(profile.join(&name).parent().expect("运行文件有父目录"))?;
             fs::rename(stage.path().join(&name), profile.join(name))?;
         }
         let mut ready = File::create_new(stamp)?;
@@ -278,27 +345,38 @@ impl Tool {
     ) -> Result<PreparedRun> {
         check_active(&aborted)?;
         let profile = tool_path(profile);
-        let exe = profile.join("steamcmd.exe");
+        let exe = profile.join(ENTRY);
         self.refresh(&profile, &aborted)?;
         crate::policy::apply(&profile, self.disabled)?;
         let mut environment = BTreeMap::<String, OsString>::new();
-        for name in ["SYSTEMROOT", "WINDIR", "PATH"] {
+        #[cfg(windows)]
+        let inherited = ["SYSTEMROOT", "WINDIR", "PATH"];
+        #[cfg(target_os = "linux")]
+        let inherited = ["PATH", "LANG"];
+        for name in inherited {
             if let Some(value) = std::env::var_os(name) {
                 environment.insert(name.into(), value);
             }
         }
-        for (key, suffix) in [
+        #[cfg(windows)]
+        let dirs = [
             ("APPDATA", "Roaming"),
             ("LOCALAPPDATA", "Local"),
             ("TEMP", "Temp"),
             ("TMP", "Temp"),
-        ] {
+        ];
+        #[cfg(target_os = "linux")]
+        let dirs = [("TMPDIR", "tmp"), ("XDG_CACHE_HOME", ".cache")];
+        for (key, suffix) in dirs {
             check_active(&aborted)?;
             let directory = profile.join(suffix);
             fs::create_dir_all(&directory).context("准备 SteamCMD 私有用户目录失败")?;
             environment.insert(key.into(), directory.into_os_string());
         }
-        environment.insert("USERPROFILE".into(), profile.as_os_str().to_owned());
+        environment.insert(
+            if cfg!(windows) { "USERPROFILE" } else { "HOME" }.into(),
+            profile.as_os_str().to_owned(),
+        );
         let spec = CreateSpec {
             operation_key: operation,
             program: exe
@@ -319,16 +397,57 @@ impl Tool {
         Ok(PreparedRun { spec, environment })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn run(&self, operation: Uuid, profile: &Path, args: Vec<String>) -> Result<Run> {
         self.prepare_run(operation, profile, args, || false)?
             .spawn()
     }
 }
 
-fn binary(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("dll"))
+// 只播种运行文件，绝不从手工目录复制账号、配置或下载缓存。
+fn binaries(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    #[cfg(windows)]
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("dll"))
+            && entry.file_type()?.is_file()
+        {
+            files.push(entry.file_name().into());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if fs::symlink_metadata(root.join(ENTRY)).is_ok_and(|m| m.is_file()) {
+            files.push(ENTRY.into());
+        }
+        for dir in ["linux32", "linux64"] {
+            let path = root.join(dir);
+            match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                meta => ensure!(
+                    meta?.is_dir(),
+                    "SteamCMD 运行库目录被重定向，请检查来源后重试"
+                ),
+            }
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let text = name.to_string_lossy();
+                if (matches!(text.as_ref(), "steamcmd" | "steamerrorreporter")
+                    || text.ends_with(".so")
+                    || text.contains(".so."))
+                    && entry.file_type()?.is_file()
+                {
+                    files.push(Path::new(dir).join(name));
+                }
+            }
+        }
+    }
+    Ok(files)
 }
 
 /// 节点私有 SteamCMD 的命令行：登录与缓存核验以账号目录为工作目录，其余使用调用方给定的目标。
@@ -396,7 +515,7 @@ impl Run {
                 let mut input = Zeroizing::new(Vec::with_capacity(secret.len() + 1));
                 input.extend_from_slice(secret.as_bytes());
                 drop(secret);
-                input.push(b'\r');
+                input.push(if cfg!(windows) { b'\r' } else { b'\n' });
                 let result = writer.write_all(&input).and_then(|()| writer.flush());
                 drop(input);
                 let succeeded = result.is_ok();
@@ -463,7 +582,7 @@ impl Run {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::steamcmd::Action;

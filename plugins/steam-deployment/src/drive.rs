@@ -1,7 +1,3 @@
-#[cfg(target_os = "linux")]
-use crate::linux::Run;
-#[cfg(windows)]
-use crate::windows::Run;
 use crate::{
     auth_output::LoginOutput,
     challenge::{Kind, Secret, Session},
@@ -14,6 +10,46 @@ use tokio::{
     sync::oneshot,
     time::{Instant, timeout_at},
 };
+
+pub(crate) enum Run {
+    Host(crate::host::Run),
+    #[cfg(target_os = "linux")]
+    Docker(crate::linux::Run),
+}
+
+impl Run {
+    async fn read(&mut self) -> anyhow::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        match self {
+            Self::Host(run) => run.read().await,
+            #[cfg(target_os = "linux")]
+            Self::Docker(run) => run.read().await,
+        }
+    }
+
+    async fn write_secret(&mut self, secret: Secret) -> anyhow::Result<()> {
+        match self {
+            Self::Host(run) => run.write_secret(secret).await,
+            #[cfg(target_os = "linux")]
+            Self::Docker(run) => run.write_secret(secret).await,
+        }
+    }
+
+    async fn wait(&mut self) -> anyhow::Result<i32> {
+        match self {
+            Self::Host(run) => run.wait().await,
+            #[cfg(target_os = "linux")]
+            Self::Docker(run) => run.wait().await,
+        }
+    }
+
+    async fn stop(&mut self) -> anyhow::Result<()> {
+        match self {
+            Self::Host(run) => run.stop().await,
+            #[cfg(target_os = "linux")]
+            Self::Docker(run) => run.stop().await,
+        }
+    }
+}
 
 /// 单次停机确认的上限；只读分支查询还同时受总预算剩余时间约束。
 pub(crate) const CLEANUP_LIMIT: Duration = Duration::from_secs(20);
@@ -263,8 +299,17 @@ pub(crate) async fn stop(run: &mut Run, prior: CallError) -> CallError {
     stop_with(run.stop(), prior).await
 }
 
-fn policy_exit(exit: i32) -> Result<(), CallError> {
-    if cfg!(target_os = "linux") && exit == 118 {
+fn policy_exit(run: &Run, exit: i32) -> Result<(), CallError> {
+    #[cfg(target_os = "linux")]
+    if matches!(run, Run::Host(_)) && matches!(exit, 126 | 127) {
+        return Err(error(
+            CallCode::Unavailable,
+            format!(
+                "[STEAM_LINUX_RUNTIME] 宿主 SteamCMD 退出码 {exit}；请检查脚本、执行权限及 Linux 32 位运行库后重试"
+            ),
+        ));
+    }
+    if !matches!(run, Run::Host(_)) && exit == 118 {
         return Err(error(
             CallCode::Unavailable,
             "[STEAM_CONFIG_CONFLICT] Steam helper 以 118 退出，未确认私有 SteamCMD 配置；请核对 steam.cfg 归属、权限与镜像后重试",
@@ -292,7 +337,7 @@ pub(crate) async fn check_probe(
     };
     match until_cancelled(probe, context.cancelled()).await {
         None => Err(stop(run, context.complete_cancelled()).await),
-        Some(Ok(exit)) => policy_exit(exit).and_then(|_| match output.finish(exit == 0 || (bootstrap && exit == 7)) {
+        Some(Ok(exit)) => policy_exit(run, exit).and_then(|_| match output.finish(exit == 0 || (bootstrap && exit == 7)) {
             // 首次更新可能在重启前退出；这一步只生成候选文件，不等于通过独立探测。
             Ok(false) if bootstrap => Ok(()),
             Ok(true) => Ok(()),
@@ -330,7 +375,8 @@ pub(crate) async fn inspect_app_info(
             parser.feed(&bytes);
             report_change(context, &mut previous, output.read(&bytes)).await;
         }
-        Ok::<_, anyhow::Error>(inspect_result(output, run.wait().await?))
+        let exit = run.wait().await?;
+        Ok::<_, anyhow::Error>(policy_exit(run, exit).and_then(|_| inspect_result(output, exit)))
     };
     let outcome = until_interrupted(work, context.cancelled(), budget.run_deadline()).await;
     settle_inspect(
@@ -364,7 +410,6 @@ pub(crate) async fn settle_inspect<F: Future<Output = anyhow::Result<()>>>(
 }
 
 fn inspect_result(output: Output, exit: i32) -> Result<(), CallError> {
-    policy_exit(exit)?;
     match output.finish(exit == 0) {
         Ok(_) => Ok(()),
         Err(Rejection::Connection) => Err(rejected(Rejection::Connection, false)),
@@ -448,8 +493,8 @@ pub(crate) async fn authenticate(
                 "未收到原 SteamCMD 认证进程退出回执",
             )
         })?;
-        policy_exit(exit)?;
-        // wait 已确认原进程退出，且 Windows 私有 Job 已清空或 Linux helper 已按 nonce 清理。
+        policy_exit(run, exit)?;
+        // wait 已确认原进程退出，且私有会话或 Docker helper 已清理。
         finish_authentication(&mut output, exit, pending.is_some(), cache, fresh, previous)
     };
     let result = until_cancelled(authentication, context.cancelled()).await;
@@ -524,6 +569,7 @@ pub(crate) async fn download(
                 "未收到原 SteamCMD 下载进程退出回执",
             )
         })?;
+        policy_exit(run, exit)?;
         download_result(output, exit)
     };
     match until_cancelled(work, context.cancelled()).await {
@@ -534,7 +580,6 @@ pub(crate) async fn download(
 }
 
 fn download_result(output: Output, exit: i32) -> Result<(), CallError> {
-    policy_exit(exit)?;
     match output.finish(exit == 0) {
         Ok(true) => Ok(()),
         Ok(false) => Err(error(

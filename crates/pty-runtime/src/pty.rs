@@ -36,7 +36,7 @@ pub(super) trait PlatformControl: Send + Sync {
 }
 
 /// 私有短时会话；不进入游戏会话注册表，也不保存或转发终端内容。
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub struct PrivateSession {
     reader: Option<Box<dyn Read + Send>>,
     writer: Option<Box<dyn Write + Send>>,
@@ -44,7 +44,7 @@ pub struct PrivateSession {
     wait: Option<Box<dyn FnOnce() -> Result<ExitInfo> + Send>>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl PrivateSession {
     pub fn spawn(
         spec: &CreateSpec,
@@ -76,7 +76,7 @@ impl PrivateSession {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Drop for PrivateSession {
     fn drop(&mut self) {
         // 等待方可能仍持有 Job；必须主动终止，不能仅靠最后一个句柄析构。

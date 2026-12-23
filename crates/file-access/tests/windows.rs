@@ -376,7 +376,7 @@ fn clone_excludes_only_top_level_junction_before_classification() -> io::Result<
     );
     fs::remove_dir(junction)?;
     fs::create_dir(source.join("sub"))?;
-    let nested = source.join("sub/Runtime");
+    let nested = source.join("sub").join("Runtime");
     make_junction(&nested)?;
     assert_eq!(
         run("nested", exclude).unwrap_err().kind(),

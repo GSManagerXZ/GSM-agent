@@ -92,6 +92,20 @@
       ]
     },
     {
+      "id": "network.tunnel",
+      "package": "gsm-plugin-network-tunnel",
+      "binary": "gsm-plugin-network-tunnel",
+      "version": "0.1.0",
+      "name": "内网穿透",
+      "description": "下载受管客户端，验证自备 FRP 服务端，管理 TCP 和 UDP 隧道。",
+      "defaultSelected": false,
+      "defaultEnabled": true,
+      "agentVersionRequirement": ">=0.8.0",
+      "dependencies": [{"id":"network.egress", "versionRequirement":">=0.1.1"}],
+      "supportedTargets": [{"os":"windows","arch":"x86_64"},{"os":"linux","arch":"x86_64"}],
+      "probe": {"action":"tunnel.providers.list","input":{}}
+    },
+    {
       "id": "file.manager",
       "package": "gsm-plugin-file-manager",
       "binary": "gsm-plugin-file-manager",

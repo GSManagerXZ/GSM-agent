@@ -1055,6 +1055,7 @@ mod tests {
                             "terminal.pty"
                             | "process.native"
                             | "network.egress"
+                            | "network.tunnel"
                             | "file.manager"
                             | "steam.deployment"
                             | "node.monitor"
@@ -1084,6 +1085,11 @@ mod tests {
                     }];
                     assert_eq!(manifest.dependencies, expected);
                 }
+            }
+            if plugin.id == "network.tunnel" {
+                assert!(!plugin.default_selected());
+                assert_eq!(plugin.dependencies[0].id, "network.egress");
+                assert_eq!(plugin.probe.as_ref().unwrap().action, "tunnel.providers.list");
             }
             if plugin.id == "java.runtime" {
                 assert!(!plugin.default_selected());

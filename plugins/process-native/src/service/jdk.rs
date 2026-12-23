@@ -102,7 +102,7 @@ impl Usage {
 }
 
 fn managed_ids(state: &Path) -> Result<BTreeSet<Uuid>> {
-    let root = gsm_java_home::root(state);
+    let root = gsm_java_home::installations(state)?;
     match fs::symlink_metadata(&root) {
         Ok(meta) => ensure!(plain_dir(&meta), "JDK 根目录不是普通目录"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
@@ -137,7 +137,8 @@ impl Service {
             writable(&inner).map_err(|_| Fault::unavailable(GUARD))?;
             Usage::check(&inner, id)?;
         }
-        let root = gsm_java_home::root(&self.path);
+        let root =
+            gsm_java_home::installations(&self.path).map_err(|_| Fault::unavailable(GUARD))?;
         let source = root.join(id.to_string());
         let not_managed = |_| Fault::unavailable(NOT_MANAGED);
         let root_meta = fs::symlink_metadata(&root).map_err(not_managed)?;
@@ -153,7 +154,8 @@ impl Service {
             gsm_java_home::read(&self.path, id)
         })()
         .map_err(|_| Fault::unavailable(NOT_MANAGED))?;
-        let _install = install_lock(&root, &checked).map_err(|_| Fault::unavailable(BUSY))?;
+        let _install = install_lock(&gsm_java_home::root(&self.path), &checked)
+            .map_err(|_| Fault::unavailable(BUSY))?;
         let quarantine =
             store::directory(&self.path).join(format!(".jdk-uninstall-{}", Uuid::new_v4()));
         let private = quarantine.join("jdk");
@@ -297,7 +299,7 @@ fn mount_id(_: &Path) -> Result<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         model::{Run, Save},
@@ -305,13 +307,15 @@ mod tests {
     };
     use std::sync::Barrier;
 
-    fn fixture(state: &Path) -> (Uuid, std::path::PathBuf) {
+    pub(crate) fn fixture(state: &Path) -> (Uuid, std::path::PathBuf) {
         let id = Uuid::new_v4();
-        let home = gsm_java_home::root(state).join(id.to_string());
+        let home = gsm_java_home::installations(state)
+            .unwrap()
+            .join(id.to_string());
         fs::create_dir_all(home.join("bin")).unwrap();
         for tool in ["java", "javac"] {
             let executable = gsm_java_home::tool(&home, tool);
-            fs::write(&executable, tool).unwrap();
+            fs::write(&executable, "#!/bin/sh\nid -u\n").unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

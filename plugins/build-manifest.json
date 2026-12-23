@@ -142,7 +142,7 @@
       "id": "minecraft.deployment",
       "package": "gsm-plugin-minecraft-deployment",
       "binary": "gsm-plugin-minecraft-deployment",
-      "version": "0.2.6",
+      "version": "0.2.7",
       "name": "Minecraft 服务端部署",
       "description": "部署 Minecraft Java 与 Bedrock 服务端，核对部署产物并在停服时安装 Java 模组或插件。",
       "defaultSelected": false,

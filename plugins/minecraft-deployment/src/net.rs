@@ -72,6 +72,12 @@ pub(crate) enum Expected<'a> {
     Sha256(&'a str),
 }
 
+pub(crate) enum Publish {
+    ReplacePrivate,
+    NewPrivate,
+    ServerJar,
+}
+
 fn download_verified(url: &str, expected: Expected<'_>) -> bool {
     !matches!(expected, Expected::None) || url.starts_with("https://")
 }
@@ -92,7 +98,7 @@ pub(crate) async fn download(
     url: &str,
     destination: &Path,
     expected: Expected<'_>,
-    overwrite: bool,
+    publish: Publish,
     context: &TaskContext,
 ) -> Result<Downloaded, CallError> {
     download_bounded(
@@ -100,7 +106,7 @@ pub(crate) async fn download(
         url,
         destination,
         expected,
-        overwrite,
+        publish,
         u64::MAX,
         context,
     )
@@ -112,10 +118,28 @@ pub(crate) async fn download_bounded(
     url: &str,
     destination: &Path,
     expected: Expected<'_>,
-    overwrite: bool,
+    publish: Publish,
     max_bytes: u64,
     context: &TaskContext,
 ) -> Result<Downloaded, CallError> {
+    fetch_verified(client, url, destination, expected, max_bytes, context)
+        .await?
+        .publish(destination, publish)
+}
+
+pub(crate) struct Verified {
+    file: tempfile::NamedTempFile,
+    downloaded: Downloaded,
+}
+
+pub(crate) async fn fetch_verified(
+    client: &NetworkClient,
+    url: &str,
+    destination: &Path,
+    expected: Expected<'_>,
+    max_bytes: u64,
+    context: &TaskContext,
+) -> Result<Verified, CallError> {
     if !download_verified(url, expected) {
         return Err(error(
             CallCode::Unavailable,
@@ -131,15 +155,12 @@ pub(crate) async fn download_bounded(
             format!("创建下载目录 {} 失败：{cause}", parent.display()),
         )
     })?;
-    let staged = tempfile::Builder::new()
-        .prefix(".gsm-minecraft-")
-        .tempfile_in(parent)
-        .map_err(|cause| {
-            error(
-                CallCode::Unavailable,
-                format!("创建下载暂存文件失败：{cause}"),
-            )
-        })?;
+    let staged = stage_in(parent).map_err(|cause| {
+        error(
+            CallCode::Unavailable,
+            format!("创建下载暂存文件失败：{cause}"),
+        )
+    })?;
     let file = staged.as_file().try_clone().map_err(|cause| {
         error(
             CallCode::Unavailable,
@@ -211,30 +232,73 @@ pub(crate) async fn download_bounded(
         Expected::Sha1(value) => ensure_digest("SHA-1", value, &sha1)?,
         Expected::Sha256(value) => ensure_digest("SHA-256", value, &sha256)?,
     }
-    commit_download(staged, destination, overwrite)?;
-    Ok(Downloaded { size, sha1, sha256 })
+    Ok(Verified {
+        file: staged,
+        downloaded: Downloaded { size, sha1, sha256 },
+    })
 }
 
-fn commit_download(
+impl Verified {
+    pub(crate) fn publish(
+        self,
+        destination: &Path,
+        publish: Publish,
+    ) -> Result<Downloaded, CallError> {
+        commit_download(self.file, destination, publish).map_err(|cause| {
+            error(
+                CallCode::Unavailable,
+                format!(
+                    "提交下载文件 {} 失败：{cause}；请核对目录权限与现有文件后重试",
+                    destination.display()
+                ),
+            )
+        })?;
+        Ok(self.downloaded)
+    }
+}
+
+pub(crate) fn stage_in(parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(".gsm-minecraft-")
+        .tempfile_in(parent)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn container() -> bool {
+    std::env::var("GSM_CONTAINER_ACTIVATION").as_deref() == Ok("1")
+}
+
+pub(crate) fn commit_download(
     staged: tempfile::NamedTempFile,
     destination: &Path,
-    overwrite: bool,
-) -> Result<(), CallError> {
-    if overwrite {
-        staged.persist(destination)
-    } else {
-        staged.persist_noclobber(destination)
+    publish: Publish,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if matches!(publish, Publish::ServerJar) && container() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // 一体容器的游戏与 Worker 共用主组；setgid 目录可能让新文件继承别的组。
+        let file = staged.as_file();
+        let meta = file.metadata()?;
+        let group = unsafe { libc::getegid() };
+        if meta.gid() != group {
+            return Err(std::io::Error::other(format!(
+                "服务端 JAR 暂存文件组 {} 与容器共享组 {group} 不一致，未发布",
+                meta.gid()
+            )));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o640))
+            .map_err(|cause| {
+                std::io::Error::new(
+                    cause.kind(),
+                    format!("设置服务端 JAR 共享组读取权限失败：{cause}"),
+                )
+            })?;
     }
-    .map_err(|cause| {
-        error(
-            CallCode::Unavailable,
-            format!(
-                "提交下载文件 {} 失败：{}",
-                destination.display(),
-                cause.error
-            ),
-        )
-    })?;
+    match publish {
+        Publish::ReplacePrivate => staged.persist(destination),
+        Publish::NewPrivate | Publish::ServerJar => staged.persist_noclobber(destination),
+    }
+    .map_err(|cause| cause.error)?;
     Ok(())
 }
 
@@ -245,10 +309,13 @@ fn core_download_does_not_replace_files_created_after_preflight() {
     let staged = || tempfile::NamedTempFile::new_in(dir.path()).unwrap();
     let pending = staged();
     std::fs::write(&target, b"existing").unwrap();
-    assert!(commit_download(pending, &target, false).is_err());
+    assert!(commit_download(pending, &target, Publish::ServerJar).is_err());
     assert_eq!(std::fs::read(&target).unwrap(), b"existing");
-    assert!(commit_download(staged(), &dir.path().join("fresh.jar"), false).is_ok());
+    assert!(commit_download(staged(), &dir.path().join("fresh.jar"), Publish::ServerJar).is_ok());
 }
+
+#[cfg(test)]
+mod tests;
 
 fn ensure_digest(kind: &str, expected: &str, actual: &str) -> Result<(), CallError> {
     let expected = expected.trim().to_ascii_lowercase();

@@ -6,7 +6,7 @@ use crate::{
     java::{self, Runtime},
     mirror::Mirror,
     model::{Core, DeploymentRequest, RuntimeSelection, error, invalid},
-    net::{self, Downloaded, Expected},
+    net::{self, Downloaded, Expected, Publish},
     paths,
     state::{Artifact, Eula, Properties, Record, Status, Store, now_ms},
 };
@@ -490,7 +490,15 @@ async fn modern_install(
         _ => unreachable!(),
     };
     let (url, sha, kind, stage, args) = phase_spec;
-    net::download(client, url, &path, Expected::Sha1(&sha), true, context).await?;
+    net::download(
+        client,
+        url,
+        &path,
+        Expected::Sha1(&sha),
+        Publish::ReplacePrivate,
+        context,
+    )
+    .await?;
     if !archive::inspect_jar(&path).is_ok_and(|found| found == kind) {
         return Err(error(
             CallCode::Unavailable,
@@ -682,7 +690,7 @@ async fn fabric(
                 &plan.installer_url,
                 &path,
                 Expected::None,
-                true,
+                Publish::ReplacePrivate,
                 context,
             )
             .await?;
@@ -852,7 +860,15 @@ async fn forge(
                 Some(sha1) => Expected::Sha1(sha1),
                 None => Expected::None,
             };
-            net::download(client, &plan.installer_url, &path, expected, true, context).await?;
+            net::download(
+                client,
+                &plan.installer_url,
+                &path,
+                expected,
+                Publish::ReplacePrivate,
+                context,
+            )
+            .await?;
             path
         }
     };
@@ -1017,22 +1033,20 @@ async fn fetch_core(
     if let Some(previous) = previous
         && let Some(url) = previous.url.as_deref()
     {
-        match net::download(client, url, destination, expected, false, context).await {
-            Ok(downloaded) => {
-                return Ok((
-                    downloaded,
-                    url.to_owned(),
-                    previous.source.clone(),
-                    Some("复用上次部署记录的下载地址".to_owned()),
-                ));
-            }
-            Err(failure) if retryable(&failure) => {
-                notes = Some(format!(
-                    "上次记录的下载地址已失效（{}），重新解析来源",
-                    failure.message
-                ));
-            }
-            Err(failure) => return Err(failure),
+        let result =
+            net::fetch_verified(client, url, destination, expected, u64::MAX, context).await;
+        if let Some(downloaded) = core_candidate(result, destination, |failure| {
+            notes = Some(format!(
+                "上次记录的下载地址已失效（{}），重新解析来源",
+                failure.message
+            ));
+        })? {
+            return Ok((
+                downloaded,
+                url.to_owned(),
+                previous.source.clone(),
+                Some("复用上次部署记录的下载地址".to_owned()),
+            ));
         }
     }
     match mirror.address(server, minecraft_version).await {
@@ -1043,17 +1057,22 @@ async fn fetch_core(
                 notes =
                     Some("MSL 镜像返回的 SHA-256 与官方构建摘要不一致，已回退官方来源".to_owned());
             } else {
-                match net::download(client, &address.url, destination, expected, false, context)
-                    .await
-                {
-                    Ok(downloaded) => return Ok((downloaded, address.url, "msl".into(), notes)),
-                    Err(failure) if retryable(&failure) => {
-                        notes = Some(format!(
-                            "MSL 镜像下载失败（{}），已回退官方来源",
-                            failure.message
-                        ));
-                    }
-                    Err(failure) => return Err(failure),
+                let result = net::fetch_verified(
+                    client,
+                    &address.url,
+                    destination,
+                    expected,
+                    u64::MAX,
+                    context,
+                )
+                .await;
+                if let Some(downloaded) = core_candidate(result, destination, |failure| {
+                    notes = Some(format!(
+                        "MSL 镜像下载失败（{}），已回退官方来源",
+                        failure.message
+                    ));
+                })? {
+                    return Ok((downloaded, address.url, "msl".into(), notes));
                 }
             }
         }
@@ -1064,14 +1083,37 @@ async fn fetch_core(
             ));
         }
     }
-    let downloaded =
-        net::download(client, official_url, destination, expected, false, context).await?;
+    let downloaded = net::download(
+        client,
+        official_url,
+        destination,
+        expected,
+        Publish::ServerJar,
+        context,
+    )
+    .await?;
     Ok((
         downloaded,
         official_url.to_owned(),
         official_source.to_owned(),
         notes,
     ))
+}
+
+// 只对获取或校验阶段的可重试错误切换来源；本地提交失败与上游无关。
+pub(crate) fn core_candidate(
+    result: Result<net::Verified, CallError>,
+    destination: &Path,
+    fallback: impl FnOnce(CallError),
+) -> Result<Option<Downloaded>, CallError> {
+    match result {
+        Ok(file) => file.publish(destination, Publish::ServerJar).map(Some),
+        Err(failure) if retryable(&failure) => {
+            fallback(failure);
+            Ok(None)
+        }
+        Err(failure) => Err(failure),
+    }
 }
 
 enum MirrorFetch {
@@ -1109,7 +1151,16 @@ async fn mirror_file(
         Some(sha256) => Expected::Sha256(sha256),
         None => Expected::None,
     };
-    match net::download(client, &address.url, &path, expected, true, context).await {
+    match net::download(
+        client,
+        &address.url,
+        &path,
+        expected,
+        Publish::ReplacePrivate,
+        context,
+    )
+    .await
+    {
         Ok(downloaded) => Ok(MirrorFetch::File {
             path,
             url: address.url,
@@ -1289,6 +1340,21 @@ fn hash_file(path: &Path) -> Result<(u64, String), CallError> {
 }
 
 fn copy_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if net::container() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut input = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(source)?;
+        let parent = destination
+            .parent()
+            .ok_or_else(|| std::io::Error::other("服务端 JAR 缺少父目录"))?;
+        let mut staged = net::stage_in(parent)?;
+        std::io::copy(&mut input, staged.as_file_mut())?;
+        staged.as_file().sync_all()?;
+        return net::commit_download(staged, destination, Publish::ServerJar);
+    }
     let mut input = std::fs::File::open(source)?;
     let mut output = std::fs::File::create_new(destination)?;
     std::io::copy(&mut input, &mut output)?;

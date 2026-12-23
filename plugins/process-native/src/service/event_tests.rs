@@ -206,6 +206,8 @@ fn container_game_identity_cannot_read_runner_state() -> Result<()> {
         child
             .current_dir(dir.path())
             .env("GSM_GAME_UID", "30125")
+            .env("GSM_CONTAINER_BOOT", "test")
+            .env_remove("GSM_CONTAINER_JDK_ROOT")
             .env("GSM_IDENTITY_TEST", "1")
             .args([
                 "--exact",
@@ -231,7 +233,8 @@ fn container_game_identity_cannot_read_runner_state() -> Result<()> {
         fs::create_dir("state")?;
         fs::set_permissions("state", fs::Permissions::from_mode(0o700))?;
         fs::write("state/identity", "private")?;
-        let service = Arc::new(Service::open(Path::new("state"), Uuid::new_v4(), false)?);
+        let state = Path::new("/proc/self/cwd/state");
+        let service = Arc::new(Service::open(state, Uuid::new_v4(), false)?);
         let mut stopped = sleeper(Mode::Native);
         stopped.cwd = Some("/proc/self/cwd".into());
         let stopped = create(&service, stopped, auto_start(0));
@@ -250,7 +253,7 @@ fn container_game_identity_cannot_read_runner_state() -> Result<()> {
         let first = run_of(&start(&service, "start-before-rebuild", running));
         service.container_stop()?;
         drop(service);
-        let service = Arc::new(Service::open(Path::new("state"), Uuid::new_v4(), false)?);
+        let service = Arc::new(Service::open(state, Uuid::new_v4(), false)?);
         assert_eq!(boot(&service, "new-container").unwrap()["scheduled"], 1);
         assert_eq!(boot(&service, "new-container").unwrap()["triggered"], false);
         eventually(
@@ -269,13 +272,31 @@ fn container_game_identity_cannot_read_runner_state() -> Result<()> {
             None,
         );
         assert_eq!(current(&service, stopped).run.unwrap().run_id, run);
+        let locks = gsm_java_home::root(state);
+        fs::create_dir(&locks)?;
+        let (unused, home) = jdk::tests::fixture(state);
+        service.jdk_guard(Some(unused)).unwrap();
+        assert!(!home.exists());
+        assert!(locks.join(".azul-21-ga.lock").is_file());
+        let (jdk, home) = jdk::tests::fixture(state);
+        assert_eq!(home.parent().unwrap(), Path::new("/proc/self/cwd/java-v1"));
         for (mode, name) in [(Mode::Native, "native"), (Mode::Pty, "pty")] {
             let mut config = shell(
                 mode,
-                &format!("test ! -r state/identity && test ! -w state && id -u > {name}"),
+                &format!(
+                    "test ! -r state/identity && test ! -w state && test ! -w java-v1 && test ! -w \"$JAVA_HOME/bin/java\" && test \"$(command -v java)\" = \"$JAVA_HOME/bin/java\" && java > {name}"
+                ),
             );
+            config.environment_id = Some(Some(jdk));
             config.cwd = Some("/proc/self/cwd".into());
             let id = create(&service, config, EventPolicy::default());
+            assert!(
+                service
+                    .jdk_guard(Some(jdk))
+                    .unwrap_err()
+                    .message
+                    .starts_with("[JDK_BOUND]")
+            );
             start(&service, name, id);
             eventually(
                 Duration::from_secs(4),

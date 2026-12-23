@@ -174,7 +174,7 @@ pub(crate) async fn ensure(
         &asset.url,
         &archive_path,
         Expected::Sha256(&asset.sha256),
-        true,
+        net::Publish::ReplacePrivate,
         context,
     )
     .await?;

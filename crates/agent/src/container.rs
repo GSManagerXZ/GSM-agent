@@ -172,8 +172,7 @@ fn complete_batch(ids: &[&str]) -> Result<()> {
     let catalog: Catalog =
         serde_json::from_str(include_str!("../../../plugins/build-manifest.json"))?;
     for item in catalog.plugins {
-        // 示例插件不属于容器的默认载荷；镜像可选带上它们，但不能因未安装示例而拒绝完整宿主套件。
-        if item.id.starts_with("demo.") {
+        if !lifecycle::image::include_in_container_image(&item.id) {
             continue;
         }
         if item.supported_targets.is_empty()
@@ -202,12 +201,11 @@ fn container_requires_complete_batch_but_allows_extra_plugins() {
         "network.egress",
         "node.monitor",
         "minecraft.deployment",
-        "process.docker",
         "extra.plugin",
     ]);
     complete_batch(&ids).unwrap();
-    // 示例插件即使未随镜像安装，也不影响非示例组件的完整性；额外携带时同样允许。
-    ids.extend(["demo.echo", "demo.identity"]);
+    // 独立宿主完整套件仍可携带 Docker 和示例插件。
+    ids.extend(["process.docker", "demo.echo", "demo.identity"]);
     complete_batch(&ids).unwrap();
 }
 

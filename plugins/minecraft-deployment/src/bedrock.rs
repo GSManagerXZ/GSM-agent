@@ -129,7 +129,7 @@ pub(crate) async fn deploy(
         &release.url,
         &archive_path,
         Expected::None,
-        false,
+        net::Publish::NewPrivate,
         MAX_ARCHIVE_BYTES,
         context,
     )

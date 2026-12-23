@@ -56,6 +56,26 @@ fn require_data_group(path: &Path, expected: u32) -> Result<()> {
     Ok(())
 }
 
+fn prepare_jdk(volume: &Path, state: &Path, uid: u32, gid: u32) -> Result<()> {
+    let dir = volume.join("java-v1");
+    if !dir.try_exists()? {
+        fs::DirBuilder::new().mode(0o750).create(&dir)?;
+        chown(&dir, Some(uid), Some(gid))?;
+    }
+    let meta = fs::symlink_metadata(&dir)?;
+    ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.gid() == gid && meta.mode() & 0o7777 == 0o750,
+        "节点卷 java-v1 必须为管理 UID 持有、数据组只读的 0750 目录，未改写已有权限，请核对卷后重试"
+    );
+    // 发布和卸载都要与私有暂存区原子重命名，不能跨越子挂载。
+    let parent = mount(volume)?;
+    ensure!(
+        mount(&dir)? == parent && mount(state)? == parent,
+        "JDK 目录和私有状态必须在同一节点卷内，请移除额外挂载后重试"
+    );
+    Ok(())
+}
+
 fn separate_mounts(info: &str, node: &str, data: &str) -> Result<()> {
     // 两个容器内路径可能把宿主同一目录树的不同层级分别绑定进来。
     let source = |id: &str| -> Result<(&str, &Path)> {
@@ -124,6 +144,10 @@ pub(super) fn prepare(state: &Path, options: &Options) -> Result<File> {
             !state.join("container-image.json").try_exists()?,
             "已初始化的容器缺少文件授权记录，请恢复原节点卷，未重新授权"
         );
+    }
+    if std::env::var_os("GSM_CONTAINER_JDK_ROOT").is_none() {
+        prepare_jdk(volume, state, options.agent_uid, options.data_gid)
+            .context("准备受管 JDK 目录失败，请核对节点卷后重试")?;
     }
     Ok(lease)
 }
@@ -239,6 +263,9 @@ mod tests {
                 );
                 writable(Path::new("/proc/self/cwd/writable"))?;
                 assert!(fs::read("state/identity").is_err());
+                let jdk = Path::new("/proc/self/cwd/java-v1");
+                assert!(fs::read_dir(jdk).is_ok());
+                assert_eq!(writable(jdk).is_ok(), unsafe { libc::geteuid() } == 30124);
             }
             return Ok(());
         }
@@ -252,6 +279,9 @@ mod tests {
         fs::write(path.join("state/identity"), "private")?;
         fs::write(path.join("existing/save"), "keep")?;
         chown(path.join("writable"), None, Some(30123))?;
+        prepare_jdk(path, &path.join("state"), 30124, 30123)?;
+        prepare_jdk(path, &path.join("state"), 30124, 30123)?;
+        assert!(prepare_jdk(path, &path.join("state"), 30125, 30123).is_err());
         let binary = File::open(std::env::current_exe()?)?;
         let program = PathBuf::from(format!("/proc/self/fd/{}", binary.as_raw_fd()));
         for uid in [30124, 30125, 30126] {
@@ -267,6 +297,8 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(path.join("existing/save"))?, "keep");
         assert_eq!(fs::read_dir(path.join("writable"))?.count(), 0);
+        fs::set_permissions(path.join("java-v1"), fs::Permissions::from_mode(0o770))?;
+        assert!(prepare_jdk(path, &path.join("state"), 30124, 30123).is_err());
         Ok(())
     }
 }

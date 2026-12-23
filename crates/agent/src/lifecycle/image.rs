@@ -3,6 +3,8 @@ use super::*;
 use crate::store::{read_json, write_json};
 use sha2::{Digest, Sha256};
 
+const DOCKER: &str = "process.docker";
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Receipt {
@@ -13,6 +15,9 @@ struct Receipt {
     after: BTreeMap<String, String>,
     #[serde(default)]
     source: String,
+    // 新镜像保留下来的登记不能在下次换代时误当成旧镜像默认项。
+    #[serde(default)]
+    keep_docker: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -36,10 +41,70 @@ fn builds(snapshot: &Snapshot) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn include_in_container_image(id: &str) -> bool {
-    // 示例插件不属于容器首装清单；不出现在 ApplyAuthorized 的 packages 中，
-    // 因而已由用户手动安装的同 ID 示例仍作为清单外插件保留。
-    !id.starts_with("demo.")
+pub(crate) fn include_in_container_image(id: &str) -> bool {
+    !id.starts_with("demo.") && id != DOCKER
+}
+
+// 旧镜像即使从没连接过 Engine，也会写默认配置和空的自启去重记录。
+// 仅识别这版空记录；有自定义或使用痕迹时保留提供方，不能跳过其目录引用核对。
+fn legacy_docker_unused(store: &Store, socket: &Path) -> Result<bool> {
+    let state = store.state_directory();
+    let config = store.plugin_config_path(DOCKER);
+    if config_file::exists(socket)?
+        || config_file::has_pending(&config)?
+        || config_file::exists(&state.join("plugin-owners").join(DOCKER))?
+        || config_file::exists(&state.join("steam-docker-helpers"))?
+        || config_file::exists(&state.join("minecraft-docker-helpers"))?
+    {
+        return Ok(false);
+    }
+    if config_file::exists(&config)?
+        && config_file::read(&config)?.text
+            != serde_json::to_string_pretty(&serde_json::json!({"socketPath":socket}))?
+    {
+        return Ok(false);
+    }
+    let data = state.join("process-docker-data/state.json");
+    if !config_file::exists(&data)? {
+        return Ok(true);
+    }
+    if std::fs::symlink_metadata(&data)?.len() > 1024 {
+        return Ok(false);
+    }
+    let mut saved: serde_json::Value = read_json(&data)?;
+    if let Some(fields) = saved.as_object_mut()
+        && let Some(boot) = fields.remove("last_autostart_boot_id")
+        && !boot.is_string()
+    {
+        return Ok(false);
+    }
+    Ok(saved
+        == serde_json::json!({"version":1,"engine":null,"retiring":false,"instances":{},"operations":{}}))
+}
+
+fn detach_legacy_docker(
+    store: &Store,
+    last: Option<&Receipt>,
+    next: &mut Snapshot,
+    socket: &Path,
+) -> Result<()> {
+    let Some(entry) = next.plugins.get(DOCKER) else {
+        return Ok(());
+    };
+    if entry.enabled
+        && !entry.uninstall_pending
+        && last.is_some_and(|r| !r.keep_docker && r.after.get(DOCKER) == Some(&entry.active.digest))
+        && dependencies::reject_reverse(&dependencies::graph(next), DOCKER, true).is_ok()
+        && legacy_docker_unused(store, socket)?
+    {
+        // 只改候选快照；提交、断点恢复及旧版再登记沿用原镜像事务，不退役或清理载荷。
+        store.verify(&entry.active)?;
+        if let Some(previous) = &entry.previous {
+            store.verify(previous)?;
+        }
+        next.plugins.remove(DOCKER);
+    }
+    Ok(())
 }
 
 fn apply_container_defaults(original: &Snapshot, candidate: &mut Snapshot) {
@@ -126,6 +191,7 @@ fn commit_with(
         before: builds(original),
         after: builds(next),
         source: if manual { "fileBundle" } else { "image" }.into(),
+        keep_docker: next.plugins.contains_key(DOCKER),
     };
     let pending = store.state_directory().join("container-switch.json");
     write_json(
@@ -228,6 +294,15 @@ pub(crate) async fn open(
         )?;
         let mut candidate =
             plan::plan(&store, &original, Change::ApplyAuthorized { packages })?.next;
+        if switch {
+            detach_legacy_docker(
+                &store,
+                previous.as_ref(),
+                &mut candidate,
+                Path::new("/var/run/docker.sock"),
+            )
+            .context("核对旧镜像 Docker 登记失败，未切换，请恢复原卷或原镜像后核对")?;
+        }
         apply_container_defaults(&original, &mut candidate);
         preflight(&store, candidate.clone(), &[])?;
         candidate
@@ -314,12 +389,13 @@ mod tests {
     fn container_image_excludes_examples_but_keeps_normal_plugins() {
         assert!(!include_in_container_image("demo.echo"));
         assert!(!include_in_container_image("demo.identity"));
+        assert!(!include_in_container_image(DOCKER));
         assert!(include_in_container_image("process.native"));
         assert!(include_in_container_image("steam.deployment"));
     }
 
     #[test]
-    fn container_image_keeps_docker_inventory_and_existing_choices() -> Result<()> {
+    fn container_image_preserves_explicit_choices() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::new(dir.path());
         let mut file = manifest("file.manager", "1.0.0", &[]);
@@ -338,6 +414,81 @@ mod tests {
             first.plugins.get_mut(id).unwrap().enabled = false;
         }
         assert_eq!(apply(&first)?, first);
+        Ok(())
+    }
+
+    #[test]
+    fn docker_default_detaches_transactionally_but_custom_inventory_stays() -> Result<()> {
+        use std::fs;
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path();
+        let store = Store::new(path);
+        let socket = path.join("docker.sock");
+        let config = store.plugin_config_path(DOCKER);
+        fs::create_dir(config.parent().unwrap())?;
+        fs::write(
+            &config,
+            serde_json::to_vec_pretty(&serde_json::json!({"socketPath":socket}))?,
+        )?;
+        let data = path.join("process-docker-data/state.json");
+        fs::create_dir(data.parent().unwrap())?;
+        let empty = serde_json::json!({"version":1,"engine":null,"retiring":false,"instances":{},"operations":{},"last_autostart_boot_id":"old"});
+        fs::write(&data, empty.to_string())?;
+        let docker = package(&manifest(DOCKER, "1.0.0", &[]))?;
+        let apply_old = |snapshot: &Snapshot| -> Result<Snapshot> {
+            Ok(plan::plan(
+                &store,
+                snapshot,
+                Change::Apply {
+                    packages: vec![docker.path().into()],
+                },
+            )?
+            .next)
+        };
+        let old = apply_old(&Snapshot::default())?;
+        commit(&store, &Snapshot::default(), &old, "old", "archive")?;
+        let mut receipt = recover(&store)?.unwrap();
+        let mut next = old.clone();
+        detach_legacy_docker(&store, Some(&receipt), &mut next, &socket)?;
+        assert_eq!(next, old);
+        receipt.keep_docker = false;
+        detach_legacy_docker(&store, Some(&receipt), &mut next, &socket)?;
+        assert!(!next.plugins.contains_key(DOCKER));
+        assert!(
+            commit_with(
+                &store,
+                &old,
+                &next,
+                "new",
+                "archive",
+                "interrupted",
+                false,
+                || anyhow::bail!("中断")
+            )
+            .is_err()
+        );
+        recover(&store)?;
+        assert_eq!(store.load()?, old);
+        commit(&store, &old, &next, "new", "archive")?;
+        assert_eq!(apply_old(&store.load()?)?, old);
+        assert_eq!(fs::read_to_string(&data)?, empty.to_string());
+        let mut kept = old.clone();
+        for (key, value) in [
+            ("instances", serde_json::json!({"saved":{}})),
+            ("operations", serde_json::json!({"pending":{}})),
+            ("engine", serde_json::json!({})),
+            ("retiring", serde_json::json!(true)),
+        ] {
+            let mut used = empty.clone();
+            used[key] = value;
+            fs::write(&data, used.to_string())?;
+            detach_legacy_docker(&store, Some(&receipt), &mut kept, &socket)?;
+            assert_eq!(kept, old);
+        }
+        fs::write(&data, empty.to_string())?;
+        fs::write(&config, r#"{"socketPath":"/custom.sock"}"#)?;
+        detach_legacy_docker(&store, Some(&receipt), &mut kept, &socket)?;
+        assert_eq!(kept, old);
         Ok(())
     }
 

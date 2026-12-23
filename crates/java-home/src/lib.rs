@@ -30,17 +30,28 @@ pub fn root(state: &Path) -> PathBuf {
     state.join("java-v1")
 }
 
-pub fn image_managed() -> bool {
+fn container() -> bool {
     cfg!(target_os = "linux")
         && (env::var("GSM_CONTAINER_ACTIVATION").as_deref() == Ok("1")
             || (env::var_os("GSM_CONTAINER_BOOT").is_some()
                 && env::var_os("GSM_GAME_UID").is_some()))
 }
 
-// 私有状态仍保存维护锁。游戏 UID 不能遍历 state，不能回退到其中的 JDK。
+pub fn image_managed() -> bool {
+    container() && env::var_os("GSM_CONTAINER_JDK_ROOT").is_some()
+}
+
+// 安装锁和暂存始终在 root(state)；容器只把已发布的 JDK 放在私有 state 旁边。
 pub fn installations(state: &Path) -> Result<PathBuf> {
-    if !image_managed() {
+    if !container() {
         return Ok(root(state));
+    }
+    if !image_managed() {
+        let volume = state
+            .parent()
+            .filter(|p| p.is_absolute())
+            .context("容器节点卷路径无效，请核对启动入口后重试")?;
+        return Ok(root(volume));
     }
     env::var_os("GSM_CONTAINER_JDK_ROOT")
         .map(PathBuf::from)
@@ -111,24 +122,28 @@ fn read_home(home: &Path, id: Uuid, image: bool) -> Result<Installation> {
     if image {
         let release = fs::read_to_string(home.join("release"))?;
         check_image_version(&item, &release)?;
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::MetadataExt;
-            // 两个身份共享数据组，可读性由各自实际读取验证，不要求全局可读。
-            for file in [
-                home.to_owned(),
-                home.join("bin"),
-                tool(home, "java"),
-                tool(home, "javac"),
-                home.join("release"),
-                home.join(MANIFEST),
-            ] {
-                let meta = fs::symlink_metadata(file)?;
-                ensure!(
-                    meta.uid() == 0 && meta.mode() & 0o022 == 0,
-                    "镜像 JDK 启动文件或清单必须由 root 保护，请核对镜像后重试"
-                );
-            }
+    }
+    #[cfg(target_os = "linux")]
+    if container() {
+        use std::os::unix::fs::MetadataExt;
+        let root = fs::symlink_metadata(home.parent().context("缺少 JDK 发布目录")?)?;
+        ensure!(
+            root.is_dir() && root.mode() & 0o022 == 0 && (!image || root.uid() == 0),
+            "容器 JDK 发布目录不受保护，请核对卷权限后重试"
+        );
+        for file in [
+            home.to_owned(),
+            home.join("bin"),
+            tool(home, "java"),
+            tool(home, "javac"),
+            home.join("release"),
+            home.join(MANIFEST),
+        ] {
+            let meta = fs::symlink_metadata(file)?;
+            ensure!(
+                meta.uid() == root.uid() && meta.mode() & 0o022 == 0,
+                "容器 JDK 启动文件或清单的属主或写权限异常，请核对镜像和节点卷后重试"
+            );
         }
     }
     Ok(item)

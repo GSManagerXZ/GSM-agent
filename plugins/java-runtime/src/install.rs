@@ -187,11 +187,53 @@ fn versions(java: &str, javac: &str, major: u16) -> Result<String> {
     );
     Ok(version.into())
 }
-fn publish(dir: &Path, jdk: &Path, item: &Installation) -> Result<()> {
+
+#[cfg(target_os = "linux")]
+fn protect_for_game(jdk: &Path, dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = fs::symlink_metadata(dir)?;
+    ensure!(
+        root.is_dir() && root.mode() & 0o7777 == 0o750,
+        "JDK 发布目录权限异常"
+    );
+    // 容器共享组的 umask 为 0007；在私有暂存区收紧整个新包，不改存量安装，也不跟随链接。
+    let mut pending = vec![jdk.to_owned()];
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_symlink() {
+            continue;
+        }
+        ensure!(
+            meta.uid() == root.uid()
+                && meta.gid() == root.gid()
+                && (meta.is_dir() || meta.is_file()),
+            "JDK 暂存文件类型或身份异常"
+        );
+        let mode = if meta.is_dir() || meta.mode() & 0o111 != 0 {
+            0o750
+        } else {
+            0o640
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        if meta.is_dir() {
+            for entry in fs::read_dir(path)? {
+                pending.push(entry?.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn publish(state: &Path, jdk: &Path, item: &Installation) -> Result<()> {
+    let dir = home::installations(state)?;
     let mut manifest = fs::File::create_new(jdk.join(home::MANIFEST))?;
     serde_json::to_writer(&mut manifest, item)?;
     manifest.sync_all()?;
     drop(manifest);
+    #[cfg(target_os = "linux")]
+    if dir != home::root(state) {
+        protect_for_game(jdk, &dir)?;
+    }
     let dest = dir.join(item.environment_id.to_string());
     ensure!(!dest.try_exists()?, "环境编号已存在，未覆盖");
     fs::rename(jdk, dest)?;
@@ -321,7 +363,7 @@ pub async fn run(state: &Path, broker: &Broker, ctx: &TaskContext, req: Request)
         archive_sha256: digest,
         fingerprint,
     };
-    publish(&dir, &jdk, &item).map_err(|e| {
+    publish(state, &jdk, &item).map_err(|e| {
         stage(
             "[JDK_PUBLISH] 清单写入或发布失败，请核对已安装环境、空间及权限后重试",
             e,
@@ -332,6 +374,70 @@ pub async fn run(state: &Path, broker: &Broker, ctx: &TaskContext, req: Request)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn container_jdk_only_publishes_group_readable_tree() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        if std::env::var_os("GSM_CONTAINER_ACTIVATION").is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .env("GSM_CONTAINER_ACTIVATION", "1")
+                .env_remove("GSM_CONTAINER_JDK_ROOT")
+                .args([
+                    "--exact",
+                    "install::tests::container_jdk_only_publishes_group_readable_tree",
+                ])
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        assert!(!home::image_managed());
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let dir = tmp.path().join("java-v1");
+        let jdk = home::root(&state).join(".pending-test/jdk");
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750))?;
+        fs::create_dir_all(jdk.join("bin"))?;
+        fs::create_dir(jdk.join("lib"))?;
+        fs::write(jdk.join("lib/modules"), "lib")?;
+        fs::set_permissions(jdk.join("lib/modules"), fs::Permissions::from_mode(0o660))?;
+        symlink("modules", jdk.join("lib/link"))?;
+        for tool in ["java", "javac"] {
+            let path = home::tool(&jdk, tool);
+            fs::write(&path, tool)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o770))?;
+        }
+        fs::write(jdk.join("release"), "JAVA_VERSION=21")?;
+        let id = Uuid::new_v4();
+        let item = Installation {
+            schema: 1,
+            environment_id: id,
+            version: "21".into(),
+            provider: "azul".into(),
+            channel: "ga".into(),
+            major: 21,
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            archive_sha256: String::new(),
+            fingerprint: home::fingerprint(&jdk)?,
+        };
+        assert_eq!(list(&state)?["installations"], json!([]));
+        publish(&state, &jdk, &item)?;
+        let root = home::Java::resolve(&state, id)?.home;
+        assert_eq!(root, dir.join(id.to_string()));
+        for file in ["", "bin", "bin/java", "bin/javac", "lib"] {
+            assert_eq!(fs::metadata(root.join(file))?.mode() & 0o7777, 0o750);
+        }
+        for file in ["release", home::MANIFEST, "lib/modules", "lib/link"] {
+            assert_eq!(fs::metadata(root.join(file))?.mode() & 0o7777, 0o640);
+        }
+        assert_eq!(list(&state)?["installations"][0]["state"], "ready");
+        fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o770))?;
+        assert!(home::Java::resolve(&state, id).is_err());
+        Ok(())
+    }
+
     #[test]
     fn task_errors_keep_stage_but_not_untrusted_details() {
         let err = std::io::Error::new(

@@ -13,6 +13,11 @@ use linux as platform;
 mod windows;
 #[cfg(windows)]
 use windows as platform;
+mod clone;
+pub use clone::{
+    CloneKind, CloneNode, ClonePhase, CloneProgress, CloneReceipt, CloneRequest, CloneStep,
+    MAX_CLONE_DEPTH,
+};
 
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
@@ -42,13 +47,13 @@ pub struct Entry {
 
 // 只为最终入页的名称取属性。若满页中有对象并发消失，在同一目录句柄上
 // 按原先边遍历边核实的方式再扫一次，不能把缺项短页误报成末页。
-fn list_page(
+fn list_page<T>(
     after: Option<&str>,
     limit: usize,
     defer_metadata: bool,
     scan: impl Fn(bool, &mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<()>,
-    inspect: impl Fn(&str) -> io::Result<Option<Entry>>,
-) -> io::Result<Vec<Entry>> {
+    inspect: impl Fn(&str) -> io::Result<Option<T>>,
+) -> io::Result<Vec<T>> {
     let mut page = std::collections::BTreeMap::new();
     for again in [false, true] {
         let eager = again || !defer_metadata;
@@ -289,6 +294,46 @@ impl Access {
         self.0
             .begin_directory(path, generation)
             .map(|inner| DirectoryStage(Some(inner)))
+    }
+    /// 现有执行器是否支持新版目录克隆；旧执行器优雅降级为 false。
+    pub fn clone_version(&self, generation: &str) -> io::Result<bool> {
+        if self.is_instance() {
+            return Ok(false);
+        }
+        self.0.clone_version(generation)
+    }
+    /// 建立目录克隆事务：解析源/目标、做自递归防护并创建私有暂存目录。
+    /// 之后通过 `advance` 分批扫描与复制，最后一步原子发布目标目录。
+    pub fn begin_clone(&self, request: CloneRequest<'_>) -> io::Result<CloneStage> {
+        if self.is_instance() {
+            return Err(denied("目录克隆不支持实例作用域"));
+        }
+        clone::validated_excludes(request.exclude_top_level)?;
+        platform::CloneStage::begin(&self.0, &request).map(|inner| CloneStage(Some(inner)))
+    }
+}
+
+/// 一次有界推进：插件在两次推进之间回报进度并检查协作取消。
+pub struct CloneStage(Option<platform::CloneStage>);
+impl CloneStage {
+    /// `pages` 约束扫描阶段的列目录页数，`bytes` 约束复制阶段的写入字节。
+    pub fn advance(&mut self, pages: usize, bytes: u64) -> io::Result<CloneStep> {
+        self.0
+            .as_mut()
+            .ok_or_else(|| invalid("克隆事务已结束"))?
+            .advance(pages, bytes)
+    }
+    /// 清理未发布的暂存目录；发布成功后调用返回错误。
+    pub fn abort(mut self) -> io::Result<()> {
+        self.0
+            .take()
+            .ok_or_else(|| invalid("克隆事务已结束"))?
+            .abort()
+    }
+}
+impl Drop for CloneStage {
+    fn drop(&mut self) {
+        self.0.take();
     }
 }
 

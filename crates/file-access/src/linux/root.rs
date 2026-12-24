@@ -1,6 +1,9 @@
 #[path = "bound_remove.rs"]
 mod bound;
+#[path = "clone_root.rs"]
+mod clone_root;
 pub(crate) use bound::{clear_host_directory, host_directory_proof};
+pub(super) use clone_root::PreparedCloneCommit;
 
 use crate::{
     Entry, EntryKind, WriteMode, changed, denied, invalid, relative_components, unsupported,
@@ -158,6 +161,21 @@ fn move_at(src: &File, a: &str, dst: &File, b: &str, replace: bool) -> io::Resul
         )
     } as i32)
 }
+/// 不跟随链接的对象属性；暂存清理与恢复据此识别符号链接本身。
+pub(super) fn fstatat_nofollow(dir: &File, name: &str) -> io::Result<libc::stat> {
+    let name = c(name)?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    os(unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })?;
+    Ok(unsafe { stat.assume_init() })
+}
+
 fn sync(dir: &File) -> io::Result<()> {
     dir.sync_all()
         .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))
@@ -239,23 +257,33 @@ fn recover_entry(
         return Err(invalid("staging recovery traversal limit exceeded"));
     }
     *budget -= 1;
-    let object = open(dir, name, libc::O_PATH)?;
-    let meta = object.metadata()?;
-    if meta.uid() != uid || (depth == 0 && meta.is_dir() && meta.mode() & 0o7777 != 0o700) {
+    // 符号链接用 AT_SYMLINK_NOFOLLOW 识别：恢复只处理链接本身，绝不跟随。
+    let stat = fstatat_nofollow(dir, name)?;
+    if stat.st_uid != uid
+        || (depth == 0
+            && stat.st_mode & libc::S_IFMT == libc::S_IFDIR
+            && stat.st_mode & 0o7777 != 0o700)
+    {
         return Err(denied("staging entry ownership is not confirmed"));
     }
-    let kind = allowed(&meta)?;
-    if kind == EntryKind::Directory {
-        let scan = open(dir, name, DIR)?;
-        if !same(&meta, &scan.metadata()?) {
-            return Err(changed());
+    let kind = match stat.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => {
+            let scan = open(dir, name, DIR)?;
+            if (scan.metadata()?.dev(), scan.metadata()?.ino()) != (stat.st_dev, stat.st_ino) {
+                return Err(changed());
+            }
+            list_names(&scan, |child| {
+                recover_entry(&scan, child, uid, depth + 1, budget, clean)
+            })?;
+            EntryKind::Directory
         }
-        list_names(&scan, |child| {
-            recover_entry(&scan, child, uid, depth + 1, budget, clean)
-        })?;
-    }
+        libc::S_IFREG if stat.st_nlink == 1 => EntryKind::File,
+        libc::S_IFLNK => EntryKind::Other,
+        _ => return Err(denied("special or multiply-linked staging entry")),
+    };
     if clean {
-        if !same(&meta, &open(dir, name, libc::O_PATH)?.metadata()?) {
+        let again = fstatat_nofollow(dir, name)?;
+        if (again.st_dev, again.st_ino) != (stat.st_dev, stat.st_ino) {
             return Err(changed());
         }
         remove(dir, name, kind == EntryKind::Directory)?;
@@ -308,6 +336,59 @@ mod recovery_tests {
         Ok(())
     }
 
+    /// B5：两个 IfRevision 写入同一旧版本可以在锁外交错通过慢速复核，
+    /// 但持锁发布必须只成功一份：第二份在锁内改名前被复核拒绝，首份
+    /// 更新不丢失；父目录在复核与发布之间被改名时发布同样拒绝。
+    #[test]
+    fn concurrent_if_revision_publish_rechecks_revision_and_parent() -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let base = tempfile::tempdir()?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(base.path().join(".staging"))?;
+        std::fs::write(base.path().join("data"), b"old")?;
+        let root = File::open(base.path())?;
+        let staging = File::open(base.path().join(".staging"))?;
+        let revision = raw_entry(&root, "data")?.revision;
+        let mut first = StagedFile::new(
+            &staging,
+            Target::new(&root, "data")?,
+            WriteMode::IfRevision(revision.clone()),
+        )?;
+        let mut second = StagedFile::new(
+            &staging,
+            Target::new(&root, "data")?,
+            WriteMode::IfRevision(revision),
+        )?;
+        first.write(b"first")?;
+        second.write(b"second")?;
+        // 交错：两份都在“锁外”慢速阶段通过复核，再依次进入持锁临界区。
+        let prepared_first = first.prepare_publish(None)?;
+        let prepared_second = second.prepare_publish(None)?;
+        prepared_first.finish_publish()?;
+        assert!(matches!(
+            prepared_second.finish_publish(),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert_eq!(std::fs::read(base.path().join("data"))?, b"first");
+        // 父目录在慢速复核之后、持锁发布之前被改名：发布必须拒绝。
+        std::fs::create_dir(base.path().join("sub"))?;
+        std::fs::write(base.path().join("sub/nested"), b"old")?;
+        let nested = raw_entry(&root, "sub/nested")?.revision;
+        let mut writer = StagedFile::new(
+            &staging,
+            Target::new(&root, "sub/nested")?,
+            WriteMode::IfRevision(nested),
+        )?;
+        writer.write(b"new")?;
+        let prepared = writer.prepare_publish(None)?;
+        std::fs::rename(base.path().join("sub"), base.path().join("sub-moved"))?;
+        assert!(prepared.finish_publish().is_err());
+        assert_eq!(std::fs::read(base.path().join("sub-moved/nested"))?, b"old");
+        Ok(())
+    }
+
     #[test]
     fn only_container_publication_shares_new_files_with_the_verified_group() -> io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
@@ -350,16 +431,27 @@ mod recovery_tests {
         let _cleanup = Cleanup(base.clone());
         let dir = File::open(&base)?;
         let valid = uuid::Uuid::new_v4().simple().to_string();
+        let with_link = uuid::Uuid::new_v4().simple().to_string();
+        let escaping = uuid::Uuid::new_v4().simple().to_string();
         let invalid = uuid::Uuid::new_v4().simple().to_string();
-        mkdir(&dir, &valid, 0o700)?;
-        mkdir(&dir, &invalid, 0o700)?;
+        for name in [&valid, &with_link, &escaping, &invalid] {
+            mkdir(&dir, name, 0o700)?;
+        }
         std::fs::write(base.join(&valid).join("owned"), b"staged")?;
+        std::fs::create_dir(base.join(&with_link).join("lib"))?;
+        std::fs::write(base.join(&with_link).join("lib/so"), b"so")?;
+        std::os::unix::fs::symlink("lib/so", base.join(&with_link).join("current"))?;
+        std::os::unix::fs::symlink("../keep", base.join(&escaping).join("link"))?;
         std::fs::write(base.join("keep"), b"outside")?;
-        std::os::unix::fs::symlink("../keep", base.join(&invalid).join("link"))?;
+        // 非 uuid 名的未知项仍被保留。
+        std::fs::write(base.join("keep2"), b"outside")?;
         recover(&dir, unsafe { libc::geteuid() })?;
-        assert!(!base.join(valid).exists());
-        assert!(std::fs::symlink_metadata(base.join(invalid).join("link"))?.is_symlink());
+        assert!(!base.join(&valid).exists());
+        // B5：暂存树内的合法与越界符号链接都只删链接本身，整树清理干净。
+        assert!(!base.join(&with_link).exists());
+        assert!(!base.join(&escaping).exists());
         assert_eq!(std::fs::read(base.join("keep"))?, b"outside");
+        assert_eq!(std::fs::read(base.join("keep2"))?, b"outside");
         Ok(())
     }
 }
@@ -675,6 +767,8 @@ pub(super) struct StagedFile {
     target: Target,
     mode: WriteMode,
     original: Option<Entry>,
+    /// 克隆写入完成后按源文件的权限位发布（严格剥离 setuid/setgid/sticky）。
+    clone_mode: Option<u32>,
     live: bool,
 }
 impl StagedFile {
@@ -724,6 +818,7 @@ impl StagedFile {
             target,
             mode,
             original: current,
+            clone_mode: None,
             live: true,
         })
     }
@@ -731,15 +826,21 @@ impl StagedFile {
         self.file.write_all(data)
     }
     pub(super) fn commit(self) -> io::Result<Entry> {
-        self.publish(None)
+        self.prepare_publish(None)?.finish_publish()
     }
     pub(super) fn commit_before(self, unix_ms: u64) -> io::Result<Entry> {
+        self.prepare_commit_before(unix_ms)?.finish_publish()
+    }
+    /// B5：到期发布的入口守卫；守卫失败在锁外阶段即原样返回确定错误。
+    pub(super) fn prepare_commit_before(self, unix_ms: u64) -> io::Result<PreparedFile> {
         if self.target.instance.is_none() || self.mode == WriteMode::Replace {
             return Err(invalid("到期发布仅允许实例上传新文件或按版本替换"));
         }
-        self.publish(Some(unix_ms))
+        self.prepare_publish(Some(unix_ms))
     }
-    fn publish(mut self, before: Option<u64>) -> io::Result<Entry> {
+    /// B5 第一阶段（不持全局锁）：目标与原件复核、属主/权限恢复与整文件刷盘。
+    /// 单文件 fsync 绝不持有执行器全局操作锁。
+    pub(super) fn prepare_publish(self, before: Option<u64>) -> io::Result<PreparedFile> {
         self.target.check()?;
         if let Some(original) = &self.original {
             let (source, current) = if self.mode == WriteMode::Replace {
@@ -775,35 +876,80 @@ impl StagedFile {
                 os(unsafe { libc::fchmod(self.file.as_raw_fd(), 0o660) })?;
             }
         }
+        if let Some(mode) = self.clone_mode {
+            os(unsafe { libc::fchmod(self.file.as_raw_fd(), mode) })?;
+        }
         self.file.sync_all()?;
-        let mut result = entry(&self.file.metadata()?, self.target.name.clone())?;
         if let Some(unix_ms) = before {
             crate::check_publish_time(unix_ms)?;
         }
-        if self.target.instance.is_some() {
+        Ok(PreparedFile {
+            staged: self,
+            before,
+        })
+    }
+    pub(super) fn abort(mut self) -> io::Result<()> {
+        remove(&self.dir, &self.name, false)?;
+        self.live = false;
+        Ok(())
+    }
+}
+/// B5：已刷盘待发布的暂存文件状态；持锁后仅进入极短改名临界区。
+pub(super) struct PreparedFile {
+    staged: StagedFile,
+    before: Option<u64>,
+}
+impl PreparedFile {
+    /// B5 第二阶段（持锁极短临界区）：发布改名、目录同步与回执修订刷新。
+    pub(super) fn finish_publish(self) -> io::Result<Entry> {
+        let mut staged = self.staged;
+        let before = self.before;
+        let mut result = entry(&staged.file.metadata()?, staged.target.name.clone())?;
+        if staged.target.instance.is_some() {
             let backup = bound::publish_scoped(
-                &self.dir,
-                &self.name,
-                &self.target,
-                self.original.as_ref().map(|e| e.revision.as_str()),
+                &staged.dir,
+                &staged.name,
+                &staged.target,
+                staged.original.as_ref().map(|e| e.revision.as_str()),
                 || before.map(crate::check_publish_time).transpose().map(drop),
             )?;
-            self.live = false;
-            bound::finish_publish(&self.dir, &self.target, backup, None)?;
+            staged.live = false;
+            bound::finish_publish(&staged.dir, &staged.target, backup, None)?;
         } else {
+            // B5：慢速阶段在锁外完成复核后，锁内改名前必须再复核：目标
+            // 父目录未被改名换身（dirname 重解析与句柄同身份），且目标
+            // 条目仍处于开写时核对的版本（IfRevision/Replace）或仍不存在
+            // （CreateNew）。两个 IfRevision 写入同一旧版本在锁外交错通过
+            // 复核后，后发布者在此被拒，首份更新不再丢失。
+            staged.target.check()?;
+            // 用与慢速复核一致的 replacement 语义重读目标（允许既有硬链接），
+            // 版本或存在性不符即拒绝，不透传特殊对象。
+            match &staged.original {
+                Some(original) => {
+                    let current = raw_replace_entry(&staged.target.parent, &staged.target.name)?;
+                    if current.revision != original.revision {
+                        return Err(changed());
+                    }
+                }
+                None => {
+                    if raw_replace_entry(&staged.target.parent, &staged.target.name).is_ok() {
+                        return Err(io::ErrorKind::AlreadyExists.into());
+                    }
+                }
+            }
             move_at(
-                &self.dir,
-                &self.name,
-                &self.target.parent,
-                &self.target.name,
-                self.original.is_some() && self.mode != WriteMode::CreateNew,
+                &staged.dir,
+                &staged.name,
+                &staged.target.parent,
+                &staged.target.name,
+                staged.original.is_some() && staged.mode != WriteMode::CreateNew,
             )?;
-            self.live = false;
-            sync(&self.target.parent)?;
-            sync(&self.dir)?;
+            staged.live = false;
+            sync(&staged.target.parent)?;
+            sync(&staged.dir)?;
         }
         result.revision = entry(
-            &self
+            &staged
                 .file
                 .metadata()
                 .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?,
@@ -812,11 +958,6 @@ impl StagedFile {
         .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?
         .revision;
         Ok(result)
-    }
-    pub(super) fn abort(mut self) -> io::Result<()> {
-        remove(&self.dir, &self.name, false)?;
-        self.live = false;
-        Ok(())
     }
 }
 impl Drop for StagedFile {
@@ -992,11 +1133,23 @@ impl StagedDirectory {
     }
 
     fn new(staging: &File, target: Target) -> io::Result<Self> {
+        Self::create(staging, target, false)
+    }
+    fn new_exclusive(staging: &File, target: Target) -> io::Result<Self> {
+        Self::create(staging, target, true)
+    }
+    fn create(staging: &File, target: Target, exclusive: bool) -> io::Result<Self> {
         let merge = match open(&target.parent, &target.name, DIR) {
             Ok(dir) => Some(dir),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
+        if exclusive && merge.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "目标目录已存在，无法克隆",
+            ));
+        }
         let staging = staging.try_clone()?;
         let name = uuid::Uuid::new_v4().simple().to_string();
         mkdir(&staging, &name, 0o700)?;
@@ -1076,6 +1229,17 @@ impl StagedDirectory {
         self.live = false;
         Ok(())
     }
+    /// B5 第一阶段（不持全局锁）：只遍历清理私有暂存树内容；
+    /// 共享暂存根上的目录项删除留给锁内的 `abort_after_clean`。
+    pub(super) fn clean_tree_only(&self) -> io::Result<()> {
+        clean_tree(&self.dir, 0)
+    }
+    /// B5 第二阶段（持锁极短临界区）：删除共享暂存根上的目录项并结束事务。
+    pub(super) fn abort_after_clean(mut self) -> io::Result<()> {
+        remove(&self.staging, &self.name, true)?;
+        self.live = false;
+        Ok(())
+    }
     fn clean(&self) -> io::Result<()> {
         clean_tree(&self.dir, 0)?;
         remove(&self.staging, &self.name, true)
@@ -1094,11 +1258,24 @@ fn clean_tree(dir: &File, depth: usize) -> io::Result<()> {
     }
     let scan = open(dir, ".", DIR)?;
     list_names(&scan, |name| {
-        let kind = raw_entry(dir, name)?.kind;
-        if kind == EntryKind::Directory {
-            clean_tree(&open(dir, name, DIR)?, depth + 1)?;
+        // 符号链接本身直接 unlinkat 删除，绝不跟随（B5：清理不被链接阻塞）。
+        let stat = fstatat_nofollow(dir, name)?;
+        let kind = stat.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFLNK {
+            return remove(dir, name, false);
         }
-        remove(dir, name, kind == EntryKind::Directory)
+        if kind == libc::S_IFDIR {
+            let sub = open(dir, name, DIR)?;
+            // StageChmod 可能已把暂存子目录收紧为 0o555；非 root 进程
+            // unlinkat 其子项需要目录写权限，否则 EACCES 残留暂存树。
+            // 清空前先按句柄恢复 0o700：只作用于私有暂存树内正在销毁的
+            // 目录句柄，绝不触碰已发布或外部目录。
+            let _ = unsafe { libc::fchmod(sub.as_raw_fd(), 0o700) };
+            clean_tree(&sub, depth + 1)?;
+        } else if kind != libc::S_IFREG {
+            return Err(denied("special staging entry cannot be confirmed"));
+        }
+        remove(dir, name, kind == libc::S_IFDIR)
     })
 }
 

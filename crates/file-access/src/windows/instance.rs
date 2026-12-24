@@ -350,7 +350,7 @@ impl Instance {
     pub(in crate::windows) fn directory(&self, path: &str) -> io::Result<TreeStage> {
         if path.is_empty() {
             let pins = self.pin(&[])?;
-            return TreeStage::new(None, Some(pins.last().unwrap().try_clone()?), pins);
+            return TreeStage::new(None, Some(pins.last().unwrap().try_clone()?), pins, false);
         }
         let (pins, name) = self.target(path)?;
         let parent = pins.last().unwrap();
@@ -362,6 +362,6 @@ impl Instance {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        TreeStage::new(Some((parent.try_clone()?, name.into())), merge, pins)
+        TreeStage::new(Some((parent.try_clone()?, name.into())), merge, pins, false)
     }
 }

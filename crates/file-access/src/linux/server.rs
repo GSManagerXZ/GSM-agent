@@ -1,8 +1,8 @@
 use super::{
-    root::{Root, StagedDirectory, StagedFile},
+    root::{PreparedCloneCommit, PreparedFile, Root, StagedDirectory, StagedFile},
     wire::*,
 };
-use crate::{CHUNK_SIZE, changed, denied, invalid};
+use crate::{CHUNK_SIZE, changed, denied, invalid, relative_components};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -514,8 +514,51 @@ struct Session {
     reader: Option<File>,
     writer: Option<StagedFile>,
     directory: Option<StagedDirectory>,
+    clone: Option<CloneContext>,
     instance: Option<Arc<Root>>,
 }
+
+/// 克隆事务的源目录上下文；源目录句柄在 CloneBegin 时固定，会话内全部
+/// 克隆读取相对该句柄解析，发布前据此复核属主、根权限与路径未被掉包。
+pub(super) struct CloneContext {
+    pub(super) source_path: String,
+    pub(super) proof: crate::DirectoryProof,
+    pub(super) source: File,
+    /// 待发布符号链接表；发布前整体复核链式展开不越界。
+    pub(super) staged_links: std::collections::BTreeMap<String, String>,
+}
+
+/// 把克隆读取路径换算为相对固定源目录句柄的路径；越出源目录一律拒绝。
+fn clone_rel(context: &CloneContext, path: &str) -> io::Result<String> {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    if path == context.source_path {
+        return Ok(".".to_string());
+    }
+    let prefix = format!("{}/", context.source_path);
+    let rel = match path.strip_prefix(&prefix) {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => return Err(denied("克隆读取路径不在已固定的源目录内")),
+    };
+    let rel = relative_components(rel)?;
+    Ok(rel.join("/"))
+}
+
+/// B5：请求的执行路径；慢速准备阶段已在锁外完成的请求走极短发布临界区。
+enum Dispatch {
+    Slow(Prepared),
+    Deferred(Request),
+}
+
+/// B5：锁外准备完成的慢速发布/清理状态。
+enum Prepared {
+    /// 克隆整树发布：属主继承、根权限恢复与整树刷盘已完成。
+    CloneCommit(PreparedCloneCommit),
+    /// 暂存单文件提交：目标复核、属主/权限恢复与刷盘已完成。
+    FileCommit(PreparedFile),
+    /// 大树取消清理：私有暂存树内容遍历已完成。
+    TreeAbort(StagedDirectory),
+}
+
 pub(super) fn session(
     mut stream: UnixStream,
     root: &Root,
@@ -548,6 +591,8 @@ pub(super) fn session(
                             Request::OpenRead { .. }
                                 | Request::BeginWrite { .. }
                                 | Request::BeginDirectory { .. }
+                                | Request::CloneBegin { .. }
+                                | Request::OpenReadClone { .. }
                         )
                     {
                         return Err(invalid(
@@ -569,20 +614,47 @@ pub(super) fn session(
                     }
                     request => request,
                 };
-                if matches!(request, Request::Read { .. } | Request::Write { .. }) {
+                if matches!(request, Request::Read { .. } | Request::Write { .. })
+                    || matches!(
+                        request,
+                        Request::CloneList { .. }
+                            | Request::CloneStat { .. }
+                            | Request::OpenReadClone { .. }
+                    )
+                {
                     if STOPPING.load(Ordering::Relaxed) {
                         return Err(denied("文件授权正在撤销，已停止传输"));
                     }
+                    // 克隆的源端扫描与块读相对会话内固定的源目录句柄解析，
+                    // 属会话私有读操作；不进全局操作锁，避免大目录遍历阻塞其他会话。
                     state.apply(root, request, peer_uid)
                 } else {
-                    // 串行裁决执行器内操作；宿主进程仍可能移动已经打开的 inode。
-                    let _guard = lock
-                        .lock()
-                        .map_err(|_| io::Error::other("operation lock poisoned"))?;
-                    if STOPPING.load(Ordering::Relaxed) {
-                        Err(denied("authorization is stopping"))
-                    } else {
-                        state.apply(root, request, peer_uid)
+                    // B5：克隆整树发布、暂存文件刷盘提交与大树取消清理的慢速
+                    // 阶段先在锁外完成；仅最终原路径复核 + 目标父校验 + move_at
+                    // 原子发布（或共享暂存根目录项删除）在极短临界区内串行持锁，
+                    // 不拖垮并行普通请求与发布后绑定回读。宿主进程仍可能移动
+                    // 已经打开的 inode。
+                    match state.dispatch_prepare(request) {
+                        Ok(Dispatch::Slow(prepared)) => {
+                            let _guard = lock
+                                .lock()
+                                .map_err(|_| io::Error::other("operation lock poisoned"))?;
+                            if STOPPING.load(Ordering::Relaxed) {
+                                return Err(denied("authorization is stopping"));
+                            }
+                            state.finish_slow(root, prepared)
+                        }
+                        Ok(Dispatch::Deferred(request)) => {
+                            let _guard = lock
+                                .lock()
+                                .map_err(|_| io::Error::other("operation lock poisoned"))?;
+                            if STOPPING.load(Ordering::Relaxed) {
+                                Err(denied("authorization is stopping"))
+                            } else {
+                                state.apply(root, request, peer_uid)
+                            }
+                        }
+                        Err(error) => Err(error),
                     }
                 }
             }
@@ -606,6 +678,53 @@ pub(super) fn session(
     Ok(())
 }
 impl Session {
+    /// B5：识别慢速克隆相关请求并在锁外完成其慢速准备阶段；
+    /// 其余请求原样交回持锁路径。
+    fn dispatch_prepare(&mut self, request: Request) -> io::Result<Dispatch> {
+        match request {
+            Request::CommitCloneInheriting {} if self.directory.is_some() => {
+                let context = self
+                    .clone
+                    .take()
+                    .ok_or_else(|| invalid("没有进行中的目录克隆事务"))?;
+                let directory = self.directory.take().expect("directory checked");
+                let prepared = directory.prepare_clone_commit(&context)?;
+                Ok(Dispatch::Slow(Prepared::CloneCommit(prepared)))
+            }
+            Request::Commit if self.writer.is_some() => {
+                let writer = self.writer.take().expect("writer checked");
+                let prepared = writer.prepare_publish(None)?;
+                Ok(Dispatch::Slow(Prepared::FileCommit(prepared)))
+            }
+            Request::CommitBefore { unix_ms }
+                if self.writer.is_some() && self.instance.is_some() && self.directory.is_none() =>
+            {
+                let writer = self.writer.take().expect("writer checked");
+                let prepared = writer.prepare_commit_before(unix_ms)?;
+                Ok(Dispatch::Slow(Prepared::FileCommit(prepared)))
+            }
+            Request::Abort if self.directory.is_some() && self.writer.is_none() => {
+                self.clone = None;
+                let directory = self.directory.take().expect("directory checked");
+                // B5：整树清理遍历在锁外完成；锁内只剩共享暂存根目录项删除。
+                directory.clean_tree_only()?;
+                Ok(Dispatch::Slow(Prepared::TreeAbort(directory)))
+            }
+            other => Ok(Dispatch::Deferred(other)),
+        }
+    }
+
+    /// B5：持锁后的极短发布/清理临界区。
+    fn finish_slow(&self, root: &Root, prepared: Prepared) -> io::Result<Value> {
+        match prepared {
+            Prepared::CloneCommit(prepared) => prepared.finish(root).map(|()| Value::Unit(())),
+            Prepared::FileCommit(prepared) => prepared.finish_publish().map(Value::Entry),
+            Prepared::TreeAbort(directory) => {
+                directory.abort_after_clean().map(|()| Value::Unit(()))
+            }
+        }
+    }
+
     fn apply(&mut self, root: &Root, request: Request, peer_uid: u32) -> io::Result<Value> {
         let request = match request {
             Request::Instance {
@@ -657,6 +776,64 @@ impl Session {
     }
 
     fn apply_at(&mut self, root: &Root, request: Request, peer_uid: u32) -> io::Result<Value> {
+        // 克隆的源端读取相对会话内固定的源目录句柄解析，且必须存在克隆事务。
+        match request {
+            Request::CloneList {
+                path,
+                after,
+                limit,
+                exclude_top_level,
+            } => {
+                let context = self
+                    .clone
+                    .as_ref()
+                    .ok_or_else(|| invalid("没有进行中的目录克隆事务"))?;
+                let rel = clone_rel(context, &path)?;
+                return root
+                    .clone_list(
+                        &context.source,
+                        &rel,
+                        after.as_deref(),
+                        limit,
+                        &exclude_top_level,
+                    )
+                    .map(Value::CloneNodes);
+            }
+            Request::OpenReadClone { path } => {
+                let context = self
+                    .clone
+                    .as_ref()
+                    .ok_or_else(|| invalid("没有进行中的目录克隆事务"))?;
+                let rel = clone_rel(context, &path)?;
+                let (reader, entry) = root.read_clone(&context.source, &rel)?;
+                self.reader = Some(reader);
+                return Ok(Value::Entry(entry));
+            }
+            Request::CloneStat { path } => {
+                let context = self
+                    .clone
+                    .as_ref()
+                    .ok_or_else(|| invalid("没有进行中的目录克隆事务"))?;
+                let rel = clone_rel(context, &path)?;
+                return root.stat_clone(&context.source, &rel).map(Value::Entry);
+            }
+            _ => (),
+        }
+        // 在途暂存文件的块读；无论暂存写入器是否同时活跃都由读取器应答。
+        if let Request::Read { offset, size } = &request
+            && let Some(reader) = &self.reader
+        {
+            if *size > CHUNK_SIZE {
+                return Err(invalid("invalid reader command"));
+            }
+            if self.instance.is_some() && reader.metadata()?.nlink() != 1 {
+                return Err(denied("在途文件已出现硬链接"));
+            }
+            let mut bytes = vec![0; *size];
+            let n = reader.read_at(&mut bytes, *offset)?;
+            bytes.truncate(n);
+            return Ok(Value::Bytes(bytes));
+        }
         if let Some(writer) = &mut self.writer {
             return match request {
                 Request::Write { data } if data.len() <= CHUNK_SIZE => {
@@ -683,49 +860,86 @@ impl Session {
         }
         if let Some(dir) = &self.directory {
             return match request {
-                Request::CommitInheriting { reference } if self.instance.is_some() => self
-                    .directory
-                    .take()
-                    .unwrap()
-                    .commit_inheriting(root, &reference)
-                    .map(|()| Value::Unit(())),
+                // B1：克隆会话内只允许经 CommitCloneInheriting 发布；普通
+                // 提交会绕过整表链接校验、根权限恢复与源证明复核，必须拒绝。
+                Request::CommitInheriting { reference }
+                    if self.instance.is_some() && self.clone.is_none() =>
+                {
+                    self.directory
+                        .take()
+                        .unwrap()
+                        .commit_inheriting(root, &reference)
+                        .map(|()| Value::Unit(()))
+                }
                 Request::StageMkdir { path } => dir.mkdir(&path).map(|()| Value::Unit(())),
+                Request::StageMkdirMode { path, mode } => {
+                    dir.mkdir_mode(&path, mode).map(|()| Value::Unit(()))
+                }
                 Request::StageBeginWrite { path } => {
                     self.writer = Some(dir.writer(&path)?);
                     Ok(Value::Unit(()))
+                }
+                Request::StageBeginWriteMode { path, mode } => {
+                    self.writer = Some(dir.writer_mode(&path, mode)?);
+                    Ok(Value::Unit(()))
+                }
+                Request::StageSymlink { path, link } => {
+                    // StageSymlink 严格限定在活跃克隆会话内；普通 BeginDirectory
+                    // 会话拒绝。写入前执行器再做一次平台词法边界校验。
+                    let context = match self.clone.as_mut() {
+                        Some(context) => context,
+                        None => {
+                            return Err(invalid("StageSymlink 仅可在活跃的目录克隆会话中调用"));
+                        }
+                    };
+                    let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+                    crate::clone::normalize_link(parent, &link, false).map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!("暂存符号链接 {path}（目标 {link:?}）越界：{error}"),
+                        )
+                    })?;
+                    let dir = self
+                        .directory
+                        .as_ref()
+                        .ok_or_else(|| invalid("没有已开始的暂存目录事务"))?;
+                    dir.symlink(&path, &link)?;
+                    context.staged_links.insert(path, link);
+                    Ok(Value::Unit(()))
+                }
+                Request::StageChmod { path, mode } => {
+                    dir.chmod(&path, mode).map(|()| Value::Unit(()))
                 }
                 Request::StagePublishChild { path } => {
                     dir.publish_child(&path).map(|()| Value::Unit(()))
                 }
                 Request::StageProof {} => dir.proof().map(Value::Proof),
-                Request::Commit => self
+                // CommitCloneInheriting 经 B5 两阶段路径发布：慢速准备阶段在
+                // 锁外完成，这里不再有同步回退路径，防止绕过短锁发布区间。
+                Request::Commit if self.clone.is_none() => self
                     .directory
                     .take()
                     .unwrap()
                     .commit()
                     .map(|()| Value::Unit(())),
-                Request::Abort => self
-                    .directory
-                    .take()
-                    .unwrap()
-                    .abort()
-                    .map(|()| Value::Unit(())),
+                Request::Abort => {
+                    self.clone = None;
+                    self.directory
+                        .take()
+                        .unwrap()
+                        .abort()
+                        .map(|()| Value::Unit(()))
+                }
                 _ => Err(invalid("invalid directory transaction command")),
             };
         }
-        if let Some(reader) = &self.reader {
-            return match request {
-                Request::Read { offset, size } if size <= CHUNK_SIZE => {
-                    if self.instance.is_some() && reader.metadata()?.nlink() != 1 {
-                        return Err(denied("在途文件已出现硬链接"));
-                    }
-                    let mut bytes = vec![0; size];
-                    let n = reader.read_at(&mut bytes, offset)?;
-                    bytes.truncate(n);
-                    Ok(Value::Bytes(bytes))
-                }
-                _ => Err(invalid("invalid reader command")),
-            };
+        if self.reader.is_some() {
+            if matches!(request, Request::Abort) {
+                // 发布阶段已自动清理的克隆事务带着在途读取器收尾 Abort：
+                // 报告成功，让插件保留发布前的确定失败（B10）。
+                return Ok(Value::Unit(()));
+            }
+            return Err(invalid("invalid reader command"));
         }
         match request {
             Request::InstanceProof { path } if self.instance.is_some() => {
@@ -737,7 +951,27 @@ impl Session {
             Request::IdentityPublishVersion {}
             | Request::DirectoryBindingVersion {}
             | Request::InstanceVersion {}
-            | Request::InstanceBatchVersion {} => Ok(Value::Text("1".into())),
+            | Request::InstanceBatchVersion {}
+            | Request::CloneVersion {} => Ok(Value::Text("1".into())),
+            Request::CloneBegin {
+                source,
+                target,
+                expected,
+            } => {
+                let session = root.clone_stage(&source, &target, expected.as_ref())?;
+                self.directory = Some(session.staged);
+                self.clone = Some(CloneContext {
+                    source_path: session.source_path,
+                    proof: session.proof.clone(),
+                    source: session.source,
+                    staged_links: std::collections::BTreeMap::new(),
+                });
+                Ok(Value::CloneBegin(crate::clone::CloneBeginInfo {
+                    source: session.proof,
+                    uid: session.owner.0,
+                    gid: session.owner.1,
+                }))
+            }
             Request::DirectoryProof { path } => root.directory_proof(&path).map(Value::Proof),
             Request::CreateBoundDirectory { path, parent } => root
                 .create_bound_directory(&path, &parent, peer_uid)
@@ -779,6 +1013,9 @@ impl Session {
             } => root
                 .delete(&path, directory, expected.as_deref())
                 .map(|()| Value::Unit(())),
+            // 发布阶段已由执行器自动清理的暂存事务再次收到 Abort 属正常收尾：
+            // 报告成功而非错误，让插件保留发布前的确定失败（B10）。
+            Request::Abort => Ok(Value::Unit(())),
             _ => Err(invalid("invalid operation for fresh IPC connection")),
         }
     }

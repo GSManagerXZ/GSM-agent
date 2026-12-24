@@ -102,6 +102,42 @@ pub(super) enum Request {
         path: String,
     },
     StageProof {},
+    CloneVersion {},
+    CloneBegin {
+        source: String,
+        target: String,
+        expected: Option<DirectoryProof>,
+    },
+    CloneList {
+        #[serde(default)]
+        exclude_top_level: Vec<String>,
+        path: String,
+        after: Option<String>,
+        limit: usize,
+    },
+    OpenReadClone {
+        path: String,
+    },
+    CloneStat {
+        path: String,
+    },
+    StageMkdirMode {
+        path: String,
+        mode: u32,
+    },
+    StageBeginWriteMode {
+        path: String,
+        mode: u32,
+    },
+    StageSymlink {
+        path: String,
+        link: String,
+    },
+    StageChmod {
+        path: String,
+        mode: u32,
+    },
+    CommitCloneInheriting {},
     Commit,
     CommitBefore {
         unix_ms: u64,
@@ -150,6 +186,8 @@ pub(super) enum Value {
     Proof(DirectoryProof),
     Removed(usize),
     Bytes(Vec<u8>),
+    CloneBegin(crate::clone::CloneBeginInfo),
+    CloneNodes(Vec<crate::clone::CloneNode>),
     Unit(()),
 }
 
@@ -183,6 +221,10 @@ impl From<Failure> for io::Error {
             "CrossesDevices" => CrossesDevices,
             "StorageFull" => StorageFull,
             "ReadOnlyFilesystem" => ReadOnlyFilesystem,
+            // B8：EDQUOT/EFBIG 在执行器侧是发布前的明确失败，必须保持
+            // 原始错误种类往返，插件才能在暂存清理成功后返回确定失败。
+            "QuotaExceeded" => QuotaExceeded,
+            "FileTooLarge" => FileTooLarge,
             "WouldBlock" => WouldBlock,
             "TimedOut" => TimedOut,
             _ => Other,

@@ -311,11 +311,22 @@ async fn install_never_publishes_partial_work_and_recovers_across_workers() {
         .unwrap();
     let stream = network(reader).await;
     respond(writer, reader, stream, bootstrap(false).await).await;
+    let assert_directory = |directory: &Value| {
+        let paths = format!("steamcmdDirectory={directory:?}, expected={path:?}");
+        let actual = Path::new(directory.as_str().expect(&paths));
+        assert!(actual.is_absolute(), "{paths}");
+        assert_eq!(
+            fs::canonicalize(actual).expect(&paths),
+            fs::canonicalize(&path).expect(&paths),
+            "{paths}"
+        );
+    };
     let result = next(reader).await;
-    assert!(
-        matches!(&result,WorkerFrame::Result{output,..} if output["installed"] == true && output["steamcmdDirectory"] == json!(path)),
-        "{result:?}"
-    );
+    let WorkerFrame::Result { output, .. } = &result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(output["installed"], true, "{result:?}");
+    assert_directory(&output["steamcmdDirectory"]);
     assert!(fs::read_dir(legacy.path()).unwrap().next().is_none());
     assert_eq!(
         fs::read(state.path().join("config.json")).unwrap(),
@@ -332,9 +343,13 @@ async fn install_never_publishes_partial_work_and_recovers_across_workers() {
     write_frame(tx, &call(9, "environment.get", legacy_input.clone(), None))
         .await
         .unwrap();
-    assert!(
-        matches!(next(rx).await,WorkerFrame::Result{output,..} if output["steamcmdManaged"] == true && output["ready"] == true && output["steamcmdDirectory"] == json!(path))
-    );
+    let environment = next(rx).await;
+    let WorkerFrame::Result { output, .. } = &environment else {
+        panic!("{environment:?}");
+    };
+    assert_eq!(output["steamcmdManaged"], true, "{environment:?}");
+    assert_eq!(output["ready"], true, "{environment:?}");
+    assert_directory(&output["steamcmdDirectory"]);
     fs::write(legacy.path().join("steamcmd.exe"), b"broken").unwrap();
     write_frame(tx, &install(13, Uuid::new_v4())).await.unwrap();
     assert!(

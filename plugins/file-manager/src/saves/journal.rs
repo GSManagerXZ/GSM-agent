@@ -33,15 +33,26 @@ struct Journal {
     publish: Option<Move>,
     retire: Option<Move>,
     receipt: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    backup_files: Vec<Entry>,
 }
-fn txn(id: Uuid) -> String {
-    format!("{ROOT}/txn/{id}")
-}
-fn trash(id: Uuid) -> String {
-    format!("{ROOT}/trash/{id}")
-}
-fn item(id: Uuid) -> String {
-    format!("{ROOT}/items/{id}")
+impl Request {
+    fn txn(&self, id: Uuid) -> String {
+        format!("{}/txn/{id}", self.root())
+    }
+    fn trash(&self, id: Uuid) -> String {
+        format!("{}/trash/{id}", self.root())
+    }
+    fn item(&self, id: Uuid) -> String {
+        format!("{}/items/{id}", self.root())
+    }
+    fn reserved(&self, id: Uuid) -> Vec<String> {
+        let mut paths = vec![self.txn(id), self.trash(id)];
+        if self.instance_id.is_none() {
+            paths.push(export(id));
+        }
+        paths
+    }
 }
 fn export(id: Uuid) -> String {
     format!("{ROOT}/exports/{id}")
@@ -178,7 +189,7 @@ impl Journal {
     fn cleanup_dirs(&self, fs: &Fs) -> Result<()> {
         #[cfg(test)]
         super::tests::fail("rollbackCleanup")?;
-        let base = txn(self.op_id);
+        let base = fs.req.txn(self.op_id);
         if let Some(proof) = &self.txn
             && fs.entry(&base)?.is_some()
         {
@@ -198,7 +209,9 @@ impl Journal {
                     continue;
                 }
                 ensure!(fs.matches(path, expected)?, "暂存对象已被替换：{path}");
-                if path == &format!("{base}/old") || path == &format!("{base}/new") {
+                if fs.req.instance_id.is_some() {
+                    self.remove_backup(fs, path, expected)?;
+                } else if path == &format!("{base}/old") || path == &format!("{base}/new") {
                     fs.access
                         .delete_if(path, fs.generation(), true, &expected.identity)?;
                 } else {
@@ -217,7 +230,7 @@ impl Journal {
                 .delete_if(&base, fs.generation(), true, &proof.identity)?;
         }
         if let Some(proof) = &self.trash {
-            let path = trash(self.op_id);
+            let path = fs.req.trash(self.op_id);
             if fs.entry(&path)?.is_some() {
                 ensure!(fs.matches(&path, proof)?, "回收目录已被替换");
                 if let Some(m) = &self.retire
@@ -231,12 +244,36 @@ impl Journal {
                     && self.committed
                     && fs.entry(&m.to)?.is_some()
                 {
-                    fs.remove(&m.to, &m.proof)?;
+                    if fs.req.instance_id.is_some() {
+                        self.remove_backup(fs, &m.to, &m.proof)?;
+                    } else {
+                        fs.remove(&m.to, &m.proof)?;
+                    }
                 }
                 fs.access
                     .delete_if(&path, fs.generation(), true, &proof.identity)?;
             }
         }
+        Ok(())
+    }
+    // 不能递归删除受管条目：即使目录未替换，内部也可能混入其他文件。
+    fn remove_backup(&self, fs: &Fs, path: &str, proof: &DirectoryProof) -> Result<()> {
+        ensure!(fs.matches(path, proof)?, "备份目录已替换，保留现场");
+        let remaining = fs.access.list(path, fs.generation(), None, 3)?;
+        ensure!(
+            remaining.iter().all(|e| self.backup_files.contains(e)),
+            "备份内容已替换或混入未知条目，保留现场"
+        );
+        for e in remaining {
+            fs.access.delete_if(
+                &format!("{path}/{}", e.name),
+                fs.generation(),
+                false,
+                &e.identity,
+            )?;
+        }
+        fs.access
+            .delete_if(path, fs.generation(), true, &proof.identity)?;
         Ok(())
     }
     fn finish(&mut self, fs: &Fs) -> Result<()> {
@@ -266,7 +303,7 @@ impl Journal {
                 .and_then(|v| v.get("sha256"))
                 .and_then(Value::as_str)
                 .context("私有日志缺少保护包摘要记录")?;
-            let path = format!("{}/world.zip", item(id));
+            let path = format!("{}/world.zip", fs.req.item(id));
             // 已提交后的复核不响应取消：存档已发布，取消不能把它变成待恢复。
             fs.zip_settled(&path, Some(sha))
                 .with_context(|| format!("已发布保护包复核失败，保留旧世界与旧保护包：{path}"))?;
@@ -275,7 +312,7 @@ impl Journal {
             if fs.entry(&m.from)?.is_some() {
                 ensure!(
                     fs.matches(
-                        &trash(self.op_id),
+                        &fs.req.trash(self.op_id),
                         self.trash.as_ref().context("缺少回收目录证明")?
                     )?,
                     "保护包回收目录变化"
@@ -289,6 +326,49 @@ impl Journal {
 }
 
 impl Fs<'_> {
+    fn backup_entries(&self, path: &str) -> Result<Vec<Entry>> {
+        let entries = self.access.list(path, self.generation(), None, 3)?;
+        ensure!(
+            entries.len() == 2
+                && entries[0].name == "backup.zip"
+                && entries[1].name == "meta.json"
+                && entries.iter().all(|e| e.kind == EntryKind::File),
+            "备份目录缺少文件或混入其他对象，请核对原包"
+        );
+        Ok(entries)
+    }
+    fn published_backup(&self, id: Uuid, library: Uuid) -> Result<Journal> {
+        let path = self.req.item(id);
+        let meta: Value = serde_json::from_slice(&self.small(&format!("{path}/meta.json"))?)?;
+        let op = serde_json::from_value(meta["opId"].clone())?;
+        let j = self.load(op)?;
+        let m = j.publish.as_ref().context("缺少原备份发布证明")?;
+        ensure!(
+            j.committed
+                && j.kind == "pack"
+                && j.library_id == library
+                && j.receipt == meta
+                && meta["instanceId"] == json!(self.req.instance_id)
+                && meta["saveId"] == json!(id)
+                && m.to == path
+                && self.matches(&path, &m.proof)?
+                && self.backup_entries(&path)? == j.backup_files,
+            "备份目录、文件或元数据与原发布记录不符，请核对原包"
+        );
+        Ok(j)
+    }
+    pub(super) fn inspect_backup(&self, id: Uuid, library: Option<Uuid>) -> Result<Value> {
+        let zip = self
+            .entry(&format!("{}/backup.zip", self.req.item(id)))?
+            .filter(|e| e.kind == EntryKind::File);
+        let original = library
+            .and_then(|lib| self.published_backup(id, lib).ok())
+            .filter(|j| j.backup_files.first() == zip.as_ref());
+        Ok(
+            json!({"saveId":id,"zipExists":zip.is_some(),"sizeBytes":zip.as_ref().map_or(0, |e| e.size),
+            "metaValid":original.is_some(),"revision":zip.map(|e|e.revision),"sha256":original.map(|j|j.receipt["sha256"].clone())}),
+        )
+    }
     fn matches(&self, path: &str, proof: &DirectoryProof) -> Result<bool> {
         Ok(self.directory(path)? && self.proof(path)? == *proof)
     }
@@ -411,9 +491,9 @@ impl Fs<'_> {
             );
         }
         let targets = [
-            ("txn", txn(id), &["in.zip"][..]),
+            ("txn", self.req.txn(id), &["in.zip"][..]),
             ("exports", export(id), &["world.zip"][..]),
-            ("trash", trash(id), &[][..]),
+            ("trash", self.req.trash(id), &[][..]),
         ];
         let _reservation = references::reserve(
             &self.req.scope,
@@ -468,7 +548,7 @@ impl Fs<'_> {
         let has_log =
             self.completed_log(target).try_exists()? || self.active_log(target).try_exists()?;
         if !has_log {
-            if r.operation == "cleanup" {
+            if r.operation == "cleanup" && r.instance_id.is_none() {
                 return self.cleanup_staged(target);
             }
             bail!("缺少插件私有事务日志");
@@ -492,7 +572,7 @@ impl Fs<'_> {
             // is removable and unknown content keeps the operation failing.
             return self.cleanup_staged(target);
         }
-        let mut paths = vec![txn(j.op_id), trash(j.op_id), export(j.op_id)];
+        let mut paths = r.reserved(j.op_id);
         for m in j.publish.iter().chain(&j.retire) {
             paths.extend([m.from.clone(), m.to.clone()]);
         }
@@ -570,7 +650,7 @@ impl Fs<'_> {
         // 事务：此处才是写操作的首次取消检查。同 opId 重放已提交操作返回
         // 真实回执、待恢复操作返回冲突错误，两者绝不误报 Cancelled。
         self.check()?;
-        let mut paths = vec![txn(op), trash(op), export(op)];
+        let mut paths = r.reserved(op);
         if let Some(id) = r.export_op_id {
             paths.push(export(id));
         }
@@ -578,7 +658,7 @@ impl Fs<'_> {
             [r.save_id, r.guard_save_id, r.replace_guard_save_id]
                 .into_iter()
                 .flatten()
-                .map(item),
+                .map(|id| r.item(id)),
         );
         let _reservation = references::reserve(&r.scope, paths)
             .map_err(|e| anyhow::anyhow!("{e:#}（未创建未决日志）"))?;
@@ -612,7 +692,12 @@ impl Fs<'_> {
             new: vec![],
             publish: None,
             retire: None,
-            receipt: json!({}),
+            receipt: if r.instance_id.is_some() {
+                json!({"opId":op,"requestId":r.request_id,"instanceId":r.instance_id,"libraryId":library_id,"saveId":r.save_id,"sha256":r.expected_sha256})
+            } else {
+                json!({})
+            },
+            backup_files: vec![],
         };
         j.record(self, "preparing")?;
         let result = self.prepare(&mut j).and_then(|_| {
@@ -624,6 +709,13 @@ impl Fs<'_> {
             );
             for m in j.new.iter().chain(j.publish.iter()).chain(j.old.iter()) {
                 ensure!(self.matches(&m.to, &m.proof)?, "提交前目录身份变化")
+            }
+            if r.instance_id.is_some() {
+                let target = &j.publish.as_ref().context("备份缺少发布记录")?.to;
+                ensure!(
+                    self.backup_entries(target)? == j.backup_files,
+                    "提交前备份内容已变化，请核对现场"
+                );
             }
             j.committed = true;
             j.record(self, "committed")
@@ -655,25 +747,41 @@ impl Fs<'_> {
         let op = j.op_id;
         if r.operation == "delete" || r.operation == "activate" && r.replace_guard_save_id.is_some()
         {
-            self.access.mkdir(&trash(op), self.generation())?;
-            j.trash = Some(self.proof(&trash(op))?);
+            self.access.mkdir(&r.trash(op), self.generation())?;
+            j.trash = Some(self.proof(&r.trash(op))?);
             j.record(self, "preparing")?;
         }
         if r.operation == "delete" {
             let (id, path) = if let Some(id) = r.save_id {
-                (id, item(id))
+                (id, r.item(id))
             } else {
                 let id = r.export_op_id.unwrap();
                 (id, export(id))
             };
             let proof = self.proof(&path)?;
-            if r.expected_sha256.is_some() {
+            if r.instance_id.is_some() {
+                let original = self.published_backup(id, j.library_id)?;
+                ensure!(
+                    original.receipt["sha256"].as_str().is_some_and(
+                        |s| s.eq_ignore_ascii_case(r.expected_sha256.as_deref().unwrap())
+                    ),
+                    "备份原摘要不符，禁止删除"
+                );
+                self.zip(&format!("{path}/backup.zip"), r.expected_sha256.as_deref())?;
+                j.backup_files = original.backup_files;
+            } else if r.expected_sha256.is_some() {
                 self.zip(&format!("{path}/world.zip"), r.expected_sha256.as_deref())?;
             }
             ensure!(self.matches(&path, &proof)?, "删除目标已被替换");
-            return j.step(self, "deleting", path, format!("{}/{id}", trash(op)), proof);
+            return j.step(
+                self,
+                "deleting",
+                path,
+                format!("{}/{id}", r.trash(op)),
+                proof,
+            );
         }
-        let base = txn(op);
+        let base = r.txn(op);
         if r.operation == "normalize" {
             let entries = self.access.list(&base, self.generation(), None, 2)?;
             ensure!(
@@ -690,6 +798,39 @@ impl Fs<'_> {
         j.record(self, "preparing")?;
         if r.operation == "activate" {
             return self.activate(j, &base);
+        }
+        if r.instance_id.is_some() {
+            let out = format!("{base}/out");
+            let dest = r.item(r.save_id.unwrap());
+            ensure!(self.entry(&dest)?.is_none(), "备份编号已被占用，不能覆盖");
+            let stage = self.access.begin_directory(&out, self.generation())?;
+            let proof = stage.proof()?;
+            (j.receipt, j.backup_files) = match self.stage_backup(&stage) {
+                Ok(result) => result,
+                Err(cause) => {
+                    stage.abort().with_context(|| {
+                        format!("{cause:#}；无法确认暂存备份已清理，请核查现场")
+                    })?;
+                    return Err(cause);
+                }
+            };
+            j.claim(self, &out, &proof)?;
+            stage
+                .commit()
+                .context("暂存备份发布失败，请检查目录权限后重试")?;
+            let entries = self.backup_entries(&out)?;
+            ensure!(
+                entries
+                    .iter()
+                    .zip(&j.backup_files)
+                    .all(|(a, b)| a.identity == b.identity),
+                "暂存备份对象已被替换"
+            );
+            j.backup_files = entries;
+            j.record(self, "verifying")?;
+            self.zip(&format!("{out}/backup.zip"), j.receipt["sha256"].as_str())?;
+            self.check()?;
+            return j.step(self, "publishing", out, dest, proof);
         }
         let mut world = if r.operation == "normalize" {
             let (file, _) = self.zip(
@@ -709,7 +850,7 @@ impl Fs<'_> {
         };
         let out = format!("{base}/out");
         let dest = if let Some(id) = r.save_id {
-            item(id)
+            r.item(id)
         } else {
             export(op)
         };
@@ -727,7 +868,7 @@ impl Fs<'_> {
     fn activate(&self, j: &mut Journal, base: &str) -> Result<()> {
         let r = self.req;
         let (input, _) = self.zip(
-            &format!("{}/world.zip", item(r.save_id.unwrap())),
+            &format!("{}/world.zip", r.item(r.save_id.unwrap())),
             r.expected_sha256.as_deref(),
         )?;
         let mut world = World::decode(input, r.bedrock(), true)?;
@@ -755,16 +896,16 @@ impl Fs<'_> {
             let mut current = World::snapshot(self, &level, &targets)
                 .context("当前世界无法安全保护，停止切换")?;
             if let Some(id) = r.guard_save_id {
-                ensure!(self.entry(&item(id))?.is_none(), "保护包编号已存在");
+                ensure!(self.entry(&r.item(id))?.is_none(), "保护包编号已存在");
                 guard_proof = Some(j.create(self, &guard)?);
                 meta = current.save(self, &guard, Some(id), "switchGuard")?;
                 if let Some(prev) = r.replace_guard_save_id
-                    && self.directory(&item(prev))?
+                    && self.directory(&r.item(prev))?
                 {
                     j.retire = Some(Move {
-                        from: item(prev),
-                        to: format!("{}/{prev}", trash(j.op_id)),
-                        proof: self.proof(&item(prev))?,
+                        from: r.item(prev),
+                        to: format!("{}/{prev}", r.trash(j.op_id)),
+                        proof: self.proof(&r.item(prev))?,
                     });
                 }
             }
@@ -835,7 +976,7 @@ impl Fs<'_> {
                 self,
                 "verifying",
                 guard,
-                item(id),
+                r.item(id),
                 guard_proof.context("缺少保护包目录证明")?,
             )?;
         }

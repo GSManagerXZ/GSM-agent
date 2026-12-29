@@ -264,7 +264,10 @@ impl CloneStage {
 
     fn absorb(&mut self, node: CloneNode, parent_path: &str, parent_rel: &str) -> io::Result<()> {
         // 兼容忽略 CloneList 新字段的旧执行器。
-        if parent_rel.is_empty() && self.exclude.iter().any(|name| name == &node.name) {
+        if parent_rel.is_empty() && self.exclude.iter().any(|name| name == &node.name)
+            || node.kind == CloneKind::Directory
+                && crate::clone::excluded_backup(&node.name, &self.exclude)
+        {
             return Ok(());
         }
         let rel = if parent_rel.is_empty() {

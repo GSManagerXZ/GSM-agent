@@ -63,6 +63,22 @@ pub fn open(access: &Access, scope: &DirectoryBinding) -> io::Result<Access> {
     access.instance(scope)
 }
 
+/// 嵌套实例也可能有独立的备份库。Windows 真实短名和别名由实例句柄逐段核对。
+pub fn ordinary_path(path: &str) -> io::Result<()> {
+    if path.split('/').any(backup_name) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "实例文件操作不能访问受管备份库，请使用备份管理入口",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn backup_name(name: &str) -> bool {
+    name.trim_end_matches([' ', '.'])
+        .eq_ignore_ascii_case(crate::saves::BACKUPS)
+}
+
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 enum Op {
@@ -98,12 +114,14 @@ impl Input {
             .map_err(|e| CallError::invalid(format!("实例文件参数无效：{e}")))?;
         check_binding(&req.scope)?;
         relative_path(&req.path, req.operation == Op::List).map_err(fs_error)?;
+        ordinary_path(&req.path).map_err(fs_error)?;
         let pair = matches!(
             req.operation,
             Op::Move | Op::Copy | Op::Archive | Op::Extract
         );
         if let Some(target) = &req.target {
             relative_path(target, req.operation == Op::Extract).map_err(fs_error)?;
+            ordinary_path(target).map_err(fs_error)?;
             if target == &req.path {
                 return Err(CallError::invalid("源和目标不能相同"));
             }
@@ -149,6 +167,19 @@ impl Input {
         }
         let target = self.target.as_deref().unwrap_or_default();
         match self.operation {
+            Op::Move if current.kind == EntryKind::Directory => {
+                let proof = access
+                    .instance_proof(&self.path, generation)
+                    .map_err(fs_error)?;
+                if proof.identity != identity {
+                    return Err(CallError::invalid("排队期间移动目录已变化，请重新选择"));
+                }
+                tree::snapshot(&access, generation, &self.path, false)?;
+                access
+                    .move_directory(&self.path, target, generation, &proof)
+                    .map_err(fs_error)?;
+                Ok(Object::new())
+            }
             Op::Copy => tree::copy(&access, generation, &self.path, target),
             Op::Delete => tree::remove(&access, generation, &self.path, identity),
             Op::Archive => archive::create(&access, generation, &self.path, target, self.format()?),
@@ -183,6 +214,11 @@ impl Input {
             return Ok(Some(item.identity));
         }
         if self.operation == Op::Move {
+            let source = access.stat(&self.path, generation).map_err(fs_error)?;
+            // 目录需要在持久任务中遍历，不能在同步 RPC 中扫描整棵树。
+            if source.kind == EntryKind::Directory {
+                return Ok(Some(source.identity));
+            }
             access
                 .rename(&self.path, self.target.as_deref().unwrap(), generation)
                 .map_err(fs_error)?;

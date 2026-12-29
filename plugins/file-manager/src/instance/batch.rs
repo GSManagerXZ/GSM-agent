@@ -95,8 +95,10 @@ impl Batch {
         }
         for item in &batch.items {
             relative_path(&item.path, false).map_err(fs_error)?;
+            super::ordinary_path(&item.path).map_err(fs_error)?;
             if let Some(target) = &item.target {
                 relative_path(target, action == Action::Extract).map_err(fs_error)?;
+                super::ordinary_path(target).map_err(fs_error)?;
                 if target == &item.path {
                     return Err(CallError::invalid("源和目标不能相同"));
                 }
@@ -123,6 +125,7 @@ impl Batch {
         let mut seen = HashSet::new();
         for d in &batch.decisions {
             relative_path(&d.path, false).map_err(fs_error)?;
+            super::ordinary_path(&d.path).map_err(fs_error)?;
             let item = batch
                 .items
                 .get(d.index)
@@ -363,6 +366,7 @@ impl Batch {
                         tree::join(access, target, name)
                     };
                     relative_path(&path, true).map_err(fs_error)?;
+                    super::ordinary_path(&path).map_err(fs_error)?;
                     if self.items.iter().any(|it| it.path == path) {
                         return Err(CallError::invalid("不能解压到本批源压缩包自身"));
                     }
@@ -551,15 +555,20 @@ impl Batch {
             return Ok(skipped());
         }
         match self.action {
-            Action::Move => access
-                .instance_move(
-                    &item.path,
-                    target,
-                    generation,
-                    &source.revision,
-                    choice(target).map(|d| d.revision.as_str()),
-                )
-                .map_err(fs_error)?,
+            Action::Move => {
+                if source.kind == EntryKind::Directory {
+                    tree::snapshot(access, generation, &item.path, false)?;
+                }
+                access
+                    .instance_move(
+                        &item.path,
+                        target,
+                        generation,
+                        &source.revision,
+                        choice(target).map(|d| d.revision.as_str()),
+                    )
+                    .map_err(fs_error)?;
+            }
             Action::Copy if source.kind == EntryKind::File => {
                 let node = tree::Node {
                     entry: source,

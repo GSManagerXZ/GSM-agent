@@ -76,7 +76,7 @@ impl Worker {
                 action: action.into(),
                 input: input.as_object().unwrap().clone(),
                 task_id: task.then(|| format!("job-{seq}")),
-                task_generation: None,
+                task_generation: (task && action == "file.instanceSave.task").then_some(seq),
             },
         )
         .await
@@ -102,17 +102,21 @@ impl Worker {
     }
 
     async fn submit_batch(&mut self, scope: &Value, mut input: Value) -> Value {
+        input["operation"] = json!("batch");
+        self.submit("file.instance", scope, input).await
+    }
+
+    async fn submit(&mut self, name: &str, scope: &Value, mut input: Value) -> Value {
         use gsm_plugin_sdk::{TaskRequest, TaskSnapshot, TaskState};
         self.seq += 1;
         let seq = self.seq;
         input["scope"] = scope.clone();
-        input["operation"] = json!("batch");
         write_frame(
             &mut self.input,
             &HostFrame::Call {
                 sequence: seq,
                 request_id: format!("batch-{seq}"),
-                action: "file.instance".into(),
+                action: name.into(),
                 input: input.as_object().unwrap().clone(),
                 task_id: None,
                 task_generation: None,
@@ -133,7 +137,7 @@ impl Worker {
         else {
             panic!("未按预期提交持久任务：{frame:?}")
         };
-        assert_eq!(action, "file.instance.task");
+        assert_eq!(action, format!("{name}.task"));
         assert_eq!(request_id, format!("batch-{seq}"));
         write_frame(
             &mut self.input,
@@ -371,6 +375,8 @@ async fn instance_worker_actions_scope_cursor_and_derive_archive_targets() {
         .await
         .unwrap();
     assert_eq!(saves["version"], 1);
+    assert_eq!(saves["directoryBackupVersion"], 1);
+    assert_eq!(saves["limits"]["maxDirectories"], 64);
     assert_eq!(saves["linuxIdentityPublish"], false);
     let resolved = w
         .call(
@@ -542,6 +548,154 @@ async fn batch_keeps_sources_and_revalidates_conflicts_per_item() {
     assert_eq!(result["results"][0]["status"], "failed");
     assert_eq!(result["results"][1]["status"], "completed");
     assert!(game.join("b").exists() && !game.join("new").exists());
+    w.close().await;
+}
+
+#[tokio::test]
+async fn directory_backup_journal_is_reachable_after_worker_restart() {
+    use uuid::Uuid;
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("game");
+    std::fs::create_dir_all(game.join("data/player")).unwrap();
+    let mut w = Worker::new(temp.path()).await;
+    let scope = &w
+        .call(
+            "file.resolveDirectory",
+            json!({"path":game,"view":"host"}),
+            false,
+        )
+        .await
+        .unwrap()["binding"];
+    let id = Uuid::new_v4();
+    let op = Uuid::new_v4();
+    let save = Uuid::new_v4();
+    let mut input = json!({"operation":"pack","edition":"directories","layoutHint":"directories",
+        "instanceId":id,"libraryId":id,"saveId":save,"requestId":op,"opId":op,"source":"manual",
+        "mode":"backup","backupDirectories":["data/player"]});
+    let queued = w.submit("file.instanceSave", scope, input.clone()).await;
+    input["scope"] = scope.clone();
+    assert_eq!(queued, input);
+    let original = w
+        .call("file.instanceSave.task", queued, true)
+        .await
+        .unwrap();
+    w.close().await;
+    let mut w = Worker::new(temp.path()).await;
+    let check = json!({"operation":"recover","edition":"directories","layoutHint":"directories",
+        "instanceId":id,"libraryId":id,"requestId":Uuid::new_v4(),"opId":Uuid::new_v4(),"targetOpId":op,"action":"recheck"});
+    let queued = w.submit("file.instanceSave", scope, check).await;
+    assert_eq!(
+        w.call("file.instanceSave.task", queued, true)
+            .await
+            .unwrap(),
+        original
+    );
+    let view = w.call("file.instanceSave",json!({"scope":scope,"operation":"inspect","edition":"directories","layoutHint":"directories","instanceId":id,"saveId":save}),false).await.unwrap();
+    assert_eq!(view["items"][0]["sha256"], original["sha256"]);
+    w.close().await;
+}
+
+#[tokio::test]
+async fn managed_backup_root_rejects_file_operations_and_archive_merge() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("game");
+    let library = ".gsm-game-backups";
+    fs::create_dir_all(game.join("src").join(library)).unwrap();
+    fs::write(game.join("src").join(library).join("file"), "overwrite").unwrap();
+    fs::create_dir(game.join(library)).unwrap();
+    fs::write(game.join(library).join("file"), "keep").unwrap();
+    let mut w = Worker::new(temp.path()).await;
+    let scope = &w
+        .call(
+            "file.resolveDirectory",
+            json!({"path":game,"view":"host"}),
+            false,
+        )
+        .await
+        .unwrap()["binding"];
+    for mut input in [
+        json!({"operation":"delete","path":library}),
+        json!({"operation":"move","path":library,"target":"other"}),
+        json!({"operation":"readText","path":"src/.gsm-game-backups/file"}),
+        json!({"operation":"move","path":"src","target":".GSM-GAME-BACKUPS/new"}),
+        json!({"operation":"batch","action":"copy","items":[{"path":"src","target":".gsm-game-backups/copy"}]}),
+    ] {
+        input["scope"] = scope.clone();
+        let (_, reason) = w.call("file.instance", input, false).await.unwrap_err();
+        assert!(reason.contains("备份库"), "{reason}");
+    }
+    // 8.3 名称由当前卷决定；不修改系统短文件名策略。
+    let output = std::process::Command::new("cmd.exe")
+        .current_dir(game.join("src"))
+        .args(["/D", "/C", "for %i in (.gsm-game-backups) do @echo %~snxi"])
+        .output()
+        .unwrap();
+    let short = String::from_utf8(output.stdout).unwrap();
+    let short = short.trim();
+    assert!(output.status.success() && !short.is_empty());
+    if !short.eq_ignore_ascii_case(library) {
+        assert_eq!(
+            fs::read(game.join("src").join(short).join("file")).unwrap(),
+            b"overwrite"
+        );
+        let (_, reason) = w
+            .call(
+                "file.instance",
+                json!({"operation":"readText","scope":scope,"path":format!("src/{short}/file")}),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(reason.contains("别名或短路径"), "{reason}");
+        eprintln!("已核对 NTFS 实际短名 {short}");
+    }
+    for action in ["move", "copy", "archive", "delete"] {
+        let mut item = json!({"path":"src"});
+        if action != "delete" {
+            item["target"] = json!("target.zip");
+        }
+        let result = w
+            .batch(scope, json!({"action":action,"items":[item]}))
+            .await;
+        assert!(result.to_string().contains("备份库"), "{result}");
+        assert!(!game.join("target.zip").exists());
+        assert!(game.join("src").join(library).exists());
+    }
+    let request = json!({"operation":"move","path":"src","target":"moved"});
+    let queued = w.submit("file.instance", scope, request.clone()).await;
+    let (_, reason) = w
+        .call("file.instance.task", queued, true)
+        .await
+        .unwrap_err();
+    assert!(reason.contains("备份库"), "{reason}");
+    fs::rename(
+        game.join("src").join(library),
+        game.join("src/.gsm-game-backups-old"),
+    )
+    .unwrap();
+    let queued = w.submit("file.instance", scope, request).await;
+    w.call("file.instance.task", queued, true).await.unwrap();
+    assert!(game.join("moved/.gsm-game-backups-old/file").exists());
+    let moved = w.call("file.instance",json!({"operation":"move","scope":scope,"path":"moved/.gsm-game-backups-old/file","target":"ordinary"}),false).await.unwrap();
+    assert_eq!(moved, json!({}));
+    assert_eq!(fs::read(game.join("ordinary")).unwrap(), b"overwrite");
+    let mut zip = zip::ZipWriter::new(fs::File::create(game.join("pkg.zip")).unwrap());
+    zip.start_file(
+        "moved/.gsm-game-backups/file",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.finish().unwrap();
+    let result = w
+        .batch(
+            scope,
+            json!({"action":"extract","items":[{"path":"pkg.zip","target":""}]}),
+        )
+        .await;
+    assert_eq!(result["results"][0]["status"], "failed", "{result}");
+    assert!(result.to_string().contains("备份库"), "{result}");
+    assert_eq!(fs::read(game.join(library).join("file")).unwrap(), b"keep");
     w.close().await;
 }
 

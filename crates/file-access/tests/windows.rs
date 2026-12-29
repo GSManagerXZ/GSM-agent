@@ -383,6 +383,17 @@ fn clone_excludes_only_top_level_junction_before_classification() -> io::Result<
         io::ErrorKind::InvalidInput
     );
     fs::remove_dir(nested)?;
+    fs::create_dir(source.join("sub/.GSM-game-backups"))?;
+    fs::create_dir(source.join("sub/.gsm-game-backups-old"))?;
+    fs::create_dir(source.join("sub/.gsm-mc-saves"))?;
+    run(
+        "backup",
+        &[".gsm-game-backups".to_owned(), ".gsm-mc-saves".to_owned()],
+    )?;
+    let sub = temp.path().join("backup/sub");
+    assert!(!sub.join(".GSM-game-backups").exists());
+    assert!(sub.join(".gsm-game-backups-old").exists());
+    assert!(sub.join(".gsm-mc-saves").exists());
     Ok(())
 }
 

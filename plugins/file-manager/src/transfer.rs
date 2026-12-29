@@ -114,12 +114,17 @@ impl Transfers {
                 }
                 let scoped = decode_path(&path)?;
                 let revision = scoped.as_ref().and_then(|spec| spec.revision.clone());
+                let backup = scoped
+                    .as_ref()
+                    .is_some_and(|spec| is_backup_zip(&spec.path));
+                let max_bytes = scoped.as_ref().and_then(|spec| spec.max_bytes);
                 if (scoped.is_some() && overwrite)
-                    || (revision.is_some() && direction != wire::Direction::Upload)
+                    || (direction == wire::Direction::Download && revision.is_some() != backup)
+                    || (backup && (direction != wire::Direction::Download || max_bytes.is_none()))
                 {
                     return Err(error(
                         StreamCode::InvalidArgument,
-                        "仅实例上传可以按版本替换，禁止无条件覆盖",
+                        "禁止无条件覆盖；仅实例上传和受管备份下载接受对象版本，备份下载须指定版本与字节上限",
                     ));
                 }
                 let path = scoped.as_ref().map_or(path, |spec| spec.path.clone());
@@ -134,8 +139,14 @@ impl Transfers {
                             (access, generation)
                         }
                     };
+                    if scope.is_some() && !backup {
+                        instance::ordinary_path(&checked)?;
+                    }
                     if direction == wire::Direction::Download {
                         let entry = access.stat(&checked, &generation)?;
+                        if backup {
+                            verify_download(&entry, revision.as_deref(), max_bytes)?;
+                        }
                         if entry.kind != EntryKind::File {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidInput,
@@ -374,6 +385,11 @@ impl Transfers {
         let mut read = blocking(move || {
             let access = ticket.access(&access)?;
             let read = access.open_read(&ticket.path, &ticket.generation)?;
+            verify_download(
+                read.metadata(),
+                ticket.revision.as_deref(),
+                ticket.max_bytes,
+            )?;
             if ticket
                 .identity
                 .as_ref()
@@ -455,9 +471,24 @@ impl Transfers {
         ticket.live()?;
         let access = self.access.clone();
         let scope = ticket.scope.clone();
+        let backup = (ticket.direction == wire::Direction::Download && ticket.revision.is_some())
+            .then(|| {
+                (
+                    ticket.path.clone(),
+                    ticket.revision.clone(),
+                    ticket.max_bytes,
+                )
+            });
         let actual = blocking(move || {
             if let Some(scope) = &scope {
-                instance::open(&access, scope)?;
+                let bound = instance::open(&access, scope)?;
+                if let Some((path, revision, max)) = backup {
+                    verify_download(
+                        &bound.stat(&path, &scope.generation)?,
+                        revision.as_deref(),
+                        max,
+                    )?;
+                }
                 Ok(scope.generation.clone())
             } else {
                 access.generation()
@@ -577,6 +608,33 @@ impl Transfers {
         }
         output.send(wire::PUBLISHED.to_vec()).await
     }
+}
+
+fn is_backup_zip(path: &str) -> bool {
+    let mut parts = path.split('/');
+    let canonical = |id: &str| Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id);
+    parts.next() == Some(".gsm-game-backups")
+        && parts.next().is_some_and(canonical)
+        && parts.next() == Some("items")
+        && parts.next().is_some_and(canonical)
+        && parts.next() == Some("backup.zip")
+        && parts.next().is_none()
+}
+
+fn verify_download(
+    entry: &gsm_file_access::Entry,
+    revision: Option<&str>,
+    max: Option<u64>,
+) -> io::Result<()> {
+    if let Some(expected) = revision
+        && (entry.revision != expected || max.is_none_or(|n| entry.size > n.min(8 << 30)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "备份版本已改变或超过票据字节上限，请重新核对后申请下载",
+        ));
+    }
+    Ok(())
 }
 
 fn upload_limit(path: &str, limit: Option<u64>) -> Option<u64> {
@@ -924,6 +982,40 @@ mod tests {
         let expired = ticket(Instant::now());
         assert!(expired.claim(&key, wire::Direction::Upload).is_err());
         assert!(matches!(expired.snapshot().state, wire::State::Expired));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_download_rechecks_the_open_handle() -> io::Result<()> {
+        use std::fs;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("game");
+        let access = Access::for_node("backup")?;
+        let generation = access.generation()?;
+        let bound = access.instance(&access.bind_directory(
+            root.to_str().unwrap(),
+            &generation,
+            true,
+            false,
+        )?)?;
+        let path = format!(
+            ".gsm-game-backups/{}/items/{}/backup.zip",
+            Uuid::new_v4(),
+            Uuid::new_v4()
+        );
+        assert!(is_backup_zip(&path));
+        assert!(!is_backup_zip(&path.replace("backup.zip", "meta.json")));
+        assert!(!is_backup_zip(&format!("{path}/x")));
+        fs::create_dir_all(root.join(&path).parent().unwrap())?;
+        fs::write(root.join(&path), b"data")?;
+        let entry = bound.stat(&path, &generation)?;
+        verify_download(&entry, Some(&entry.revision), Some(4))?;
+        assert!(verify_download(&entry, Some(&entry.revision), Some(3)).is_err());
+        fs::rename(root.join(&path), root.join("old"))?;
+        fs::write(root.join(&path), b"data")?;
+        let handle = bound.open_read(&path, &generation)?;
+        assert!(verify_download(handle.metadata(), Some(&entry.revision), Some(4)).is_err());
+        Ok(())
     }
 
     #[cfg(windows)]

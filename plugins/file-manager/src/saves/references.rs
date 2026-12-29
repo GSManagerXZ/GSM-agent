@@ -32,13 +32,15 @@ pub fn track_save_transfer(
     live: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<()> {
     let mut parts = path.split('/');
-    if parts.next() != Some(ROOT) {
-        return Ok(());
-    }
+    let root = match parts.next() {
+        Some(ROOT) => ROOT.to_owned(),
+        Some(BACKUPS) => format!("{BACKUPS}/{}", parts.next().unwrap_or_default()),
+        _ => return Ok(()),
+    };
     if let (Some(kind), Some(id)) = (parts.next(), parts.next()) {
         register(Reference {
             root: scope.proof.clone(),
-            paths: vec![format!("{ROOT}/{kind}/{id}")],
+            paths: vec![format!("{root}/{kind}/{id}")],
             exclusive: false,
             live: Box::new(live),
         })?;

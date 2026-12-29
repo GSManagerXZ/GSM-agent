@@ -4,7 +4,7 @@ use super::*;
 use gsm_plugin_sdk::CallCode;
 use zip::write::SimpleFileOptions;
 
-thread_local! {static FAIL:std::cell::Cell<&'static str>=const{std::cell::Cell::new("")};}
+thread_local! {pub(super) static FAIL:std::cell::Cell<&'static str>=const{std::cell::Cell::new("")};}
 pub(super) fn fail(s: &str) -> Result<()> {
     if FAIL.get() == s {
         FAIL.set("");

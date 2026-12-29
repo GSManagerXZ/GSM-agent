@@ -47,7 +47,7 @@ pub(crate) struct CloneInput {
 
 impl CloneInput {
     fn parse(node: Uuid, input: &Object) -> Result<Self, CallError> {
-        let req: Self = serde_json::from_value(Value::Object(input.clone()))
+        let mut req: Self = serde_json::from_value(Value::Object(input.clone()))
             .map_err(|error| CallError::invalid(format!("克隆参数无效：{error}")))?;
         if req.node_id != node {
             return Err(CallError::invalid("nodeId 必须等于当前节点 ID"));
@@ -74,7 +74,7 @@ impl CloneInput {
                 "expectedSourceProof 缺少有效的目录身份或创建时间",
             ));
         }
-        validate_excludes(&req.exclude_top_level)?;
+        req.exclude_top_level = validate_excludes(&req.exclude_top_level)?;
         Ok(req)
     }
 }
@@ -100,6 +100,13 @@ fn validate_excludes(names: &[String]) -> Result<Vec<String>, CallError> {
             )));
         }
         unique.insert(name.clone());
+    }
+    // 即使旧面板没有传排除参数，也不能把原实例受管备份复制到新实例。
+    unique.insert(crate::saves::BACKUPS.to_owned());
+    if unique.len() > 16 {
+        return Err(CallError::invalid(
+            "含通用备份库在内最多可排除 16 个顶层名称，请减少排除项后重试",
+        ));
     }
     Ok(unique.into_iter().collect())
 }
@@ -535,7 +542,13 @@ mod tests {
             "source": source,
             "target": target,
         });
-        assert!(parse_with(node, base.clone()).is_ok());
+        assert_eq!(
+            parse_with(node, base.clone())
+                .ok()
+                .unwrap()
+                .exclude_top_level,
+            [crate::saves::BACKUPS]
+        );
         // nodeId 不匹配
         assert!(parse_with(Uuid::new_v4(), base.clone()).is_err());
         // 相对路径
@@ -556,7 +569,7 @@ mod tests {
         ok["excludeTopLevel"] = json!([".gsm-mc-saves", ".gsm-mc-saves"]);
         assert_eq!(
             parse_with(node, ok).ok().expect("ok").exclude_top_level,
-            vec![".gsm-mc-saves".to_string(), ".gsm-mc-saves".to_string()]
+            [crate::saves::BACKUPS, ".gsm-mc-saves"]
         );
         // proof 校验：身份必填；birth 允许 null，仅在 Some 时校验内容。
         let mut proof = base.clone();
@@ -764,6 +777,8 @@ mod tests {
         fs::create_dir(game.join("sub"))?;
         fs::write(game.join("sub/data"), b"value")?;
         fs::create_dir(game.join(".gsm-mc-saves"))?;
+        fs::create_dir(game.join(crate::saves::BACKUPS))?;
+        fs::create_dir(game.join("sub").join(crate::saves::BACKUPS))?;
         fs::write(game.join(".gsm-mc-saves/world"), b"top")?;
         fs::write(game.join("sub/.gsm-mc-saves"), b"deep-name")?;
         Ok(())
@@ -858,7 +873,26 @@ mod tests {
             .map_err(|e| e.message)?
             .into();
         assert_eq!(receipt["nodeId"], json!(node));
-        assert_eq!(receipt["excludedTopLevel"], json!([".gsm-mc-saves"]));
+        assert_eq!(
+            receipt["excludedTopLevel"],
+            json!([crate::saves::BACKUPS, ".gsm-mc-saves"])
+        );
+        assert!(
+            !fixture
+                .dir
+                .path()
+                .join("clone")
+                .join(crate::saves::BACKUPS)
+                .exists()
+        );
+        assert!(
+            !fixture
+                .dir
+                .path()
+                .join("clone/sub")
+                .join(crate::saves::BACKUPS)
+                .exists()
+        );
         assert_eq!(receipt["entries"], 4);
         assert_eq!(receipt["bytes"], 31);
         let target = receipt["target"].clone();

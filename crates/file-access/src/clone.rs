@@ -10,6 +10,11 @@ pub const MAX_CLONE_DEPTH: usize = 128;
 /// 单个相对路径或链接文本的字节上限。
 pub const MAX_CLONE_PATH: usize = 4096;
 const MAX_EXCLUDES: usize = 16;
+/// 嵌套实例的受管库也必须排除；不把调用者的其它顶层排除项扩大到子目录。
+pub(crate) fn excluded_backup(name: &str, excludes: &[String]) -> bool {
+    const ROOT: &str = ".gsm-game-backups";
+    name.eq_ignore_ascii_case(ROOT) && excludes.iter().any(|s| s == ROOT)
+}
 /// 符号链接链式展开的最大跳数；同时充当循环检测上限。
 pub(crate) const MAX_LINK_HOPS: usize = 40;
 /// Windows `SYMLINK_FLAG_RELATIVE`：只重建相对符号链接。

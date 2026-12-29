@@ -13,6 +13,7 @@ pub(super) fn safe(name: &str) -> Result<()> {
         !matches!(
             name.to_ascii_lowercase().as_str(),
             ".gsm-mc-saves"
+                | super::BACKUPS
                 | "mods"
                 | "plugins"
                 | "server.properties"

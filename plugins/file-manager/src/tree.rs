@@ -85,6 +85,15 @@ fn snapshot_with_check(
         if node.entry.kind == EntryKind::Other {
             return Err(CallError::invalid("递归操作不跟随链接、重解析点或特殊文件"));
         }
+        if access.is_instance()
+            && node.entry.kind == EntryKind::Directory
+            && crate::instance::backup_name(&node.entry.name)
+        {
+            return Err(CallError::invalid(format!(
+                "来源包含受管备份库 {}，未执行递归操作，请单独选择其他目录",
+                node.path
+            )));
+        }
         if node.entry.kind == EntryKind::File
             && let Some(bytes) = bytes
         {

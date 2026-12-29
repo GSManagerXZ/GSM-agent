@@ -1,5 +1,5 @@
 pub(crate) mod decode;
-mod encode;
+pub(crate) mod encode;
 mod expansion;
 pub(crate) mod limits;
 pub(crate) mod paths;
@@ -184,6 +184,9 @@ pub fn extract(
         while let Some(record) = decoder.record()? {
             let name = gz_name.as_deref().unwrap_or(&record.path);
             let validated = paths::normalize(name, record.directory)?;
+            if access.is_instance() && validated.split('/').any(crate::instance::backup_name) {
+                return Err(CallError::invalid("解压路径包含受管备份库，未发布此归档"));
+            }
             let dirs = names.add(&validated, record.directory)?;
             for dir in dirs {
                 stage.mkdir(&dir).map_err(fs_error)?;

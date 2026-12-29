@@ -1,4 +1,5 @@
 mod archive;
+mod directories;
 mod inspect;
 mod journal;
 mod nbt;
@@ -30,6 +31,8 @@ pub(crate) const ACTION: &str = "file.instanceSave";
 pub const TASK: &str = "file.instanceSave.task";
 pub(crate) const CAPABILITIES: &str = "file.instanceSaveCapabilities";
 const ROOT: &str = ".gsm-mc-saves";
+pub(crate) const BACKUPS: &str = ".gsm-game-backups";
+const MAX_DIRECTORIES: usize = 64;
 /// Maximum number of item entries one paginated `inspect` call verifies.
 const ITEMS_PAGE: u32 = 200;
 const OPS: [&str; 7] = [
@@ -51,6 +54,7 @@ pub(crate) fn actions() -> Vec<Action> {
         "requestId",
         "opId",
         "libraryId",
+        "instanceId",
         "saveId",
         "inputRelPath",
         "name",
@@ -70,6 +74,7 @@ pub(crate) fn actions() -> Vec<Action> {
     }
     fields.push(("includeItems", "boolean"));
     fields.push(("itemsLimit", "integer"));
+    fields.push(("backupDirectories", "array"));
     let required = ["scope", "operation", "edition", "layoutHint"];
     vec![
         action(
@@ -83,7 +88,7 @@ pub(crate) fn actions() -> Vec<Action> {
             CAPABILITIES,
             &[],
             &[],
-            json!({"version":{"type":"integer"},"operations":{"type":"array"},"limits":{"type":"object"},"linuxIdentityPublish":{"type":"boolean"}}),
+            json!({"version":{"type":"integer"},"directoryBackupVersion":{"type":"integer"},"operations":{"type":"array"},"limits":{"type":"object"},"linuxIdentityPublish":{"type":"boolean"}}),
         ),
     ]
 }
@@ -118,20 +123,39 @@ struct Request {
     note: String,
     #[serde(default)]
     source: String,
+    // 缺省时不改变历史 Minecraft 请求的序列化和事务摘要。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instance_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_directories: Option<Vec<String>>,
 }
 impl Request {
+    fn root(&self) -> String {
+        match self.instance_id {
+            Some(id) => format!("{BACKUPS}/{id}"),
+            None => ROOT.into(),
+        }
+    }
     fn bedrock(&self) -> bool {
         self.edition == "bedrock"
     }
     fn validate(&self) -> Result<()> {
         ce(instance::check_binding(&self.scope))?;
-        ensure!(
-            matches!(
-                (self.edition.as_str(), self.layout_hint.as_str()),
-                ("java", "single" | "split") | ("bedrock", "bedrock")
-            ),
-            "版别与布局不匹配"
-        );
+        if self.edition == "directories" {
+            self.validate_directories()?;
+        } else {
+            ensure!(
+                self.instance_id.is_none() && self.backup_directories.is_none(),
+                "世界操作不能指定通用目录库"
+            );
+            ensure!(
+                matches!(
+                    (self.edition.as_str(), self.layout_hint.as_str()),
+                    ("java", "single" | "split") | ("bedrock", "bedrock")
+                ),
+                "版别与布局不匹配"
+            );
+        }
         if self.operation == "inspect" {
             return Ok(());
         }
@@ -250,11 +274,21 @@ pub(crate) async fn handle(
         if !call.input.is_empty() {
             return Err(CallError::invalid("能力查询不接受参数"));
         }
-        return manager.bridge_short(move||{
-            let generation=access.generation().map_err(fs_error)?;
-            let linux=access.identity_publish_available(&generation).map_err(fs_error)?;
-            Ok(response(json!({"version":if cfg!(windows)||linux{1}else{0},"operations":OPS,"limits":{"maxBytes":tree::MAX_BYTES,"maxEntries":tree::MAX_ITEMS,"maxDepth":tree::MAX_DEPTH},"linuxIdentityPublish":linux})))
-        }).await;
+        return manager
+            .bridge_short(move || {
+                let generation = access.generation().map_err(fs_error)?;
+                let linux = access
+                    .identity_publish_available(&generation)
+                    .map_err(fs_error)?;
+                let version = u8::from(cfg!(windows) || linux);
+                Ok(response(json!({
+                    "version":version, "directoryBackupVersion":version, "operations":OPS,
+                    "limits":{"maxBytes":tree::MAX_BYTES,"maxEntries":tree::MAX_ITEMS,
+                        "maxDepth":tree::MAX_DEPTH,"maxDirectories":MAX_DIRECTORIES},
+                    "linuxIdentityPublish":linux
+                })))
+            })
+            .await;
     }
     let req: Request = serde_json::from_value(Value::Object(call.input.clone()))
         .map_err(|e| CallError::invalid(e.to_string()))?;
@@ -264,7 +298,11 @@ pub(crate) async fn handle(
             .ok_or_else(|| CallError::invalid("缺少节点状态目录"))?,
     )
     .join("file-manager")
-    .join("mc-saves");
+    .join(if req.instance_id.is_some() {
+        "game-backups"
+    } else {
+        "mc-saves"
+    });
     let work = Path::new(&req.scope.host_path);
     if work.starts_with(&state) || state.starts_with(work) {
         return Err(CallError::invalid("工作目录与插件私有日志重叠"));
@@ -272,6 +310,10 @@ pub(crate) async fn handle(
     let state = state.join(hex::encode(Sha256::digest(
         serde_json::to_vec(&req.scope.proof).unwrap(),
     )));
+    let state = match req.instance_id {
+        Some(id) => state.join(id.to_string()),
+        None => state,
+    };
     if call.action == TASK {
         if !context.is_running_task() || req.operation == "inspect" {
             return Err(CallError::invalid("请通过 file.instanceSave 提交写操作"));
@@ -371,7 +413,9 @@ impl Fs<'_> {
     }
     fn mkdir(&self, p: &str) -> Result<()> {
         if !self.directory(p)? {
-            self.access.mkdir(p, self.generation())?;
+            self.access
+                .mkdir(p, self.generation())
+                .with_context(|| format!("创建存档目录 {p} 失败，请核对节点实际写权限后重试"))?;
         }
         Ok(())
     }

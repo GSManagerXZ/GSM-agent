@@ -277,6 +277,11 @@ impl CloneStage {
             frame.after = page.last().map(|item| item.name.clone());
             frame.exhausted = page.len() < SCAN_PAGE;
             for item in page {
+                if item.kind == EntryKind::Directory
+                    && crate::clone::excluded_backup(&item.name, &self.exclude)
+                {
+                    continue;
+                }
                 if frame.rel.is_empty() && !self.exclude.is_empty() {
                     let key = lookup_key(&item.name, true);
                     if self

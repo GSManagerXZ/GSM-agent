@@ -7,20 +7,24 @@ pub(super) struct Library {
     pub(super) library_id: Uuid,
     pub(super) edition: String,
 }
-const MARKER: &str = ".gsm-mc-saves/library.json";
 
 impl Fs<'_> {
     pub(super) fn library(&self) -> Result<Option<Library>> {
-        if self.entry(MARKER)?.is_none() {
+        let marker = format!("{}/library.json", self.req.root());
+        if self.entry(&marker)?.is_none() {
             return Ok(None);
         }
-        let lib: Library = serde_json::from_slice(&self.small(MARKER)?)?;
+        let lib: Library = serde_json::from_slice(&self.small(&marker)?)?;
         ensure!(lib.schema_version == 1, "存档库格式不受支持");
         Ok(Some(lib))
     }
     pub fn ensure_library(&self) -> Result<Uuid> {
         let r = self.req;
-        self.mkdir(ROOT)?;
+        let root = r.root();
+        if r.instance_id.is_some() {
+            self.mkdir(BACKUPS)?;
+        }
+        self.mkdir(&root)?;
         let id = if let Some(lib) = self.library()? {
             ensure!(
                 lib.edition == r.edition && r.library_id.is_none_or(|x| x == lib.library_id),
@@ -34,18 +38,20 @@ impl Fs<'_> {
             );
             let id = r.library_id.context("缺少 libraryId")?;
             self.write_json(
-                MARKER,
+                &format!("{root}/library.json"),
                 &json!({"schemaVersion":1,"edition":r.edition,"libraryId":id}),
             )?;
             id
         };
         for name in ["items", "exports", "txn", "trash"] {
-            self.mkdir(&format!("{ROOT}/{name}"))?;
+            if name != "exports" || r.instance_id.is_none() {
+                self.mkdir(&format!("{root}/{name}"))?;
+            }
         }
         Ok(id)
     }
     fn has_items(&self) -> Result<bool> {
-        let p = format!("{ROOT}/items");
+        let p = format!("{}/items", self.req.root());
         Ok(self.directory(&p)? && !self.access.list(&p, self.generation(), None, 1)?.is_empty())
     }
     fn properties(&self) -> Result<(String, &'static str, String)> {
@@ -106,8 +112,16 @@ impl Fs<'_> {
         limit: usize,
     ) -> Result<(Vec<Value>, String)> {
         let mut result = vec![];
-        let base = format!("{ROOT}/items");
+        let base = format!("{}/items", self.req.root());
         if !self.directory(&base)? {
+            return Ok((result, String::new()));
+        }
+        if self.req.instance_id.is_some()
+            && let Some(id) = self.req.save_id
+        {
+            if self.directory(&format!("{base}/{id}"))? {
+                result.push(self.inspect_backup(id, library)?);
+            }
             return Ok((result, String::new()));
         }
         let list = self.access.list(&base, self.generation(), after, limit)?;
@@ -118,6 +132,10 @@ impl Fs<'_> {
                 continue;
             };
             if e.kind != EntryKind::Directory || id.to_string() != e.name {
+                continue;
+            }
+            if self.req.instance_id.is_some() {
+                result.push(self.inspect_backup(id, library)?);
                 continue;
             }
             let p = format!("{base}/{id}");
@@ -162,6 +180,10 @@ impl Fs<'_> {
         let mut roles = Vec::new();
         let mut exists = false;
         let status = (|| -> Result<()> {
+            if self.req.instance_id.is_some() {
+                source = "directories";
+                return Ok(());
+            }
             (level, source, rev) = self.properties()?;
             for (role, _path) in self.targets(&level)? {
                 if !role.ends_with("_nether") && !role.ends_with("_the_end") {
@@ -188,7 +210,9 @@ impl Fs<'_> {
             });
         let lib = library.ok().flatten();
         let id = lib.as_ref().map(|l| l.library_id);
-        let (items, scanned, cursor) = if self.req.include_items.unwrap_or(false) {
+        let (items, scanned, cursor) = if self.req.include_items.unwrap_or(false)
+            || self.req.instance_id.is_some() && self.req.save_id.is_some()
+        {
             let limit = self.req.items_limit.unwrap_or(ITEMS_PAGE) as usize;
             let (items, next) = self.items(
                 id,

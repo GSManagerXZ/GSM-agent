@@ -27,6 +27,16 @@ async fn complete_start_failure_releases_intent_but_transport_absence_does_not()
     let id = Uuid::new_v4();
     let config: Config =
         serde_json::from_value(json!({"mode":"docker","image":"test:local"})).unwrap();
+    let quota = crate::storage_gate::fixture(root.path(), id);
+    assert!(
+        service
+            .check_storage(id, &config)
+            .unwrap_err()
+            .message
+            .contains("磁盘用量超限")
+    );
+    quota.execute("UPDATE policies SET quota=NULL", []).unwrap();
+    service.check_storage(id, &config).unwrap();
     let cid = "a".repeat(64);
     let binding = Binding {
         nonce: Uuid::new_v4(),

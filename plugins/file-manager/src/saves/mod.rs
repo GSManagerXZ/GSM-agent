@@ -30,7 +30,7 @@ use uuid::Uuid;
 pub(crate) const ACTION: &str = "file.instanceSave";
 pub const TASK: &str = "file.instanceSave.task";
 pub(crate) const CAPABILITIES: &str = "file.instanceSaveCapabilities";
-const ROOT: &str = ".gsm-mc-saves";
+pub(crate) const ROOT: &str = ".gsm-mc-saves";
 pub(crate) const BACKUPS: &str = ".gsm-game-backups";
 const MAX_DIRECTORIES: usize = 64;
 /// Maximum number of item entries one paginated `inspect` call verifies.
@@ -318,6 +318,12 @@ pub(crate) async fn handle(
         if !context.is_running_task() || req.operation == "inspect" {
             return Err(CallError::invalid("请通过 file.instanceSave 提交写操作"));
         }
+        let access = if let Some(quota) = &manager.quota {
+            let cleanup = matches!(req.operation.as_str(), "delete" | "recover" | "cleanup");
+            access.with_publication(crate::quota::SaveTransaction::new(quota, cleanup))
+        } else {
+            access
+        };
         let permit = manager.bridge_bulk().await?;
         return join(tokio::task::spawn_blocking(move || {
             let _permit = permit;

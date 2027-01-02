@@ -282,6 +282,25 @@ impl Client {
         self.connect(Some(generation))?
             .version(Request::InstanceBatchVersion {})
     }
+    pub(crate) fn metadata_available(&self, generation: &str) -> io::Result<bool> {
+        self.connect(Some(generation))?
+            .version(Request::MetadataVersion {})
+    }
+    pub(crate) fn metadata_page(
+        &self,
+        path: &str,
+        generation: &str,
+        cursor: &mut crate::MetadataCursor,
+    ) -> io::Result<crate::MetadataPage> {
+        self.perform(
+            generation,
+            Request::MetadataPage {
+                path: path.into(),
+                offset: cursor.offset,
+            },
+            false,
+        )
+    }
     pub(crate) fn instance(&self, scope: &DirectoryBinding) -> io::Result<Self> {
         if scope.file_path == "/" {
             return Err(denied("文件授权根不能作为实例文件根"));
@@ -793,10 +812,13 @@ impl crate::Access {
             path: dir.to_string_lossy().into(),
             lock: Mutex::new(()),
         };
-        Ok(Self(Client {
-            id: String::new(),
-            instance: None,
-            fixture: Some(Arc::new(fixture)),
-        }))
+        Ok(Self(
+            Client {
+                id: String::new(),
+                instance: None,
+                fixture: Some(Arc::new(fixture)),
+            },
+            Default::default(),
+        ))
     }
 }

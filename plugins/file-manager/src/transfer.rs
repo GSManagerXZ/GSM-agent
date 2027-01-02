@@ -833,6 +833,8 @@ fn check_upload(
     path: &str,
     revision: Option<&str>,
 ) -> io::Result<()> {
+    // 签票只做预检。直传与面板代理共用的 commit_before 在真正发布前再次串行核对。
+    access.check_publication()?;
     if revision.is_some() && !access.instance_batch_available(generation)? {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -938,7 +940,9 @@ fn io_stream(err: io::Error) -> StreamError {
         io::ErrorKind::ConnectionAborted
         | io::ErrorKind::ConnectionRefused
         | io::ErrorKind::TimedOut => StreamCode::Unavailable,
-        io::ErrorKind::StorageFull | io::ErrorKind::OutOfMemory => StreamCode::ResourceExhausted,
+        io::ErrorKind::StorageFull | io::ErrorKind::OutOfMemory | io::ErrorKind::QuotaExceeded => {
+            StreamCode::ResourceExhausted
+        }
         _ => StreamCode::Internal,
     };
     error(code, err.to_string())
@@ -1090,6 +1094,105 @@ mod tests {
         fresh.write_all(b"accepted")?;
         fresh.commit_before(u64::MAX)?;
         assert_eq!(fs::read(root.join("file"))?, b"accepted");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn quota_rechecks_issued_upload_before_publish_and_keeps_download() -> anyhow::Result<()>
+    {
+        use gsm_plugin_file_manager::quota::Quota;
+        use gsm_plugin_sdk::{Call, TaskContext};
+        use serde_json::json;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("game");
+        let node = Uuid::new_v4();
+        let access = Access::for_node(&node.to_string())?;
+        let generation = access.generation()?;
+        let scope = access.bind_directory(root.to_str().unwrap(), &generation, true, false)?;
+        let quota = Quota::open(temp.path())?;
+        rusqlite::Connection::open(temp.path().join("file-manager/storage-quota/index.sqlite"))?
+            .execute("UPDATE settings SET enabled=1", [])?;
+        let manager = Arc::new(Manager::new(access, node).with_quota(quota.clone()));
+        let transfers = Transfers::new(manager.clone());
+        let bound = instance::open(&transfers.access, &scope)?;
+        let id = Uuid::new_v4();
+        let call = |action: &str, input: serde_json::Value| Call {
+            request_id: Uuid::new_v4().to_string(),
+            action: action.into(),
+            input: input.as_object().unwrap().clone(),
+        };
+        let mut input = json!({"scope":scope,"provider":"process.native","instanceId":id,"revision":"1","quotaBytes":"1"});
+        quota
+            .clone()
+            .handle(
+                &manager,
+                call("file.storageQuota.configure", input.clone()),
+                TaskContext::cancellation_signal_for_test().0,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        assert!(check_upload(&bound, &generation, "file", None).is_err());
+        input.as_object_mut().unwrap().remove("quotaBytes");
+        quota
+            .handle(
+                &manager,
+                call("file.storageQuota.scan", input),
+                TaskContext::cancellation_signal_for_test().0,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let mut pending = Vec::new();
+        for path in ["direct", "proxy"] {
+            check_upload(&bound, &generation, path, None)?;
+            let spec = ScopedPath {
+                path: path.into(),
+                scope: scope.clone(),
+                max_bytes: None,
+                expires_at: None,
+                revision: None,
+            };
+            let grant = transfers
+                .issue(
+                    path.into(),
+                    generation.clone(),
+                    wire::Direction::Upload,
+                    false,
+                    None,
+                    None,
+                    Some(spec),
+                    None,
+                )
+                .unwrap();
+            let ticket = transfers.find(&grant.id).unwrap();
+            let active = ticket
+                .claim(&grant.ticket, wire::Direction::Upload)
+                .unwrap();
+            let mut w = ticket.access(&transfers.access)?.begin_write(
+                path,
+                &generation,
+                WriteMode::CreateNew,
+            )?;
+            w.write_all(b"ok")?;
+            pending.push((active, w));
+        }
+        for (i, (mut active, w)) in pending.into_iter().enumerate() {
+            let result = w.commit_before(active.ticket.begin_publish()?);
+            if i == 0 {
+                result?;
+                active.complete();
+            } else {
+                let cause = result.unwrap_err();
+                assert_eq!(cause.kind(), io::ErrorKind::QuotaExceeded);
+                let error = io_stream(cause);
+                assert!(matches!(error.code, StreamCode::ResourceExhausted));
+                active.fail(&error.message);
+                assert!(matches!(active.ticket.snapshot().state, wire::State::Failed));
+                assert!(active.ticket.snapshot().error.contains("磁盘限额"));
+            }
+        }
+        assert!(bound.open_read("direct", &generation).is_ok());
+        assert!(!root.join("proxy").exists());
         Ok(())
     }
 

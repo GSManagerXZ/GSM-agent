@@ -1,10 +1,11 @@
 [package]
 name = "gsm-plugin-file-manager"
-version = "0.2.6"
+version = "0.2.9"
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rusqlite = { version = "0.39", features = ["bundled"] }
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true

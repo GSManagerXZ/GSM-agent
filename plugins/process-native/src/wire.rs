@@ -35,6 +35,8 @@ pub struct Hello {
     pub jdk_guard: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub resolve_save: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub storage_quota_version: u32,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -158,6 +160,7 @@ mod tests {
         assert!(!hello.native_console_input);
         assert!(!hello.java_home);
         assert!(!hello.resolve_save);
+        assert_eq!(hello.storage_quota_version, 0);
         assert_eq!(serde_json::to_value(&hello).unwrap(), legacy);
         hello.native_interrupt = true;
         hello.native_console_input = true;

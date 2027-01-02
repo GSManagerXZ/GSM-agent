@@ -58,6 +58,7 @@ pub struct Link {
     pub cpu_cores: bool,
     pub java_home: bool,
     pub jdk_guard: bool,
+    pub storage_quota_version: u32,
 }
 impl Link {
     pub fn supports_resources(&self) -> bool {
@@ -324,6 +325,7 @@ pub async fn start(state: &Path) -> Result<Link> {
             || !hello.java_home
             || !hello.jdk_guard
             || !hello.resolve_save
+            || hello.storage_quota_version == 0
         {
             // 只在 Worker 激活时尝试一次。旧版 Retire 原子核对活运行与在途操作；不得强制退出。
             match ipc::request(
@@ -355,6 +357,7 @@ pub async fn start(state: &Path) -> Result<Link> {
                 node,
                 owner: owner.owner_id,
                 resource_protocol: hello.resource_protocol,
+                storage_quota_version: hello.storage_quota_version,
                 stop_control: hello.stop_control,
                 event_policy: hello.event_policy,
                 scheduled_control: hello.scheduled_control,
@@ -429,6 +432,7 @@ pub async fn start(state: &Path) -> Result<Link> {
                 node,
                 owner: current.owner_id,
                 resource_protocol: hello.resource_protocol,
+                storage_quota_version: hello.storage_quota_version,
                 stop_control: hello.stop_control,
                 event_policy: hello.event_policy,
                 scheduled_control: hello.scheduled_control,

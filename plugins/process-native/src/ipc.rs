@@ -108,6 +108,7 @@ async fn handle(
                     java_home: true,
                     jdk_guard: true,
                     resolve_save: true,
+                    storage_quota_version: 1,
                     ..hello
                 },
             )
@@ -233,6 +234,7 @@ async fn open(state: &Path, node: Uuid, owner: Uuid) -> io::Result<(Client, Hell
                     java_home: false,
                     jdk_guard: false,
                     resolve_save: false,
+                    storage_quota_version: 0,
                 },
             )
             .await?;

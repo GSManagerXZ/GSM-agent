@@ -14,10 +14,13 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 mod clone;
+mod publication;
 pub use clone::{
     CloneKind, CloneNode, ClonePhase, CloneProgress, CloneReceipt, CloneRequest, CloneStep,
     MAX_CLONE_DEPTH,
 };
+pub use publication::{Change, Publication};
+use publication::{Destination, Observer, Staged};
 
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
@@ -127,6 +130,20 @@ pub struct DirectoryBinding {
     pub can_remove: bool,
 }
 
+/// 统计专用，不携带可用于读写的身份或版本。游标只在当前扫描上下文保留。
+#[derive(Serialize, Deserialize)]
+pub struct MetadataPage {
+    pub entries: Vec<(String, EntryKind, u64)>,
+    pub next: Option<i64>,
+}
+
+#[derive(Default)]
+pub struct MetadataCursor {
+    offset: i64,
+    #[cfg(windows)]
+    handle: Option<std::fs::File>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WriteMode {
     CreateNew,
@@ -135,17 +152,24 @@ pub enum WriteMode {
 }
 
 #[derive(Clone)]
-pub struct Access(platform::Client);
+pub struct Access(platform::Client, Observer);
 
 impl Access {
     pub fn from_env() -> io::Result<Self> {
-        platform::Client::from_env().map(Self)
+        platform::Client::from_env().map(|client| Self(client, Observer::default()))
     }
     pub fn for_node(node_id: &str) -> io::Result<Self> {
-        platform::Client::for_node(node_id).map(Self)
+        platform::Client::for_node(node_id).map(|client| Self(client, Observer::default()))
+    }
+    pub fn with_publication(mut self, callback: std::sync::Arc<dyn Publication>) -> Self {
+        self.1.callback = Some(callback);
+        self
+    }
+    pub fn check_publication(&self) -> io::Result<()> {
+        self.1.check()
     }
     pub fn recursive(&self) -> Self {
-        Self(self.0.recursive())
+        Self(self.0.recursive(), self.1.clone())
     }
     pub fn generation(&self) -> io::Result<String> {
         self.0.generation()
@@ -188,7 +212,9 @@ impl Access {
         if !self.is_instance() || expected.birth.is_none() {
             return Err(denied("需要实例目录和有效的源目录证明"));
         }
-        self.0.move_directory(from, to, generation, expected)
+        self.1.mutate(Change::Move(from, to), || {
+            self.0.move_directory(from, to, generation, expected)
+        })
     }
     pub fn instance_available(&self, generation: &str) -> io::Result<bool> {
         self.0.instance_available(generation)
@@ -196,11 +222,36 @@ impl Access {
     pub fn instance_batch_available(&self, generation: &str) -> io::Result<bool> {
         self.0.instance_batch_available(generation)
     }
+    pub fn metadata_available(&self, generation: &str) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        return self.0.metadata_available(generation);
+        #[cfg(windows)]
+        self.instance_available(generation)
+    }
+    pub fn metadata_page(
+        &self,
+        path: &str,
+        generation: &str,
+        cursor: &mut MetadataCursor,
+    ) -> io::Result<MetadataPage> {
+        if !self.is_instance() {
+            return Err(denied("磁盘统计需要已绑定的实例目录"));
+        }
+        let page = self.0.metadata_page(path, generation, cursor)?;
+        cursor.offset = page.next.unwrap_or_default();
+        Ok(page)
+    }
     pub fn instance(&self, scope: &DirectoryBinding) -> io::Result<Self> {
         if scope.proof.birth.as_deref().is_none_or(str::is_empty) {
             return Err(unsupported("缺少可核实的工作目录创建时间"));
         }
-        self.0.instance(scope).map(Self)
+        Ok(Self(
+            self.0.instance(scope)?,
+            Observer {
+                scope: Some(scope.clone().into()),
+                callback: self.1.callback.clone(),
+            },
+        ))
     }
     pub fn is_instance(&self) -> bool {
         self.0.is_instance()
@@ -229,15 +280,33 @@ impl Access {
         generation: &str,
         mode: WriteMode,
     ) -> io::Result<WriteHandle> {
-        self.0
-            .begin_write(path, generation, mode)
-            .map(|inner| WriteHandle(Some(inner)))
+        self.1.check()?;
+        self.0.begin_write(path, generation, mode).map(|inner| {
+            WriteHandle(
+                Some(inner),
+                self.1
+                    .active()
+                    .then(|| Destination::Direct(self.1.clone(), path.into())),
+            )
+        })
     }
     pub fn mkdir(&self, path: &str, generation: &str) -> io::Result<()> {
-        self.0.mkdir(path, generation)
+        self.1.mutate(Change::CreateDirectory(path), || {
+            self.0.mkdir(path, generation)
+        })
     }
     pub fn rename(&self, from: &str, to: &str, generation: &str) -> io::Result<()> {
-        self.0.rename(from, to, generation)
+        self.1.run(
+            Change::Move(from, to),
+            || self.0.rename(from, to, generation),
+            |_| self.moved_size(to, generation),
+        )
+    }
+    fn moved_size(&self, path: &str, generation: &str) -> Option<u64> {
+        self.stat(path, generation)
+            .ok()
+            .filter(|item| item.kind == EntryKind::File)
+            .map(|item| item.size)
     }
     /// 仅实例视图；目标版本为空时只允许创建，不向旧执行器降级。
     pub fn instance_move(
@@ -251,10 +320,16 @@ impl Access {
         if !self.is_instance() || from == to || source.is_empty() || target == Some("") {
             return Err(invalid("实例移动缺少有效的绑定、路径或版本"));
         }
-        self.0.instance_move(from, to, generation, source, target)
+        self.1.run(
+            Change::Move(from, to),
+            || self.0.instance_move(from, to, generation, source, target),
+            |_| self.moved_size(to, generation),
+        )
     }
     pub fn delete(&self, path: &str, generation: &str, directory: bool) -> io::Result<()> {
-        self.0.delete(path, generation, directory, None)
+        self.1.mutate(Change::Delete(path), || {
+            self.0.delete(path, generation, directory, None)
+        })
     }
     /// 标识复核仅用于检测可见变化，不是与外部进程原子比较并删除。
     pub fn delete_if(
@@ -264,8 +339,10 @@ impl Access {
         directory: bool,
         expected_identity: &str,
     ) -> io::Result<()> {
-        self.0
-            .delete(path, generation, directory, Some(expected_identity))
+        self.1.mutate(Change::Delete(path), || {
+            self.0
+                .delete(path, generation, directory, Some(expected_identity))
+        })
     }
     pub fn bind_directory(
         &self,
@@ -291,9 +368,15 @@ impl Access {
         self.0.remove_bound_directory(path, generation, proof)
     }
     pub fn begin_directory(&self, path: &str, generation: &str) -> io::Result<DirectoryStage> {
-        self.0
-            .begin_directory(path, generation)
-            .map(|inner| DirectoryStage(Some(inner)))
+        self.1.check()?;
+        self.0.begin_directory(path, generation).map(|inner| {
+            DirectoryStage(
+                Some(inner),
+                self.1
+                    .active()
+                    .then(|| (self.1.clone(), path.into(), Staged::default())),
+            )
+        })
     }
     pub fn import_available(&self, generation: &str) -> io::Result<bool> {
         #[cfg(target_os = "linux")]
@@ -313,7 +396,7 @@ impl Access {
         }
         self.0
             .begin_import(path, generation, parent)
-            .map(|inner| DirectoryStage(Some(inner)))
+            .map(|inner| DirectoryStage(Some(inner), None))
     }
     /// 现有执行器是否支持新版目录克隆；旧执行器优雅降级为 false。
     pub fn clone_version(&self, generation: &str) -> io::Result<bool> {
@@ -382,13 +465,33 @@ impl Seek for ReadHandle {
 }
 
 /// Drop 不是确认取消；需要确定结果时显式调用 abort。
-pub struct WriteHandle(Option<platform::Writer>);
+pub struct WriteHandle(Option<platform::Writer>, Option<Destination>);
 impl WriteHandle {
-    pub fn commit(mut self) -> io::Result<Entry> {
-        self.0.take().unwrap().commit()
+    fn publish(
+        mut self,
+        run: impl FnOnce(platform::Writer) -> io::Result<Entry>,
+    ) -> io::Result<Entry> {
+        let writer = self.0.take().unwrap();
+        match self.1 {
+            Some(Destination::Direct(observer, path)) => {
+                observer.run(Change::Write(&path), || run(writer), |e| Some(e.size))
+            }
+            Some(Destination::Staged(files, path)) => {
+                let entry = run(writer)?;
+                files
+                    .lock()
+                    .map_err(|_| io::Error::other("暂存清单不可用"))?
+                    .push((path, entry.size));
+                Ok(entry)
+            }
+            None => run(writer),
+        }
     }
-    pub fn commit_before(mut self, unix_ms: u64) -> io::Result<Entry> {
-        self.0.take().unwrap().commit_before(unix_ms)
+    pub fn commit(self) -> io::Result<Entry> {
+        self.publish(|writer| writer.commit())
+    }
+    pub fn commit_before(self, unix_ms: u64) -> io::Result<Entry> {
+        self.publish(|writer| writer.commit_before(unix_ms))
     }
     pub fn abort(mut self) -> io::Result<()> {
         self.0.take().unwrap().abort()
@@ -403,8 +506,36 @@ impl Write for WriteHandle {
     }
 }
 
-pub struct DirectoryStage(Option<platform::Directory>);
+pub struct DirectoryStage(
+    Option<platform::Directory>,
+    Option<(Observer, String, Staged)>,
+);
 impl DirectoryStage {
+    fn publish(
+        &mut self,
+        child: Option<&str>,
+        run: impl FnOnce(&mut Option<platform::Directory>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Some((observer, target, files)) = &self.1 else {
+            return run(&mut self.0);
+        };
+        let files = files
+            .lock()
+            .map_err(|_| io::Error::other("暂存清单不可用"))?;
+        observer.mutate(
+            Change::Tree {
+                target,
+                child,
+                files: &files,
+            },
+            || run(&mut self.0),
+        )
+    }
+    fn staged(&self, path: &str) -> Option<Destination> {
+        self.1
+            .as_ref()
+            .map(|(_, _, files)| Destination::Staged(files.clone(), path.into()))
+    }
     pub fn mkdir(&self, relative: &str) -> io::Result<()> {
         self.0.as_ref().unwrap().mkdir(relative)
     }
@@ -413,7 +544,7 @@ impl DirectoryStage {
             .as_ref()
             .unwrap()
             .begin_write(relative)
-            .map(|inner| WriteHandle(Some(inner)))
+            .map(|inner| WriteHandle(Some(inner), self.staged(relative)))
     }
     pub fn begin_import_file(&self, relative: &str, mode: u32) -> io::Result<WriteHandle> {
         #[cfg(target_os = "linux")]
@@ -423,7 +554,7 @@ impl DirectoryStage {
                 .as_ref()
                 .unwrap()
                 .begin_executable(relative, mode & 0o111)?;
-            return Ok(WriteHandle(Some(inner)));
+            return Ok(WriteHandle(Some(inner), self.staged(relative)));
         }
         #[cfg(windows)]
         let _ = mode;
@@ -431,17 +562,24 @@ impl DirectoryStage {
     }
     /// Publish a newly staged tree with the owner of an existing instance directory.
     /// An absent or empty reference selects the instance root. Windows inherits the usual ACL.
-    pub fn commit_inheriting(mut self, reference: &str) -> io::Result<()> {
+    pub fn commit_inheriting(self, reference: &str) -> io::Result<()> {
         #[cfg(target_os = "linux")]
-        return self.0.take().unwrap().commit_inheriting(reference);
+        {
+            let mut stage = self;
+            stage.publish(None, |tree| {
+                tree.take().unwrap().commit_inheriting(reference)
+            })
+        }
         #[cfg(windows)]
         {
             let _ = reference;
-            self.0.take().unwrap().commit()
+            self.commit()
         }
     }
     pub fn publish_child(&mut self, relative_top: &str) -> io::Result<()> {
-        self.0.as_mut().unwrap().publish_child(relative_top)
+        self.publish(Some(relative_top), |tree| {
+            tree.as_mut().unwrap().publish_child(relative_top)
+        })
     }
     /// Identity of the still-unpublished staged directory, captured from its handle.
     pub fn proof(&self) -> io::Result<DirectoryProof> {
@@ -452,7 +590,7 @@ impl DirectoryStage {
         Ok(proof)
     }
     pub fn commit(mut self) -> io::Result<()> {
-        self.0.take().unwrap().commit()
+        self.publish(None, |tree| tree.take().unwrap().commit())
     }
     pub fn abort(mut self) -> io::Result<()> {
         self.0.take().unwrap().abort()

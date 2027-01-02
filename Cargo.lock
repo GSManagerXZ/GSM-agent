@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-file-access"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "libc",
  "serde",
@@ -1088,7 +1088,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-file-manager"
-version = "0.2.6"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1107,6 +1107,7 @@ dependencies = [
  "lzma-rust2",
  "rar-reader",
  "rcgen",
+ "rusqlite",
  "rustls",
  "rustls-platform-verifier",
  "serde",
@@ -1225,12 +1226,13 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-process-docker"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "anyhow",
  "bytes",
  "chrono",
  "fs2",
+ "gsm-file-access",
  "gsm-node-api",
  "gsm-plugin-sdk",
  "gsm-steam-maintenance",
@@ -1241,6 +1243,7 @@ dependencies = [
  "libc",
  "prost",
  "prost-types",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1253,11 +1256,12 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-process-native"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "fs2",
+ "gsm-file-access",
  "gsm-java-home",
  "gsm-node-api",
  "gsm-plugin-sdk",
@@ -1266,6 +1270,7 @@ dependencies = [
  "hex",
  "libc",
  "prost",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",

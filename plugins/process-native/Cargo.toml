@@ -1,6 +1,6 @@
 [package]
 name = "gsm-plugin-process-native"
-version = "0.3.13"
+version = "0.3.14"
 edition.workspace = true
 rust-version.workspace = true
 
@@ -9,6 +9,8 @@ name = "gsm-plugin-process-native"
 path = "src/main.rs"
 
 [dependencies]
+rusqlite = { version = "0.39", features = ["bundled"] }
+gsm-file-access = { path = "../../crates/file-access" }
 anyhow.workspace = true
 base64.workspace = true
 fs2.workspace = true

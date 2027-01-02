@@ -73,6 +73,58 @@ fn current(service: &Service, id: Uuid) -> Instance {
     service.inner.lock().unwrap().data.instances[&id].clone()
 }
 
+#[test]
+fn quota_blocks_native_and_pty_launch_boot_and_crash_without_changing_events() {
+    for mode in [Mode::Native, Mode::Pty] {
+        let root = tempfile::tempdir().unwrap();
+        let service = Arc::new(Service::open(root.path(), Uuid::new_v4(), false).unwrap());
+        let mut policy = crash_policy(CrashCondition::Always, 3);
+        policy.auto_start.enabled = true;
+        let config = command(mode, "missing-quota-fixture", &[]);
+        let id = create(&service, config.clone(), policy.clone());
+        let _db = crate::storage_gate::fixture(root.path(), id);
+        assert!(
+            service
+                .start(id, config.clone())
+                .unwrap_err()
+                .message
+                .contains("磁盘用量超限")
+        );
+        let epoch = service.inner.lock().unwrap().schedule_epochs[&id];
+        service.auto_start(id, epoch, Duration::ZERO);
+        let before = current(&service, id);
+        assert!(before.run.is_none());
+        assert!(
+            before
+                .event_state
+                .last_event
+                .unwrap()
+                .message
+                .contains("磁盘用量超限")
+        );
+        let mut run = Run::starting(&config);
+        run.state = State::Exited;
+        service
+            .inner
+            .lock()
+            .unwrap()
+            .data
+            .update_run(id, run.clone());
+        service.crash_restart(id, run.clone(), epoch, 1, Duration::ZERO);
+        let after = current(&service, id);
+        assert_eq!(after.run.unwrap().run_id, run.run_id);
+        assert!(
+            after
+                .event_state
+                .last_event
+                .unwrap()
+                .message
+                .contains("磁盘用量超限")
+        );
+        assert_eq!(after.events, policy);
+    }
+}
+
 fn invoke(service: &Arc<Service>, action: &str, input: Value) -> Answer {
     service.dispatch(
         Command::Invoke {

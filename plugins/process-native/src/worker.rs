@@ -439,7 +439,7 @@ async fn invoke(link: &Link, call: Call, task: TaskContext) -> Result<Object, Ca
             return Err(CallError::invalid("控制能力查询不接受参数"));
         }
         return as_object(
-            json!({"gracefulStop":link.stop_control,"forceStop":link.stop_control,"stopOnStdinEof":link.stop_control && cfg!(windows),"eventPolicy":link.event_policy,"kill":link.scheduled_control,"managedStdin":link.scheduled_control,"cpuCores":link.cpu_cores,"javaHome":link.java_home}),
+            json!({"gracefulStop":link.stop_control,"forceStop":link.stop_control,"stopOnStdinEof":link.stop_control && cfg!(windows),"eventPolicy":link.event_policy,"kill":link.scheduled_control,"managedStdin":link.scheduled_control,"cpuCores":link.cpu_cores,"javaHome":link.java_home,"storageQuotaVersion":link.storage_quota_version}),
         );
     }
     check_java_support(link.java_home, &action, &input)?;
@@ -953,7 +953,7 @@ fn declarations() -> Vec<Action> {
                     "kill",
                     "managedStdin",
                 ],
-                json!({"gracefulStop":{"type":"boolean"},"forceStop":{"type":"boolean"},"stopOnStdinEof":{"type":"boolean"},"eventPolicy":{"type":"boolean"},"kill":{"type":"boolean"},"managedStdin":{"type":"boolean"},"cpuCores":{"type":"boolean"},"javaHome":{"type":"boolean"}}),
+                json!({"gracefulStop":{"type":"boolean"},"forceStop":{"type":"boolean"},"stopOnStdinEof":{"type":"boolean"},"eventPolicy":{"type":"boolean"},"kill":{"type":"boolean"},"managedStdin":{"type":"boolean"},"cpuCores":{"type":"boolean"},"javaHome":{"type":"boolean"},"storageQuotaVersion":{"type":"integer"}}),
             ),
         ),
         ("instance.restart", targeted, instance.clone()),

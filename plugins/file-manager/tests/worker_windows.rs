@@ -25,6 +25,7 @@ impl Worker {
         .unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_gsm-plugin-file-manager"))
             .env("GSM_NODE_STATE_DIRECTORY", state)
+            .env(gsm_plugin_sdk::CONFIG_PATH_ENV, state.join("config.json"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -189,6 +190,41 @@ impl Worker {
         let queued = self.submit_batch(scope, input).await;
         self.call("file.instance.task", queued, true).await.unwrap()
     }
+}
+
+#[tokio::test]
+async fn quota_worker_creates_disabled_config_and_keeps_existing_values() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("config.json");
+    for (saved, enabled, minutes) in [
+        (None, false, 60),
+        (Some(json!({"runningScanIntervalMinutes":17})), false, 17),
+        (
+            Some(json!({"storageQuotaEnabled":true,"runningScanIntervalMinutes":45})),
+            true,
+            45,
+        ),
+        (Some(json!({"storageQuotaEnabled":false})), false, 60),
+    ] {
+        if let Some(config) = &saved {
+            std::fs::write(&path, config.to_string())?;
+        }
+        let mut worker = Worker::new(temp.path()).await;
+        let caps = worker
+            .call("file.storageQuota.capabilities", json!({}), false)
+            .await
+            .unwrap();
+        assert_eq!(caps["storageQuotaEnabled"], enabled);
+        assert_eq!(caps["runningScanIntervalMinutes"], minutes);
+        worker.close().await;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&path)?)?,
+            saved.unwrap_or_else(
+                || json!({"storageQuotaEnabled":false,"runningScanIntervalMinutes":60})
+            )
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

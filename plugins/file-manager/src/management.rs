@@ -31,6 +31,7 @@ type Reply = Result<Object, CallError>;
 pub struct Manager {
     pub remote: crate::clone::remote::Cache,
     access: Access,
+    pub(crate) quota: Option<Arc<crate::quota::Quota>>,
     node: uuid::Uuid,
     short: Arc<Semaphore>,
     bulk: Arc<Semaphore>,
@@ -46,12 +47,19 @@ impl Manager {
         Self {
             remote: Default::default(),
             access,
+            quota: None,
             node,
             short: Arc::new(Semaphore::new(8)),
             bulk: Arc::new(Semaphore::new(1)),
             clone_lane: Arc::new(Semaphore::new(2)),
             bridge_io: Arc::new(Semaphore::new(8)),
         }
+    }
+
+    pub fn with_quota(mut self, quota: Arc<crate::quota::Quota>) -> Self {
+        self.access = self.access.with_publication(quota.clone());
+        self.quota = Some(quota);
+        self
     }
 
     pub fn node(&self) -> uuid::Uuid {

@@ -590,6 +590,7 @@ impl Service {
             }
             let config = instance.config.clone();
             if matches!(kind, Lifecycle::Start | Lifecycle::Restart) {
+                self.check_storage(id, &config)?;
                 verify_resources(&config)?;
                 if kind == Lifecycle::Restart {
                     config.java(&self.path).map_err(|e| {
@@ -674,7 +675,13 @@ impl Service {
         answer
     }
 
+    fn check_storage(&self, id: Uuid, config: &model::Config) -> Result<(), Fault> {
+        crate::storage_gate::check(&self.path, id, config.cwd.as_deref().into_iter())
+            .map_err(|e| Fault::unavailable(format!("未启动：磁盘配额核对失败：{e:#}")))
+    }
+
     fn start(self: &Arc<Self>, id: Uuid, config: model::Config) -> Result<(), Fault> {
+        self.check_storage(id, &config)?;
         // 监督器直接调用此处，不能只在手动生命周期入口核对当前 CPU 集合。
         verify_resources(&config)?;
         let mut run = Run::starting(&config);

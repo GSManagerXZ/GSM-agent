@@ -6,6 +6,8 @@ mod platform;
 mod resource;
 mod run_logs;
 mod service;
+#[path = "../../storage_gate.rs"]
+mod storage_gate;
 mod store;
 mod terminal;
 mod wire;

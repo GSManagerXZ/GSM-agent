@@ -21,6 +21,9 @@ mod steam_helper;
 #[cfg(target_os = "linux")]
 mod stop_control;
 #[cfg(target_os = "linux")]
+#[path = "../../storage_gate.rs"]
+mod storage_gate;
+#[cfg(target_os = "linux")]
 mod store;
 #[cfg(target_os = "linux")]
 mod supervisor;

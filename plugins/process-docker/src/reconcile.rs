@@ -882,6 +882,15 @@ impl Service {
         Ok(hit)
     }
 
+    fn check_storage(&self, id: Uuid, config: &Config) -> Result<(), Fault> {
+        crate::storage_gate::check(
+            self.store.node_state(),
+            id,
+            config.mounts.iter().map(|m| m.source.as_str()),
+        )
+        .map_err(|e| Fault::unavailable(format!("未启动容器：磁盘配额核对失败：{e:#}")))
+    }
+
     async fn execute(
         &self,
         guard: &Guard,
@@ -896,6 +905,7 @@ impl Service {
         let config = get(data, id)?.instance.config.clone();
         let verify_limits = !config.limits.is_empty() || config.cpu_cores.is_some();
         let requested = if matches!(kind, Lifecycle::Start | Lifecycle::Restart) {
+            self.check_storage(id, &config)?;
             config.validate()?;
             let requested = HostLimits::requested(&config.limits)?;
             if verify_limits {
@@ -1251,6 +1261,7 @@ impl Service {
                 .resource_unverified = false;
         }
         let mut capture = crate::terminal::Startup::prepare(engine, observed).await;
+        self.check_storage(id, &config)?;
         phase(
             guard,
             data,

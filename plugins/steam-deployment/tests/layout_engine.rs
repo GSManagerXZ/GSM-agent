@@ -508,6 +508,13 @@ async fn steam_layout_engine() -> Result<()> {
         fs::write(state.join(name), v.to_string())?;
         fs::set_permissions(state.join(name), fs::Permissions::from_mode(0o600))?;
     }
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../build-manifest.json"))?;
+    let docker_version = manifest["plugins"]
+        .as_array()
+        .and_then(|list| list.iter().find(|p| p["id"] == "process.docker"))
+        .and_then(|p| p["version"].as_str())
+        .ok_or_else(|| anyhow::anyhow!("构建清单缺少 Docker 插件版本"))?;
     let mut f = Fixture {
         steam: Worker::start(
             &state,
@@ -516,7 +523,13 @@ async fn steam_layout_engine() -> Result<()> {
             env!("CARGO_PKG_VERSION"),
         )
         .await?,
-        docker: Worker::start(&state, "GSM_STEAM_QA_DOCKER", "process.docker", "0.2.21").await?,
+        docker: Worker::start(
+            &state,
+            "GSM_STEAM_QA_DOCKER",
+            "process.docker",
+            docker_version,
+        )
+        .await?,
         state,
         stages: vec![],
     };

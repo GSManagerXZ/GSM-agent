@@ -139,6 +139,18 @@ impl Client {
         }
         page.values().map(|p| inspect(p, true)).collect()
     }
+    pub(super) fn metadata_page(
+        &self,
+        path: &str,
+        generation: &str,
+        cursor: &mut MetadataCursor,
+    ) -> io::Result<MetadataPage> {
+        self.check(generation)?;
+        self.instance
+            .as_ref()
+            .ok_or_else(changed)?
+            .metadata_page(path, cursor)
+    }
     pub(super) fn open_read(&self, path: &str, generation: &str) -> io::Result<Reader> {
         self.check(generation)?;
         if let Some(instance) = &self.instance {

@@ -313,8 +313,16 @@ fn list_names(
     scoped: bool,
     visit: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
+    names_chunk(dir, scoped, None, visit).map(drop)
+}
+fn names_chunk(
+    dir: &File,
+    scoped: bool,
+    single_page: Option<bool>,
+    visit: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> io::Result<bool> {
     let mut buffer = [0u64; 512];
-    let mut restart = 1;
+    let mut restart = u8::from(single_page.unwrap_or(true));
     loop {
         let mut status = Status {
             status: 0,
@@ -376,8 +384,11 @@ fn list_names(
             }
             rest = &rest[next..];
         }
+        if single_page.is_some() {
+            return Ok(true);
+        }
     }
-    Ok(())
+    Ok(false)
 }
 pub(super) fn mkdir(path: &Path) -> io::Result<()> {
     let (parent, name) = target(path)?;

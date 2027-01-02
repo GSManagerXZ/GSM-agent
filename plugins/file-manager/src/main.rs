@@ -1,7 +1,7 @@
 mod offline;
 mod transfer;
 
-use gsm_plugin_file_manager::{clone, instance, management, run_decoder, saves};
+use gsm_plugin_file_manager::{clone, instance, management, quota, run_decoder, saves};
 
 use anyhow::Context;
 use gsm_file_access::Access;
@@ -51,12 +51,15 @@ async fn serve() -> anyhow::Result<()> {
         access.clone(),
         state.join("file-manager").join("offline-inputs"),
     )?);
-    let manager = Arc::new(management::Manager::new(access, node));
+    let quota = quota::Quota::open(&state)?;
+    let hooks = quota.hooks(Hooks::default());
+    let manager = Arc::new(management::Manager::new(access, node).with_quota(quota.clone()));
     let transfers = Arc::new(transfer::Transfers::new(manager.clone()));
     let cleanup = manager.clone();
     let bridge_manager = Arc::clone(&manager);
     let transfer_control = Arc::clone(&transfers);
     let mut actions = management::actions();
+    actions.extend(quota::actions());
     actions.push(management::action(
         "file.offline.submit",
         &[
@@ -84,6 +87,7 @@ async fn serve() -> anyhow::Result<()> {
         .map(|name| (*name).to_owned())
         .collect::<Vec<_>>();
     tasks.push("file.offline.download".into());
+    tasks.push(quota::TASK.into());
     let serving = serve_with_streams(
         PLUGIN_ID,
         env!("CARGO_PKG_VERSION"),
@@ -94,8 +98,12 @@ async fn serve() -> anyhow::Result<()> {
             let manager = Arc::clone(&manager);
             let offline = Arc::clone(&offline);
             let transfer_control = Arc::clone(&transfer_control);
+            let quota = Arc::clone(&quota);
             async move {
                 match call.action.as_str() {
+                    action if action.starts_with("file.storageQuota.") => {
+                        quota.handle(&manager, call, context).await
+                    }
                     instance::REVOKE | instance::RENEW => {
                         transfer_control.control(&call.action, &call.input)
                     }
@@ -113,7 +121,7 @@ async fn serve() -> anyhow::Result<()> {
             let transfers = Arc::clone(&transfers);
             async move { transfers.handle(method, payload, peer).await }
         },
-        Hooks::default()
+        hooks
             .with_bridge_imports(vec![gsm_plugin_sdk::BridgeCapability {
                 operations: vec!["download".into()],
                 ..gsm_network_sdk::import()
@@ -131,6 +139,7 @@ async fn serve() -> anyhow::Result<()> {
             // 存档任务与离线下载、目录克隆一样协商协作取消：运行中的备份、
             // 导入、切换或克隆才能被 Panel 的 CancelTask 停止，而不是直接被拒绝。
             .with_cooperative_task_cancellation([
+                quota::TASK,
                 "file.offline.download",
                 saves::TASK,
                 clone::TASK,

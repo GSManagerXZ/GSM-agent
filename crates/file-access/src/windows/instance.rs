@@ -247,6 +247,43 @@ impl Instance {
         list_inner(pins.last().unwrap(), after, limit, true)
     }
 
+    pub(in crate::windows) fn metadata_page(
+        &self,
+        path: &str,
+        cursor: &mut MetadataCursor,
+    ) -> io::Result<MetadataPage> {
+        let pins = self.pin(&parts(path)?)?;
+        let dir = pins.last().unwrap();
+        // 片间只保留允许共享删除的枚举句柄；续读前逐层重新固定并核对目录对象。
+        if cursor.handle.is_none() {
+            let (root, parts) = split(Path::new(&final_path(dir)?))?;
+            cursor.handle = Some(descend(root, &parts)?);
+        }
+        let handle = cursor.handle.as_ref().unwrap();
+        if proof(handle)? != proof(dir)? {
+            return Err(changed());
+        }
+        let mut entries = Vec::new();
+        let more = names_chunk(handle, true, Some(cursor.offset == 0), &mut |name| {
+            let file = match child(dir, OsStr::new(name), 0, false, 1, true) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                r => r?,
+            };
+            let item = entry(Path::new(name), &file)?;
+            if item.kind != EntryKind::Other {
+                entries.push((name.to_owned(), item.kind, item.size));
+            }
+            Ok(())
+        })?;
+        if !more {
+            cursor.handle = None;
+        }
+        Ok(MetadataPage {
+            entries,
+            next: more.then_some(1),
+        })
+    }
+
     pub(in crate::windows) fn writer(&self, path: &str, mode: WriteMode) -> io::Result<Stage> {
         let (pins, name) = self.target(path)?;
         let parent = pins.last().unwrap();

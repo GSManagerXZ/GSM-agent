@@ -741,6 +741,7 @@ impl Session {
                         *request,
                         Request::Stat { .. }
                             | Request::List { .. }
+                            | Request::MetadataPage { .. }
                             | Request::OpenRead { .. }
                             | Request::BeginWrite { .. }
                             | Request::BeginDirectory { .. }
@@ -960,6 +961,7 @@ impl Session {
             | Request::DirectoryBindingVersion {}
             | Request::InstanceVersion {}
             | Request::InstanceBatchVersion {}
+            | Request::MetadataVersion {}
             | Request::ImportVersion {}
             | Request::CloneVersion {} => Ok(Value::Text("1".into())),
             Request::CloneBegin {
@@ -989,6 +991,9 @@ impl Session {
                 .remove_bound_directory(&path, &proof)
                 .map(Value::Removed),
             Request::Stat { path } => root.stat(&path).map(Value::Entry),
+            Request::MetadataPage { path, offset } if self.instance.is_some() => {
+                root.metadata_page(&path, offset).map(Value::MetadataPage)
+            }
             Request::List { path, after, limit } => root
                 .list(&path, after.as_deref(), limit)
                 .map(Value::Entries),

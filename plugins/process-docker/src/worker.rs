@@ -183,6 +183,8 @@ struct StopTarget {
     run_id: Uuid,
     #[serde(default)]
     stop_input: String,
+    #[serde(default)]
+    graceful_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -198,6 +200,11 @@ fn lifecycle_target(kind: Lifecycle, input: Value) -> Result<Target, Fault> {
     match kind {
         Lifecycle::Stop => {
             let stop: StopTarget = parse(input)?;
+            if stop.graceful_only && stop.stop_input.is_empty() {
+                return Err(Fault::unavailable(
+                    "未配置正常退出输入，未调用可能自动强杀的 Engine 停止；请核对实例配置",
+                ));
+            }
             Ok(Target {
                 instance_id: stop.instance_id,
                 run_id: Some(stop.run_id),
@@ -219,6 +226,10 @@ async fn dispatch(service: &Service, call: Call, context: TaskContext) -> Result
     }
     let input = Value::Object(call.input);
     let response = match call.action.as_str() {
+        "instance.controlCapabilities" => {
+            let _: Empty = parse(input)?;
+            json!({"storageQuotaVersion":1})
+        }
         "instance.list" => {
             let _: Empty = parse(input)?;
             service.query(None).await?
@@ -352,7 +363,7 @@ fn declarations() -> Vec<Action> {
     );
     let stop = schema(
         &["instanceId", "runId"],
-        json!({"instanceId":id,"runId":id,"stopInput":{"type":"string","maxLength":4096,"description":"主终端原样输入，UTF-8 不超过 4096 字节且不含空字符；Ctrl+C 传单字节 0x03，不附加回车。留空使用 Engine 停止。"}}),
+        json!({"instanceId":id,"runId":id,"gracefulOnly":{"type":"boolean","default":false,"description":"仅正常退出：必须提供非空 stopInput，不回退至 Engine 停止。"},"stopInput":{"type":"string","maxLength":4096,"description":"主终端原样输入，UTF-8 不超过 4096 字节且不含空字符；Ctrl+C 传单字节 0x03，不附加回车。留空默认使用 Engine 停止。"}}),
     );
     let port = schema(
         &["hostPort", "containerPort"],
@@ -446,6 +457,7 @@ fn declarations() -> Vec<Action> {
     pull["then"] = json!({"required":["engineId"]});
     [
         ("instance.list", schema(&[], json!({})), json!({"type":"object","required":["instances"],"properties":{"instances":{"type":"array","items":instance}}})),
+        ("instance.controlCapabilities", schema(&[], json!({})), schema(&["storageQuotaVersion"], json!({"storageQuotaVersion":{"type":"integer"}}))),
         ("instance.get", picked.clone(), instance.clone()),
         ("instance.events.get", picked.clone(), event_view.clone()),
         ("instance.events.save", schema(&["instanceId", "events"], json!({"instanceId":id,"events":event_policy,"resetCircuit":{"type":"boolean","default":false}})), event_view),
@@ -740,6 +752,8 @@ mod tests {
         assert_eq!(serde_json::to_value(&empty).unwrap(), legacy);
         assert!(lifecycle_target(Lifecycle::Restart, params.clone()).is_err());
         assert!(parse::<Target>(params.clone()).is_err());
+        params["gracefulOnly"] = json!(true);
+        assert!(lifecycle_target(Lifecycle::Stop, params.clone()).is_err());
         params["stopInput"] = json!("\u{3}");
         assert_eq!(
             lifecycle_target(Lifecycle::Stop, params.clone())

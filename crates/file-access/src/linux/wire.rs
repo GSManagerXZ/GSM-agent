@@ -18,6 +18,11 @@ pub(super) enum Request {
     DirectoryBindingVersion {},
     InstanceVersion {},
     InstanceBatchVersion {},
+    MetadataVersion {},
+    MetadataPage {
+        path: String,
+        offset: i64,
+    },
     InstanceMove {
         from: String,
         to: String,
@@ -186,6 +191,7 @@ pub(super) enum Opened<T> {
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub(super) enum Value {
+    MetadataPage(crate::MetadataPage),
     Entry(Entry),
     ExecuteBits(u32),
     Entries(Vec<Entry>),

@@ -184,6 +184,14 @@ fn same(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 fn list_names(dir: &File, mut visit: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+    names_chunk(dir, 0, usize::MAX, &mut visit).map(drop)
+}
+fn names_chunk(
+    dir: &File,
+    offset: i64,
+    mut remaining: usize,
+    mut visit: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<Option<i64>> {
     struct Directory(*mut libc::DIR);
     impl Drop for Directory {
         fn drop(&mut self) {
@@ -205,6 +213,9 @@ fn list_names(dir: &File, mut visit: impl FnMut(&str) -> io::Result<()>) -> io::
         return Err(e);
     }
     let ptr = Directory(ptr);
+    if offset != 0 && unsafe { libc::lseek(dup, offset, libc::SEEK_SET) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
     loop {
         let item = unsafe {
             *libc::__errno_location() = 0;
@@ -213,7 +224,7 @@ fn list_names(dir: &File, mut visit: impl FnMut(&str) -> io::Result<()>) -> io::
         if item.is_null() {
             let e = unsafe { *libc::__errno_location() };
             return if e == 0 {
-                Ok(())
+                Ok(None)
             } else {
                 Err(io::Error::from_raw_os_error(e))
             };
@@ -223,6 +234,14 @@ fn list_names(dir: &File, mut visit: impl FnMut(&str) -> io::Result<()>) -> io::
             .map_err(|_| invalid("directory entry is not valid Unicode"))?;
         if name != "." && name != ".." {
             visit(name)?;
+            remaining -= 1;
+            if remaining == 0 {
+                let next = unsafe { (*item).d_off };
+                if next == offset || next < 0 {
+                    return Err(invalid("目录未返回有效的续读位置，请核对文件系统"));
+                }
+                return Ok(Some(next));
+            }
         }
     }
 }
@@ -599,6 +618,38 @@ impl Root {
                 result => result.map(Some),
             },
         )
+    }
+    pub(super) fn metadata_page(&self, path: &str, offset: i64) -> io::Result<crate::MetadataPage> {
+        let path = self.path(path)?;
+        let dir = open(&self.dir, path, DIR)?;
+        let mut entries = Vec::new();
+        let next = names_chunk(&dir, offset, 128, |name| {
+            if path == "." && (name == self.hidden || name.starts_with(".gsm-file-staging-")) {
+                return Ok(());
+            }
+            // O_PATH 既不读取正文也不打开设备；openat2 保留原 NO_XDEV 和 NO_SYMLINKS。
+            let file = match open(&dir, name, libc::O_PATH) {
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || (e.kind() == io::ErrorKind::PermissionDenied
+                            && e.raw_os_error().is_none()) =>
+                {
+                    return Ok(());
+                }
+                result => result?,
+            };
+            let meta = file.metadata()?;
+            let kind = if meta.is_dir() {
+                EntryKind::Directory
+            } else if meta.is_file() {
+                EntryKind::File
+            } else {
+                return Ok(());
+            };
+            entries.push((name.to_owned(), kind, meta.len()));
+            Ok(())
+        })?;
+        Ok(crate::MetadataPage { entries, next })
     }
     fn target(&self, path: &str) -> io::Result<Target> {
         let mut target = Target::new(&self.dir, self.path(path)?)?;

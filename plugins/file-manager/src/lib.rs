@@ -8,6 +8,8 @@ mod directory;
 pub mod instance;
 pub mod management;
 #[doc(hidden)]
+pub mod quota;
+#[doc(hidden)]
 pub mod saves;
 mod tree;
 

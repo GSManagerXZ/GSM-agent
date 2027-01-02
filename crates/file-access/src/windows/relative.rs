@@ -874,6 +874,22 @@ impl PublishGuard {
     }
 }
 impl TreeStage {
+    pub(super) fn import(path: &Path, proof: &crate::DirectoryProof) -> io::Result<Self> {
+        let (root, mut parts) = split(path)?;
+        let name = parts.pop().ok_or_else(|| invalid("不能导入到卷根目录"))?;
+        // 整条父路径固定到发布结束，不允许在暂存期间换名或换身。
+        let pins = descend_shared(root, &parts)?;
+        let parent = pins.last().unwrap();
+        if crate::windows::binding::proof(parent)? != *proof {
+            return Err(changed());
+        }
+        match child(parent, &name, 0, false, 1, true) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        }
+        Self::new(Some((parent.try_clone()?, name)), None, pins, true)
+    }
     pub(super) fn create(path: &Path) -> io::Result<Self> {
         let (root, parts) = split(path)?;
         let (parent, merge) = if let Some((name, dirs)) = parts.split_last() {
@@ -1006,7 +1022,17 @@ impl TreeStage {
     }
     pub(super) fn commit(mut self) -> io::Result<()> {
         self.idle()?;
-        self.verify_and_rename()?;
+        if let Err(error) = self.verify_and_rename() {
+            if self.tree.verify_publish {
+                self.abort().map_err(|cleanup| {
+                    io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!("发布失败：{error}；无法确认克隆暂存已清理：{cleanup}"),
+                    )
+                })?;
+            }
+            return Err(error);
+        }
         self.live = false;
         Ok(())
     }

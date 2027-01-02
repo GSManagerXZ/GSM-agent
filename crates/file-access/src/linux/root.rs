@@ -707,6 +707,26 @@ impl Root {
     pub(super) fn writer(&self, path: &str, mode: WriteMode) -> io::Result<StagedFile> {
         StagedFile::new(&self.staging, self.target(path)?, mode)
     }
+    pub(super) fn import_directory(
+        &self,
+        path: &str,
+        proof: crate::DirectoryProof,
+        owner: u32,
+    ) -> io::Result<StagedDirectory> {
+        let mut target = self.target(path)?;
+        if proof.birth.is_none() || crate::linux::binding::proof(&target.parent)? != proof {
+            return Err(changed());
+        }
+        // 仅新树使用已认证服务账号的属主，与创建实例一致；绝不采用包内 UID/GID。
+        target.instance = Some(std::sync::Arc::new(Scope {
+            parent: self.dir.try_clone()?,
+            path: target.dirname.clone(),
+            proof,
+            owner,
+        }));
+        target.check()?;
+        StagedDirectory::new_exclusive(&self.staging, target)
+    }
     pub(super) fn directory(&self, path: &str) -> io::Result<StagedDirectory> {
         let target = if self.path(path)? == "." {
             Target {
@@ -1204,6 +1224,21 @@ impl StagedDirectory {
         sync(&self.dir)
     }
     pub(super) fn commit(mut self) -> io::Result<()> {
+        let result = self.publish();
+        if let Err(error) = result {
+            if self.live {
+                self.abort().map_err(|cleanup| {
+                    io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!("发布失败：{error}；无法确认目录暂存已清理：{cleanup}"),
+                    )
+                })?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+    fn publish(&mut self) -> io::Result<()> {
         if self.target.name == "." {
             return Err(invalid("cannot replace the authorization root"));
         }

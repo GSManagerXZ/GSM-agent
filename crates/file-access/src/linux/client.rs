@@ -536,9 +536,32 @@ impl Client {
         conn.open::<()>(self.scoped(Request::BeginDirectory { path: path.into() }, generation)?)?;
         Ok(Directory { conn })
     }
+    pub(crate) fn begin_import(
+        &self,
+        path: &str,
+        generation: &str,
+        parent: &DirectoryProof,
+    ) -> io::Result<Directory> {
+        let mut conn = self.connect(Some(generation))?;
+        conn.open::<()>(Request::BeginImport {
+            path: path.into(),
+            parent: parent.clone(),
+        })
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("启动目录导入失败，请核对文件执行器是否与插件同批更新：{e}"),
+            )
+        })?;
+        Ok(Directory { conn })
+    }
     pub(crate) fn clone_version(&self, generation: &str) -> io::Result<bool> {
         self.connect(Some(generation))?
             .version(Request::CloneVersion {})
+    }
+    pub(crate) fn import_available(&self, generation: &str) -> io::Result<bool> {
+        self.connect(Some(generation))?
+            .version(Request::ImportVersion {})
     }
 }
 fn connect_local(path: &str) -> io::Result<UnixStream> {
@@ -587,6 +610,11 @@ pub(crate) struct Reader {
 impl Reader {
     pub(crate) fn metadata(&self) -> &Entry {
         &self.metadata
+    }
+    pub(crate) fn execute_bits(&self) -> io::Result<u32> {
+        self.conn
+            .call::<u32>(Request::ReadExecuteBits {}, false)
+            .map(|bits| bits & 0o111)
     }
 }
 impl Read for Reader {
@@ -700,12 +728,18 @@ impl Directory {
         )
     }
     pub(crate) fn begin_write(&self, relative: &str) -> io::Result<Writer> {
-        self.conn.call::<()>(
-            Request::StageBeginWrite {
-                path: relative.into(),
-            },
-            false,
-        )?;
+        self.open_writer(Request::StageBeginWrite {
+            path: relative.into(),
+        })
+    }
+    pub(crate) fn begin_executable(&self, relative: &str, mode: u32) -> io::Result<Writer> {
+        self.open_writer(Request::StageBeginWriteMode {
+            path: relative.into(),
+            mode,
+        })
+    }
+    fn open_writer(&self, request: Request) -> io::Result<Writer> {
+        self.conn.call::<()>(request, false)?;
         Ok(Writer {
             conn: self.conn.clone(),
             done: false,

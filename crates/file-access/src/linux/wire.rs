@@ -92,6 +92,10 @@ pub(super) enum Request {
     BeginDirectory {
         path: String,
     },
+    BeginImport {
+        path: String,
+        parent: DirectoryProof,
+    },
     StageMkdir {
         path: String,
     },
@@ -102,6 +106,8 @@ pub(super) enum Request {
         path: String,
     },
     StageProof {},
+    ImportVersion {},
+    ReadExecuteBits {},
     CloneVersion {},
     CloneBegin {
         source: String,
@@ -181,6 +187,7 @@ pub(super) enum Opened<T> {
 #[serde(untagged)]
 pub(super) enum Value {
     Entry(Entry),
+    ExecuteBits(u32),
     Entries(Vec<Entry>),
     Text(String),
     Proof(DirectoryProof),

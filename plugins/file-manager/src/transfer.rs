@@ -1,6 +1,6 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gsm_file_access::{Access, DirectoryBinding, EntryKind, WriteMode};
-use gsm_plugin_file_manager::instance;
+use gsm_plugin_file_manager::{clone::remote, instance, management::Manager};
 use gsm_plugin_sdk::{CallCode, CallError, Object};
 use gsm_plugin_sdk::{
     StreamCode, StreamError, StreamMethod, StreamOutput, StreamPeer, file_transfer as wire,
@@ -31,6 +31,7 @@ const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 
 pub struct Transfers {
     access: Access,
+    manager: Arc<Manager>,
     tickets: Mutex<HashMap<String, Arc<Ticket>>>,
 }
 
@@ -75,9 +76,10 @@ struct Active {
 }
 
 impl Transfers {
-    pub fn new(access: Access) -> Self {
+    pub fn new(manager: Arc<Manager>) -> Self {
         Self {
-            access,
+            access: manager.access().clone(),
+            manager,
             tickets: Mutex::new(HashMap::new()),
         }
     }
@@ -111,6 +113,26 @@ impl Transfers {
                         StreamCode::InvalidArgument,
                         "传输路径、速率或覆盖选项无效",
                     ));
+                }
+                if remote::is_transfer(&path) {
+                    if direction != wire::Direction::Download {
+                        return Err(error(StreamCode::InvalidArgument, "克隆票据只能下载"));
+                    }
+                    let manager = self.manager.clone();
+                    let key = path.clone();
+                    let (generation, size) =
+                        blocking(move || remote::inspect(&manager, &key)).await?;
+                    let grant = self.issue(
+                        path,
+                        generation,
+                        direction,
+                        false,
+                        max_bytes_per_second,
+                        Some(size),
+                        None,
+                        None,
+                    )?;
+                    return send(&mut output, &grant).await;
                 }
                 let scoped = decode_path(&path)?;
                 let revision = scoped.as_ref().and_then(|spec| spec.revision.clone());
@@ -382,7 +404,11 @@ impl Transfers {
     ) -> Result<(), StreamError> {
         let access = self.access.clone();
         let ticket = active.ticket.clone();
-        let mut read = blocking(move || {
+        let manager = self.manager.clone();
+        let read = blocking(move || {
+            if ticket.scope.is_none() && remote::is_transfer(&ticket.path) {
+                return remote::take(&manager, &ticket.path, &ticket.generation);
+            }
             let access = ticket.access(&access)?;
             let read = access.open_read(&ticket.path, &ticket.generation)?;
             verify_download(
@@ -400,12 +426,15 @@ impl Transfers {
                     "下载目标已更换，请重新申请",
                 ));
             }
-            Ok(read)
+            Ok((
+                read.metadata().size,
+                read.metadata().name.clone(),
+                Box::new(read) as Box<dyn Read + Send>,
+            ))
         })
         .await?;
         active.ticket.live()?;
-        let size = read.metadata().size;
-        let name = read.metadata().name.clone();
+        let (size, name, mut read) = read;
         active.total(Some(size));
         send(
             output,
@@ -1067,7 +1096,7 @@ mod tests {
     #[test]
     fn instance_ticket_renewal_is_bounded_and_revocation_is_irreversible() {
         let access = Access::for_node(&Uuid::nil().to_string()).unwrap();
-        let transfers = Transfers::new(access);
+        let transfers = Transfers::new(Arc::new(Manager::new(access, Uuid::new_v4())));
         let expiry = (SystemTime::now() + Duration::from_secs(5))
             .duration_since(UNIX_EPOCH)
             .unwrap()

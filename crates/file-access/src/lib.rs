@@ -295,6 +295,26 @@ impl Access {
             .begin_directory(path, generation)
             .map(|inner| DirectoryStage(Some(inner)))
     }
+    pub fn import_available(&self, generation: &str) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        return self.0.import_available(generation);
+        #[cfg(windows)]
+        self.clone_version(generation)
+    }
+    /// 跨节点克隆只在提交时核实的父目录下创建新树，不允许合并。
+    pub fn begin_import(
+        &self,
+        path: &str,
+        generation: &str,
+        parent: &DirectoryProof,
+    ) -> io::Result<DirectoryStage> {
+        if self.is_instance() || parent.birth.is_none() {
+            return Err(denied("跨节点克隆需要可核实的目标父目录"));
+        }
+        self.0
+            .begin_import(path, generation, parent)
+            .map(|inner| DirectoryStage(Some(inner)))
+    }
     /// 现有执行器是否支持新版目录克隆；旧执行器优雅降级为 false。
     pub fn clone_version(&self, generation: &str) -> io::Result<bool> {
         if self.is_instance() {
@@ -342,6 +362,13 @@ impl ReadHandle {
     pub fn metadata(&self) -> &Entry {
         self.0.metadata()
     }
+    /// 只读取当前已打开实例文件的执行位。Windows 没有对应的 POSIX 属性。
+    pub fn execute_bits(&self) -> io::Result<u32> {
+        #[cfg(target_os = "linux")]
+        return self.0.execute_bits();
+        #[cfg(windows)]
+        Ok(0)
+    }
 }
 impl Read for ReadHandle {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -387,6 +414,20 @@ impl DirectoryStage {
             .unwrap()
             .begin_write(relative)
             .map(|inner| WriteHandle(Some(inner)))
+    }
+    pub fn begin_import_file(&self, relative: &str, mode: u32) -> io::Result<WriteHandle> {
+        #[cfg(target_os = "linux")]
+        if mode & 0o111 != 0 {
+            let inner = self
+                .0
+                .as_ref()
+                .unwrap()
+                .begin_executable(relative, mode & 0o111)?;
+            return Ok(WriteHandle(Some(inner)));
+        }
+        #[cfg(windows)]
+        let _ = mode;
+        self.begin_write(relative)
     }
     /// Publish a newly staged tree with the owner of an existing instance directory.
     /// An absent or empty reference selects the instance root. Windows inherits the usual ACL.

@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-file-access"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "serde",
@@ -1088,7 +1088,7 @@ dependencies = [
 
 [[package]]
 name = "gsm-plugin-file-manager"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1100,9 +1100,15 @@ dependencies = [
  "gsm-network-sdk",
  "gsm-plugin-sdk",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "lzma-rust2",
  "rar-reader",
+ "rcgen",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sevenz-rust2",
@@ -1111,6 +1117,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "url",
  "uuid",
  "windows-sys 0.61.2",

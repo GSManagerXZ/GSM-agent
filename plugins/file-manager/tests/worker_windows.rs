@@ -15,9 +15,12 @@ struct Worker {
 }
 impl Worker {
     async fn new(state: &Path) -> Self {
+        Self::with_id(state, NODE).await
+    }
+    async fn with_id(state: &Path, node: &str) -> Self {
         std::fs::write(
             state.join("node-identity.json"),
-            json!({"nodeId":NODE}).to_string(),
+            json!({"nodeId":node}).to_string(),
         )
         .unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_gsm-plugin-file-manager"))
@@ -76,7 +79,10 @@ impl Worker {
                 action: action.into(),
                 input: input.as_object().unwrap().clone(),
                 task_id: task.then(|| format!("job-{seq}")),
-                task_generation: (task && action == "file.instanceSave.task").then_some(seq),
+                task_generation: (task
+                    && (action == "file.instanceSave.task"
+                        || action.starts_with("file.cloneDirectory")))
+                .then_some(seq),
             },
         )
         .await
@@ -110,7 +116,9 @@ impl Worker {
         use gsm_plugin_sdk::{TaskRequest, TaskSnapshot, TaskState};
         self.seq += 1;
         let seq = self.seq;
-        input["scope"] = scope.clone();
+        if !scope.is_null() {
+            input["scope"] = scope.clone();
+        }
         write_frame(
             &mut self.input,
             &HostFrame::Call {
@@ -137,7 +145,12 @@ impl Worker {
         else {
             panic!("未按预期提交持久任务：{frame:?}")
         };
-        assert_eq!(action, format!("{name}.task"));
+        assert_eq!(
+            action,
+            name.strip_suffix(".submit")
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{name}.task"))
+        );
         assert_eq!(request_id, format!("batch-{seq}"));
         write_frame(
             &mut self.input,
@@ -176,6 +189,146 @@ impl Worker {
         let queued = self.submit_batch(scope, input).await;
         self.call("file.instance.task", queued, true).await.unwrap()
     }
+}
+
+#[tokio::test]
+async fn clone_workers_exchange_only_a_ticket_and_persist_no_download_url() {
+    use gsm_plugin_sdk::{StreamMethod, file_transfer as wire};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let src = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let other = uuid::Uuid::new_v4().to_string();
+    let mut source = Worker::new(src.path()).await;
+    let mut target = Worker::with_id(dest.path(), &other).await;
+    let game = src.path().join("game");
+    std::fs::create_dir(&game).unwrap();
+    std::fs::write(game.join("map"), b"abc").unwrap();
+    let bound = source
+        .call(
+            "file.resolveDirectory",
+            json!({"path":game,"view":"host"}),
+            false,
+        )
+        .await
+        .unwrap();
+    let submitted=source.submit("file.cloneDirectory.export.submit",&Value::Null,json!({
+        "nodeId":NODE,"generation":bound["binding"]["generation"],"source":game,"sourceView":"host","expectedSourceProof":bound["binding"]["proof"]
+    })).await;
+    let receipt = source
+        .call("file.cloneDirectory.export", submitted, true)
+        .await
+        .unwrap();
+    let size = receipt["size"].as_u64().unwrap();
+    let open = |stream_id, req: &wire::Request| HostFrame::StreamOpen {
+        stream_id,
+        method: StreamMethod::FileTransfer,
+        payload: serde_json::to_vec(req).unwrap(),
+    };
+    write_frame(
+        &mut source.input,
+        &open(
+            1,
+            &wire::Request::Create {
+                direction: wire::Direction::Download,
+                path: receipt["transferPath"].as_str().unwrap().into(),
+                overwrite: false,
+                max_bytes_per_second: None,
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    write_frame(&mut source.input, &HostFrame::StreamPoll { stream_id: 1 })
+        .await
+        .unwrap();
+    let WorkerFrame::StreamEvent { payload, .. } = source.receive().await else {
+        panic!("缺少下载票据")
+    };
+    let grant: wire::Grant = serde_json::from_slice(&payload).unwrap();
+    assert!(matches!(
+        source.receive().await,
+        WorkerFrame::StreamClosed { error: None, .. }
+    ));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let path = format!("/gsm/file-transfer/{}/{}", grant.id, grant.ticket);
+    let url = format!("http://{}{path}", socket.local_addr().unwrap());
+    let caps = target
+        .call("file.directoryCapabilities", json!({}), false)
+        .await
+        .unwrap();
+    let cloned = dest.path().join("new");
+    let task=target.submit("file.cloneDirectory.import.submit",&Value::Null,json!({
+        "nodeId":other,"sourceNodeId":NODE,"generation":caps["generation"],"target":cloned,"targetView":"host","url":url,"size":size as f64,"sha256":receipt["sha256"]
+    })).await;
+    assert!(!task.to_string().contains(&grant.ticket) && task.get("url").is_none());
+    assert!(task["inputRef"].is_string() && task["parentProof"].is_object());
+    let serve = async {
+        let (mut peer, _) = socket.accept().await.unwrap();
+        let mut req = vec![];
+        while !req.ends_with(b"\r\n\r\n") {
+            req.push(peer.read_u8().await.unwrap());
+        }
+        assert!(
+            String::from_utf8(req)
+                .unwrap()
+                .starts_with(&format!("GET {path} HTTP/1.1"))
+        );
+        write_frame(
+            &mut source.input,
+            &open(
+                2,
+                &wire::Request::Begin {
+                    id: grant.id,
+                    ticket: grant.ticket,
+                    direction: wire::Direction::Download,
+                    content_length: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        let mut remaining = size;
+        let mut first = true;
+        while remaining > 0 {
+            write_frame(&mut source.input, &HostFrame::StreamPoll { stream_id: 2 })
+                .await
+                .unwrap();
+            let WorkerFrame::StreamEvent { payload, .. } = source.receive().await else {
+                panic!("传输提前结束")
+            };
+            if first {
+                let opened: wire::Opened = serde_json::from_slice(&payload).unwrap();
+                assert_eq!(opened.size, Some(size));
+                peer.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+                first = false;
+            } else {
+                remaining -= payload.len() as u64;
+                peer.write_all(&payload).await.unwrap();
+            }
+        }
+        assert!(matches!(
+            source.receive().await,
+            WorkerFrame::StreamClosed { error: None, .. }
+        ));
+    };
+    let (served, out) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(12), serve),
+        target.call("file.cloneDirectory.import", task, true)
+    );
+    served.unwrap();
+    let out = out.unwrap();
+    assert_eq!(out["sourceNodeId"], NODE);
+    assert_eq!(out["nodeId"], other);
+    assert_eq!(std::fs::read(cloned.join("map")).unwrap(), b"abc");
+    source.close().await;
+    target.close().await;
 }
 
 #[tokio::test]

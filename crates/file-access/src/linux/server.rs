@@ -591,6 +591,7 @@ pub(super) fn session(
                             Request::OpenRead { .. }
                                 | Request::BeginWrite { .. }
                                 | Request::BeginDirectory { .. }
+                                | Request::BeginImport { .. }
                                 | Request::CloneBegin { .. }
                                 | Request::OpenReadClone { .. }
                         )
@@ -933,7 +934,14 @@ impl Session {
                 _ => Err(invalid("invalid directory transaction command")),
             };
         }
-        if self.reader.is_some() {
+        if let Some(reader) = &self.reader {
+            if matches!(request, Request::ReadExecuteBits {}) && self.instance.is_some() {
+                let meta = reader.metadata()?;
+                if !meta.is_file() || meta.nlink() != 1 {
+                    return Err(denied("实例文件已变化，不能读取执行位"));
+                }
+                return Ok(Value::ExecuteBits(meta.mode() & 0o111));
+            }
             if matches!(request, Request::Abort) {
                 // 发布阶段已自动清理的克隆事务带着在途读取器收尾 Abort：
                 // 报告成功，让插件保留发布前的确定失败（B10）。
@@ -952,6 +960,7 @@ impl Session {
             | Request::DirectoryBindingVersion {}
             | Request::InstanceVersion {}
             | Request::InstanceBatchVersion {}
+            | Request::ImportVersion {}
             | Request::CloneVersion {} => Ok(Value::Text("1".into())),
             Request::CloneBegin {
                 source,
@@ -994,6 +1003,10 @@ impl Session {
             }
             Request::BeginDirectory { path } => {
                 self.directory = Some(root.directory(&path)?);
+                Ok(Value::Unit(()))
+            }
+            Request::BeginImport { path, parent } if self.instance.is_none() => {
+                self.directory = Some(root.import_directory(&path, parent, peer_uid)?);
                 Ok(Value::Unit(()))
             }
             Request::Mkdir { path } => root.mkdir(&path).map(|()| Value::Unit(())),

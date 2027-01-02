@@ -286,6 +286,15 @@ impl Client {
         }
         relative::TreeStage::create(path_arg(path)?).map(Directory)
     }
+    pub(super) fn begin_import(
+        &self,
+        path: &str,
+        generation: &str,
+        parent: &crate::DirectoryProof,
+    ) -> io::Result<Directory> {
+        self.check(generation)?;
+        relative::TreeStage::import(path_arg(path)?, parent).map(Directory)
+    }
     pub(super) fn clone_version(&self, generation: &str) -> io::Result<bool> {
         self.check(generation)?;
         Ok(true)

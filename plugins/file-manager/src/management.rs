@@ -19,6 +19,8 @@ pub const TASKS: &[&str] = &[
     crate::instance::TASK,
     crate::saves::TASK,
     crate::clone::TASK,
+    crate::clone::remote::EXPORT,
+    crate::clone::remote::IMPORT,
 ];
 const MAX_PAGE: usize = 128;
 const MAX_TEXT: usize = 256 * 1024;
@@ -27,6 +29,7 @@ const MAX_PATH: usize = 4096;
 type Reply = Result<Object, CallError>;
 
 pub struct Manager {
+    pub remote: crate::clone::remote::Cache,
     access: Access,
     node: uuid::Uuid,
     short: Arc<Semaphore>,
@@ -41,6 +44,7 @@ pub struct Manager {
 impl Manager {
     pub fn new(access: Access, node: uuid::Uuid) -> Self {
         Self {
+            remote: Default::default(),
             access,
             node,
             short: Arc::new(Semaphore::new(8)),
@@ -50,11 +54,11 @@ impl Manager {
         }
     }
 
-    pub(crate) fn node(&self) -> uuid::Uuid {
+    pub fn node(&self) -> uuid::Uuid {
         self.node
     }
 
-    pub(crate) fn access(&self) -> &Access {
+    pub fn access(&self) -> &Access {
         &self.access
     }
 
@@ -97,6 +101,9 @@ impl Manager {
 
     pub async fn handle(&self, call: Call, context: TaskContext) -> Reply {
         use crate::{directory, instance};
+        if call.action.starts_with("file.cloneDirectory.") && call.action != crate::clone::SUBMIT {
+            return crate::clone::remote::handle(self, call, context).await;
+        }
         if matches!(
             call.action.as_str(),
             crate::saves::ACTION | crate::saves::TASK | crate::saves::CAPABILITIES
@@ -746,6 +753,7 @@ pub fn actions() -> Vec<Action> {
     }
     actions.extend(crate::directory::actions());
     actions.extend(crate::clone::actions());
+    actions.extend(crate::clone::remote::actions());
     actions.extend(crate::instance::actions());
     actions.extend(crate::saves::actions());
     actions

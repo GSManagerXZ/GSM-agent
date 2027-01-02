@@ -51,8 +51,9 @@ async fn serve() -> anyhow::Result<()> {
         access.clone(),
         state.join("file-manager").join("offline-inputs"),
     )?);
-    let transfers = Arc::new(transfer::Transfers::new(access.clone()));
     let manager = Arc::new(management::Manager::new(access, node));
+    let transfers = Arc::new(transfer::Transfers::new(manager.clone()));
+    let cleanup = manager.clone();
     let bridge_manager = Arc::clone(&manager);
     let transfer_control = Arc::clone(&transfers);
     let mut actions = management::actions();
@@ -83,7 +84,7 @@ async fn serve() -> anyhow::Result<()> {
         .map(|name| (*name).to_owned())
         .collect::<Vec<_>>();
     tasks.push("file.offline.download".into());
-    serve_with_streams(
+    let serving = serve_with_streams(
         PLUGIN_ID,
         env!("CARGO_PKG_VERSION"),
         actions,
@@ -133,7 +134,16 @@ async fn serve() -> anyhow::Result<()> {
                 "file.offline.download",
                 saves::TASK,
                 clone::TASK,
+                clone::remote::EXPORT,
+                clone::remote::IMPORT,
             ]),
-    )
-    .await
+    );
+    tokio::pin!(serving);
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+    loop {
+        tokio::select! {
+            result = &mut serving => return result,
+            _ = tick.tick() => cleanup.remote.expire(),
+        }
+    }
 }

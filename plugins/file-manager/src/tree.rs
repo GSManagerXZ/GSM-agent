@@ -190,7 +190,7 @@ pub fn copy_exact(source: impl Read, destination: impl Write, len: u64) -> Resul
     copy_exact_with_check(source, destination, len, &|| Ok(()))
 }
 
-fn copy_exact_with_check(
+pub(crate) fn copy_exact_with_check(
     mut source: impl Read,
     mut destination: impl Write,
     len: u64,

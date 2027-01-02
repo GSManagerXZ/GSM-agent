@@ -148,6 +148,18 @@ impl StagedDirectory {
 
     /// 克隆使用的暂存文件写入：发布时按源权限位收紧（剥离特殊位）。
     pub(crate) fn writer_mode(&self, path: &str, mode: u32) -> io::Result<super::StagedFile> {
+        if self.target.instance.is_some() {
+            // 导入不照搬源属主、读写权限或特殊位；仅叠加源执行位到本机新文件策略。
+            let mut file = self.writer(path)?;
+            super::clear_acl(&file.file)?;
+            let base = if self.target.shared_gid.is_some() {
+                0o660
+            } else {
+                0o600
+            };
+            file.clone_mode = Some(base | (mode & 0o111));
+            return Ok(file);
+        }
         let mut target = Target::new(&self.dir, path)?;
         target.instance = self.target.instance.clone();
         let mut file = super::StagedFile::new(&self.staging, target, WriteMode::CreateNew)?;

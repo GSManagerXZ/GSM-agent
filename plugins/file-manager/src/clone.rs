@@ -1,6 +1,7 @@
 //! `file.cloneDirectory`：把实例/游戏目录原子克隆为全新目录的持久任务。
 //! 提交入口完成全部参数校验与授权代次绑定；执行入口驱动 file-access
 //! 的分批扫描/复制/发布，在推进之间回报进度并响应协作取消。
+pub mod remote;
 use crate::{
     directory,
     management::{

@@ -174,8 +174,21 @@ fn advanced(workspace: &session::Workspace) -> Result<()> {
     );
     #[cfg(target_os = "linux")]
     println!("6. 撤销本开发节点的文件管理授权");
+    println!("7. 设置开发 Agent 监听地址（默认仅本机）");
     match read("选择：")?.as_deref() {
         Some("5") => network_mode(workspace),
+        Some("7") => {
+            let Some(address) = read(
+                "输入本机网卡 IP:端口（IPv6 用 [地址]:端口，0 为自动端口；127.0.0.1:0 恢复默认，回车返回）：",
+            )?
+            else {
+                return Ok(());
+            };
+            if address.is_empty() {
+                return Ok(());
+            }
+            workspace.set_listen(&address, confirm)
+        }
         #[cfg(target_os = "linux")]
         Some("6") => {
             if confirm("停用本开发节点的文件插件并撤销授权？业务文件保留。[y/N] ")?

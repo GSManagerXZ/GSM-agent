@@ -10,6 +10,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs::{self, File, OpenOptions},
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -20,6 +21,42 @@ struct Config {
     client: Option<Binary>,
     #[serde(default)]
     plaintext: bool,
+    listen: Option<SocketAddr>,
+}
+
+impl Config {
+    fn listen(&self) -> SocketAddr {
+        self.listen
+            .unwrap_or_else(|| (Ipv4Addr::LOCALHOST, 0).into())
+    }
+
+    fn serve(&self, command: &mut Command) -> Result<()> {
+        let listen = checked_listen(self.listen())?;
+        command.args([
+            "serve",
+            "--listen",
+            &listen.to_string(),
+            "--log-level",
+            "debug",
+        ]);
+        if self.plaintext {
+            command.arg("--plaintext");
+        }
+        Ok(())
+    }
+}
+
+fn checked_listen(address: SocketAddr) -> Result<SocketAddr> {
+    let ip = address.ip().to_canonical();
+    ensure!(
+        !ip.is_unspecified(),
+        "通配地址会监听全部网卡且无法直接登记，请改用本机的具体 IP 和端口"
+    );
+    ensure!(
+        !matches!(address, SocketAddr::V6(addr) if addr.scope_id() != 0),
+        "带接口范围编号的 IPv6 地址不能直接用作节点 URL，请改用不带范围编号的地址"
+    );
+    Ok(SocketAddr::new(ip, address.port()))
 }
 
 #[derive(Deserialize)]
@@ -255,10 +292,10 @@ impl Workspace {
         }
     }
 
-    fn ensure_agent_stopped_for_repair(&self) -> Result<()> {
-        let stopped = "已选 Agent 文件缺失，但开发节点仍在运行或正在启动；请先停止该节点再重试";
+    fn ensure_agent_stopped(&self) -> Result<()> {
+        let stopped = "开发节点仍在运行或正在启动；请先用开发菜单 3 → 3 停止本工作区开发会话再重试";
         ensure!(self.owner("agent")?.is_none(), "{stopped}");
-        // 旧 CLI 已不可用；用 Agent 自身持有的租约检查，包括尚未就绪或未登记的进程。
+        // 用 Agent 自身持有的租约检查，包括尚未就绪或未登记的进程。
         let path = self.state.join("agent.lock");
         let lease = match OpenOptions::new().read(true).write(true).open(&path) {
             Ok(lease) => lease,
@@ -278,33 +315,57 @@ impl Workspace {
         release::write_json(&self.owner_path(name), owner)
     }
 
-    fn launch_agent(&self, agent: &Binary, plaintext: bool) -> Result<(Owner, Health)> {
+    fn registration(&self, config: &Config) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Access {
+            endpoint: String,
+        }
+        // 接入文件还含令牌；只显示经核对的协议、IP 和实际端口。
+        let file = File::open(self.state.join("connection-info.json"))
+            .context("无法打开 Agent 接入信息；请核对状态目录后重试")?;
+        let access: Access = serde_json::from_reader(std::io::BufReader::new(file))
+            .map_err(|_| anyhow!("Agent 接入信息格式无效；请核对状态目录后重试"))?;
+        let scheme = if config.plaintext { "http" } else { "https" };
+        let listen = config.listen();
+        let actual = access
+            .endpoint
+            .strip_prefix(&format!("{scheme}://"))
+            .and_then(|addr| addr.parse::<SocketAddr>().ok());
+        ensure!(
+            actual.is_some_and(|addr| addr.ip() == listen.ip()
+                && addr.port() != 0
+                && (listen.port() == 0 || addr.port() == listen.port())),
+            "运行中的 Agent 接入地址与开发设置 {scheme}://{listen} 不符；请用菜单 3 → 3 停止开发会话，核对设置后用 1 重新启动"
+        );
+        Ok(access.endpoint)
+    }
+
+    fn launch_agent(&self, agent: &Binary, config: &Config) -> Result<(Owner, Health)> {
         ensure!(
             release::digest(&agent.path)? == agent.sha256,
             "Agent 载荷已变化：{}",
             agent.path.display()
         );
         let mut command = process::detached(&agent.path, &self.home);
-        command.arg("--state").arg(&self.state).args([
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
-            "--log-level",
-            "debug",
-        ]);
-        if plaintext {
-            command.arg("--plaintext");
-        }
-        let mut health = None;
+        config.serve(command.arg("--state").arg(&self.state))?;
+        let mut ready = None;
         let owner = process::launch(&mut command, &agent.path, None, "Agent", |pid| {
-            health = Some(self.checked_health(agent, pid)?);
+            ready = Some((self.checked_health(agent, pid)?, self.registration(config)?));
             Ok(())
+        })
+        .with_context(|| {
+            format!(
+                "启动开发 Agent 失败（监听 {}）；请核对本机 IP 和端口，必要时用 3 → 7 修改后重试",
+                config.listen()
+            )
         })?;
         if let Err(error) = self.register("agent", &owner) {
             let cleanup = self.stop_agent(agent, &owner);
             return Err(error).context(format!("进程登记失败；清理：{}", describe(&cleanup)));
         }
-        Ok((owner, health.context("缺少 Agent 健康回执")?))
+        let (health, endpoint) = ready.context("缺少 Agent 健康回执")?;
+        println!("Agent 登记地址：{endpoint}");
+        Ok((owner, health))
     }
 
     fn stop_agent(&self, binary: &Binary, owner: &Owner) -> Result<()> {
@@ -350,7 +411,7 @@ impl Workspace {
         let was_new = config.agent.is_none();
         let repair_agent = selected_missing(&config.agent)?;
         let running = if repair_agent {
-            self.ensure_agent_stopped_for_repair()?;
+            self.ensure_agent_stopped()?;
             println!("已选 Agent 文件缺失，正在从当前源码重新构建……");
             config.agent = Some(
                 release::rebuild_agent(&self.root, &self.home, &identity.public)
@@ -360,6 +421,9 @@ impl Workspace {
         } else {
             self.running(&config)?
         };
+        if running.is_some() {
+            println!("Agent 登记地址：{}", self.registration(&config)?);
+        }
         // 缺客户端记录时沿用首次构建流程；有记录时始终按源码检查。
         let latest_client = if let Some(selected) = &config.client {
             if selected.missing()? {
@@ -425,7 +489,7 @@ impl Workspace {
         }
         if save_config {
             if repair_agent {
-                self.ensure_agent_stopped_for_repair()?;
+                self.ensure_agent_stopped()?;
             }
             self.save(&config)?;
         }
@@ -438,7 +502,7 @@ impl Workspace {
         let new_agent = running.is_none();
         let (owner, health) = match running {
             Some(running) => running,
-            None => self.launch_agent(agent, config.plaintext)?,
+            None => self.launch_agent(agent, &config)?,
         };
         let client = (|| -> Result<_> {
             let previous = config.client.as_ref().context("缺少调试客户端构建")?;
@@ -543,7 +607,7 @@ impl Workspace {
             Ok(found || self.state.join(path).try_exists()?)
         })?;
         if running.is_none() {
-            self.ensure_agent_stopped_for_repair()?;
+            self.ensure_agent_stopped()?;
         }
         if has_runners {
             let agent = config
@@ -650,10 +714,16 @@ impl Workspace {
         let _lock = self.lock()?;
         let config = self.config()?;
         println!("开发状态目录：{}", self.state.display());
+        println!("Agent 监听设置：{}（端口 0 表示自动分配）", config.listen());
         match self.running(&config)? {
             Some((owner, health)) => println!(
-                "Agent：运行中，PID {}，节点 {}，启动标识 {}，版本 {}，构建 {}",
-                owner.pid, health.node_id, health.boot_id, health.agent_version, health.build_id
+                "Agent：运行中，PID {}，节点 {}，启动标识 {}，版本 {}，构建 {}\nAgent 登记地址：{}",
+                owner.pid,
+                health.node_id,
+                health.boot_id,
+                health.agent_version,
+                health.build_id,
+                self.registration(&config)?
             ),
             None => println!("Agent：未运行"),
         }
@@ -684,6 +754,40 @@ impl Workspace {
         Ok(())
     }
 
+    pub fn set_listen(
+        &self,
+        input: &str,
+        confirm: impl FnOnce(&str) -> Result<bool>,
+    ) -> Result<()> {
+        let address = checked_listen(
+            input
+                .parse()
+                .context("监听地址格式无效，请输入 IP:端口 或 [IPv6]:端口")?,
+        )?;
+        let _lock = self.lock()?;
+        let mut config = self.config()?;
+        self.ensure_agent_stopped()
+            .context("未更改监听地址；停止后用 3 → 7 设置，再用 1 启动")?;
+        if !address.ip().is_loopback() {
+            if config.plaintext {
+                println!(
+                    "当前 HTTP 不加密令牌、管理数据和文件，也不验证节点身份；仅用于可信内网或加密隧道。可先用 3 → 5 切回 HTTPS。"
+                );
+            }
+            if !confirm(&format!(
+                "其他设备可能通过 {address} 访问开发 Agent；不会修改防火墙。确认保存？[y/N] "
+            ))? {
+                return Ok(());
+            }
+        }
+        config.listen = Some(address);
+        self.save(&config)?;
+        println!(
+            "已保存监听地址 {address}。用菜单 1 启动后，按实际登记地址更新面板原节点的协议、地址和端口，并核对证书指纹；不会自动修改面板登记。"
+        );
+        Ok(())
+    }
+
     pub fn plaintext_mode(&self) -> Result<bool> {
         Ok(self.config()?.plaintext)
     }
@@ -704,6 +808,9 @@ impl Workspace {
         }
         let agent = config.agent.clone().context("请先构建并应用开发 Agent")?;
         let running = self.running(&config)?;
+        if running.is_some() {
+            self.registration(&config)?;
+        }
         if plaintext {
             println!(
                 "HTTP 明文会传输节点令牌、管理数据和文件内容，且不验证节点身份；仅用于可信内网或加密隧道。"
@@ -716,7 +823,8 @@ impl Workspace {
         config.plaintext = plaintext;
         if let Err(error) = self.save(&config) {
             if running.is_some() {
-                let restored = self.launch_agent(&agent, previous);
+                config.plaintext = previous;
+                let restored = self.launch_agent(&agent, &config);
                 return Err(error).context(format!(
                     "保存开发传输模式失败；原模式恢复：{}",
                     describe(&restored.map(|_| ()))
@@ -725,7 +833,7 @@ impl Workspace {
             return Err(error).context("保存开发传输模式失败");
         }
         if let Some((_, health)) = running {
-            match self.launch_agent(&agent, plaintext) {
+            match self.launch_agent(&agent, &config) {
                 Ok((_, actual)) if actual.node_id == health.node_id => {
                     println!(
                         "开发节点已切换为 {} 并重启；节点身份保持。调试客户端会重新连接。",
@@ -740,7 +848,7 @@ impl Workspace {
                     let _ = self.stop_agent(&agent, &owner);
                     config.plaintext = previous;
                     self.save(&config)?;
-                    let restored = self.launch_agent(&agent, previous);
+                    let restored = self.launch_agent(&agent, &config);
                     anyhow::bail!(
                         "传输模式切换后节点身份变化；已回退原模式：{}",
                         describe(&restored.map(|_| ()))
@@ -749,7 +857,7 @@ impl Workspace {
                 Err(error) => {
                     config.plaintext = previous;
                     self.save(&config)?;
-                    let restored = self.launch_agent(&agent, previous);
+                    let restored = self.launch_agent(&agent, &config);
                     return Err(error).context(format!(
                         "开发节点传输模式切换失败；原模式恢复：{}",
                         describe(&restored.map(|_| ()))
@@ -855,7 +963,7 @@ impl Workspace {
                 "当前开发节点身份与状态不一致"
             );
         } else {
-            self.ensure_agent_stopped_for_repair()?;
+            self.ensure_agent_stopped()?;
         }
         let script = self.file_setup_entry()?;
         if self
@@ -1015,7 +1123,7 @@ impl Workspace {
             }
         };
         let running = if repair_agent {
-            self.ensure_agent_stopped_for_repair()?;
+            self.ensure_agent_stopped()?;
             None
         } else {
             self.running(&old)?
@@ -1028,6 +1136,9 @@ impl Workspace {
         };
         let before = self.plugins(control)?;
         let restarting = running.is_some() && changed(&old.agent, &next.agent);
+        if restarting {
+            self.registration(&old)?;
+        }
         let client_changed = changed(&old.client, &next.client);
         let mut plan = select_plugins(
             selection,
@@ -1075,7 +1186,7 @@ impl Workspace {
         );
         verify_core_candidates(&old, &next, &package)?;
         if repair_agent {
-            self.ensure_agent_stopped_for_repair()?;
+            self.ensure_agent_stopped()?;
         }
         #[cfg(target_os = "linux")]
         let file_candidate = release.components.iter().find(|c| c.id == "file.manager");
@@ -1123,7 +1234,7 @@ impl Workspace {
             }
             let health = if restarting {
                 let (owner, health) = self
-                    .launch_agent(agent, next.plaintext)
+                    .launch_agent(agent, &next)
                     .context("候选框架未能就绪")?;
                 progress.new_agent = Some(owner);
                 Some(health)
@@ -1203,7 +1314,7 @@ impl Workspace {
                 }
                 if let Some((old_owner, health)) = &running {
                     let recovered = if progress.old_stopped {
-                        self.launch_agent(control, old.plaintext)?.1
+                        self.launch_agent(control, &old)?.1
                     } else {
                         self.checked_health(control, old_owner.pid)?
                     };
@@ -1590,6 +1701,103 @@ fn verify_restored(
 mod tests {
     use super::*;
 
+    #[test]
+    fn listen_defaults_and_explicit_transport_use_the_same_serve_arguments() -> Result<()> {
+        let mut config: Config = serde_json::from_str(r#"{"agent":null,"client":null}"#)?;
+        let mut command = Command::new("agent");
+        config.serve(&mut command)?;
+        assert!(command.get_args().eq([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--log-level",
+            "debug"
+        ]));
+        config.listen = Some("[2001:db8::1]:4321".parse()?);
+        config.plaintext = true;
+        let mut command = Command::new("agent");
+        config.serve(&mut command)?;
+        assert!(command.get_args().eq([
+            "serve",
+            "--listen",
+            "[2001:db8::1]:4321",
+            "--log-level",
+            "debug",
+            "--plaintext"
+        ]));
+        Ok(())
+    }
+
+    #[test]
+    fn listen_requires_consent_and_exclusive_stopped_session() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let workspace = Workspace::open(tmp.path())?;
+        let address = "192.0.2.1:4321";
+        for invalid in [
+            "0.0.0.0:0",
+            "[::]:0",
+            "[::ffff:0.0.0.0]:0",
+            "[fe80::1%3]:1",
+            "http://example.org",
+            "127.0.0.1:65536",
+        ] {
+            assert!(workspace.set_listen(invalid, |_| Ok(true)).is_err());
+        }
+        workspace.set_listen(address, |_| Ok(false))?;
+        assert!(workspace.config()?.listen.is_none());
+        workspace.set_listen(address, |_| {
+            std::thread::scope(|scope| {
+                let other = scope.spawn(|| workspace.set_listen("127.0.0.1:0", |_| Ok(true)));
+                assert!(other.join().unwrap().is_err());
+            });
+            Ok(true)
+        })?;
+        fs::create_dir(&workspace.state)?;
+        let lease = File::create(workspace.state.join("agent.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lease)?;
+        let error = workspace
+            .set_listen("127.0.0.1:0", |_| Ok(true))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("3 → 3"));
+        assert_eq!(workspace.config()?.listen(), address.parse()?);
+        drop(lease);
+        workspace.set_listen("127.0.0.1:0", |_| unreachable!())?;
+        assert_eq!(workspace.config()?.listen(), Config::default().listen());
+        Ok(())
+    }
+
+    #[test]
+    fn listen_registration_uses_actual_port_without_exposing_credentials() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let workspace = Workspace::open(tmp.path())?;
+        fs::create_dir(&workspace.state)?;
+        let path = workspace.state.join("connection-info.json");
+        let mut config = Config::default();
+        fs::write(
+            &path,
+            r#"{"endpoint":"https://127.0.0.1:4321","token":"secret"}"#,
+        )?;
+        assert_eq!(workspace.registration(&config)?, "https://127.0.0.1:4321");
+        config.listen = Some("192.0.2.1:4321".parse()?);
+        assert!(workspace.registration(&config).is_err());
+        config.plaintext = true;
+        for invalid in [
+            "https://192.0.2.1:4321",
+            "http://192.0.2.1:4322",
+            "http://192.0.2.1:4321?token=secret",
+        ] {
+            release::write_json(&path, &serde_json::json!({"endpoint":invalid}))?;
+            let error = workspace.registration(&config).unwrap_err();
+            assert!(!format!("{error:#}").contains("secret"));
+        }
+        fs::write(
+            &path,
+            r#"{"endpoint":"http://192.0.2.1:4321","token":"secret"}"#,
+        )?;
+        assert_eq!(workspace.registration(&config)?, "http://192.0.2.1:4321");
+        Ok(())
+    }
+
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn windows_steam_sideload_requires_separate_enable_consent() -> Result<()> {
@@ -1811,6 +2019,7 @@ mod tests {
             }),
             client: None,
             plaintext: false,
+            listen: None,
         };
         let candidate = tmp.path().join("new");
         fs::write(&candidate, b"binary")?;
@@ -1852,13 +2061,13 @@ mod tests {
     fn agent_repair_refuses_an_active_node_lease() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let workspace = Workspace::open(tmp.path())?;
-        assert!(workspace.ensure_agent_stopped_for_repair().is_ok());
+        assert!(workspace.ensure_agent_stopped().is_ok());
         fs::create_dir(&workspace.state)?;
         let file = File::create(workspace.state.join("agent.lock"))?;
         fs2::FileExt::try_lock_exclusive(&file)?;
-        assert!(workspace.ensure_agent_stopped_for_repair().is_err());
+        assert!(workspace.ensure_agent_stopped().is_err());
         drop(file);
-        assert!(workspace.ensure_agent_stopped_for_repair().is_ok());
+        assert!(workspace.ensure_agent_stopped().is_ok());
         Ok(())
     }
 
